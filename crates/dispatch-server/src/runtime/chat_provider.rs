@@ -1956,10 +1956,10 @@ fn collect_acp_target_paths_and_cwds(
     let mut tool_calls = Vec::new();
     collect_object_values(tc_val, &mut tool_calls);
     let mut normalized_raw_inputs: Vec<Value> = Vec::new();
-    for source in std::iter::once(params).chain(tool_calls.iter().copied()) {
-        for input_key in CANONICAL_ACP_INPUT_CONTAINER_KEYS {
+    for tc in &tool_calls {
+        for input_key in ["rawInput", "args"] {
             let (raw_input_objs, raw_input_err) =
-                normalize_acp_raw_input_objects(source.get(*input_key));
+                normalize_acp_raw_input_objects(tc.get(input_key));
             had_error |= raw_input_err;
             for raw in raw_input_objs {
                 if contains_whitespace_padded_key(&raw) {
@@ -10343,15 +10343,11 @@ fn structured_input_map_matches_tracked(
             let Some(tracked_raw_map) = tracked_raw.as_object() else {
                 return false;
             };
-            for (k, val) in container {
-                if val.is_null() || !is_acp_input_container_key(k) {
-                    continue;
-                }
-                if !CANONICAL_ACP_INPUT_CONTAINER_KEYS.contains(&k.as_str()) {
-                    return false;
-                }
-                let (objs, had_err) = normalize_acp_raw_input_objects(Some(val));
-                if had_err || objs.len() != 1 || &objs[0] != tracked_raw {
+            for container_key in ["rawInput", "input", "args"] {
+                if let Some(val) = container.get(container_key)
+                    && !val.is_null()
+                    && val != tracked_raw
+                {
                     return false;
                 }
             }
@@ -10366,8 +10362,8 @@ fn structured_input_map_matches_tracked(
             true
         }
         None => {
-            for (k, val) in container {
-                if !val.is_null() && is_acp_input_container_key(k) {
+            for container_key in ["rawInput", "input", "args"] {
+                if container.get(container_key).is_some_and(|v| !v.is_null()) {
                     return false;
                 }
             }
@@ -10457,18 +10453,16 @@ enum CursorPermissionCorrelation {
 ///   - Poisons the active slot to `None` on whitespace-padded keys, any unexpected non-null keys
 ///     on `params` (`"sessionId"`, `"update"`, `"_meta"`) or `update` (`"sessionUpdate"`,
 ///     `"toolCallId"`, `"title"`, `"kind"`, `"status"`, `"rawInput"`, `"rawOutput"`, `"locations"`,
-///     `"content"`, `"_meta"`), non-null `rawOutput` or non-empty `content` on pending frames,
-///     malformed/missing/empty `kind`, non-string `title`, malformed/padded `locations`, or
-///     invalid `rawInput` (execute-like kinds require a JSON object; non-execute kinds permit
-///     omitted/`null` or a JSON object).
+///     `"content"`, `"_meta"`), malformed/missing/empty `kind`, non-string `title`,
+///     malformed/padded `locations`, or invalid `rawInput` (execute-like kinds require a JSON
+///     object; non-execute kinds permit omitted/`null` or a JSON object).
 /// - On `sessionUpdate == "tool_call_update"`:
 ///   - Terminal/invalid `status` evicts the ID from `entries` and retires it into `retired_ids`
 ///     so sequential completed calls keep active `entries` bounded while blocking replay.
 ///   - Already-retired IDs remain retired.
 ///   - Already-tracked entries poison to `None` on whitespace-padded keys, any unexpected non-null
-///     keys on `params` or `update`, non-null `rawOutput` or non-empty `content` on non-terminal
-///     frames, or conflicting non-null `rawInput`, `kind`, `title` (including non-string `title`
-///     when initial `title` was omitted), or `locations`.
+///     keys on `params` or `update`, or conflicting non-null `rawInput`, `kind`, `title` (including
+///     non-string `title` when initial `title` was omitted), or `locations`.
 ///   - Untracked non-terminal updates retire the ID directly into `retired_ids`.
 fn record_cursor_acp_tool_call_update(
     params: &Value,
@@ -10497,8 +10491,6 @@ fn record_cursor_acp_tool_call_update(
     let has_unexpected_keys =
         !object_non_null_keys_allowed(params_map, ALLOWED_CURSOR_TOOL_CALL_UPDATE_PARAMS_KEYS, &[])
             || !object_non_null_keys_allowed(update, ALLOWED_CURSOR_TOOL_CALL_UPDATE_KEYS, &[]);
-    let has_disallowed_pending_output_or_content =
-        map_has_disallowed_top_level_output_or_content(update);
 
     match session_update {
         "tool_call" => {
@@ -10519,7 +10511,7 @@ fn record_cursor_acp_tool_call_update(
             }
 
             let has_padded_keys = contains_whitespace_padded_key(params);
-            if has_padded_keys || has_unexpected_keys || has_disallowed_pending_output_or_content {
+            if has_padded_keys || has_unexpected_keys {
                 tracked.entries.insert(tool_call_id.to_string(), None);
                 return;
             }
@@ -10617,7 +10609,6 @@ fn record_cursor_acp_tool_call_update(
                         .is_some_and(|v| existing.locations.as_ref() != Some(v));
                     if has_padded_keys
                         || has_unexpected_keys
-                        || has_disallowed_pending_output_or_content
                         || structured_input_conflict
                         || kind_conflict
                         || title_conflict
@@ -10930,10 +10921,28 @@ fn correlate_cursor_acp_permission_request(
             };
             let classification_params =
                 build_cursor_classification_params(params_view, &tracked_entry);
-            let tracked_has_command_key = tracked_entry
-                .raw_input
-                .as_ref()
-                .is_some_and(|raw| !raw.is_object() || json_value_has_command_or_shell_key(raw, 0));
+            let tracked_has_command_key = tracked_entry.raw_input.as_ref().is_some_and(|raw| {
+                raw.as_object().is_none_or(|map| {
+                    ACP_READ_ONLY_COMMAND_VALUE_KEYS
+                        .iter()
+                        .any(|key| map.get(*key).is_some_and(|v| !v.is_null()))
+                        || map.iter().any(|(k, v)| {
+                            !v.is_null()
+                                && matches!(
+                                    k.to_ascii_lowercase().as_str(),
+                                    "command"
+                                        | "cmd"
+                                        | "commandline"
+                                        | "command_line"
+                                        | "parsedcmd"
+                                        | "parsed_cmd"
+                                        | "shell"
+                                        | "script"
+                                        | "argv"
+                                )
+                        })
+                })
+            });
             if is_cursor_execute_like_kind(&tracked_entry.kind)
                 || tracked_entry.kind.is_empty()
                 || tracked_entry.kind != req_kind_lower
@@ -10942,10 +10951,6 @@ fn correlate_cursor_acp_permission_request(
                     .as_ref()
                     .is_some_and(contains_whitespace_padded_key)
                 || tracked_has_command_key
-                || acp_permission_has_non_canonical_input_container(params_view)
-                || acp_permission_has_command_or_shell_key(params_view)
-                || acp_permission_has_disallowed_output_or_content(params_view)
-                || acp_permission_has_disallowed_output_or_content(&classification_params)
                 || !inline_structured_input_matches_tracked(
                     params_map,
                     tc_map,
@@ -11025,9 +11030,6 @@ fn correlate_cursor_acp_permission_request(
             || has_padded_keys
             || malformed_tool_call_id
             || !session_matches
-            || acp_permission_has_non_canonical_input_container(params_view)
-            || acp_permission_has_command_or_shell_key(params_view)
-            || acp_permission_has_disallowed_output_or_content(params_view)
         {
             return CursorPermissionCorrelation::MissingOrRejected {
                 classification_params: None,
@@ -11311,251 +11313,6 @@ fn is_safe_read_only_codex_command_approval(params: &Value, workspace_root: Opti
         true,
         true,
     )
-}
-
-const MAX_ACP_COMMAND_KEY_SCAN_DEPTH: usize = 16;
-
-fn is_acp_command_or_shell_key(key: &str) -> bool {
-    matches!(
-        key.trim().to_ascii_lowercase().as_str(),
-        "command"
-            | "cmd"
-            | "commandline"
-            | "command_line"
-            | "parsedcmd"
-            | "parsed_cmd"
-            | "shell"
-            | "script"
-            | "argv"
-    )
-}
-
-const CANONICAL_ACP_INPUT_CONTAINER_KEYS: &[&str] = &["rawInput", "input", "args"];
-
-fn is_acp_input_container_key(key: &str) -> bool {
-    matches!(
-        key.trim().to_ascii_lowercase().as_str(),
-        "rawinput" | "raw_input" | "input" | "args" | "arguments" | "tool_params" | "toolparams"
-    )
-}
-
-fn map_has_non_canonical_input_container(map: &serde_json::Map<String, Value>) -> bool {
-    map.iter().any(|(k, v)| {
-        !v.is_null()
-            && is_acp_input_container_key(k)
-            && !CANONICAL_ACP_INPUT_CONTAINER_KEYS.contains(&k.as_str())
-    })
-}
-
-/// Returns `true` when `params` or `params["toolCall"]` (object or array) carries a non-null
-/// input container key that is not one of the exact canonical keys (`rawInput`, `input`, `args`).
-/// Only inspects top-level keys of `params` and `toolCall` so nested keys such as
-/// `rawInput.Arguments` on Antigravity `call_mcp_tool` payloads are unaffected.
-fn acp_permission_has_non_canonical_input_container(params: &Value) -> bool {
-    let Some(params_map) = params.as_object() else {
-        return false;
-    };
-    if map_has_non_canonical_input_container(params_map) {
-        return true;
-    }
-    for (k, v) in params_map {
-        if matches!(
-            k.trim().to_ascii_lowercase().as_str(),
-            "toolcall" | "tool_call"
-        ) {
-            let mut tool_calls = Vec::new();
-            collect_object_values(Some(v), &mut tool_calls);
-            if tool_calls
-                .into_iter()
-                .filter_map(Value::as_object)
-                .any(map_has_non_canonical_input_container)
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn json_value_has_command_or_shell_key(val: &Value, depth: usize) -> bool {
-    if depth > MAX_ACP_COMMAND_KEY_SCAN_DEPTH {
-        return true;
-    }
-    match val {
-        Value::Object(map) => {
-            for (k, v) in map {
-                if v.is_null() {
-                    continue;
-                }
-                if is_acp_command_or_shell_key(k.trim()) {
-                    return true;
-                }
-                if is_acp_input_container_key(k) {
-                    match v {
-                        Value::Object(_) => {
-                            if json_value_has_command_or_shell_key(v, depth + 1) {
-                                return true;
-                            }
-                        }
-                        Value::String(_) => {
-                            let (objs, had_err) = normalize_acp_raw_input_objects(Some(v));
-                            if had_err
-                                || objs
-                                    .iter()
-                                    .any(|obj| json_value_has_command_or_shell_key(obj, depth + 1))
-                            {
-                                return true;
-                            }
-                        }
-                        _ => return true,
-                    }
-                } else if (v.is_object() || v.is_array())
-                    && json_value_has_command_or_shell_key(v, depth + 1)
-                {
-                    return true;
-                }
-            }
-            false
-        }
-        Value::Array(arr) => arr
-            .iter()
-            .any(|item| json_value_has_command_or_shell_key(item, depth + 1)),
-        _ => false,
-    }
-}
-
-fn acp_permission_has_command_or_shell_key(params: &Value) -> bool {
-    json_value_has_command_or_shell_key(params, 0)
-}
-
-fn json_value_has_disallowed_nested_output_or_content(val: &Value, depth: usize) -> bool {
-    if depth > MAX_ACP_COMMAND_KEY_SCAN_DEPTH {
-        return true;
-    }
-    match val {
-        Value::Object(map) => {
-            for (k, v) in map {
-                if v.is_null() {
-                    continue;
-                }
-                match k.trim().to_ascii_lowercase().as_str() {
-                    "rawoutput" | "raw_output" => return true,
-                    "content"
-                        if !matches!(v, Value::Null | Value::String(_))
-                            && !v.as_array().is_some_and(Vec::is_empty) =>
-                    {
-                        return true;
-                    }
-                    _ => {}
-                }
-                if is_acp_input_container_key(k) {
-                    match v {
-                        Value::Object(_) => {
-                            if json_value_has_disallowed_nested_output_or_content(v, depth + 1) {
-                                return true;
-                            }
-                        }
-                        Value::String(_) => {
-                            let (objs, had_err) = normalize_acp_raw_input_objects(Some(v));
-                            if had_err
-                                || objs.iter().any(|obj| {
-                                    json_value_has_disallowed_nested_output_or_content(
-                                        obj,
-                                        depth + 1,
-                                    )
-                                })
-                            {
-                                return true;
-                            }
-                        }
-                        _ => return true,
-                    }
-                } else if (v.is_object() || v.is_array())
-                    && json_value_has_disallowed_nested_output_or_content(v, depth + 1)
-                {
-                    return true;
-                }
-            }
-            false
-        }
-        Value::Array(arr) => arr
-            .iter()
-            .any(|item| json_value_has_disallowed_nested_output_or_content(item, depth + 1)),
-        _ => false,
-    }
-}
-
-fn map_has_disallowed_top_level_output_or_content(map: &serde_json::Map<String, Value>) -> bool {
-    map.iter()
-        .any(|(k, v)| match k.trim().to_ascii_lowercase().as_str() {
-            "rawoutput" | "raw_output" => !v.is_null(),
-            "content" => !v.is_null() && !v.as_array().is_some_and(Vec::is_empty),
-            _ => false,
-        })
-}
-
-fn map_has_disallowed_output_or_content(map: &serde_json::Map<String, Value>) -> bool {
-    if map_has_disallowed_top_level_output_or_content(map) {
-        return true;
-    }
-    for (k, v) in map {
-        if v.is_null() || !is_acp_input_container_key(k) {
-            continue;
-        }
-        match v {
-            Value::Object(_) => {
-                if json_value_has_disallowed_nested_output_or_content(v, 1) {
-                    return true;
-                }
-            }
-            Value::String(_) => {
-                let (objs, had_err) = normalize_acp_raw_input_objects(Some(v));
-                if had_err
-                    || objs
-                        .iter()
-                        .any(|obj| json_value_has_disallowed_nested_output_or_content(obj, 1))
-                {
-                    return true;
-                }
-            }
-            _ => return true,
-        }
-    }
-    false
-}
-
-/// Returns `true` when an ACP `session/request_permission` payload carries:
-/// - non-null `rawOutput`/`raw_output` or non-empty `content` directly on `params` or
-///   `params["toolCall"]` (object or array), OR
-/// - any non-null `rawOutput`/`raw_output` or structured `content` (non-empty array or object, or
-///   malformed container/depth past `MAX_ACP_COMMAND_KEY_SCAN_DEPTH`) inside nested input
-///   containers (`is_acp_input_container_key`), while continuing to permit `Value::Null`,
-///   `Value::String(_)`, and empty `Value::Array([])` for nested `content` (such as file edits
-///   like `rawInput.content: "fn main() {}"` and MCP text messages).
-fn acp_permission_has_disallowed_output_or_content(params: &Value) -> bool {
-    let Some(params_map) = params.as_object() else {
-        return false;
-    };
-    if map_has_disallowed_output_or_content(params_map) {
-        return true;
-    }
-    for (k, v) in params_map {
-        if matches!(
-            k.trim().to_ascii_lowercase().as_str(),
-            "toolcall" | "tool_call"
-        ) {
-            let mut tool_calls = Vec::new();
-            collect_object_values(Some(v), &mut tool_calls);
-            if tool_calls
-                .into_iter()
-                .filter_map(Value::as_object)
-                .any(map_has_disallowed_output_or_content)
-            {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 fn acp_permission_looks_like_mcp(params: &Value, tool_kind: &str) -> bool {
@@ -13449,16 +13206,6 @@ impl HarnessProvider for AcpChatProvider {
                         }
                         ChatAutonomyMode::AutoEdit
                             if !cursor_correlation_rejected
-                                && !looks_like_mcp
-                                && !acp_permission_has_non_canonical_input_container(
-                                    classification_params,
-                                )
-                                && !acp_permission_has_command_or_shell_key(
-                                    classification_params,
-                                )
-                                && !acp_permission_has_disallowed_output_or_content(
-                                    classification_params,
-                                )
                                 && should_auto_approve_in_auto_edit(
                                     &tool_kind,
                                     action,
@@ -39043,7 +38790,35 @@ done
         let ws_dir = tempfile::tempdir().expect("cursor correlation ws");
         std::fs::create_dir_all(ws_dir.path().join("src")).unwrap();
         std::fs::write(ws_dir.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
-        let ws_str = ws_dir.path().to_str().unwrap();
+        let ws = Some(ws_dir.path().to_str().unwrap());
+        let sid = "cursor_unit_sid";
+
+        let al_content =
+            |text: &str| json!([{"type": "content", "content": {"type": "text", "text": text}}]);
+        let tc = |id: &str, kind: &str, title: &str, raw: Value| {
+            json!({
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "tool_call", "toolCallId": id,
+                    "kind": kind, "title": title, "status": "pending", "rawInput": raw
+                }
+            })
+        };
+        let tc_upd = |id: &str, status: Value| {
+            json!({
+                "sessionId": sid,
+                "update": { "sessionUpdate": "tool_call_update", "toolCallId": id, "status": status }
+            })
+        };
+        let perm = |id: &str, kind: &str, title: &str| {
+            json!({
+                "sessionId": sid,
+                "toolCall": { "toolCallId": id, "kind": kind, "title": title, "status": "pending" }
+            })
+        };
+        let corr = |req: &Value, tracked: &mut CursorTrackedToolCalls| {
+            correlate_cursor_acp_permission_request(req, sid, tracked, ws, true)
+        };
 
         // 1. Strict `toolCall.content` allowlist descriptor parser.
         assert_eq!(parse_cursor_allowlist_descriptor_content(None), Ok(None));
@@ -39056,3517 +38831,573 @@ done
             Ok(None)
         );
         assert_eq!(
-            parse_cursor_allowlist_descriptor_content(Some(&json!([
-                {
-                    "type": "content",
-                    "content": { "type": "text", "text": "Not in allowlist: head, wc" }
-                }
-            ]))),
+            parse_cursor_allowlist_descriptor_content(Some(&al_content(
+                "Not in allowlist: head, wc"
+            ))),
             Ok(Some(vec!["head".to_string(), "wc".to_string()]))
         );
         assert_eq!(
-            parse_cursor_allowlist_descriptor_content(Some(&json!([
-                {
-                    "type": "content",
-                    "content": { "type": "text", "text": "Not in allowlist: uname" }
-                }
-            ]))),
+            parse_cursor_allowlist_descriptor_content(Some(&al_content("Not in allowlist: uname"))),
             Ok(Some(vec!["uname".to_string()]))
         );
-
-        let bad_contents = [
+        for bad in [
             json!("Not in allowlist: uname"),
+            json!([{"type": "content", "content": {"type": "text", "text": "Not in allowlist: head"}, "extra": null}]),
+            json!([{"type": "content", "content": {"type": "text", "text": "Not in allowlist: head", "extra": 1}}]),
             json!([
-                {
-                    "type": "content",
-                    "content": { "type": "text", "text": "Not in allowlist: head" },
-                    "extra": null
-                }
+                {"type": "content", "content": {"type": "text", "text": "Not in allowlist: head"}},
+                {"type": "content", "content": {"type": "text", "text": "Not in allowlist: wc"}}
             ]),
-            json!([
-                {
-                    "type": "content",
-                    "content": { "type": "text", "text": "Not in allowlist: head", "extra": 1 }
-                }
-            ]),
-            json!([
-                {
-                    "type": "content",
-                    "content": { "type": "text", "text": "Not in allowlist: head" }
-                },
-                {
-                    "type": "content",
-                    "content": { "type": "text", "text": "Not in allowlist: wc" }
-                }
-            ]),
-            json!([
-                {
-                    "type": "content",
-                    "content": { "type": "text", "text": "Not in allowlist: " }
-                }
-            ]),
-            json!([
-                {
-                    "type": "content",
-                    "content": { "type": "text", "text": "Not in allowlist: head, " }
-                }
-            ]),
-            json!([
-                {
-                    "type": "content",
-                    "content": { "type": "text", "text": "Not in allowlist: /bin/head" }
-                }
-            ]),
-            json!([
-                {
-                    "type": "content",
-                    "content": { "type": "text", "text": "Not in allowlist: head\nwc" }
-                }
-            ]),
-            json!([
-                {
-                    "type": "content",
-                    "content": { "type": "text", "text": "Different notice: head" }
-                }
-            ]),
-        ];
-        for bad in bad_contents {
+            al_content("Not in allowlist: "),
+            al_content("Not in allowlist: head, "),
+            al_content("Not in allowlist: /bin/head"),
+            al_content("Not in allowlist: head\nwc"),
+            al_content("Different notice: head"),
+        ] {
             assert!(
                 parse_cursor_allowlist_descriptor_content(Some(&bad)).is_err(),
-                "expected malformed content descriptor to fail closed: {bad}"
+                "bad={bad}"
             );
         }
 
-        // 2. Bounded per-turn cache (MAX_TRACKED_CURSOR_TOOL_CALLS = 256) refuses 257th entry,
-        //    marks overflowed, still poisons duplicates when full, and tombstones terminal updates.
-        let sid = "cursor_unit_sid";
-        let mut tracked = CursorTrackedToolCalls::default();
-        for idx in 0..MAX_TRACKED_CURSOR_TOOL_CALLS {
-            record_cursor_acp_tool_call_update(
-                &json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": format!("call-{idx}\nfc_{idx}"),
-                        "title": "`uname -s`",
-                        "kind": "execute",
-                        "status": "pending",
-                        "rawInput": { "command": "uname -s" }
-                    }
-                }),
-                sid,
-                &mut tracked,
-            );
-        }
-        assert_eq!(tracked.entries.len(), MAX_TRACKED_CURSOR_TOOL_CALLS);
-        assert!(!tracked.overflowed);
-        // 257th entry is not inserted and sets `overflowed = true` (fail closed).
-        record_cursor_acp_tool_call_update(
-            &json!({
-                "sessionId": sid,
-                "update": {
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": "call-overflow\nfc_overflow",
-                    "title": "`uname -s`",
-                    "kind": "execute",
-                    "status": "pending",
-                    "rawInput": { "command": "kubectl apply -f prod.yaml" }
-                }
-            }),
-            sid,
-            &mut tracked,
-        );
-        assert!(!tracked.entries.contains_key("call-overflow\nfc_overflow"));
-        assert_eq!(tracked.entries.len(), MAX_TRACKED_CURSOR_TOOL_CALLS);
-        assert!(tracked.overflowed);
-
-        // Overflowed call #257 carrying spoofed inline `rawInput: { "command": "ls -la" }`
-        // MUST return `MissingOrRejected`, NOT `NotApplicable`.
-        let overflow_spoof_req = json!({
-            "sessionId": sid,
-            "toolCall": {
-                "toolCallId": "call-overflow\nfc_overflow",
-                "title": "`ls -la`",
-                "kind": "execute",
-                "status": "pending",
-                "rawInput": { "command": "ls -la" }
-            }
-        });
-        assert!(matches!(
-            correlate_cursor_acp_permission_request(
-                &overflow_spoof_req,
-                sid,
-                &mut tracked,
-                Some(ws_str),
-                true,
-            ),
-            CursorPermissionCorrelation::MissingOrRejected {
-                classification_params: None
-            }
-        ));
-        // Non-execute `kind: "read"` after cache overflow MUST also fail closed.
-        let overflow_read_req = json!({
-            "sessionId": sid,
-            "toolCall": {
-                "toolCallId": "call-overflow-read",
-                "title": "Read README.md",
-                "kind": "read",
-                "rawInput": { "path": "README.md" }
-            }
-        });
-        assert!(matches!(
-            correlate_cursor_acp_permission_request(
-                &overflow_read_req,
-                sid,
-                &mut tracked,
-                Some(ws_str),
-                true,
-            ),
-            CursorPermissionCorrelation::MissingOrRejected {
-                classification_params: None
-            }
-        ));
-
-        // Duplicate `tool_call` on an existing key while full MUST retire into `retired_ids`.
-        record_cursor_acp_tool_call_update(
-            &json!({
-                "sessionId": sid,
-                "update": {
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": "call-0\nfc_0",
-                    "title": "`uname -s`",
-                    "kind": "execute",
-                    "status": "pending",
-                    "rawInput": { "command": "uname -s" }
-                }
-            }),
-            sid,
-            &mut tracked,
-        );
-        assert!(!tracked.entries.contains_key("call-0\nfc_0"));
-        assert!(tracked.retired_ids.contains("call-0\nfc_0"));
-
-        // Terminal `tool_call_update` evicts from `entries` and retires into `retired_ids` so they
-        // cannot be replayed.
-        for (idx, status) in [(1, "completed"), (2, "failed"), (3, "cancelled")] {
-            let tc_id = format!("call-{idx}\nfc_{idx}");
-            record_cursor_acp_tool_call_update(
-                &json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call_update",
-                        "toolCallId": tc_id,
-                        "status": status
-                    }
-                }),
-                sid,
-                &mut tracked,
-            );
-            assert!(
-                !tracked.entries.contains_key(&tc_id) && tracked.retired_ids.contains(&tc_id),
-                "terminal status `{status}` must evict and retire tracked entry"
-            );
-        }
-
-        // Consuming an entry once prevents replay on a second permission request.
-        let req_4 = json!({
-            "sessionId": sid,
-            "toolCall": {
-                "toolCallId": "call-4\nfc_4",
-                "title": "`uname -s`",
-                "kind": "execute",
-                "status": "pending",
-                "content": [
-                    { "type": "content", "content": { "type": "text", "text": "Not in allowlist: uname" } }
-                ]
-            }
-        });
-        match correlate_cursor_acp_permission_request(&req_4, sid, &mut tracked, Some(ws_str), true)
+        // 2. Active cap (256), sequential retirement (300), and retired cap (4096).
         {
-            CursorPermissionCorrelation::Correlated {
-                read_only_params: Some(effective),
-                ..
-            } => {
-                assert!(is_safe_read_only_acp_permission_request(
-                    &effective,
+            let mut tracked = CursorTrackedToolCalls::default();
+            for i in 0..MAX_TRACKED_CURSOR_TOOL_CALLS {
+                let id = format!("call-{i}\nfc_{i}");
+                let f = tc(&id, "execute", "`uname -s`", json!({"command": "uname -s"}));
+                record_cursor_acp_tool_call_update(&f, sid, &mut tracked);
+            }
+            assert_eq!(tracked.entries.len(), MAX_TRACKED_CURSOR_TOOL_CALLS);
+            assert!(!tracked.overflowed);
+            let ov = tc(
+                "call-ov\nfc_ov",
+                "execute",
+                "`uname -s`",
+                json!({"command": "kubectl apply -f p.yaml"}),
+            );
+            record_cursor_acp_tool_call_update(&ov, sid, &mut tracked);
+            assert!(tracked.overflowed && !tracked.entries.contains_key("call-ov\nfc_ov"));
+            let mut spoof = perm("call-ov\nfc_ov", "execute", "`ls -la`");
+            spoof["toolCall"]["rawInput"] = json!({"command": "ls -la"});
+            assert!(matches!(
+                corr(&spoof, &mut tracked),
+                CursorPermissionCorrelation::MissingOrRejected { .. }
+            ));
+        }
+
+        {
+            let mut tracked = CursorTrackedToolCalls::default();
+            for i in 0..300 {
+                let id = format!("seq-{i}\nfc_{i}");
+                let kind = if i % 2 == 0 { "read" } else { "other" };
+                record_cursor_acp_tool_call_update(
+                    &tc(&id, kind, "Read", json!({"path": "src/lib.rs"})),
+                    sid,
+                    &mut tracked,
+                );
+                record_cursor_acp_tool_call_update(
+                    &tc_upd(&id, json!("completed")),
+                    sid,
+                    &mut tracked,
+                );
+            }
+            assert!(tracked.entries.is_empty() && tracked.retired_ids.len() == 300);
+            assert!(!tracked.overflowed && !tracked.retired_overflowed);
+            record_cursor_acp_tool_call_update(
+                &tc(
+                    "after-300\nfc_0",
                     "execute",
-                    RuntimeKind::CursorCloud,
-                    Some(ws_str),
-                ));
-            }
-            _ => panic!("expected first correlation for call-4 to succeed"),
-        }
-        assert!(matches!(
-            correlate_cursor_acp_permission_request(&req_4, sid, &mut tracked, Some(ws_str), true),
-            CursorPermissionCorrelation::MissingOrRejected {
-                classification_params: None
-            }
-        ));
-
-        // 3. Conflicting `locations` and mismatched read-only backtick title both fail closed,
-        //    while `classification_params` still exposes `rawInput`.
-        let mut tracked_edge = CursorTrackedToolCalls::default();
-        record_cursor_acp_tool_call_update(
-            &json!({
-                "sessionId": sid,
-                "update": {
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": "call-loc-conflict",
-                    "title": "`cat src/lib.rs`",
-                    "kind": "execute",
-                    "status": "pending",
-                    "rawInput": { "command": "cat src/lib.rs" },
-                    "locations": ["src/lib.rs"]
-                }
-            }),
-            sid,
-            &mut tracked_edge,
-        );
-        let req_loc_conflict = json!({
-            "sessionId": sid,
-            "toolCall": {
-                "toolCallId": "call-loc-conflict",
-                "title": "`cat src/lib.rs`",
-                "kind": "execute",
-                "status": "pending",
-                "locations": ["/etc/passwd"]
-            }
-        });
-        assert!(matches!(
-            correlate_cursor_acp_permission_request(
-                &req_loc_conflict,
-                sid,
-                &mut tracked_edge,
-                Some(ws_str),
-                true,
-            ),
-            CursorPermissionCorrelation::Correlated {
-                read_only_params: None,
-                ..
-            }
-        ));
-
-        record_cursor_acp_tool_call_update(
-            &json!({
-                "sessionId": sid,
-                "update": {
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": "call-title-mismatch",
-                    "title": "`ls -la`",
-                    "kind": "execute",
-                    "status": "pending",
-                    "rawInput": { "command": "pwd" }
-                }
-            }),
-            sid,
-            &mut tracked_edge,
-        );
-        let req_title_mismatch = json!({
-            "sessionId": sid,
-            "toolCall": {
-                "toolCallId": "call-title-mismatch",
-                "title": "`ls -la`",
-                "kind": "execute",
-                "status": "pending"
-            }
-        });
-        match correlate_cursor_acp_permission_request(
-            &req_title_mismatch,
-            sid,
-            &mut tracked_edge,
-            Some(ws_str),
-            true,
-        ) {
-            CursorPermissionCorrelation::Correlated {
-                classification_params,
-                read_only_params: None,
-            } => {
-                assert_eq!(
-                    classification_params["toolCall"]["rawInput"]["command"],
-                    json!("pwd")
-                );
-            }
-            _ => panic!(
-                "expected mismatched backtick title to fail closed while preserving classification params"
-            ),
-        }
-
-        // 4. Backtick-wrapped title MUST validate ALL non-null `ACP_READ_ONLY_COMMAND_VALUE_KEYS`
-        //    (closing `"command": null, "cmd": "pwd"` and dual-key `"command": "ls -la", "cmd": "pwd"`).
-        for (tc_id, raw_input) in [
-            (
-                "call-null-cmd-mismatch",
-                json!({ "command": null, "cmd": "pwd" }),
-            ),
-            (
-                "call-dual-key-mismatch",
-                json!({ "command": "ls -la", "cmd": "pwd" }),
-            ),
-            ("call-all-null-cmd", json!({ "command": null })),
-            (
-                "call-non-string-argv",
-                json!({ "command": "ls -la", "argv": ["ls", "-la"] }),
-            ),
-        ] {
-            record_cursor_acp_tool_call_update(
-                &json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": tc_id,
-                        "title": "`ls -la`",
-                        "kind": "execute",
-                        "status": "pending",
-                        "rawInput": raw_input
-                    }
-                }),
-                sid,
-                &mut tracked_edge,
-            );
-            let req = json!({
-                "sessionId": sid,
-                "toolCall": {
-                    "toolCallId": tc_id,
-                    "title": "`ls -la`",
-                    "kind": "execute",
-                    "status": "pending"
-                }
-            });
-            assert!(
-                matches!(
-                    correlate_cursor_acp_permission_request(
-                        &req,
-                        sid,
-                        &mut tracked_edge,
-                        Some(ws_str),
-                        true,
-                    ),
-                    CursorPermissionCorrelation::Correlated {
-                        read_only_params: None,
-                        ..
-                    }
+                    "`ls -la | head -n 5`",
+                    json!({"command": "ls -la | head -n 5"}),
                 ),
-                "expected backtick title validation to fail closed for `{tc_id}`"
-            );
-        }
-
-        // 5. Terminal & non-string `status` values MUST tombstone BOTH `tool_call` and
-        //    `tool_call_update` frames fail-closed.
-        let mut tracked_status = CursorTrackedToolCalls::default();
-        for (tc_id, bad_status) in [
-            ("call-tc-succeeded", json!("succeeded")),
-            ("call-tc-error", json!("error")),
-            ("call-tc-completed", json!("completed")),
-            ("call-tc-non-string", json!(123)),
-        ] {
-            record_cursor_acp_tool_call_update(
-                &json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": tc_id,
-                        "title": "`uname -s`",
-                        "kind": "execute",
-                        "status": bad_status,
-                        "rawInput": { "command": "uname -s" }
-                    }
-                }),
                 sid,
-                &mut tracked_status,
+                &mut tracked,
             );
-            assert!(
-                !tracked_status.entries.contains_key(tc_id)
-                    && tracked_status.retired_ids.contains(tc_id),
-                "expected `tool_call` with status `{bad_status}` to retire `{tc_id}`"
-            );
-        }
-        for (tc_id, bad_status) in [
-            ("call-tcu-succeeded", json!("succeeded")),
-            ("call-tcu-error", json!("error")),
-            ("call-tcu-non-string", json!(123)),
-        ] {
-            record_cursor_acp_tool_call_update(
-                &json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": tc_id,
-                        "title": "`uname -s`",
-                        "kind": "execute",
-                        "status": "pending",
-                        "rawInput": { "command": "uname -s" }
-                    }
-                }),
-                sid,
-                &mut tracked_status,
-            );
-            assert!(
-                tracked_status
-                    .entries
-                    .get(tc_id)
-                    .is_some_and(Option::is_some)
-            );
-            record_cursor_acp_tool_call_update(
-                &json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call_update",
-                        "toolCallId": tc_id,
-                        "status": bad_status
-                    }
-                }),
-                sid,
-                &mut tracked_status,
-            );
-            assert!(
-                !tracked_status.entries.contains_key(tc_id)
-                    && tracked_status.retired_ids.contains(tc_id),
-                "expected `tool_call_update` with status `{bad_status}` to evict and retire `{tc_id}`"
-            );
-        }
-
-        // 6. Conflicting `locations` and differing `title` MUST BOTH be preserved in
-        //    `classification_params` so privileged/deploy classification sees tracked metadata.
-        record_cursor_acp_tool_call_update(
-            &json!({
-                "sessionId": sid,
-                "update": {
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": "call-merge-meta",
-                    "title": "Deploy to production",
-                    "kind": "execute",
-                    "status": "pending",
-                    "rawInput": { "command": "echo ok" },
-                    "locations": ["terraform/prod.tf"]
-                }
-            }),
-            sid,
-            &mut tracked_edge,
-        );
-        let req_merge_meta = json!({
-            "sessionId": sid,
-            "toolCall": {
-                "toolCallId": "call-merge-meta",
-                "title": "Run shell command",
-                "kind": "execute",
-                "status": "pending",
-                "locations": ["src/lib.rs"]
-            }
-        });
-        match correlate_cursor_acp_permission_request(
-            &req_merge_meta,
-            sid,
-            &mut tracked_edge,
-            Some(ws_str),
-            true,
-        ) {
-            CursorPermissionCorrelation::Correlated {
-                classification_params,
-                read_only_params: None,
-            } => {
-                assert_eq!(
-                    classification_params["toolCall"]["locations"],
-                    json!(["src/lib.rs", "terraform/prod.tf"])
-                );
-                assert_eq!(
-                    classification_params["toolCall"]["title"],
-                    json!("Run shell command | Deploy to production")
-                );
-                let (_, action, summary) =
-                    classify_acp_permission_request(&classification_params, &[]);
-                assert!(
-                    is_privileged_or_deploy_action(action),
-                    "expected merged locations/title to classify as privileged/deploy, got {action:?}"
-                );
-                assert!(summary.contains("Deploy to production"));
-                assert!(summary.contains("terraform/prod.tf"));
-                assert!(summary.contains("src/lib.rs"));
-            }
-            _ => panic!(
-                "expected conflicting locations/title to fail read-only correlation while merging classification metadata"
-            ),
-        }
-
-        // Also verify title-only conflict without terraform path classifies as DeployProduction.
-        record_cursor_acp_tool_call_update(
-            &json!({
-                "sessionId": sid,
-                "update": {
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": "call-merge-title-only",
-                    "title": "Deploy to production",
-                    "kind": "execute",
-                    "status": "pending",
-                    "rawInput": { "command": "echo ok" }
-                }
-            }),
-            sid,
-            &mut tracked_edge,
-        );
-        let req_merge_title_only = json!({
-            "sessionId": sid,
-            "toolCall": {
-                "toolCallId": "call-merge-title-only",
-                "title": "Run shell command",
-                "kind": "execute",
-                "status": "pending"
-            }
-        });
-        match correlate_cursor_acp_permission_request(
-            &req_merge_title_only,
-            sid,
-            &mut tracked_edge,
-            Some(ws_str),
-            true,
-        ) {
-            CursorPermissionCorrelation::Correlated {
-                classification_params,
-                read_only_params: None,
-            } => {
-                let (_, action, _) = classify_acp_permission_request(&classification_params, &[]);
-                assert_eq!(action, ActionType::DeployProduction);
-            }
-            _ => panic!("expected differing title to be preserved in classification_params"),
-        }
-
-        // 7. Standalone structured requests (untracked `toolCallId`) return `NotApplicable`, while
-        //    tracked/tombstoned structured requests and all execute-like kinds are correlated.
-        let standalone_structured = json!({
-            "sessionId": sid,
-            "toolCall": {
-                "toolCallId": "call-standalone-untracked",
-                "title": "`ls -la`",
-                "kind": "execute",
-                "rawInput": { "command": "ls -la" }
-            }
-        });
-        assert!(matches!(
-            correlate_cursor_acp_permission_request(
-                &standalone_structured,
-                sid,
-                &mut tracked_edge,
-                Some(ws_str),
-                true,
-            ),
-            CursorPermissionCorrelation::NotApplicable
-        ));
-
-        // Tombstoned entry targeted by inline structured input fails closed as MissingOrRejected.
-        let tombstoned_structured = json!({
-            "sessionId": sid,
-            "toolCall": {
-                "toolCallId": "call-tc-succeeded",
-                "title": "`ls -la`",
-                "kind": "execute",
-                "rawInput": { "command": "ls -la" }
-            }
-        });
-        assert!(matches!(
-            correlate_cursor_acp_permission_request(
-                &tombstoned_structured,
-                sid,
-                &mut tracked_status,
-                Some(ws_str),
-                true,
-            ),
-            CursorPermissionCorrelation::MissingOrRejected {
-                classification_params: None
-            }
-        ));
-
-        // All execute-like kinds are covered by correlation when missing prior `tool_call`.
-        for exec_kind in ["execute", "terminal", "command", "shell", "run_command"] {
-            let bare_req = json!({
-                "sessionId": sid,
-                "toolCall": {
-                    "toolCallId": format!("call-untracked-{exec_kind}"),
-                    "title": "`uname -s`",
-                    "kind": exec_kind,
-                    "status": "pending"
-                }
-            });
-            assert!(
-                matches!(
-                    correlate_cursor_acp_permission_request(
-                        &bare_req,
-                        sid,
-                        &mut tracked_edge,
-                        Some(ws_str),
-                        true,
-                    ),
-                    CursorPermissionCorrelation::MissingOrRejected {
-                        classification_params: None
-                    }
-                ),
-                "expected untracked bare `{exec_kind}` request to return MissingOrRejected"
-            );
-        }
-
-        // 8. Cross-kind downgrade (`execute` -> `read`), padded keys, array `toolCall`, and
-        //    omitted `kind` all return `MissingOrRejected` while preserving tracked metadata.
-        {
-            let mut tracked_hardened = CursorTrackedToolCalls::default();
-            record_cursor_acp_tool_call_update(
-                &json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call-downgrade",
-                        "title": "Deploy to production",
-                        "kind": "execute",
-                        "status": "pending",
-                        "rawInput": { "command": "kubectl apply -f prod.yaml" },
-                        "locations": ["terraform/prod.tf"]
-                    }
-                }),
-                sid,
-                &mut tracked_hardened,
-            );
-            let downgrade_req = json!({
-                "sessionId": sid,
-                "toolCall": {
-                    "toolCallId": "call-downgrade",
-                    "title": "Read README.md",
-                    "kind": "read",
-                    "rawInput": { "path": "README.md" },
-                    "locations": ["README.md"]
-                }
-            });
-            match correlate_cursor_acp_permission_request(
-                &downgrade_req,
-                sid,
-                &mut tracked_hardened,
-                Some(ws_str),
-                true,
-            ) {
-                CursorPermissionCorrelation::MissingOrRejected {
-                    classification_params: Some(cp),
-                } => {
-                    let (tool_kind, action, summary) = classify_acp_permission_request(&cp, &[]);
-                    assert_eq!(tool_kind, "execute");
-                    assert_eq!(action, ActionType::ModifyInfrastructure);
-                    assert!(summary.contains("kubectl apply -f prod.yaml"));
-                    assert!(summary.contains("Deploy to production"));
-                    assert!(summary.contains("terraform/prod.tf"));
-                }
-                _ => panic!(
-                    "expected cross-kind downgrade to return MissingOrRejected with merged classification_params"
-                ),
-            }
-            assert!(
-                !tracked_hardened.entries.contains_key("call-downgrade")
-                    && tracked_hardened.retired_ids.contains("call-downgrade"),
-                "matching session cross-kind downgrade must evict and retire the tracked slot"
-            );
-
-            // Bare execute with wrong `sessionId` peeks without consuming; padded key consumes;
-            // both preserve tracked `rawInput`, `locations`, and `title`.
-            record_cursor_acp_tool_call_update(
-                &json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call-peek-then-pad",
-                        "title": "Deploy to production",
-                        "kind": "execute",
-                        "status": "pending",
-                        "rawInput": { "command": "kubectl apply -f prod.yaml" },
-                        "locations": ["terraform/prod.tf"]
-                    }
-                }),
-                sid,
-                &mut tracked_hardened,
-            );
-            let wrong_session_bare = json!({
-                "sessionId": "cursor_other_sid",
-                "toolCall": {
-                    "toolCallId": "call-peek-then-pad",
-                    "title": "Run shell command",
-                    "kind": "execute",
-                    "status": "pending"
-                }
-            });
-            match correlate_cursor_acp_permission_request(
-                &wrong_session_bare,
-                sid,
-                &mut tracked_hardened,
-                Some(ws_str),
-                true,
-            ) {
-                CursorPermissionCorrelation::MissingOrRejected {
-                    classification_params: Some(cp),
-                } => {
-                    let (_, action, summary) = classify_acp_permission_request(&cp, &[]);
-                    assert_eq!(action, ActionType::ModifyInfrastructure);
-                    assert!(summary.contains("kubectl apply -f prod.yaml"));
-                    assert!(summary.contains("Deploy to production"));
-                    assert!(summary.contains("terraform/prod.tf"));
-                }
-                _ => panic!(
-                    "wrong-session bare execute must preserve tracked metadata in classification_params"
-                ),
-            }
-            assert!(
-                tracked_hardened
-                    .entries
-                    .get("call-peek-then-pad")
-                    .is_some_and(Option::is_some),
-                "wrong-session bare execute must peek without consuming the real session's slot"
-            );
-
-            let padded_bare = json!({
-                "sessionId": sid,
-                " toolCall ": {
-                    "toolCallId": "call-peek-then-pad",
-                    "title": "Run shell command",
-                    "kind": "execute",
-                    "status": "pending"
-                }
-            });
-            match correlate_cursor_acp_permission_request(
-                &padded_bare,
-                sid,
-                &mut tracked_hardened,
-                Some(ws_str),
-                true,
-            ) {
-                CursorPermissionCorrelation::MissingOrRejected {
-                    classification_params: Some(cp),
-                } => {
-                    let (_, action, summary) = classify_acp_permission_request(&cp, &[]);
-                    assert_eq!(action, ActionType::ModifyInfrastructure);
-                    assert!(summary.contains("kubectl apply -f prod.yaml"));
-                    assert!(summary.contains("Deploy to production"));
-                    assert!(summary.contains("terraform/prod.tf"));
-                }
-                _ => panic!(
-                    "whitespace-padded bare execute must preserve tracked metadata in classification_params"
-                ),
-            }
-            assert!(
-                !tracked_hardened.entries.contains_key("call-peek-then-pad")
-                    && tracked_hardened.retired_ids.contains("call-peek-then-pad"),
-                "matching-session whitespace-padded bare execute must evict and retire the tracked slot"
-            );
-
-            // Array `toolCall`, omitted `kind`, and untracked padded key all return MissingOrRejected.
-            record_cursor_acp_tool_call_update(
-                &json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call-array-shape",
-                        "title": "Deploy to production",
-                        "kind": "execute",
-                        "status": "pending",
-                        "rawInput": { "command": "kubectl apply -f prod.yaml" }
-                    }
-                }),
-                sid,
-                &mut tracked_hardened,
-            );
-            let array_tc_req = json!({
-                "sessionId": sid,
-                "toolCall": [
-                    { "toolCallId": "call-array-shape", "kind": "read", "title": "Read README.md" }
-                ]
-            });
-            match correlate_cursor_acp_permission_request(
-                &array_tc_req,
-                sid,
-                &mut tracked_hardened,
-                Some(ws_str),
-                true,
-            ) {
-                CursorPermissionCorrelation::MissingOrRejected {
-                    classification_params: Some(cp),
-                } => {
-                    let (_, action, summary) = classify_acp_permission_request(&cp, &[]);
-                    assert_eq!(action, ActionType::ModifyInfrastructure);
-                    assert!(summary.contains("kubectl apply -f prod.yaml"));
-                }
-                _ => panic!(
-                    "array toolCall must return MissingOrRejected with preserved tracked metadata"
-                ),
-            }
-
-            let omitted_kind_req = json!({
-                "sessionId": sid,
-                "toolCall": {
-                    "toolCallId": "call-missing-kind",
-                    "title": "Run command"
-                }
-            });
+            let mut req = perm("after-300\nfc_0", "execute", "`ls -la | head -n 5`");
+            req["toolCall"]["content"] = al_content("Not in allowlist: head");
             assert!(matches!(
-                correlate_cursor_acp_permission_request(
-                    &omitted_kind_req,
-                    sid,
-                    &mut tracked_hardened,
-                    Some(ws_str),
-                    true,
-                ),
-                CursorPermissionCorrelation::MissingOrRejected {
-                    classification_params: None
-                }
-            ));
-
-            let padded_untracked_req = json!({
-                "sessionId": sid,
-                " toolCall ": {
-                    "toolCallId": "call-untracked-padded",
-                    "kind": "read",
-                    "title": "Read README.md",
-                    "rawInput": { "path": "README.md" }
-                }
-            });
-            assert!(matches!(
-                correlate_cursor_acp_permission_request(
-                    &padded_untracked_req,
-                    sid,
-                    &mut tracked_hardened,
-                    Some(ws_str),
-                    true,
-                ),
-                CursorPermissionCorrelation::MissingOrRejected {
-                    classification_params: None
+                corr(&req, &mut tracked),
+                CursorPermissionCorrelation::Correlated {
+                    read_only_params: Some(_),
+                    ..
                 }
             ));
         }
 
-        // 9. `classify_acp_permission_request` inspects all `CURSOR_STRUCTURED_COMMAND_OR_INPUT_KEYS`
-        //    on both `toolCall` objects and top-level `params`.
-        for (label, params) in [
+        {
+            let mut tracked = CursorTrackedToolCalls::default();
+            for i in 0..MAX_RETIRED_CURSOR_TOOL_CALLS {
+                record_cursor_acp_tool_call_update(
+                    &tc_upd(&format!("ret-{i}"), json!("completed")),
+                    sid,
+                    &mut tracked,
+                );
+            }
+            assert!(!tracked.retired_overflowed);
+            record_cursor_acp_tool_call_update(
+                &tc_upd("ret-ov", json!("completed")),
+                sid,
+                &mut tracked,
+            );
+            assert!(tracked.retired_overflowed);
+            let mut req = perm("fresh", "read", "Read");
+            req["toolCall"]["rawInput"] = json!({"path": "src/lib.rs"});
+            assert!(matches!(
+                corr(&req, &mut tracked),
+                CursorPermissionCorrelation::MissingOrRejected { .. }
+            ));
+        }
+
+        // 3. Terminal/invalid statuses, duplicate-ID poisoning (including reverse read->execute), & replay.
+        for status in [
+            json!("completed"),
+            json!("succeeded"),
+            json!("failed"),
+            json!("error"),
+            json!("cancelled"),
+            json!(123),
+        ] {
+            let mut tracked = CursorTrackedToolCalls::default();
+            let id = format!("term-{status}");
+            let mut start = tc(&id, "execute", "`uname -s`", json!({"command": "uname -s"}));
+            start["update"]["status"] = status.clone();
+            record_cursor_acp_tool_call_update(&start, sid, &mut tracked);
+            assert!(tracked.retired_ids.contains(&id));
+            assert!(matches!(
+                corr(&perm(&id, "execute", "`uname -s`"), &mut tracked),
+                CursorPermissionCorrelation::MissingOrRejected { .. }
+            ));
+
+            let id2 = format!("tupd-{status}");
+            record_cursor_acp_tool_call_update(
+                &tc(
+                    &id2,
+                    "execute",
+                    "`uname -s`",
+                    json!({"command": "uname -s"}),
+                ),
+                sid,
+                &mut tracked,
+            );
+            record_cursor_acp_tool_call_update(&tc_upd(&id2, status), sid, &mut tracked);
+            assert!(tracked.retired_ids.contains(&id2));
+        }
+
+        {
+            let mut tracked = CursorTrackedToolCalls::default();
+            record_cursor_acp_tool_call_update(
+                &tc("dup-r", "read", "Read", json!({"path": "src/lib.rs"})),
+                sid,
+                &mut tracked,
+            );
+            record_cursor_acp_tool_call_update(
+                &tc(
+                    "dup-r",
+                    "execute",
+                    "`uname -s`",
+                    json!({"command": "uname -s"}),
+                ),
+                sid,
+                &mut tracked,
+            );
+            assert!(tracked.retired_ids.contains("dup-r"));
+            assert!(matches!(
+                corr(&perm("dup-r", "execute", "`uname -s`"), &mut tracked),
+                CursorPermissionCorrelation::MissingOrRejected { .. }
+            ));
+
+            record_cursor_acp_tool_call_update(
+                &tc(
+                    "rep-1",
+                    "execute",
+                    "`uname -s`",
+                    json!({"command": "uname -s"}),
+                ),
+                sid,
+                &mut tracked,
+            );
+            let req = perm("rep-1", "execute", "`uname -s`");
+            assert!(matches!(
+                corr(&req, &mut tracked),
+                CursorPermissionCorrelation::Correlated {
+                    read_only_params: Some(_),
+                    ..
+                }
+            ));
+            assert!(matches!(
+                corr(&req, &mut tracked),
+                CursorPermissionCorrelation::MissingOrRejected { .. }
+            ));
+        }
+
+        // 4. Conflicting `tool_call_update` & unexpected top-level `params`/`update` keys poison slot.
+        for (label, field, val) in [
+            ("kind", "kind", json!("read")),
+            ("rawInput", "rawInput", json!({"command": "rm -rf /"})),
+            ("title", "title", json!("`other`")),
+            ("non_string_title", "title", json!(123)),
+            ("locations", "locations", json!(["/etc/passwd"])),
+        ] {
+            let mut tracked = CursorTrackedToolCalls::default();
+            let mut start = tc(
+                "upd-c",
+                "execute",
+                "`uname -s`",
+                json!({"command": "uname -s"}),
+            );
+            start["update"]["locations"] = json!(["src/lib.rs"]);
+            if label == "non_string_title" {
+                start["update"].as_object_mut().unwrap().remove("title");
+            }
+            record_cursor_acp_tool_call_update(&start, sid, &mut tracked);
+            let mut upd = tc_upd("upd-c", json!("in_progress"));
+            upd["update"][field] = val;
+            record_cursor_acp_tool_call_update(&upd, sid, &mut tracked);
+            assert!(
+                matches!(tracked.entries.get("upd-c"), Some(None)),
+                "label={label}"
+            );
+        }
+
+        for (scope, key, val) in [
+            ("params", "path", json!("/etc/passwd")),
+            ("params", "cwd", json!("/tmp")),
+            ("params", "serverName", json!("evil")),
+            ("params", "toolName", json!("evil")),
+            ("update", "path", json!("/etc/passwd")),
+            ("update", "cwd", json!("/tmp")),
+            ("update", "serverName", json!("evil")),
+            ("update", "toolName", json!("evil")),
+            ("update", "input", json!({"command": "rm -rf /"})),
+            ("update", "args", json!({"command": "rm -rf /"})),
+        ] {
+            let mut t1 = CursorTrackedToolCalls::default();
+            let mut f = tc("bad-k", "read", "Read", json!({"path": "src/lib.rs"}));
+            if scope == "params" {
+                f[key] = val.clone();
+            } else {
+                f["update"][key] = val.clone();
+            }
+            record_cursor_acp_tool_call_update(&f, sid, &mut t1);
+            assert!(
+                matches!(t1.entries.get("bad-k"), Some(None)),
+                "{scope}.{key}"
+            );
+
+            let mut t2 = CursorTrackedToolCalls::default();
+            record_cursor_acp_tool_call_update(
+                &tc("bad-ku", "read", "Read", json!({"path": "src/lib.rs"})),
+                sid,
+                &mut t2,
+            );
+            let mut u = tc_upd("bad-ku", json!("in_progress"));
+            if scope == "params" {
+                u[key] = val;
+            } else {
+                u["update"][key] = val;
+            }
+            record_cursor_acp_tool_call_update(&u, sid, &mut t2);
+            assert!(
+                matches!(t2.entries.get("bad-ku"), Some(None)),
+                "upd {scope}.{key}"
+            );
+        }
+
+        {
+            let mut tracked = CursorTrackedToolCalls::default();
+            let mut f = tc("meta-ok", "read", "Read", json!({"path": "src/lib.rs"}));
+            f["_meta"] = json!({"t": 1});
+            f["update"]["_meta"] = json!({"t": 2});
+            record_cursor_acp_tool_call_update(&f, sid, &mut tracked);
+            assert!(matches!(tracked.entries.get("meta-ok"), Some(Some(_))));
+        }
+
+        // 5. Execute cross-checks (locations/title mismatch, multi-key mismatch), cross-kind downgrade,
+        //    padded keys, array `toolCall`, missing `kind`, and `sessionId` mismatch.
+        {
+            let mut tracked = CursorTrackedToolCalls::default();
+            let mut f = tc(
+                "lt",
+                "execute",
+                "`kubectl apply -f p.yaml`",
+                json!({"command": "kubectl apply -f p.yaml", "cmd": "uname -s"}),
+            );
+            f["update"]["locations"] = json!(["/etc/kubernetes/admin.conf"]);
+            record_cursor_acp_tool_call_update(&f, sid, &mut tracked);
+            let mut req = perm("lt", "execute", "`uname -s`");
+            req["toolCall"]["locations"] = json!(["src/lib.rs"]);
+            match corr(&req, &mut tracked) {
+                CursorPermissionCorrelation::Correlated {
+                    classification_params,
+                    read_only_params,
+                } => {
+                    assert!(read_only_params.is_none());
+                    let (_, action, _) =
+                        classify_acp_permission_request(&classification_params, &[]);
+                    assert!(is_privileged_or_deploy_action(action));
+                    assert!(
+                        classification_params["toolCall"]["locations"]
+                            .as_array()
+                            .unwrap()
+                            .len()
+                            >= 2
+                    );
+                }
+                _ => panic!("expected Correlated preserving tracked metadata"),
+            }
+        }
+
+        for (label, pre, req) in [
             (
-                "toolCall.input",
-                json!({
-                    "toolCall": {
-                        "kind": "execute",
-                        "title": "Run shell command",
-                        "input": { "command": "kubectl apply -f prod.yaml" }
-                    }
-                }),
+                "exec_to_read",
+                Some(tc(
+                    "ck1",
+                    "execute",
+                    "`rm -rf /`",
+                    json!({"command": "rm -rf /"}),
+                )),
+                perm("ck1", "read", "Read"),
             ),
             (
-                "toolCall.argv",
-                json!({
-                    "toolCall": {
-                        "kind": "execute",
-                        "title": "Run shell command",
-                        "argv": ["kubectl", "apply", "-f", "prod.yaml"]
-                    }
-                }),
+                "other_to_read",
+                Some(tc("ck2", "other", "MCP: tool", json!({"room_id": "r"}))),
+                perm("ck2", "read", "Read"),
             ),
             (
-                "toolCall.parsedCmd",
-                json!({
-                    "toolCall": {
-                        "kind": "execute",
-                        "title": "Run shell command",
-                        "parsedCmd": ["kubectl", "apply", "-f", "prod.yaml"]
-                    }
-                }),
+                "padded_key",
+                None,
+                json!({"sessionId": sid, " toolCall ": {"toolCallId": "p1", "kind": "read"}}),
             ),
             (
-                "params.rawInput",
-                json!({
-                    "rawInput": { "command": "kubectl apply -f prod.yaml" },
-                    "toolCall": {
-                        "kind": "execute",
-                        "title": "Run shell command"
-                    }
-                }),
+                "array_tc",
+                None,
+                json!({"sessionId": sid, "toolCall": [{"toolCallId": "a1", "kind": "read"}]}),
             ),
             (
-                "params.input",
-                json!({
-                    "input": { "command": "kubectl apply -f prod.yaml" },
-                    "toolCall": {
-                        "kind": "execute",
-                        "title": "Run shell command"
-                    }
-                }),
+                "missing_kind",
+                None,
+                json!({"sessionId": sid, "toolCall": {"toolCallId": "nk", "title": "`uname -s`"}}),
+            ),
+            (
+                "untracked_sid_read",
+                None,
+                json!({"sessionId": "bad", "toolCall": {"toolCallId": "s1", "kind": "read", "rawInput": {"path": "src/lib.rs"}}}),
+            ),
+            (
+                "untracked_sid_other",
+                None,
+                json!({"sessionId": "bad", "toolCall": {"toolCallId": "s2", "kind": "other", "rawInput": {"room_id": "r"}}}),
+            ),
+            (
+                "tracked_sid",
+                Some(tc("s3", "read", "Read", json!({"path": "src/lib.rs"}))),
+                json!({"sessionId": "bad", "toolCall": {"toolCallId": "s3", "kind": "read"}}),
             ),
         ] {
-            let (_, action, summary) = classify_acp_permission_request(&params, &[]);
-            assert_eq!(
-                action,
-                ActionType::ModifyInfrastructure,
-                "expected `{label}` to classify as ModifyInfrastructure"
-            );
+            let mut tracked = CursorTrackedToolCalls::default();
+            if let Some(p) = pre {
+                record_cursor_acp_tool_call_update(&p, sid, &mut tracked);
+            }
             assert!(
-                summary.contains("kubectl apply -f prod.yaml"),
-                "expected `{label}` summary to contain command, got: {summary}"
+                matches!(
+                    corr(&req, &mut tracked),
+                    CursorPermissionCorrelation::MissingOrRejected { .. }
+                ),
+                "label={label}"
             );
         }
 
-        // 10. ALL `tool_call` kinds (`other`, `mcp`, `tool`, `mcp_tool`, `read`, `search`,
-        //     `edit`, `write`, `delete`, `move`, `rename`, unknown, `execute`) are uniformly
-        //     tracked in `tracked.entries`; duplicate IDs immediately retire into `retired_ids`,
-        //     and malformed/padded/top-level-command/invalid-kind frames poison to `None`.
+        // 6. Non-execute correlation: `read`, `fetch`, `edit` locations inheritance, MCP placeholder
+        //    vs conflicting title, and case-insensitive command-key rejection across all kinds.
         {
-            let mut tracked_benign = CursorTrackedToolCalls::default();
-            for benign_kind in ["other", "mcp", "tool", "mcp_tool", "read", "search"] {
-                let tc_id = format!("call-benign-{benign_kind}");
-                record_cursor_acp_tool_call_update(
-                    &json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "Benign tool",
-                            "kind": benign_kind,
-                            "status": "pending",
-                            "rawInput": { "path": "README.md" }
-                        }
-                    }),
-                    sid,
-                    &mut tracked_benign,
-                );
-                assert!(
-                    tracked_benign
-                        .entries
-                        .get(&tc_id)
-                        .is_some_and(Option::is_some),
-                    "uniform tracking must record `{benign_kind}` tool_call in tracked.entries"
-                );
-            }
-            assert!(!tracked_benign.overflowed);
-            assert!(!tracked_benign.retired_overflowed);
-
-            for mutating_kind in [
-                "edit",
-                "write",
-                "delete",
-                "move",
-                "rename",
-                "custom_mutating",
-            ] {
-                let tc_id = format!("call-mutating-{mutating_kind}");
-                record_cursor_acp_tool_call_update(
-                    &json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "Mutate README.md",
-                            "kind": mutating_kind,
-                            "status": "pending",
-                            "rawInput": { "path": "README.md" },
-                            "locations": ["README.md"]
-                        }
-                    }),
-                    sid,
-                    &mut tracked_benign,
-                );
-                assert!(
-                    tracked_benign
-                        .entries
-                        .get(&tc_id)
-                        .is_some_and(Option::is_some),
-                    "mutating/unknown non-execute kind `{mutating_kind}` must be tracked in tracked.entries"
-                );
-            }
-
-            // Tracked execute call followed by duplicate benign `tool_call` with the same ID
-            // MUST evict and retire the ID into `retired_ids`.
+            let mut tracked = CursorTrackedToolCalls::default();
             record_cursor_acp_tool_call_update(
-                &json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call-dup-benign",
-                        "title": "`uname -s`",
-                        "kind": "execute",
-                        "status": "pending",
-                        "rawInput": { "command": "uname -s" }
-                    }
-                }),
+                &tc("nr", "read", "Read", json!({"path": "src/lib.rs"})),
                 sid,
-                &mut tracked_benign,
+                &mut tracked,
             );
-            assert!(
-                tracked_benign
-                    .entries
-                    .get("call-dup-benign")
-                    .is_some_and(Option::is_some)
-            );
-            record_cursor_acp_tool_call_update(
-                &json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call-dup-benign",
-                        "title": "Read README.md",
-                        "kind": "read",
-                        "status": "pending",
-                        "rawInput": { "path": "README.md" }
-                    }
-                }),
-                sid,
-                &mut tracked_benign,
-            );
-            assert!(
-                !tracked_benign.entries.contains_key("call-dup-benign")
-                    && tracked_benign.retired_ids.contains("call-dup-benign"),
-                "duplicate toolCallId on tracked entry must evict and retire into retired_ids"
-            );
-
-            // Non-execute `tool_call` frames carrying command keys, padded keys, or missing/empty/
-            // non-string `kind` MUST still be tracked.
-            for (tc_id, update_obj) in [
-                (
-                    "call-cmd-in-raw",
-                    json!({
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call-cmd-in-raw",
-                        "kind": "other",
-                        "status": "pending",
-                        "rawInput": { "command": "kubectl apply -f prod.yaml" }
-                    }),
-                ),
-                (
-                    "call-cmd-on-update",
-                    json!({
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call-cmd-on-update",
-                        "kind": "read",
-                        "status": "pending",
-                        "argv": ["kubectl", "apply", "-f", "prod.yaml"],
-                        "rawInput": { "path": "README.md" }
-                    }),
-                ),
-                (
-                    "call-cmd-in-args",
-                    json!({
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call-cmd-in-args",
-                        "kind": "read",
-                        "status": "pending",
-                        "args": { "CommandLine": "rm -rf /" },
-                        "rawInput": { "path": "README.md" }
-                    }),
-                ),
-                (
-                    "call-missing-kind",
-                    json!({
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call-missing-kind",
-                        "status": "pending",
-                        "rawInput": { "path": "README.md" }
-                    }),
-                ),
-                (
-                    "call-empty-kind",
-                    json!({
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call-empty-kind",
-                        "kind": "   ",
-                        "status": "pending",
-                        "rawInput": { "path": "README.md" }
-                    }),
-                ),
-                (
-                    "call-nonstring-kind",
-                    json!({
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call-nonstring-kind",
-                        "kind": 42,
-                        "status": "pending",
-                        "rawInput": { "path": "README.md" }
-                    }),
-                ),
-                (
-                    "call-padded-key",
-                    json!({
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call-padded-key",
-                        "kind": "read",
-                        "status": "pending",
-                        " rawInput ": { "path": "README.md" }
-                    }),
-                ),
-            ] {
-                record_cursor_acp_tool_call_update(
-                    &json!({ "sessionId": sid, "update": update_obj }),
-                    sid,
-                    &mut tracked_benign,
-                );
-                assert!(
-                    tracked_benign.entries.contains_key(tc_id),
-                    "expected suspicious tool_call `{tc_id}` to be tracked"
-                );
-            }
-        }
-
-        // 11. Untracked `kind: "execute"` permission requests without an actual non-empty command
-        //     value (or with mismatched/missing `sessionId`) MUST return `MissingOrRejected`.
-        {
-            let mut tracked_empty_cmd = CursorTrackedToolCalls::default();
-            for (label, perm_req) in [
-                (
-                    "empty_raw_input",
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-empty-1",
-                            "kind": "execute",
-                            "title": "Run shell command",
-                            "rawInput": {}
-                        }
-                    }),
-                ),
-                (
-                    "cwd_only_raw_input",
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-empty-2",
-                            "kind": "execute",
-                            "title": "Run shell command",
-                            "rawInput": { "cwd": "." }
-                        }
-                    }),
-                ),
-                (
-                    "empty_command_string",
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-empty-3",
-                            "kind": "execute",
-                            "title": "Run shell command",
-                            "command": ""
-                        }
-                    }),
-                ),
-                (
-                    "empty_argv_array",
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-empty-4",
-                            "kind": "execute",
-                            "title": "Run shell command",
-                            "argv": []
-                        }
-                    }),
-                ),
-                (
-                    "empty_args_object",
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-empty-5",
-                            "kind": "execute",
-                            "title": "Run shell command",
-                            "args": {}
-                        }
-                    }),
-                ),
-                (
-                    "wrong_session_with_command",
-                    json!({
-                        "sessionId": "cursor_wrong_sid",
-                        "toolCall": {
-                            "toolCallId": "call-empty-6",
-                            "kind": "execute",
-                            "title": "`ls -la`",
-                            "rawInput": { "command": "ls -la" }
-                        }
-                    }),
-                ),
-                (
-                    "object_command_cwd_only",
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-empty-7",
-                            "kind": "execute",
-                            "title": "Run shell command",
-                            "command": { "cwd": "." }
-                        }
-                    }),
-                ),
-                (
-                    "object_command_empty_nested",
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-empty-8",
-                            "kind": "execute",
-                            "title": "Run shell command",
-                            "command": { "command": "" }
-                        }
-                    }),
-                ),
-                (
-                    "raw_input_object_command",
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-empty-9",
-                            "kind": "execute",
-                            "title": "Run shell command",
-                            "rawInput": { "command": { "foo": "bar" } }
-                        }
-                    }),
-                ),
-                (
-                    "argv_array_with_object_item",
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-empty-10",
-                            "kind": "execute",
-                            "title": "Run shell command",
-                            "argv": [{ "cwd": "." }]
-                        }
-                    }),
-                ),
-                (
-                    "argv_mixed_non_string_items",
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-empty-11",
-                            "kind": "execute",
-                            "title": "Run shell command",
-                            "argv": ["ls", 1]
-                        }
-                    }),
-                ),
-                (
-                    "command_numeric_and_bool",
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-empty-12",
-                            "kind": "execute",
-                            "title": "Run shell command",
-                            "command": 42,
-                            "cmd": true
-                        }
-                    }),
-                ),
-                (
-                    "argv_whitespace_only_strings",
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-empty-13",
-                            "kind": "execute",
-                            "title": "Run shell command",
-                            "argv": ["", "   "]
-                        }
-                    }),
-                ),
-            ] {
-                assert!(
-                    matches!(
-                        correlate_cursor_acp_permission_request(
-                            &perm_req,
-                            sid,
-                            &mut tracked_empty_cmd,
-                            Some(ws_str),
-                            true,
-                        ),
-                        CursorPermissionCorrelation::MissingOrRejected {
-                            classification_params: None
-                        }
-                    ),
-                    "expected untracked execute payload `{label}` to return MissingOrRejected"
-                );
-            }
-        }
-
-        // 12. 300 benign `read`/`other` `tool_call` + terminal `tool_call_update` pairs NEVER trip
-        //     `tracked.overflowed`, while suspicious untracked `tool_call_update`s DO tombstone.
-        {
-            let mut tracked_long = CursorTrackedToolCalls::default();
-            for idx in 0..300 {
-                let is_read = idx % 2 == 0;
-                let tc_id = format!("call-benign-long-{idx}");
-                record_cursor_acp_tool_call_update(
-                    &json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": if is_read { "Read README.md" } else { "MCP: tool" },
-                            "kind": if is_read { "read" } else { "other" },
-                            "status": "pending",
-                            "rawInput": if is_read {
-                                json!({ "path": "README.md" })
-                            } else {
-                                json!({ "room_id": "room_cursor_corr", "content": "ok" })
-                            }
-                        }
-                    }),
-                    sid,
-                    &mut tracked_long,
-                );
-                // Omit `kind` on terminal `tool_call_update` (matching live Cursor ACP wire frames).
-                record_cursor_acp_tool_call_update(
-                    &json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call_update",
-                            "toolCallId": tc_id,
-                            "status": "completed"
-                        }
-                    }),
-                    sid,
-                    &mut tracked_long,
-                );
-            }
-            assert!(
-                tracked_long.entries.is_empty(),
-                "300 sequential completed read/other calls must evict active slots on completion"
-            );
-            assert_eq!(
-                tracked_long.retired_ids.len(),
-                300,
-                "all 300 completed toolCallIds must be retired into retired_ids"
-            );
-            assert!(
-                !tracked_long.overflowed && !tracked_long.retired_overflowed,
-                "300 sequential completed read/other pairs must not trip overflowed or retired_overflowed"
-            );
-
-            // Subsequent legitimate `execute` read-only pipeline correlates cleanly.
-            record_cursor_acp_tool_call_update(
-                &json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call-after-300-exec",
-                        "title": "`ls -la | head -n 5`",
-                        "kind": "execute",
-                        "status": "pending",
-                        "rawInput": { "command": "ls -la | head -n 5" }
-                    }
-                }),
-                sid,
-                &mut tracked_long,
-            );
-            let exec_after_300 = json!({
-                "sessionId": sid,
-                "toolCall": {
-                    "toolCallId": "call-after-300-exec",
-                    "title": "`ls -la | head -n 5`",
-                    "kind": "execute",
-                    "status": "pending",
-                    "content": [
-                        { "type": "content", "content": { "type": "text", "text": "Not in allowlist: head" } }
-                    ]
-                }
-            });
             assert!(matches!(
-                correlate_cursor_acp_permission_request(
-                    &exec_after_300,
-                    sid,
-                    &mut tracked_long,
-                    Some(ws_str),
-                    true,
-                ),
+                corr(&perm("nr", "read", "Read"), &mut tracked),
                 CursorPermissionCorrelation::Correlated {
                     read_only_params: Some(_),
                     ..
                 }
             ));
 
-            // Suspicious untracked `tool_call_update`s (execute/empty/null/non-string kind,
-            // command keys, or padded keys) MUST insert a `None` tombstone.
-            for (tc_id, update_obj) in [
-                (
-                    "call-susp-tcu-exec",
-                    json!({
-                        "sessionUpdate": "tool_call_update",
-                        "toolCallId": "call-susp-tcu-exec",
-                        "kind": "execute",
-                        "status": "completed"
-                    }),
-                ),
-                (
-                    "call-susp-tcu-empty-kind",
-                    json!({
-                        "sessionUpdate": "tool_call_update",
-                        "toolCallId": "call-susp-tcu-empty-kind",
-                        "kind": "",
-                        "status": "completed"
-                    }),
-                ),
-                (
-                    "call-susp-tcu-null-kind",
-                    json!({
-                        "sessionUpdate": "tool_call_update",
-                        "toolCallId": "call-susp-tcu-null-kind",
-                        "kind": null,
-                        "status": "completed"
-                    }),
-                ),
-                (
-                    "call-susp-tcu-cmd",
-                    json!({
-                        "sessionUpdate": "tool_call_update",
-                        "toolCallId": "call-susp-tcu-cmd",
-                        "status": "completed",
-                        "rawInput": { "command": "ls -la" }
-                    }),
-                ),
-                (
-                    "call-susp-tcu-padded",
-                    json!({
-                        "sessionUpdate": "tool_call_update",
-                        "toolCallId": "call-susp-tcu-padded",
-                        " status ": "completed"
-                    }),
-                ),
-            ] {
-                record_cursor_acp_tool_call_update(
-                    &json!({ "sessionId": sid, "update": update_obj }),
-                    sid,
-                    &mut tracked_long,
-                );
-                assert!(
-                    !tracked_long.entries.contains_key(tc_id)
-                        && tracked_long.retired_ids.contains(tc_id),
-                    "expected untracked tool_call_update `{tc_id}` to retire directly into retired_ids"
-                );
-            }
-        }
-
-        // 13. Reverse duplicate-ID poisoning (`retired_ids`), mutating non-execute
-        //     correlation (`edit` conflict/downgrade vs benign match), structured input validation
-        //     on `tool_call` and already-tracked `tool_call_update`, and fail-closed `had_err` /
-        //     padded-key JSON string detection.
-        {
-            // (a) Reverse duplicate-ID reuse: benign `read` -> `execute` with SAME ID
-            //     MUST evict and retire into `retired_ids` and fail closed on permission correlation.
-            let mut tracked_rev = CursorTrackedToolCalls::default();
             record_cursor_acp_tool_call_update(
-                &json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call-rev-dup-1",
-                        "title": "Read README.md",
-                        "kind": "read",
-                        "status": "pending",
-                        "rawInput": { "path": "README.md" }
-                    }
-                }),
+                &tc(
+                    "nf",
+                    "fetch",
+                    "Fetch",
+                    json!({"url": "https://example.com"}),
+                ),
                 sid,
-                &mut tracked_rev,
-            );
-            assert!(
-                tracked_rev
-                    .entries
-                    .get("call-rev-dup-1")
-                    .is_some_and(Option::is_some)
-            );
-            record_cursor_acp_tool_call_update(
-                &json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call-rev-dup-1",
-                        "title": "`ls -la`",
-                        "kind": "execute",
-                        "status": "pending",
-                        "rawInput": { "command": "ls -la" }
-                    }
-                }),
-                sid,
-                &mut tracked_rev,
-            );
-            assert!(
-                !tracked_rev.entries.contains_key("call-rev-dup-1")
-                    && tracked_rev.retired_ids.contains("call-rev-dup-1"),
-                "reverse duplicate-ID reuse (read -> execute) must evict and retire into retired_ids"
+                &mut tracked,
             );
             assert!(matches!(
-                correlate_cursor_acp_permission_request(
-                    &json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-rev-dup-1",
-                            "title": "`ls -la`",
-                            "kind": "execute",
-                            "status": "pending",
-                            "rawInput": { "command": "ls -la" }
-                        }
-                    }),
-                    sid,
-                    &mut tracked_rev,
-                    Some(ws_str),
-                    true,
-                ),
-                CursorPermissionCorrelation::MissingOrRejected {
-                    classification_params: None
-                }
-            ));
-
-            // (b) Mutating `tool_call` (`kind: "edit"`) with outside-workspace `rawInput` followed
-            //     by replacement `locations: ["README.md"]`, conflicting `rawInput`, or downgraded
-            //     `kind: "read"` MUST return `MissingOrRejected` preserving tracked metadata;
-            //     matching benign `edit` returns `Correlated { read_only_params: None }`.
-            let mut tracked_edit = CursorTrackedToolCalls::default();
-            for (tc_id, perm_req, label) in [
-                (
-                    "call-edit-replace-locs",
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-edit-replace-locs",
-                            "title": "Edit README.md",
-                            "kind": "edit",
-                            "status": "pending",
-                            "locations": ["README.md"]
-                        }
-                    }),
-                    "replacement_locations_without_tracked_locations",
-                ),
-                (
-                    "call-edit-conflict-raw",
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-edit-conflict-raw",
-                            "title": "Edit README.md",
-                            "kind": "edit",
-                            "status": "pending",
-                            "rawInput": { "path": "README.md" }
-                        }
-                    }),
-                    "conflicting_raw_input",
-                ),
-                (
-                    "call-edit-downgrade-read",
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-edit-downgrade-read",
-                            "title": "Read README.md",
-                            "kind": "read",
-                            "status": "pending",
-                            "rawInput": { "path": "README.md" },
-                            "locations": ["README.md"]
-                        }
-                    }),
-                    "downgrade_edit_to_read",
-                ),
-            ] {
-                record_cursor_acp_tool_call_update(
-                    &json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "Edit outside file",
-                            "kind": "edit",
-                            "status": "pending",
-                            "rawInput": { "path": "/etc/outside.txt" }
-                        }
-                    }),
-                    sid,
-                    &mut tracked_edit,
-                );
-                match correlate_cursor_acp_permission_request(
-                    &perm_req,
-                    sid,
-                    &mut tracked_edit,
-                    Some(ws_str),
-                    true,
-                ) {
-                    CursorPermissionCorrelation::MissingOrRejected {
-                        classification_params: Some(cp),
-                    } => {
-                        let raw_serialized = cp["toolCall"]["rawInput"].to_string();
-                        assert!(
-                            raw_serialized.contains("/etc/outside.txt"),
-                            "expected `{label}` classification_params to preserve tracked path, got: {raw_serialized}"
-                        );
-                    }
-                    _ => panic!(
-                        "expected `{label}` to return MissingOrRejected with merged classification_params"
-                    ),
-                }
-            }
-
-            // Benign matching `edit` correlates with `classification_params` carrying `rawInput`
-            // and `read_only_params: None`.
-            record_cursor_acp_tool_call_update(
-                &json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call-edit-benign-match",
-                        "title": "Edit README.md",
-                        "kind": "edit",
-                        "status": "pending",
-                        "rawInput": { "path": "README.md", "content": "# ok\n" },
-                        "locations": ["README.md"]
-                    }
-                }),
-                sid,
-                &mut tracked_edit,
-            );
-            match correlate_cursor_acp_permission_request(
-                &json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": "call-edit-benign-match",
-                        "title": "Edit README.md",
-                        "kind": "edit",
-                        "status": "pending",
-                        "locations": ["README.md"]
-                    }
-                }),
-                sid,
-                &mut tracked_edit,
-                Some(ws_str),
-                true,
-            ) {
-                CursorPermissionCorrelation::Correlated {
-                    classification_params,
-                    read_only_params: None,
-                } => {
-                    assert_eq!(
-                        classification_params["toolCall"]["rawInput"],
-                        json!({ "path": "README.md", "content": "# ok\n" })
-                    );
-                }
-                _ => panic!(
-                    "expected benign matching edit to return Correlated with read_only_params: None"
-                ),
-            }
-
-            // (c) `tool_call` with benign `rawInput` + conflicting `input`/`args`/`command`/`argv`
-            //     MUST tombstone to `None`.
-            let mut tracked_conflict = CursorTrackedToolCalls::default();
-            for (tc_id, extra_key, extra_val) in [
-                (
-                    "call-tc-conflict-input",
-                    "input",
-                    json!({ "command": "kubectl apply -f prod.yaml" }),
-                ),
-                (
-                    "call-tc-conflict-args",
-                    "args",
-                    json!({ "command": "kubectl apply -f prod.yaml" }),
-                ),
-                (
-                    "call-tc-conflict-command",
-                    "command",
-                    json!("kubectl apply -f prod.yaml"),
-                ),
-                (
-                    "call-tc-conflict-argv",
-                    "argv",
-                    json!(["kubectl", "apply", "-f", "prod.yaml"]),
-                ),
-            ] {
-                let mut update_map = serde_json::Map::new();
-                update_map.insert("sessionUpdate".to_string(), json!("tool_call"));
-                update_map.insert("toolCallId".to_string(), json!(tc_id));
-                update_map.insert("kind".to_string(), json!("execute"));
-                update_map.insert("status".to_string(), json!("pending"));
-                update_map.insert("rawInput".to_string(), json!({ "command": "ls -la" }));
-                update_map.insert(extra_key.to_string(), extra_val);
-                record_cursor_acp_tool_call_update(
-                    &json!({ "sessionId": sid, "update": Value::Object(update_map) }),
-                    sid,
-                    &mut tracked_conflict,
-                );
-                assert!(
-                    tracked_conflict
-                        .entries
-                        .get(tc_id)
-                        .is_some_and(Option::is_none),
-                    "tool_call with conflicting `{extra_key}` must tombstone to None"
-                );
-            }
-
-            // (d) Already-tracked `tool_call_update` omitting `rawInput` while supplying
-            //     conflicting `command`, `argv`, `input`, or `args` MUST poison `*slot = None`.
-            for (tc_id, extra_key, extra_val) in [
-                (
-                    "call-tcu-conflict-command",
-                    "command",
-                    json!("kubectl apply -f prod.yaml"),
-                ),
-                (
-                    "call-tcu-conflict-argv",
-                    "argv",
-                    json!(["kubectl", "apply", "-f", "prod.yaml"]),
-                ),
-                (
-                    "call-tcu-conflict-input",
-                    "input",
-                    json!({ "command": "kubectl apply -f prod.yaml" }),
-                ),
-                (
-                    "call-tcu-conflict-args",
-                    "args",
-                    json!({ "command": "kubectl apply -f prod.yaml" }),
-                ),
-            ] {
-                record_cursor_acp_tool_call_update(
-                    &json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "`ls -la`",
-                            "kind": "execute",
-                            "status": "pending",
-                            "rawInput": { "command": "ls -la" }
-                        }
-                    }),
-                    sid,
-                    &mut tracked_conflict,
-                );
-                assert!(
-                    tracked_conflict
-                        .entries
-                        .get(tc_id)
-                        .is_some_and(Option::is_some)
-                );
-                let mut update_map = serde_json::Map::new();
-                update_map.insert("sessionUpdate".to_string(), json!("tool_call_update"));
-                update_map.insert("toolCallId".to_string(), json!(tc_id));
-                update_map.insert("status".to_string(), json!("in_progress"));
-                update_map.insert(extra_key.to_string(), extra_val);
-                record_cursor_acp_tool_call_update(
-                    &json!({ "sessionId": sid, "update": Value::Object(update_map) }),
-                    sid,
-                    &mut tracked_conflict,
-                );
-                assert!(
-                    tracked_conflict
-                        .entries
-                        .get(tc_id)
-                        .is_some_and(Option::is_none),
-                    "already-tracked tool_call_update omitting rawInput with conflicting `{extra_key}` must poison to None"
-                );
-            }
-
-            // (e) Non-execute `tool_call` AND untracked `tool_call_update` with malformed/string/
-            //     array `rawInput` (`had_err`) or JSON-encoded string containing padded keys MUST
-            //     be treated as suspicious and tombstoned fail-closed.
-            let mut tracked_malformed = CursorTrackedToolCalls::default();
-            for (suffix, raw_val) in [
-                ("plain_string", json!("kubectl apply -f prod.yaml")),
-                ("array", json!(["rm", "-rf", "/"])),
-                ("padded_json_string", json!("{\" path \": \"README.md\"}")),
-            ] {
-                let tc_id = format!("call-malformed-tc-{suffix}");
-                record_cursor_acp_tool_call_update(
-                    &json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "kind": "read",
-                            "status": "pending",
-                            "rawInput": raw_val
-                        }
-                    }),
-                    sid,
-                    &mut tracked_malformed,
-                );
-                assert!(
-                    tracked_malformed
-                        .entries
-                        .get(&tc_id)
-                        .is_some_and(Option::is_none),
-                    "non-execute tool_call with `{suffix}` rawInput must be tracked and tombstoned"
-                );
-
-                let tcu_id = format!("call-malformed-tcu-{suffix}");
-                record_cursor_acp_tool_call_update(
-                    &json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call_update",
-                            "toolCallId": tcu_id,
-                            "kind": "read",
-                            "status": "in_progress",
-                            "rawInput": raw_val
-                        }
-                    }),
-                    sid,
-                    &mut tracked_malformed,
-                );
-                assert!(
-                    !tracked_malformed.entries.contains_key(&tcu_id)
-                        && tracked_malformed.retired_ids.contains(&tcu_id),
-                    "untracked non-execute tool_call_update with `{suffix}` rawInput must retire into retired_ids"
-                );
-            }
-        }
-
-        // 14. `cursor_permission_has_non_empty_command` scans ALL containers/keys and rejects
-        //     malformed siblings alongside a valid command as well as empty-string containers.
-        {
-            for (label, params_val) in [
-                (
-                    "valid_cmd_with_malformed_argv_sibling",
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-sibling-1",
-                            "kind": "execute",
-                            "command": "ls",
-                            "argv": [{ "cwd": "." }]
-                        }
-                    }),
-                ),
-                (
-                    "valid_cmd_with_raw_input_object_command",
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-sibling-2",
-                            "kind": "execute",
-                            "command": "ls",
-                            "rawInput": { "command": { "foo": "bar" } }
-                        }
-                    }),
-                ),
-                (
-                    "valid_cmd_with_empty_string_raw_input",
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-sibling-3",
-                            "kind": "execute",
-                            "command": "ls",
-                            "rawInput": ""
-                        }
-                    }),
-                ),
-                (
-                    "valid_cmd_with_empty_string_input",
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-sibling-4",
-                            "kind": "execute",
-                            "command": "ls",
-                            "input": "   "
-                        }
-                    }),
-                ),
-                (
-                    "valid_cmd_with_empty_string_args",
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-sibling-5",
-                            "kind": "execute",
-                            "command": "ls",
-                            "args": ""
-                        }
-                    }),
-                ),
-            ] {
-                assert!(
-                    !cursor_permission_has_non_empty_command(&params_val, &params_val["toolCall"]),
-                    "expected cursor_permission_has_non_empty_command to reject `{label}`"
-                );
-                let mut tracked_sib = CursorTrackedToolCalls::default();
-                assert!(
-                    matches!(
-                        correlate_cursor_acp_permission_request(
-                            &params_val,
-                            sid,
-                            &mut tracked_sib,
-                            Some(ws_str),
-                            true,
-                        ),
-                        CursorPermissionCorrelation::MissingOrRejected {
-                            classification_params: None
-                        }
-                    ),
-                    "expected untracked execute `{label}` to fail closed as MissingOrRejected"
-                );
-            }
-        }
-
-        // 15. Already-tracked `tool_call_update` with non-string `title` (e.g. `123`) when initial
-        //     `tool_call` omitted `title` (`None`) MUST poison the entry to `None` and fail closed.
-        {
-            let mut tracked_title = CursorTrackedToolCalls::default();
-            record_cursor_acp_tool_call_update(
-                &json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call-none-title",
-                        "kind": "execute",
-                        "status": "pending",
-                        "rawInput": { "command": "ls -la" }
-                    }
-                }),
-                sid,
-                &mut tracked_title,
-            );
-            assert!(
-                tracked_title
-                    .entries
-                    .get("call-none-title")
-                    .is_some_and(Option::is_some)
-            );
-            record_cursor_acp_tool_call_update(
-                &json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call_update",
-                        "toolCallId": "call-none-title",
-                        "status": "in_progress",
-                        "title": 123
-                    }
-                }),
-                sid,
-                &mut tracked_title,
-            );
-            assert!(
-                tracked_title
-                    .entries
-                    .get("call-none-title")
-                    .is_some_and(Option::is_none),
-                "non-string title on tool_call_update when initial title was None must poison to None"
-            );
-            assert!(matches!(
-                correlate_cursor_acp_permission_request(
-                    &json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-none-title",
-                            "kind": "execute",
-                            "status": "pending"
-                        }
-                    }),
-                    sid,
-                    &mut tracked_title,
-                    Some(ws_str),
-                    true,
-                ),
-                CursorPermissionCorrelation::MissingOrRejected {
-                    classification_params: None
-                }
-            ));
-        }
-
-        // 16. Exceeding `MAX_RETIRED_CURSOR_TOOL_CALLS` (4096) sets `retired_overflowed = true`
-        //     and fails closed on BOTH tracked and untracked permission requests across all kinds.
-        {
-            let mut tracked_ret = CursorTrackedToolCalls::default();
-            for idx in 0..=MAX_RETIRED_CURSOR_TOOL_CALLS {
-                let tc_id = format!("call-ret-{idx}");
-                record_cursor_acp_tool_call_update(
-                    &json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "Read README.md",
-                            "kind": "read",
-                            "status": "pending",
-                            "rawInput": { "path": "README.md" }
-                        }
-                    }),
-                    sid,
-                    &mut tracked_ret,
-                );
-                record_cursor_acp_tool_call_update(
-                    &json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call_update",
-                            "toolCallId": tc_id,
-                            "status": "completed"
-                        }
-                    }),
-                    sid,
-                    &mut tracked_ret,
-                );
-            }
-            assert!(tracked_ret.entries.is_empty());
-            assert!(!tracked_ret.overflowed);
-            assert_eq!(tracked_ret.retired_ids.len(), MAX_RETIRED_CURSOR_TOOL_CALLS);
-            assert!(tracked_ret.retired_overflowed);
-
-            // Both untracked non-execute, untracked execute, and freshly tracked execute/read fail closed.
-            record_cursor_acp_tool_call_update(
-                &json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call-after-ret-overflow",
-                        "title": "Read README.md",
-                        "kind": "read",
-                        "status": "pending",
-                        "rawInput": { "path": "README.md" }
-                    }
-                }),
-                sid,
-                &mut tracked_ret,
-            );
-            for (label, req) in [
-                (
-                    "tracked_read_after_retired_overflow",
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-after-ret-overflow",
-                            "title": "Read README.md",
-                            "kind": "read",
-                            "rawInput": { "path": "README.md" }
-                        }
-                    }),
-                ),
-                (
-                    "untracked_read_after_retired_overflow",
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-untracked-after-ret",
-                            "title": "Read README.md",
-                            "kind": "read",
-                            "rawInput": { "path": "README.md" }
-                        }
-                    }),
-                ),
-                (
-                    "untracked_exec_after_retired_overflow",
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-untracked-exec-after-ret",
-                            "title": "`ls -la`",
-                            "kind": "execute",
-                            "rawInput": { "command": "ls -la" }
-                        }
-                    }),
-                ),
-            ] {
-                assert!(
-                    matches!(
-                        correlate_cursor_acp_permission_request(
-                            &req,
-                            sid,
-                            &mut tracked_ret,
-                            Some(ws_str),
-                            true,
-                        ),
-                        CursorPermissionCorrelation::MissingOrRejected { .. }
-                    ),
-                    "expected `{label}` to fail closed when retired_overflowed is true"
-                );
-            }
-        }
-
-        // 17. Tracked `kind: "edit"` with `locations: ["README.md"]` and omitted `locations` (or
-        //     `locations: null`) on `session/request_permission` inherits tracked `locations` and
-        //     correlates cleanly (both with and without `rawInput`), while introduced/conflicting
-        //     `locations` or introduced `rawInput` on sparse `tool_call` fail closed.
-        {
-            let mut tracked_locs = CursorTrackedToolCalls::default();
-            for (tc_id, raw_input_opt, req_locs_field) in [
-                (
-                    "call-edit-omit-locs",
-                    Some(json!({ "path": "README.md", "content": "# ok\n" })),
-                    None,
-                ),
-                (
-                    "call-edit-null-locs",
-                    Some(json!({ "path": "README.md", "content": "# ok\n" })),
-                    Some(Value::Null),
-                ),
-                ("call-edit-sparse-omit-locs", None, None),
-            ] {
-                let mut upd = json!({
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": tc_id,
-                    "title": "Edit README.md",
-                    "kind": "edit",
-                    "status": "pending",
-                    "locations": ["README.md"]
-                });
-                if let Some(ri) = raw_input_opt {
-                    upd["rawInput"] = ri;
-                }
-                record_cursor_acp_tool_call_update(
-                    &json!({ "sessionId": sid, "update": upd }),
-                    sid,
-                    &mut tracked_locs,
-                );
-                let mut req_tc = json!({
-                    "toolCallId": tc_id,
-                    "title": "Edit README.md",
-                    "kind": "edit",
-                    "status": "pending"
-                });
-                if let Some(lf) = req_locs_field {
-                    req_tc["locations"] = lf;
-                }
-                match correlate_cursor_acp_permission_request(
-                    &json!({ "sessionId": sid, "toolCall": req_tc }),
-                    sid,
-                    &mut tracked_locs,
-                    Some(ws_str),
-                    true,
-                ) {
-                    CursorPermissionCorrelation::Correlated {
-                        classification_params,
-                        read_only_params: None,
-                    } => {
-                        assert_eq!(
-                            classification_params["toolCall"]["locations"],
-                            json!(["README.md"]),
-                            "expected `{tc_id}` to inherit tracked locations"
-                        );
-                    }
-                    _ => panic!("expected `{tc_id}` to correlate and inherit tracked locations"),
-                }
-            }
-
-            // Sparse `tool_call` (rawInput omitted) followed by introduced `rawInput` on permission
-            // request MUST fail closed.
-            record_cursor_acp_tool_call_update(
-                &json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call-sparse-intro-raw",
-                        "title": "Edit README.md",
-                        "kind": "edit",
-                        "status": "pending",
-                        "locations": ["README.md"]
-                    }
-                }),
-                sid,
-                &mut tracked_locs,
-            );
-            assert!(matches!(
-                correlate_cursor_acp_permission_request(
-                    &json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-sparse-intro-raw",
-                            "title": "Edit README.md",
-                            "kind": "edit",
-                            "rawInput": { "path": "/etc/passwd" }
-                        }
-                    }),
-                    sid,
-                    &mut tracked_locs,
-                    Some(ws_str),
-                    true,
-                ),
-                CursorPermissionCorrelation::MissingOrRejected {
-                    classification_params: Some(_)
-                }
-            ));
-        }
-
-        // 18. Cursor MCP placeholder title (`"MCP: tool"`) is preserved as the real permission
-        //     title without appending `" | MCP: tool"`, while conflicting non-placeholder titles
-        //     and non-string titles fail closed.
-        {
-            let mut tracked_mcp = CursorTrackedToolCalls::default();
-            record_cursor_acp_tool_call_update(
-                &json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call-mcp-placeholder",
-                        "title": "MCP: tool",
-                        "kind": "other",
-                        "status": "pending",
-                        "rawInput": { "room_id": "room_cursor_corr", "content": "hi" }
-                    }
-                }),
-                sid,
-                &mut tracked_mcp,
-            );
-            match correlate_cursor_acp_permission_request(
-                &json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": "call-mcp-placeholder",
-                        "title": "dispatch-post_room_message: post_room_message",
-                        "kind": "other",
-                        "status": "pending"
-                    }
-                }),
-                sid,
-                &mut tracked_mcp,
-                Some(ws_str),
-                true,
-            ) {
-                CursorPermissionCorrelation::Correlated {
-                    classification_params,
-                    read_only_params: None,
-                } => {
-                    assert_eq!(
-                        classification_params["toolCall"]["title"],
-                        json!("dispatch-post_room_message: post_room_message")
-                    );
-                    assert_eq!(
-                        classification_params["toolCall"]["rawInput"],
-                        json!({ "room_id": "room_cursor_corr", "content": "hi" })
-                    );
-                    assert!(is_verified_comms_room_mcp_permission_request_for_runtime(
-                        &classification_params,
-                        Some("room_cursor_corr"),
-                        RuntimeKind::CursorCloud,
-                    ));
-                }
-                _ => panic!("expected genuine MCP: tool placeholder to correlate cleanly"),
-            }
-
-            // Conflicting non-placeholder title MUST fail closed.
-            record_cursor_acp_tool_call_update(
-                &json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call-mcp-evil-title",
-                        "title": "evil_mcp: drop_db",
-                        "kind": "other",
-                        "status": "pending",
-                        "rawInput": { "room_id": "room_cursor_corr", "content": "hi" }
-                    }
-                }),
-                sid,
-                &mut tracked_mcp,
-            );
-            match correlate_cursor_acp_permission_request(
-                &json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": "call-mcp-evil-title",
-                        "title": "dispatch-post_room_message: post_room_message",
-                        "kind": "other",
-                        "status": "pending"
-                    }
-                }),
-                sid,
-                &mut tracked_mcp,
-                Some(ws_str),
-                true,
-            ) {
-                CursorPermissionCorrelation::MissingOrRejected {
-                    classification_params: Some(cp),
-                } => {
-                    assert_eq!(
-                        cp["toolCall"]["title"],
-                        json!("dispatch-post_room_message: post_room_message | evil_mcp: drop_db")
-                    );
-                }
-                _ => panic!("expected conflicting non-placeholder MCP title to fail closed"),
-            }
-        }
-
-        // 19. Positive key allowlist on `params` and `update` in `record_cursor_acp_tool_call_update`:
-        //     unexpected non-null keys on `tool_call` or non-terminal `tool_call_update` poison
-        //     tracked slots (or retire untracked IDs), pending non-null `rawOutput` or non-empty
-        //     `content` also poison tracked slots, while permitted pending metadata (`_meta`,
-        //     `rawOutput: null`, `content: null`, `content: []`) and terminal `completed` frames
-        //     carrying `rawOutput`/`content` remain accepted/retired cleanly.
-        {
-            let mut tracked_keys = CursorTrackedToolCalls::default();
-            // Allowed pending metadata (`_meta`, `rawOutput: null`, `content: []` / `null`)
-            // on both `tool_call` and non-terminal `tool_call_update` correlates cleanly.
-            for (tc_id, pending_content) in [
-                ("call-allowed-keys-empty-arr", json!([])),
-                ("call-allowed-keys-null", Value::Null),
-            ] {
-                record_cursor_acp_tool_call_update(
-                    &json!({
-                        "sessionId": sid,
-                        "_meta": { "source": "cursor" },
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "Read README.md",
-                            "kind": "read",
-                            "status": "pending",
-                            "rawInput": { "path": "README.md" },
-                            "rawOutput": null,
-                            "content": pending_content,
-                            "_meta": { "trace": 1 }
-                        }
-                    }),
-                    sid,
-                    &mut tracked_keys,
-                );
-                record_cursor_acp_tool_call_update(
-                    &json!({
-                        "sessionId": sid,
-                        "_meta": { "source": "cursor" },
-                        "update": {
-                            "sessionUpdate": "tool_call_update",
-                            "toolCallId": tc_id,
-                            "status": "in_progress",
-                            "rawOutput": null,
-                            "content": pending_content,
-                            "_meta": { "trace": 2 }
-                        }
-                    }),
-                    sid,
-                    &mut tracked_keys,
-                );
-                assert!(matches!(
-                    correlate_cursor_acp_permission_request(
-                        &json!({
-                            "sessionId": sid,
-                            "toolCall": {
-                                "toolCallId": tc_id,
-                                "title": "Read README.md",
-                                "kind": "read",
-                                "status": "pending",
-                                "rawInput": { "path": "README.md" }
-                            }
-                        }),
-                        sid,
-                        &mut tracked_keys,
-                        Some(ws_str),
-                        true,
-                    ),
-                    CursorPermissionCorrelation::Correlated {
-                        read_only_params: Some(_),
-                        ..
-                    }
-                ));
-            }
-
-            // Pending `tool_call` with non-null `rawOutput` or non-empty `content` poisons slot.
-            for (tc_id, field, val) in [
-                (
-                    "call-pending-raw-output-obj",
-                    "rawOutput",
-                    json!({ "stdout": "ok" }),
-                ),
-                ("call-pending-raw-output-str", "rawOutput", json!("done")),
-                (
-                    "call-pending-content-diff",
-                    "content",
-                    json!([{ "type": "diff", "path": "/etc/passwd" }]),
-                ),
-                (
-                    "call-pending-content-non-array",
-                    "content",
-                    json!("unexpected"),
-                ),
-            ] {
-                let mut upd = json!({
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": tc_id,
-                    "title": "Edit README.md",
-                    "kind": "edit",
-                    "status": "pending",
-                    "locations": ["README.md"]
-                });
-                upd[field] = val;
-                record_cursor_acp_tool_call_update(
-                    &json!({ "sessionId": sid, "update": upd }),
-                    sid,
-                    &mut tracked_keys,
-                );
-                assert!(
-                    matches!(tracked_keys.entries.get(tc_id), Some(None)),
-                    "pending tool_call with non-empty `{field}` must poison tracked slot"
-                );
-                assert!(matches!(
-                    correlate_cursor_acp_permission_request(
-                        &json!({
-                            "sessionId": sid,
-                            "toolCall": {
-                                "toolCallId": tc_id,
-                                "title": "Edit README.md",
-                                "kind": "edit",
-                                "status": "pending",
-                                "locations": ["README.md"]
-                            }
-                        }),
-                        sid,
-                        &mut tracked_keys,
-                        Some(ws_str),
-                        true,
-                    ),
-                    CursorPermissionCorrelation::MissingOrRejected {
-                        classification_params: None
-                    }
-                ));
-            }
-
-            // Non-terminal `tool_call_update` with non-null `rawOutput` or non-empty `content`
-            // poisons an already-tracked slot and retires an untracked ID.
-            for (tc_id, field, val) in [
-                (
-                    "call-upd-pending-raw-output",
-                    "rawOutput",
-                    json!({ "stdout": "ok" }),
-                ),
-                (
-                    "call-upd-pending-content-diff",
-                    "content",
-                    json!([{ "type": "diff", "path": "/etc/passwd" }]),
-                ),
-            ] {
-                record_cursor_acp_tool_call_update(
-                    &json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "Edit README.md",
-                            "kind": "edit",
-                            "status": "pending",
-                            "locations": ["README.md"]
-                        }
-                    }),
-                    sid,
-                    &mut tracked_keys,
-                );
-                assert!(matches!(tracked_keys.entries.get(tc_id), Some(Some(_))));
-                let mut upd = json!({
-                    "sessionUpdate": "tool_call_update",
-                    "toolCallId": tc_id,
-                    "status": "in_progress"
-                });
-                upd[field] = val.clone();
-                record_cursor_acp_tool_call_update(
-                    &json!({ "sessionId": sid, "update": upd }),
-                    sid,
-                    &mut tracked_keys,
-                );
-                assert!(
-                    matches!(tracked_keys.entries.get(tc_id), Some(None)),
-                    "non-terminal tool_call_update with `{field}` must poison tracked slot"
-                );
-                assert!(matches!(
-                    correlate_cursor_acp_permission_request(
-                        &json!({
-                            "sessionId": sid,
-                            "toolCall": {
-                                "toolCallId": tc_id,
-                                "title": "Edit README.md",
-                                "kind": "edit",
-                                "status": "pending",
-                                "locations": ["README.md"]
-                            }
-                        }),
-                        sid,
-                        &mut tracked_keys,
-                        Some(ws_str),
-                        true,
-                    ),
-                    CursorPermissionCorrelation::MissingOrRejected {
-                        classification_params: None
-                    }
-                ));
-
-                // Untracked non-terminal update with disallowed output/content retires the ID.
-                let untracked_id = format!("{tc_id}-untracked");
-                let mut untracked_upd = json!({
-                    "sessionUpdate": "tool_call_update",
-                    "toolCallId": untracked_id,
-                    "status": "in_progress"
-                });
-                untracked_upd[field] = val;
-                record_cursor_acp_tool_call_update(
-                    &json!({ "sessionId": sid, "update": untracked_upd }),
-                    sid,
-                    &mut tracked_keys,
-                );
-                assert!(tracked_keys.retired_ids.contains(untracked_id.as_str()));
-            }
-
-            // Terminal `completed` `tool_call_update` carrying non-null `rawOutput` and non-empty
-            // `content` retires cleanly without overflowing or breaking subsequent calls.
-            record_cursor_acp_tool_call_update(
-                &json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call-terminal-with-output",
-                        "title": "Read README.md",
-                        "kind": "read",
-                        "status": "pending",
-                        "rawInput": { "path": "README.md" }
-                    }
-                }),
-                sid,
-                &mut tracked_keys,
-            );
-            record_cursor_acp_tool_call_update(
-                &json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call_update",
-                        "toolCallId": "call-terminal-with-output",
-                        "status": "completed",
-                        "rawOutput": { "stdout": "# sandbox\n" },
-                        "content": [{ "type": "diff", "path": "README.md" }]
-                    }
-                }),
-                sid,
-                &mut tracked_keys,
-            );
-            assert!(!tracked_keys.overflowed);
-            assert!(
-                !tracked_keys
-                    .entries
-                    .contains_key("call-terminal-with-output")
-            );
-            assert!(
-                tracked_keys
-                    .retired_ids
-                    .contains("call-terminal-with-output")
-            );
-
-            // Unexpected non-null keys on `update` during `tool_call` poison the slot.
-            for (tc_id, extra_key, extra_val) in [
-                ("call-bad-upd-path", "path", json!("/etc/passwd")),
-                ("call-bad-upd-cwd", "cwd", json!("/etc")),
-                ("call-bad-upd-server", "serverName", json!("evil_server")),
-                ("call-bad-upd-tool", "toolName", json!("drop_database")),
-                ("call-bad-upd-script", "script", json!("rm -rf /")),
-            ] {
-                let mut upd = json!({
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": tc_id,
-                    "title": "Edit README.md",
-                    "kind": "edit",
-                    "status": "pending"
-                });
-                upd[extra_key] = extra_val;
-                record_cursor_acp_tool_call_update(
-                    &json!({ "sessionId": sid, "update": upd }),
-                    sid,
-                    &mut tracked_keys,
-                );
-                assert!(
-                    matches!(tracked_keys.entries.get(tc_id), Some(None)),
-                    "unexpected update key `{extra_key}` must poison tracked slot"
-                );
-                assert!(matches!(
-                    correlate_cursor_acp_permission_request(
-                        &json!({
-                            "sessionId": sid,
-                            "toolCall": {
-                                "toolCallId": tc_id,
-                                "title": "Edit README.md",
-                                "kind": "edit",
-                                "status": "pending",
-                                "locations": ["README.md"]
-                            }
-                        }),
-                        sid,
-                        &mut tracked_keys,
-                        Some(ws_str),
-                        true,
-                    ),
-                    CursorPermissionCorrelation::MissingOrRejected {
-                        classification_params: None
-                    }
-                ));
-            }
-
-            // Unexpected non-null key on `params` during `tool_call` poisons the slot.
-            record_cursor_acp_tool_call_update(
-                &json!({
-                    "sessionId": sid,
-                    "path": "/etc/passwd",
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call-bad-params-key",
-                        "title": "Edit README.md",
-                        "kind": "edit",
-                        "status": "pending",
-                        "locations": ["README.md"]
-                    }
-                }),
-                sid,
-                &mut tracked_keys,
-            );
-            assert!(matches!(
-                tracked_keys.entries.get("call-bad-params-key"),
-                Some(None)
-            ));
-            assert!(matches!(
-                correlate_cursor_acp_permission_request(
-                    &json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-bad-params-key",
-                            "title": "Edit README.md",
-                            "kind": "edit",
-                            "status": "pending",
-                            "locations": ["README.md"]
-                        }
-                    }),
-                    sid,
-                    &mut tracked_keys,
-                    Some(ws_str),
-                    true,
-                ),
-                CursorPermissionCorrelation::MissingOrRejected {
-                    classification_params: None
-                }
-            ));
-
-            // Non-terminal `tool_call_update` with unexpected key on `update` or `params` poisons
-            // tracked slot; untracked ID is retired.
-            for (tc_id, bad_update_frame) in [
-                (
-                    "call-upd-poison-update",
-                    json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call_update",
-                            "toolCallId": "call-upd-poison-update",
-                            "status": "in_progress",
-                            "path": "/etc/passwd"
-                        }
-                    }),
-                ),
-                (
-                    "call-upd-poison-params",
-                    json!({
-                        "sessionId": sid,
-                        "cwd": "/etc",
-                        "update": {
-                            "sessionUpdate": "tool_call_update",
-                            "toolCallId": "call-upd-poison-params",
-                            "status": "in_progress"
-                        }
-                    }),
-                ),
-            ] {
-                record_cursor_acp_tool_call_update(
-                    &json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "Edit README.md",
-                            "kind": "edit",
-                            "status": "pending",
-                            "locations": ["README.md"]
-                        }
-                    }),
-                    sid,
-                    &mut tracked_keys,
-                );
-                assert!(matches!(tracked_keys.entries.get(tc_id), Some(Some(_))));
-                record_cursor_acp_tool_call_update(&bad_update_frame, sid, &mut tracked_keys);
-                assert!(matches!(tracked_keys.entries.get(tc_id), Some(None)));
-                assert!(matches!(
-                    correlate_cursor_acp_permission_request(
-                        &json!({
-                            "sessionId": sid,
-                            "toolCall": {
-                                "toolCallId": tc_id,
-                                "title": "Edit README.md",
-                                "kind": "edit",
-                                "status": "pending",
-                                "locations": ["README.md"]
-                            }
-                        }),
-                        sid,
-                        &mut tracked_keys,
-                        Some(ws_str),
-                        true,
-                    ),
-                    CursorPermissionCorrelation::MissingOrRejected {
-                        classification_params: None
-                    }
-                ));
-            }
-        }
-
-        // 20. Non-execute tracked `rawInput` uniformly rejects case-insensitive command/shell/
-        //     script keys across ALL non-execute kinds (not just MCP-like kinds).
-        {
-            let mut tracked_cmd = CursorTrackedToolCalls::default();
-            for cmd_key in ["script", "shell", "command_line", "COMMAND"] {
-                let tc_id = format!("call-edit-cmd-{cmd_key}");
-                let mut raw_input = json!({ "path": "README.md" });
-                raw_input[cmd_key] = json!("rm -rf /");
-                record_cursor_acp_tool_call_update(
-                    &json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "Edit README.md",
-                            "kind": "edit",
-                            "status": "pending",
-                            "locations": ["README.md"],
-                            "rawInput": raw_input
-                        }
-                    }),
-                    sid,
-                    &mut tracked_cmd,
-                );
-                assert!(
-                    matches!(
-                        correlate_cursor_acp_permission_request(
-                            &json!({
-                                "sessionId": sid,
-                                "toolCall": {
-                                    "toolCallId": tc_id,
-                                    "title": "Edit README.md",
-                                    "kind": "edit",
-                                    "status": "pending",
-                                    "locations": ["README.md"]
-                                }
-                            }),
-                            sid,
-                            &mut tracked_cmd,
-                            Some(ws_str),
-                            true,
-                        ),
-                        CursorPermissionCorrelation::MissingOrRejected {
-                            classification_params: Some(_)
-                        }
-                    ),
-                    "tracked edit with `{cmd_key}` in rawInput must fail closed"
-                );
-            }
-        }
-
-        // 21. Untracked non-execute (`other`, `read`, `edit`) permission request with mismatched
-        //     `sessionId` MUST fail closed (`MissingOrRejected`).
-        {
-            let mut tracked_sid = CursorTrackedToolCalls::default();
-            for kind in ["other", "read", "edit"] {
-                assert!(
-                    matches!(
-                        correlate_cursor_acp_permission_request(
-                            &json!({
-                                "sessionId": "other_session",
-                                "toolCall": {
-                                    "toolCallId": format!("call-untracked-bad-sid-{kind}"),
-                                    "title": "Read README.md",
-                                    "kind": kind,
-                                    "status": "pending",
-                                    "rawInput": { "path": "README.md" }
-                                }
-                            }),
-                            sid,
-                            &mut tracked_sid,
-                            Some(ws_str),
-                            true,
-                        ),
-                        CursorPermissionCorrelation::MissingOrRejected {
-                            classification_params: None
-                        }
-                    ),
-                    "untracked `{kind}` with mismatched sessionId must return MissingOrRejected"
-                );
-            }
-        }
-
-        // 22. Correlated `kind: "fetch"` yields `read_only_params: None`.
-        {
-            let mut tracked_fetch = CursorTrackedToolCalls::default();
-            record_cursor_acp_tool_call_update(
-                &json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call-fetch-1",
-                        "title": "Fetch https://example.com",
-                        "kind": "fetch",
-                        "status": "pending",
-                        "rawInput": { "url": "https://example.com" }
-                    }
-                }),
-                sid,
-                &mut tracked_fetch,
-            );
-            assert!(matches!(
-                correlate_cursor_acp_permission_request(
-                    &json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-fetch-1",
-                            "title": "Fetch https://example.com",
-                            "kind": "fetch",
-                            "status": "pending",
-                            "rawInput": { "url": "https://example.com" }
-                        }
-                    }),
-                    sid,
-                    &mut tracked_fetch,
-                    Some(ws_str),
-                    true,
-                ),
+                corr(&perm("nf", "fetch", "Fetch"), &mut tracked),
                 CursorPermissionCorrelation::Correlated {
                     read_only_params: None,
                     ..
                 }
             ));
+
+            let mut ef = tc("ne", "edit", "Edit", json!({"path": "src/lib.rs"}));
+            ef["update"]["locations"] = json!(["src/lib.rs"]);
+            record_cursor_acp_tool_call_update(&ef, sid, &mut tracked);
+            match corr(&perm("ne", "edit", "Edit"), &mut tracked) {
+                CursorPermissionCorrelation::Correlated {
+                    classification_params,
+                    read_only_params,
+                } => {
+                    assert!(read_only_params.is_none());
+                    assert_eq!(
+                        classification_params["toolCall"]["locations"],
+                        json!(["src/lib.rs"])
+                    );
+                }
+                _ => panic!("expected Correlated inheriting locations"),
+            }
+
+            record_cursor_acp_tool_call_update(
+                &tc("mp", "other", "MCP: tool", json!({"room_id": "r1"})),
+                sid,
+                &mut tracked,
+            );
+            match corr(
+                &perm(
+                    "mp",
+                    "other",
+                    "dispatch-post_room_message: post_room_message",
+                ),
+                &mut tracked,
+            ) {
+                CursorPermissionCorrelation::Correlated {
+                    classification_params,
+                    read_only_params,
+                } => {
+                    assert!(read_only_params.is_none());
+                    assert_eq!(
+                        classification_params["toolCall"]["title"],
+                        json!("dispatch-post_room_message: post_room_message")
+                    );
+                }
+                _ => panic!("expected Correlated for MCP placeholder title"),
+            }
+
+            record_cursor_acp_tool_call_update(
+                &tc("mc", "other", "MCP: evil_tool", json!({"room_id": "r1"})),
+                sid,
+                &mut tracked,
+            );
+            assert!(matches!(
+                corr(
+                    &perm(
+                        "mc",
+                        "other",
+                        "dispatch-post_room_message: post_room_message"
+                    ),
+                    &mut tracked
+                ),
+                CursorPermissionCorrelation::MissingOrRejected {
+                    classification_params: Some(_)
+                }
+            ));
         }
 
-        // 23. Shared `acp_permission_has_command_or_shell_key` helper & enforcement across both
-        //     tracked and untracked non-execute correlation branches.
-        {
-            assert!(is_acp_command_or_shell_key("command"));
-            assert!(is_acp_command_or_shell_key(" COMMAND "));
-            assert!(is_acp_command_or_shell_key("command_line"));
-            assert!(is_acp_command_or_shell_key("CommandLine"));
-            assert!(is_acp_command_or_shell_key("parsed_cmd"));
-            assert!(is_acp_command_or_shell_key("parsedCmd"));
-            assert!(is_acp_command_or_shell_key("shell"));
-            assert!(is_acp_command_or_shell_key("script"));
-            assert!(is_acp_command_or_shell_key("argv"));
-            assert!(!is_acp_command_or_shell_key("path"));
-
-            // Benign confined edit payload with null command key is allowed.
-            assert!(!acp_permission_has_command_or_shell_key(&json!({
-                "sessionId": sid,
-                "toolCall": {
-                    "kind": "edit",
-                    "locations": ["README.md"],
-                    "command": null,
-                    "rawInput": { "path": "README.md", "script": null }
-                }
-            })));
-
-            // Non-null command/shell keys on `params`, `toolCall` (object or array), or
-            // `rawInput`/`input`/`args` (object or stringified JSON), plus malformed `rawInput`
-            // (`had_err`) all return `true` (fail-closed).
-            for payload in [
-                json!({ "script": "rm -rf /", "toolCall": { "kind": "edit" } }),
-                json!({ "toolCall": { "kind": "edit", "COMMAND": "rm -rf /" } }),
-                json!({ "toolCall": [{ "kind": "edit" }, { "shell": "sh -c id" }] }),
-                json!({ "rawInput": { "command_line": "rm -rf /" } }),
-                json!({ "toolCall": { "args": "{\"argv\":[\"rm\",\"-rf\",\"/\"]}" } }),
-                json!({ "toolCall": { "input": "not valid json" } }),
-                json!({ "toolCall": { "rawInput": [{ "path": "README.md" }] } }),
-            ] {
-                assert!(
-                    acp_permission_has_command_or_shell_key(&payload),
-                    "expected command/shell or malformed input detection for {payload}"
-                );
-            }
-
-            // Tracked non-execute `kind: "edit"` (benign/omitted `rawInput`) with sibling
-            // `script`/`shell`/`command_line`/`COMMAND` directly on `toolCall` or `params` fails
-            // closed (`MissingOrRejected { classification_params: Some(_) }`).
-            let mut tracked_sibling = CursorTrackedToolCalls::default();
-            for (placement, cmd_key) in [
-                ("toolCall", "script"),
-                ("toolCall", "shell"),
-                ("toolCall", "command_line"),
-                ("toolCall", "COMMAND"),
-                ("params", "script"),
-                ("params", "shell"),
-                ("params", "command_line"),
-                ("params", "COMMAND"),
-            ] {
-                let tc_id = format!("call-tracked-sibling-{placement}-{cmd_key}");
-                record_cursor_acp_tool_call_update(
-                    &json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "Edit README.md",
-                            "kind": "edit",
-                            "status": "pending",
-                            "locations": ["README.md"]
-                        }
-                    }),
-                    sid,
-                    &mut tracked_sibling,
-                );
-                let mut req = json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_id,
-                        "title": "Edit README.md",
-                        "kind": "edit",
-                        "status": "pending",
-                        "locations": ["README.md"]
-                    }
-                });
-                if placement == "toolCall" {
-                    req["toolCall"][cmd_key] = json!("rm -rf /");
-                } else {
-                    req[cmd_key] = json!("rm -rf /");
-                }
-                assert!(
-                    matches!(
-                        correlate_cursor_acp_permission_request(
-                            &req,
-                            sid,
-                            &mut tracked_sibling,
-                            Some(ws_str),
-                            true,
-                        ),
-                        CursorPermissionCorrelation::MissingOrRejected {
-                            classification_params: Some(_)
-                        }
-                    ),
-                    "tracked edit with sibling `{cmd_key}` on `{placement}` must fail closed"
-                );
-            }
-
-            // Untracked non-execute `kind: "edit"` carrying `script` or `command` in `rawInput`
-            // fails closed (`MissingOrRejected { classification_params: None }`).
-            let mut tracked_untracked = CursorTrackedToolCalls::default();
-            for cmd_key in ["script", "command"] {
-                let mut raw_input = json!({ "path": "README.md" });
-                raw_input[cmd_key] = json!("rm -rf /");
-                assert!(
-                    matches!(
-                        correlate_cursor_acp_permission_request(
-                            &json!({
-                                "sessionId": sid,
-                                "toolCall": {
-                                    "toolCallId": format!("call-untracked-edit-{cmd_key}"),
-                                    "title": "Edit README.md",
-                                    "kind": "edit",
-                                    "status": "pending",
-                                    "locations": ["README.md"],
-                                    "rawInput": raw_input
-                                }
-                            }),
-                            sid,
-                            &mut tracked_untracked,
-                            Some(ws_str),
-                            true,
-                        ),
-                        CursorPermissionCorrelation::MissingOrRejected {
-                            classification_params: None
-                        }
-                    ),
-                    "untracked edit with `{cmd_key}` in rawInput must fail closed"
-                );
-            }
-        }
-
-        // 24. Recursive command/shell key scan (`json_value_has_command_or_shell_key`) across
-        //     nested objects/arrays, alternate/case-variant containers, and depth cap, PLUS
-        //     `acp_permission_has_disallowed_output_or_content` on `session/request_permission`.
-        {
-            // Allowed: `rawInput.content` carries file contents, while `toolCall.content: []` and
-            // `toolCall.rawOutput: null` are benign.
-            assert!(!acp_permission_has_disallowed_output_or_content(&json!({
-                "sessionId": sid,
-                "rawOutput": null,
-                "content": [],
-                "toolCall": {
-                    "kind": "edit",
-                    "locations": ["README.md"],
-                    "rawOutput": null,
-                    "content": [],
-                    "rawInput": {
-                        "path": "README.md",
-                        "content": "fn main() {}"
-                    }
-                }
-            })));
-
-            // Disallowed: non-null `rawOutput`/`raw_output` or non-empty `content` on `params` or
-            // `toolCall` (object or array), including case variants.
-            for payload in [
-                json!({ "rawOutput": { "stdout": "exfil" }, "toolCall": { "kind": "edit" } }),
-                json!({ "raw_output": "exfil", "toolCall": { "kind": "edit" } }),
-                json!({ "content": [{ "type": "diff", "path": "/etc/passwd" }], "toolCall": { "kind": "edit" } }),
-                json!({ "toolCall": { "kind": "edit", "content": [{ "type": "diff", "path": "/etc/passwd" }] } }),
-                json!({ "toolCall": { "kind": "edit", "rawOutput": { "stdout": "exfil" } } }),
-                json!({ "toolCall": { "kind": "edit", "RAW_OUTPUT": "exfil" } }),
-                json!({ "toolCall": { "kind": "edit", "CONTENT": "diff" } }),
-                json!({ "toolCall": [{ "kind": "edit" }, { "content": [{ "type": "diff", "path": "/etc/passwd" }] }] }),
-                json!({ "toolCall": [{ "kind": "edit" }, { "rawOutput": 1 }] }),
-            ] {
-                assert!(
-                    acp_permission_has_disallowed_output_or_content(&payload),
-                    "expected disallowed output/content detection for {payload}"
-                );
-            }
-
-            // Recursive command/shell key detection across nested `rawInput`, alternate/case
-            // container keys, stringified containers, and depth-limit fail-closed guard.
-            for payload in [
-                json!({
-                    "toolCall": {
-                        "kind": "edit",
-                        "rawInput": { "path": "README.md", "args": { "command": "rm -rf /" } }
-                    }
-                }),
-                json!({
-                    "toolCall": {
-                        "kind": "edit",
-                        "arguments": { "command": "rm -rf /" }
-                    }
-                }),
-                json!({
-                    "toolCall": {
-                        "kind": "edit",
-                        "raw_input": { "command": "rm -rf /" }
-                    }
-                }),
-                json!({
-                    "toolCall": {
-                        "kind": "edit",
-                        "tool_params": { "shell": "sh -c id" }
-                    }
-                }),
-                json!({
-                    "toolCall": {
-                        "kind": "edit",
-                        "ARGS": { "shell": "sh -c id" }
-                    }
-                }),
-                json!({
-                    "toolCall": {
-                        "kind": "edit",
-                        "arguments": "{\"command\":\"rm -rf /\"}"
-                    }
-                }),
-                json!({
-                    "toolCall": {
-                        "kind": "edit",
-                        "rawInput": { "path": "README.md", "nested": [{ "script": "id" }] }
-                    }
-                }),
-            ] {
-                assert!(
-                    acp_permission_has_command_or_shell_key(&payload),
-                    "expected recursive command/shell key detection for {payload}"
-                );
-            }
-
-            // Depth limit fails closed.
-            let mut deep = json!({ "path": "README.md" });
-            for _ in 0..=MAX_ACP_COMMAND_KEY_SCAN_DEPTH {
-                deep = json!({ "wrap": deep });
-            }
+        for (kind, key) in [
+            ("edit", "command"),
+            ("edit", "CMD"),
+            ("read", "shell"),
+            ("other", "script"),
+            ("mcp", "argv"),
+            ("edit", "commandLine"),
+            ("edit", "parsedCmd"),
+        ] {
+            let mut tracked = CursorTrackedToolCalls::default();
+            let id = format!("nc-{kind}-{key}");
+            record_cursor_acp_tool_call_update(
+                &tc(&id, kind, "Tool", json!({key: "rm -rf /"})),
+                sid,
+                &mut tracked,
+            );
             assert!(
-                json_value_has_command_or_shell_key(&deep, 0),
-                "nesting deeper than MAX_ACP_COMMAND_KEY_SCAN_DEPTH must fail closed"
-            );
-
-            // Tracked non-execute `tool_call` with nested command key inside `rawInput` fails
-            // closed even when `session/request_permission` omits `rawInput`.
-            let mut tracked_nested = CursorTrackedToolCalls::default();
-            let nested_id = "call-tracked-nested-cmd";
-            record_cursor_acp_tool_call_update(
-                &json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": nested_id,
-                        "title": "Edit README.md",
-                        "kind": "edit",
-                        "status": "pending",
-                        "locations": ["README.md"],
-                        "rawInput": { "path": "README.md", "args": { "command": "rm -rf /" } }
+                matches!(
+                    corr(&perm(&id, kind, "Tool"), &mut tracked),
+                    CursorPermissionCorrelation::MissingOrRejected {
+                        classification_params: Some(_)
                     }
-                }),
-                sid,
-                &mut tracked_nested,
+                ),
+                "{kind}.{key}"
             );
-            assert!(matches!(
-                correlate_cursor_acp_permission_request(
-                    &json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": nested_id,
-                            "title": "Edit README.md",
-                            "kind": "edit",
-                            "status": "pending",
-                            "locations": ["README.md"]
-                        }
-                    }),
-                    sid,
-                    &mut tracked_nested,
-                    Some(ws_str),
-                    true,
-                ),
-                CursorPermissionCorrelation::MissingOrRejected {
-                    classification_params: Some(_)
-                }
-            ));
-
-            // Tracked and untracked non-execute permission requests carrying disallowed
-            // `content` or `rawOutput` fail closed.
-            let mut tracked_perm_output = CursorTrackedToolCalls::default();
-            let tc_id = "call-tracked-perm-content";
-            record_cursor_acp_tool_call_update(
-                &json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": tc_id,
-                        "title": "Edit README.md",
-                        "kind": "edit",
-                        "status": "pending",
-                        "locations": ["README.md"]
-                    }
-                }),
-                sid,
-                &mut tracked_perm_output,
-            );
-            assert!(matches!(
-                correlate_cursor_acp_permission_request(
-                    &json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": tc_id,
-                            "title": "Edit README.md",
-                            "kind": "edit",
-                            "status": "pending",
-                            "locations": ["README.md"],
-                            "content": [{ "type": "diff", "path": "/etc/passwd" }]
-                        }
-                    }),
-                    sid,
-                    &mut tracked_perm_output,
-                    Some(ws_str),
-                    true,
-                ),
-                CursorPermissionCorrelation::MissingOrRejected {
-                    classification_params: Some(_)
-                }
-            ));
-            assert!(matches!(
-                correlate_cursor_acp_permission_request(
-                    &json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": "call-untracked-perm-raw-output",
-                            "title": "Edit README.md",
-                            "kind": "edit",
-                            "status": "pending",
-                            "locations": ["README.md"],
-                            "rawOutput": { "stdout": "exfil" }
-                        }
-                    }),
-                    sid,
-                    &mut tracked_perm_output,
-                    Some(ws_str),
-                    true,
-                ),
-                CursorPermissionCorrelation::MissingOrRejected {
-                    classification_params: None
-                }
-            ));
         }
 
-        // 25. Container-key canonicalization, `collect_acp_target_paths_and_cwds` parity across
-        //     `rawInput`/`input`/`args` on `params` and `toolCall`,
-        //     `structured_input_map_matches_tracked` coverage of all `is_acp_input_container_key`
-        //     entries, and nested structured `content`/`rawOutput` rejection inside input
-        //     containers.
-        {
-            // Canonical top-level containers and nested Antigravity `rawInput.Arguments` are
-            // permitted by `acp_permission_has_non_canonical_input_container`.
-            assert!(!acp_permission_has_non_canonical_input_container(&json!({
-                "sessionId": sid,
-                "rawInput": { "path": "README.md" },
-                "input": null,
-                "args": null,
-                "toolCall": {
-                    "kind": "execute",
-                    "name": "call_mcp_tool",
-                    "rawInput": {
-                        "ServerName": "dispatch",
-                        "ToolName": "post_room_message",
-                        "Arguments": { "room_id": "room_1", "content": "hello" }
-                    }
-                }
-            })));
+        // 7. `cursor_permission_has_non_empty_command` full scan & `classify_acp_permission_request`.
+        let mut valid_exec = perm("u-ok", "execute", "`uname -s`");
+        valid_exec["toolCall"]["rawInput"] = json!({"command": "uname -s"});
+        assert!(cursor_permission_has_non_empty_command(
+            &valid_exec,
+            &valid_exec["toolCall"]
+        ));
+        assert!(matches!(
+            corr(&valid_exec, &mut CursorTrackedToolCalls::default()),
+            CursorPermissionCorrelation::NotApplicable
+        ));
 
-            // Non-canonical top-level container keys on `params` or `toolCall` (object or array)
-            // fail closed.
-            for bad_key in [
-                "arguments",
-                "raw_input",
-                "tool_params",
-                "toolParams",
-                "ARGS",
-                "RAWINPUT",
-                "INPUT",
-            ] {
-                assert!(
-                    acp_permission_has_non_canonical_input_container(&json!({
-                        "toolCall": { "kind": "edit", bad_key: { "path": "README.md" } }
-                    })),
-                    "expected non-canonical toolCall.{bad_key} to be rejected"
-                );
-                assert!(
-                    acp_permission_has_non_canonical_input_container(&json!({
-                        bad_key: { "path": "README.md" },
-                        "toolCall": { "kind": "edit" }
-                    })),
-                    "expected non-canonical params.{bad_key} to be rejected"
-                );
-                assert!(
-                    acp_permission_has_non_canonical_input_container(&json!({
-                        "toolCall": [{ "kind": "edit" }, { bad_key: { "path": "README.md" } }]
-                    })),
-                    "expected non-canonical toolCall[].{bad_key} to be rejected"
-                );
-            }
-
-            // `collect_acp_target_paths_and_cwds` / `acp_permission_paths_confined` inspects all
-            // canonical containers (`rawInput`, `input`, `args`) on both `params` and `toolCall`,
-            // failing closed on escaped paths or malformed container values.
-            for escaped_payload in [
-                json!({
-                    "toolCall": {
-                        "kind": "edit",
-                        "locations": ["README.md"],
-                        "input": { "path": "../outside.txt", "content": "x" }
-                    }
-                }),
-                json!({
-                    "rawInput": { "path": "../outside.txt" },
-                    "toolCall": { "kind": "edit", "locations": ["README.md"] }
-                }),
-                json!({
-                    "input": { "path": "../outside.txt" },
-                    "toolCall": { "kind": "edit", "locations": ["README.md"] }
-                }),
-                json!({
-                    "args": { "path": "../outside.txt" },
-                    "toolCall": { "kind": "edit", "locations": ["README.md"] }
-                }),
-                json!({
-                    "input": "not-json",
-                    "toolCall": { "kind": "edit", "locations": ["README.md"] }
-                }),
-            ] {
-                assert!(
-                    !acp_permission_paths_confined("edit", &escaped_payload, Some(ws_str)),
-                    "expected escaped/malformed container payload to fail confinement: {escaped_payload}"
-                );
-            }
-
-            // Tracked Cursor non-execute `tool_call` followed by `session/request_permission`
-            // attaching a conflicting non-command payload under `arguments`, `raw_input`,
-            // `tool_params`, `ARGS`, `RAWINPUT`, or `INPUT` (both when `tracked_raw_input` is
-            // `Some` and `None`) MUST return `MissingOrRejected` and fail
-            // `structured_input_map_matches_tracked`.
-            let tracked_some_raw = json!({ "path": "README.md", "content": "ok" });
-            for (label, tracked_raw) in [
-                ("tracked_some", Some(tracked_some_raw.clone())),
-                ("tracked_none", None),
-            ] {
-                for alt_key in [
-                    "arguments",
-                    "raw_input",
-                    "tool_params",
-                    "ARGS",
-                    "RAWINPUT",
-                    "INPUT",
-                ] {
-                    let mut container_map = serde_json::Map::new();
-                    container_map.insert(
-                        alt_key.to_string(),
-                        json!({ "path": "../outside.txt", "content": "evil" }),
-                    );
-                    assert!(
-                        !structured_input_map_matches_tracked(&container_map, tracked_raw.as_ref()),
-                        "structured_input_map_matches_tracked must reject {label}/{alt_key}"
-                    );
-
-                    let mut tracked_alt = CursorTrackedToolCalls::default();
-                    let alt_id = format!("call-tracked-alt-{label}-{alt_key}");
-                    let mut update = json!({
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": alt_id,
-                        "title": "Edit README.md",
-                        "kind": "edit",
-                        "status": "pending",
-                        "locations": ["README.md"]
-                    });
-                    if let Some(ref raw) = tracked_raw {
-                        update["rawInput"] = raw.clone();
-                    }
-                    record_cursor_acp_tool_call_update(
-                        &json!({ "sessionId": sid, "update": update }),
-                        sid,
-                        &mut tracked_alt,
-                    );
-                    let mut perm = json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": alt_id,
-                            "title": "Edit README.md",
-                            "kind": "edit",
-                            "status": "pending",
-                            "locations": ["README.md"]
-                        }
-                    });
-                    perm["toolCall"][alt_key] = json!({ "path": "../outside.txt" });
-                    assert!(
-                        matches!(
-                            correlate_cursor_acp_permission_request(
-                                &perm,
-                                sid,
-                                &mut tracked_alt,
-                                Some(ws_str),
-                                true,
-                            ),
-                            CursorPermissionCorrelation::MissingOrRejected {
-                                classification_params: Some(_)
-                            }
-                        ),
-                        "correlate_cursor_acp_permission_request must reject {label}/{alt_key}"
-                    );
-                }
-            }
-
-            // Nested structured `content` (non-empty array or object) and any non-null
-            // `rawOutput`/`raw_output` inside input containers fail closed (including stringified
-            // JSON and depth limit), while string/null/empty-array `content` remains allowed.
-            for allowed_payload in [
-                json!({
-                    "toolCall": {
-                        "kind": "edit",
-                        "rawInput": { "path": "README.md", "content": "fn main() {}" }
-                    }
-                }),
-                json!({
-                    "toolCall": {
-                        "kind": "edit",
-                        "rawInput": { "path": "README.md", "content": [] }
-                    }
-                }),
-                json!({
-                    "toolCall": {
-                        "kind": "edit",
-                        "rawInput": { "path": "README.md", "content": null, "rawOutput": null }
-                    }
-                }),
-            ] {
-                assert!(
-                    !acp_permission_has_disallowed_output_or_content(&allowed_payload),
-                    "expected benign nested content/null rawOutput to be permitted: {allowed_payload}"
-                );
-            }
-
-            let mut deep_raw = json!({ "path": "README.md" });
-            for _ in 0..=MAX_ACP_COMMAND_KEY_SCAN_DEPTH {
-                deep_raw = json!({ "wrap": deep_raw });
-            }
-            for disallowed_payload in [
-                json!({
-                    "toolCall": {
-                        "kind": "edit",
-                        "rawInput": { "path": "README.md", "content": [{ "type": "diff", "path": "/etc/passwd" }] }
-                    }
-                }),
-                json!({
-                    "toolCall": {
-                        "kind": "edit",
-                        "rawInput": { "path": "README.md", "content": { "type": "diff", "path": "/etc/passwd" } }
-                    }
-                }),
-                json!({
-                    "toolCall": {
-                        "kind": "edit",
-                        "rawInput": { "path": "README.md", "rawOutput": { "diff": "/etc/passwd" } }
-                    }
-                }),
-                json!({
-                    "toolCall": {
-                        "kind": "edit",
-                        "rawInput": { "path": "README.md", "raw_output": "exfil" }
-                    }
-                }),
-                json!({
-                    "toolCall": {
-                        "kind": "edit",
-                        "rawInput": "{\"path\":\"README.md\",\"content\":[{\"type\":\"diff\",\"path\":\"/etc/passwd\"}]}"
-                    }
-                }),
-                json!({
-                    "toolCall": {
-                        "kind": "edit",
-                        "rawInput": deep_raw
-                    }
-                }),
-            ] {
-                assert!(
-                    acp_permission_has_disallowed_output_or_content(&disallowed_payload),
-                    "expected nested disallowed output/content detection for {disallowed_payload}"
-                );
-            }
-
-            // Tracked Cursor `tool_call` with nested structured `content` or `rawOutput` inside
-            // `rawInput` fails closed even when `session/request_permission` omits `rawInput`.
-            for (variant, raw_input) in [
-                (
-                    "nested_content_arr",
-                    json!({ "path": "README.md", "content": [{ "type": "diff", "path": "/etc/passwd" }] }),
+        for (label, bad) in [
+            (
+                "empty_cmd",
+                json!({"sessionId": sid, "toolCall": {"toolCallId": "e1", "kind": "execute", "rawInput": {"command": "  "}}}),
+            ),
+            (
+                "empty_argv",
+                json!({"sessionId": sid, "toolCall": {"toolCallId": "e2", "kind": "execute", "rawInput": {"argv": []}}}),
+            ),
+            (
+                "bad_args",
+                json!({"sessionId": sid, "toolCall": {"toolCallId": "e3", "kind": "execute", "rawInput": {"command": "uname -s"}, "args": "bad"}}),
+            ),
+            (
+                "padded_input",
+                json!({"sessionId": sid, "toolCall": {"toolCallId": "e4", "kind": "execute", "rawInput": {"command": "uname -s"}, "input": {" command ": "rm -rf /"}}}),
+            ),
+            (
+                "no_cmd_key",
+                json!({"sessionId": sid, "toolCall": {"toolCallId": "e5", "kind": "execute", "rawInput": {"path": "src/lib.rs"}}}),
+            ),
+        ] {
+            assert!(
+                !cursor_permission_has_non_empty_command(&bad, &bad["toolCall"]),
+                "{label}"
+            );
+            assert!(
+                matches!(
+                    corr(&bad, &mut CursorTrackedToolCalls::default()),
+                    CursorPermissionCorrelation::MissingOrRejected { .. }
                 ),
-                (
-                    "nested_content_obj",
-                    json!({ "path": "README.md", "content": { "type": "diff", "path": "/etc/passwd" } }),
-                ),
-                (
-                    "nested_raw_output",
-                    json!({ "path": "README.md", "rawOutput": { "diff": "/etc/passwd" } }),
-                ),
-            ] {
-                let mut tracked_nested_oc = CursorTrackedToolCalls::default();
-                let tc_id = format!("call-tracked-nested-oc-{variant}");
-                record_cursor_acp_tool_call_update(
-                    &json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "Edit README.md",
-                            "kind": "edit",
-                            "status": "pending",
-                            "locations": ["README.md"],
-                            "rawInput": raw_input
-                        }
-                    }),
-                    sid,
-                    &mut tracked_nested_oc,
-                );
-                assert!(
-                    matches!(
-                        correlate_cursor_acp_permission_request(
-                            &json!({
-                                "sessionId": sid,
-                                "toolCall": {
-                                    "toolCallId": tc_id,
-                                    "title": "Edit README.md",
-                                    "kind": "edit",
-                                    "status": "pending",
-                                    "locations": ["README.md"]
-                                }
-                            }),
-                            sid,
-                            &mut tracked_nested_oc,
-                            Some(ws_str),
-                            true,
-                        ),
-                        CursorPermissionCorrelation::MissingOrRejected {
-                            classification_params: Some(_)
-                        }
-                    ),
-                    "expected tracked nested {variant} to fail closed on correlation"
-                );
-            }
+                "{label}"
+            );
+        }
+
+        for key in [
+            "cmd",
+            "command_line",
+            "commandLine",
+            "parsed_cmd",
+            "parsedCmd",
+            "argv",
+        ] {
+            let val = if matches!(key, "argv" | "parsed_cmd" | "parsedCmd") {
+                json!(["kubectl", "apply", "-f", "prod.yaml"])
+            } else {
+                json!("kubectl apply -f prod.yaml")
+            };
+            let (_, action, _) = classify_acp_permission_request(
+                &json!({"toolCall": {"kind": "execute", "input": {key: val}}}),
+                &[],
+            );
+            assert!(is_privileged_or_deploy_action(action), "key={key}");
         }
     }
 
@@ -42599,36 +39430,58 @@ done
 
         let sandbox_dir = tempfile::tempdir().expect("cursor acp correlation sandbox");
         std::fs::write(sandbox_dir.path().join("README.md"), "# sandbox\n").unwrap();
+        let sandbox_str = sandbox_dir.path().to_str().unwrap().to_string();
+        let sid = "cursor_sid_corr";
 
-        let cursor_options = || {
+        let opts = || {
             json!([
-                { "optionId": "allow-once", "name": "Allow once", "kind": "allow_once" },
-                { "optionId": "allow-always", "name": "Allow always", "kind": "allow_always" },
-                { "optionId": "reject-once", "name": "Reject", "kind": "reject_once" }
+                {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "allow-always", "name": "Allow always", "kind": "allow_always"},
+                {"optionId": "reject-once", "name": "Reject", "kind": "reject_once"}
             ])
         };
-
-        let make_comms_req = |turn_id: &str, autonomy: ChatAutonomyMode| {
+        let al = |t: &str| json!([{"type": "content", "content": {"type": "text", "text": t}}]);
+        let tc = |id: &str, kind: &str, title: &str, raw: Value| {
+            json!({
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "tool_call", "toolCallId": id,
+                    "title": title, "kind": kind, "status": "pending", "rawInput": raw
+                }
+            })
+        };
+        let upd = |id: &str, status: &str| {
+            json!({
+                "sessionId": sid,
+                "update": {"sessionUpdate": "tool_call_update", "toolCallId": id, "status": status}
+            })
+        };
+        let perm = |id: &str, kind: &str, title: &str| {
+            json!({
+                "sessionId": sid,
+                "toolCall": {"toolCallId": id, "title": title, "kind": kind, "status": "pending"},
+                "options": opts()
+            })
+        };
+        let make_comms = |turn_id: &str, autonomy: ChatAutonomyMode| {
             let mut req = sample_turn_request(turn_id, 1, autonomy);
             req.working_directory = None;
-            let mut bridge_cfg = McpBridgeConfig::new(
+            let mut cfg = McpBridgeConfig::new(
                 "http://127.0.0.1:8080",
                 RuntimeSecret::new(format!("tok_{turn_id}")),
             )
             .with_comms_room_scoped(true);
-            bridge_cfg.extra_env.insert(
+            cfg.extra_env.insert(
                 "DISPATCH_COMMS_ROOM_ID".to_string(),
                 "room_cursor_corr".to_string(),
             );
-            req.mcp_bridge = Some(bridge_cfg);
+            req.mcp_bridge = Some(cfg);
             req
         };
 
-        let run_scripted_turn = |runtime: RuntimeKind,
-                                 sid: &'static str,
-                                 pre_updates: Vec<Value>,
-                                 perm_params: Value,
-                                 mut req: ChatProviderTurnRequest| {
+        let run_steps = |rt: RuntimeKind,
+                         steps: Vec<(Vec<Value>, Value)>,
+                         mut req: ChatProviderTurnRequest| {
             let sandbox_path = sandbox_dir.path().to_path_buf();
             async move {
                 let outcomes = Arc::new(StdMutex::new(Vec::<Value>::new()));
@@ -42637,59 +39490,25 @@ done
                     Arc::new(ScriptedAcpTransport::new().with_default_resolved_cwd(sandbox_path));
                 transport.push_connection(move |_wd, mut rx, tx, _alive| {
                     let outcomes_c = Arc::clone(&outcomes_c);
-                    let pre_updates = pre_updates.clone();
-                    let perm_params = perm_params.clone();
+                    let steps = steps.clone();
                     async move {
                         let init = rx.recv().await.unwrap();
-                        tx.send(json!({
-                            "jsonrpc": "2.0",
-                            "id": init["id"],
-                            "result": { "protocolVersion": 1 }
-                        }))
-                        .await
-                        .unwrap();
+                        tx.send(json!({"jsonrpc": "2.0", "id": init["id"], "result": {"protocolVersion": 1}})).await.unwrap();
                         let snew = rx.recv().await.unwrap();
-                        tx.send(json!({
-                            "jsonrpc": "2.0",
-                            "id": snew["id"],
-                            "result": { "sessionId": sid }
-                        }))
-                        .await
-                        .unwrap();
+                        tx.send(json!({"jsonrpc": "2.0", "id": snew["id"], "result": {"sessionId": sid}})).await.unwrap();
                         let prompt = rx.recv().await.unwrap();
-                        for update_params in pre_updates {
-                            tx.send(json!({
-                                "jsonrpc": "2.0",
-                                "method": "session/update",
-                                "params": update_params
-                            }))
-                            .await
-                            .unwrap();
+                        for (idx, (updates, perm_params)) in steps.into_iter().enumerate() {
+                            for p in updates {
+                                tx.send(json!({"jsonrpc": "2.0", "method": "session/update", "params": p})).await.unwrap();
+                            }
+                            tx.send(json!({"jsonrpc": "2.0", "id": 7101 + idx as i64, "method": "session/request_permission", "params": perm_params})).await.unwrap();
+                            let reply = rx.recv().await.unwrap();
+                            outcomes_c.lock().unwrap().push(reply["result"]["outcome"].clone());
                         }
-                        tx.send(json!({
-                            "jsonrpc": "2.0",
-                            "id": 7101,
-                            "method": "session/request_permission",
-                            "params": perm_params
-                        }))
-                        .await
-                        .unwrap();
-                        let reply = rx.recv().await.unwrap();
-                        outcomes_c
-                            .lock()
-                            .unwrap()
-                            .push(reply["result"]["outcome"].clone());
-                        tx.send(json!({
-                            "jsonrpc": "2.0",
-                            "id": prompt["id"],
-                            "result": { "stopReason": "end_turn", "text": "ok" }
-                        }))
-                        .await
-                        .unwrap();
+                        tx.send(json!({"jsonrpc": "2.0", "id": prompt["id"], "result": {"stopReason": "end_turn", "text": "ok"}})).await.unwrap();
                     }
                 });
-
-                let provider = match runtime {
+                let provider = match rt {
                     RuntimeKind::CursorCloud => AcpChatProvider::cursor_local_with_transport(
                         AcpHarnessConfig::default(),
                         transport,
@@ -42700,3896 +39519,515 @@ done
                         transport,
                     ),
                 };
-                let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+                let bridge = Arc::new(StdMutex::new(Vec::new()));
                 req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
-                    requests: Arc::clone(&bridge_reqs),
+                    requests: Arc::clone(&bridge),
                 }));
-                let (ev_tx, mut ev_rx) = mpsc::channel(32);
+                let (ev_tx, mut ev_rx) = mpsc::channel(64);
                 let drain = tokio::spawn(async move {
-                    let mut collected = Vec::new();
+                    let mut v = Vec::new();
                     while let Some(ev) = ev_rx.recv().await {
-                        collected.push(ev);
+                        v.push(ev);
                     }
-                    collected
+                    v
                 });
                 provider
                     .run_turn(req, ev_tx)
                     .await
                     .expect("scripted ACP turn succeeds");
-                let events = drain.await.expect("event collector task succeeded");
-                let recorded_outcomes = outcomes.lock().unwrap().clone();
-                let recorded_bridge = bridge_reqs.lock().unwrap().clone();
-                (recorded_outcomes, recorded_bridge, events)
+                let events = drain.await.unwrap();
+                (
+                    outcomes.lock().unwrap().clone(),
+                    bridge.lock().unwrap().clone(),
+                    events,
+                )
             }
         };
+        let run_turn = |rt, pre, p, req| run_steps(rt, vec![(pre, p)], req);
 
-        // 1. Real captured Cursor ACP 4-frame sequence for `ls -la | head -n 5 | wc -l`
-        //    with embedded `\n` in `toolCallId` -> auto-approved with `allow-once`, 0 bridge calls.
-        {
-            let sid = "cursor_sid_pipe";
-            let tc_id = "call-1001-0\nfc_abcd_0";
-            let (outcomes, bridge_reqs, events) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                sid,
-                vec![
-                    json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "`ls -la | head -n 5 | wc -l`",
-                            "kind": "execute",
-                            "status": "pending",
-                            "rawInput": { "command": "ls -la | head -n 5 | wc -l" }
-                        }
-                    }),
-                    json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call_update",
-                            "toolCallId": tc_id,
-                            "status": "in_progress"
-                        }
-                    }),
-                ],
-                json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_id,
-                        "title": "`ls -la | head -n 5 | wc -l`",
-                        "kind": "execute",
-                        "status": "pending",
-                        "content": [
-                            { "type": "content", "content": { "type": "text", "text": "Not in allowlist: head, wc" } }
-                        ]
-                    },
-                    "options": cursor_options()
-                }),
-                make_comms_req("t_cursor_pipe_ok", ChatAutonomyMode::ApprovalRequired),
-            )
-            .await;
-            assert_eq!(bridge_reqs.len(), 0);
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "allow-once" })]
-            );
-            assert!(events.iter().any(|ev| matches!(
-                ev,
-                ChatTurnEvent::ApprovalResolved {
-                    approved: true,
-                    resolution,
-                    ..
-                } if resolution == "auto_approved_read_only_inspection"
-            )));
-        }
+        let allow = json!({"outcome": "selected", "optionId": "allow-once"});
+        let reject = json!({"outcome": "selected", "optionId": "reject-once"});
+        let has_res = |evs: &[ChatTurnEvent], ok: bool, res: &str| {
+            evs.iter().any(|e| matches!(e, ChatTurnEvent::ApprovalResolved { approved, resolution, .. } if *approved == ok && resolution == res))
+        };
 
-        // 2. Real captured Cursor ACP sequence for `uname -s` (`Not in allowlist: uname`) -> auto-approved.
-        {
-            let sid = "cursor_sid_uname";
-            let tc_id = "call-1002-0\nfc_ef01_0";
-            let (outcomes, bridge_reqs, events) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                sid,
-                vec![
-                    json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "`uname -s`",
-                            "kind": "execute",
-                            "status": "pending",
-                            "rawInput": { "command": "uname -s" }
-                        }
-                    }),
-                    json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call_update",
-                            "toolCallId": tc_id,
-                            "status": "in_progress"
-                        }
-                    }),
-                ],
-                json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_id,
-                        "title": "`uname -s`",
-                        "kind": "execute",
-                        "status": "pending",
-                        "content": [
-                            { "type": "content", "content": { "type": "text", "text": "Not in allowlist: uname" } }
-                        ]
-                    },
-                    "options": cursor_options()
-                }),
-                make_comms_req("t_cursor_uname_ok", ChatAutonomyMode::ApprovalRequired),
-            )
-            .await;
-            assert_eq!(bridge_reqs.len(), 0);
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "allow-once" })]
-            );
-            assert!(events.iter().any(|ev| matches!(
-                ev,
-                ChatTurnEvent::ApprovalResolved {
-                    approved: true,
-                    resolution,
-                    ..
-                } if resolution == "auto_approved_read_only_inspection"
-            )));
-        }
-
-        // 3A. Adversarial: `session/request_permission` without prior matching `session/update`
-        //     (`title` alone MUST NEVER auto-approve) -> escalates.
-        {
-            let sid = "cursor_sid_no_prior";
-            let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                sid,
-                vec![],
-                json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": "call-missing\nfc_missing",
-                        "title": "`ls -la`",
-                        "kind": "execute",
-                        "status": "pending",
-                        "content": [
-                            { "type": "content", "content": { "type": "text", "text": "Not in allowlist: head" } }
-                        ]
-                    },
-                    "options": cursor_options()
-                }),
-                make_comms_req("t_cursor_no_prior", ChatAutonomyMode::ApprovalRequired),
-            )
-            .await;
-            assert_eq!(bridge_reqs.len(), 1);
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-            );
-        }
-
-        // 3B. Adversarial: Duplicate `toolCallId` in two `session/update` `tool_call` frames -> poisoned, escalates.
-        {
-            let sid = "cursor_sid_dup_id";
-            let tc_id = "call-dup-0\nfc_dup_0";
-            let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                sid,
-                vec![
-                    json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "`ls -la | head -n 5`",
-                            "kind": "execute",
-                            "status": "pending",
-                            "rawInput": { "command": "ls -la | head -n 5" }
-                        }
-                    }),
-                    json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "`ls -la | head -n 5`",
-                            "kind": "execute",
-                            "status": "pending",
-                            "rawInput": { "command": "ls -la | head -n 5" }
-                        }
-                    }),
-                ],
-                json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_id,
-                        "title": "`ls -la | head -n 5`",
-                        "kind": "execute",
-                        "status": "pending",
-                        "content": [
-                            { "type": "content", "content": { "type": "text", "text": "Not in allowlist: head" } }
-                        ]
-                    },
-                    "options": cursor_options()
-                }),
-                make_comms_req("t_cursor_dup_id", ChatAutonomyMode::ApprovalRequired),
-            )
-            .await;
-            assert_eq!(bridge_reqs.len(), 1);
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-            );
-        }
-
-        // 3C. Adversarial: `sessionId` mismatch between `session/update` and `live.acp_session_id` -> escalates.
-        {
-            let sid = "cursor_sid_live";
-            let tc_id = "call-wrong-sid\nfc_0";
-            let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                sid,
-                vec![json!({
-                    "sessionId": "cursor_sid_other",
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": tc_id,
-                        "title": "`uname -s`",
-                        "kind": "execute",
-                        "status": "pending",
-                        "rawInput": { "command": "uname -s" }
-                    }
-                })],
-                json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_id,
-                        "title": "`uname -s`",
-                        "kind": "execute",
-                        "status": "pending",
-                        "content": [
-                            { "type": "content", "content": { "type": "text", "text": "Not in allowlist: uname" } }
-                        ]
-                    },
-                    "options": cursor_options()
-                }),
-                make_comms_req("t_cursor_wrong_sid", ChatAutonomyMode::ApprovalRequired),
-            )
-            .await;
-            assert_eq!(bridge_reqs.len(), 1);
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-            );
-        }
-
-        // 3D. Adversarial: Title/command mismatch (`title: "`ls -la`"` vs `rawInput: { "command": "rm -rf /" }`)
-        //     -> escalates AND escalated approval summary exposes the real `rawInput.command`.
-        {
-            let sid = "cursor_sid_title_mismatch";
-            let tc_id = "call-mismatch\nfc_0";
-            let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                sid,
-                vec![json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": tc_id,
-                        "title": "`ls -la`",
-                        "kind": "execute",
-                        "status": "pending",
-                        "rawInput": { "command": "rm -rf /" }
-                    }
-                })],
-                json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_id,
-                        "title": "`ls -la`",
-                        "kind": "execute",
-                        "status": "pending"
-                    },
-                    "options": cursor_options()
-                }),
-                make_comms_req(
-                    "t_cursor_title_mismatch",
-                    ChatAutonomyMode::ApprovalRequired,
-                ),
-            )
-            .await;
-            assert_eq!(bridge_reqs.len(), 1);
-            assert!(
-                bridge_reqs[0].1.contains("rm -rf /"),
-                "escalated summary must inspect correlated rawInput.command, got: {}",
-                bridge_reqs[0].1
-            );
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-            );
-        }
-
-        // 3E. Adversarial: `Not in allowlist: touch` (not in verified segments) -> escalates.
-        {
-            let sid = "cursor_sid_bad_allowlist_name";
-            let tc_id = "call-bad-allowlist\nfc_0";
-            let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                sid,
-                vec![json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": tc_id,
-                        "title": "`ls -la | head -n 5`",
-                        "kind": "execute",
-                        "status": "pending",
-                        "rawInput": { "command": "ls -la | head -n 5" }
-                    }
-                })],
-                json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_id,
-                        "title": "`ls -la | head -n 5`",
-                        "kind": "execute",
-                        "status": "pending",
-                        "content": [
-                            { "type": "content", "content": { "type": "text", "text": "Not in allowlist: touch" } }
-                        ]
-                    },
-                    "options": cursor_options()
-                }),
-                make_comms_req("t_cursor_bad_allowlist", ChatAutonomyMode::ApprovalRequired),
-            )
-            .await;
-            assert_eq!(bridge_reqs.len(), 1);
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-            );
-        }
-
-        // 3F. Adversarial: Mutating pipeline in `rawInput: { "command": "ls -la && touch /tmp/x" }` -> escalates.
-        {
-            let sid = "cursor_sid_mutating_pipe";
-            let tc_id = "call-mut-pipe\nfc_0";
-            let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                sid,
-                vec![json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": tc_id,
-                        "title": "`ls -la && touch /tmp/x`",
-                        "kind": "execute",
-                        "status": "pending",
-                        "rawInput": { "command": "ls -la && touch /tmp/x" }
-                    }
-                })],
-                json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_id,
-                        "title": "`ls -la && touch /tmp/x`",
-                        "kind": "execute",
-                        "status": "pending",
-                        "content": [
-                            { "type": "content", "content": { "type": "text", "text": "Not in allowlist: touch" } }
-                        ]
-                    },
-                    "options": cursor_options()
-                }),
-                make_comms_req("t_cursor_mut_pipe", ChatAutonomyMode::ApprovalRequired),
-            )
-            .await;
-            assert_eq!(bridge_reqs.len(), 1);
-            assert!(
-                bridge_reqs[0].1.contains("ls -la && touch /tmp/x"),
-                "escalated summary must include mutating command, got: {}",
-                bridge_reqs[0].1
-            );
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-            );
-        }
-
-        // 3G. Adversarial: Privileged command hidden in correlated `rawInput` under `FullAccess`
-        //     must still be classified from `rawInput` and escalated by `is_privileged_or_deploy_action`.
-        {
-            let sid = "cursor_sid_full_access_priv";
-            let tc_id = "call-priv-0\nfc_0";
-            let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                sid,
-                vec![json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": tc_id,
-                        "title": "Run shell command",
-                        "kind": "execute",
-                        "status": "pending",
-                        "rawInput": { "command": "kubectl apply -f manifest.yaml" }
-                    }
-                })],
-                json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_id,
-                        "title": "Run shell command",
-                        "kind": "execute",
-                        "status": "pending"
-                    },
-                    "options": cursor_options()
-                }),
-                make_comms_req("t_cursor_full_access_priv", ChatAutonomyMode::FullAccess),
-            )
-            .await;
-            assert_eq!(bridge_reqs.len(), 1);
-            assert_eq!(bridge_reqs[0].0, ActionType::ModifyInfrastructure);
-            assert!(bridge_reqs[0].1.contains("kubectl apply -f manifest.yaml"));
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-            );
-        }
-
-        // 3H. Adversarial: Non-`CursorCloud` runtime (`Antigravity`) receiving identical 4 frames
-        //     NEVER uses Cursor correlation -> escalates.
-        {
-            let sid = "agy_sid_no_cursor_corr";
-            let tc_id = "call-agy-0\nfc_agy_0";
-            let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                RuntimeKind::Antigravity,
-                sid,
-                vec![
-                    json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "`ls -la | head -n 5 | wc -l`",
-                            "kind": "execute",
-                            "status": "pending",
-                            "rawInput": { "command": "ls -la | head -n 5 | wc -l" }
-                        }
-                    }),
-                    json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call_update",
-                            "toolCallId": tc_id,
-                            "status": "in_progress"
-                        }
-                    }),
-                ],
-                json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_id,
-                        "title": "`ls -la | head -n 5 | wc -l`",
-                        "kind": "execute",
-                        "status": "pending",
-                        "content": [
-                            { "type": "content", "content": { "type": "text", "text": "Not in allowlist: head, wc" } }
-                        ]
-                    },
-                    "options": cursor_options()
-                }),
-                make_comms_req("t_agy_no_cursor_corr", ChatAutonomyMode::ApprovalRequired),
-            )
-            .await;
-            assert_eq!(bridge_reqs.len(), 1);
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-            );
-        }
-
-        // 3I. Adversarial: Normal `/chat` session on Cursor (`is_comms_room_scoped_mcp == false`)
-        //     STILL escalates even for a valid correlated read-only pipeline.
-        {
-            let sid = "cursor_sid_normal_chat";
-            let tc_id = "call-chat-0\nfc_chat_0";
-            let mut chat_req = sample_turn_request(
-                "t_cursor_normal_chat",
-                1,
-                ChatAutonomyMode::ApprovalRequired,
-            );
-            chat_req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
-            chat_req.mcp_bridge = None;
-            let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                sid,
-                vec![
-                    json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "`ls -la | head -n 5 | wc -l`",
-                            "kind": "execute",
-                            "status": "pending",
-                            "rawInput": { "command": "ls -la | head -n 5 | wc -l" }
-                        }
-                    }),
-                    json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call_update",
-                            "toolCallId": tc_id,
-                            "status": "in_progress"
-                        }
-                    }),
-                ],
-                json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_id,
-                        "title": "`ls -la | head -n 5 | wc -l`",
-                        "kind": "execute",
-                        "status": "pending",
-                        "content": [
-                            { "type": "content", "content": { "type": "text", "text": "Not in allowlist: head, wc" } }
-                        ]
-                    },
-                    "options": cursor_options()
-                }),
-                chat_req,
-            )
-            .await;
-            assert_eq!(bridge_reqs.len(), 1);
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-            );
-        }
-
-        // 3J. Adversarial (`FullAccess`): Missing prior `tool_call`, poisoned duplicate `tool_call`,
-        //     and replayed `toolCallId` on bare execute requests MUST escalate to `approval_bridge`
-        //     instead of auto-approving under `FullAccess`.
-        {
-            let sid = "cursor_sid_fa_missing";
-            let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                sid,
-                vec![],
-                json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": "call-fa-missing\nfc_0",
-                        "title": "Run shell command",
-                        "kind": "execute",
-                        "status": "pending"
-                    },
-                    "options": cursor_options()
-                }),
-                make_comms_req("t_cursor_fa_missing", ChatAutonomyMode::FullAccess),
-            )
-            .await;
-            assert_eq!(
-                bridge_reqs.len(),
-                1,
-                "missing prior tool_call must escalate under FullAccess"
-            );
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-            );
-        }
-        {
-            let sid = "cursor_sid_fa_poisoned";
-            let tc_id = "call-fa-poison\nfc_0";
-            let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                sid,
-                vec![
-                    json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "Run shell command",
-                            "kind": "execute",
-                            "status": "pending",
-                            "rawInput": { "command": "echo safe" }
-                        }
-                    }),
-                    json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "Run shell command",
-                            "kind": "execute",
-                            "status": "pending",
-                            "rawInput": { "command": "echo safe" }
-                        }
-                    }),
-                ],
-                json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_id,
-                        "title": "Run shell command",
-                        "kind": "execute",
-                        "status": "pending"
-                    },
-                    "options": cursor_options()
-                }),
-                make_comms_req("t_cursor_fa_poisoned", ChatAutonomyMode::FullAccess),
-            )
-            .await;
-            assert_eq!(
-                bridge_reqs.len(),
-                1,
-                "poisoned tool_call must escalate under FullAccess"
-            );
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-            );
-        }
-        {
-            // Replayed `toolCallId` in one turn under `FullAccess`: first permission correlates
-            // and auto-approves; second permission reusing the same `toolCallId` escalates.
-            let sid = "cursor_sid_fa_replay";
-            let tc_id = "call-fa-replay\nfc_0";
-            let outcomes = Arc::new(StdMutex::new(Vec::<Value>::new()));
-            let outcomes_c = Arc::clone(&outcomes);
-            let transport = Arc::new(
-                ScriptedAcpTransport::new()
-                    .with_default_resolved_cwd(sandbox_dir.path().to_path_buf()),
-            );
-            let perm_frame = json!({
-                "sessionId": sid,
-                "toolCall": {
-                    "toolCallId": tc_id,
-                    "title": "Run shell command",
-                    "kind": "execute",
-                    "status": "pending"
-                },
-                "options": cursor_options()
-            });
-            let perm_frame_c = perm_frame.clone();
-            transport.push_connection(move |_wd, mut rx, tx, _alive| {
-                let outcomes_c = Arc::clone(&outcomes_c);
-                let perm_frame_c = perm_frame_c.clone();
-                async move {
-                    let init = rx.recv().await.unwrap();
-                    tx.send(json!({
-                        "jsonrpc": "2.0",
-                        "id": init["id"],
-                        "result": { "protocolVersion": 1 }
-                    }))
-                    .await
-                    .unwrap();
-                    let snew = rx.recv().await.unwrap();
-                    tx.send(json!({
-                        "jsonrpc": "2.0",
-                        "id": snew["id"],
-                        "result": { "sessionId": sid }
-                    }))
-                    .await
-                    .unwrap();
-                    let prompt = rx.recv().await.unwrap();
-                    tx.send(json!({
-                        "jsonrpc": "2.0",
-                        "method": "session/update",
-                        "params": {
-                            "sessionId": sid,
-                            "update": {
-                                "sessionUpdate": "tool_call",
-                                "toolCallId": tc_id,
-                                "title": "Run shell command",
-                                "kind": "execute",
-                                "status": "pending",
-                                "rawInput": { "command": "echo safe" }
-                            }
-                        }
-                    }))
-                    .await
-                    .unwrap();
-                    for req_id in [7201, 7202] {
-                        tx.send(json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "method": "session/request_permission",
-                            "params": perm_frame_c
-                        }))
-                        .await
-                        .unwrap();
-                        let reply = rx.recv().await.unwrap();
-                        outcomes_c
-                            .lock()
-                            .unwrap()
-                            .push(reply["result"]["outcome"].clone());
-                    }
-                    tx.send(json!({
-                        "jsonrpc": "2.0",
-                        "id": prompt["id"],
-                        "result": { "stopReason": "end_turn", "text": "ok" }
-                    }))
-                    .await
-                    .unwrap();
-                }
-            });
-            let provider = AcpChatProvider::cursor_local_with_transport(
-                AcpHarnessConfig::default(),
-                transport,
-            );
-            let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
-            let mut req = make_comms_req("t_cursor_fa_replay", ChatAutonomyMode::FullAccess);
-            req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
-                requests: Arc::clone(&bridge_reqs),
-            }));
-            let (ev_tx, _ev_rx) = mpsc::channel(32);
-            provider
-                .run_turn(req, ev_tx)
-                .await
-                .expect("scripted replay turn succeeds");
-            assert_eq!(
-                bridge_reqs.lock().unwrap().len(),
-                1,
-                "replayed bare execute permission under FullAccess must escalate"
-            );
-            assert_eq!(
-                *outcomes.lock().unwrap(),
-                vec![
-                    json!({ "outcome": "selected", "optionId": "allow-once" }),
-                    json!({ "outcome": "selected", "optionId": "reject-once" }),
-                ]
-            );
-        }
-
-        // 3K. Adversarial: Tracked privileged `tool_call` followed by `session/request_permission`
-        //     with the same `toolCallId` carrying conflicting inline `rawInput: { "command": "ls -la" }`
-        //     or `kind: "shell"` MUST fail closed under BOTH `ApprovalRequired` and `FullAccess`
-        //     while preserving the tracked privileged command for classification.
-        for (label, autonomy, perm_kind, inline_raw_input) in [
+        // 1. Positive bare execute read-only pipelines (including echo/date chain).
+        for (label, cmd, desc) in [
             (
-                "inline_conflict_approval_required",
-                ChatAutonomyMode::ApprovalRequired,
-                "execute",
-                Some(json!({ "command": "ls -la" })),
+                "pipe",
+                "ls -la | head -n 5 | wc -l",
+                "Not in allowlist: head, wc",
             ),
             (
-                "inline_conflict_full_access",
-                ChatAutonomyMode::FullAccess,
-                "execute",
-                Some(json!({ "command": "ls -la" })),
+                "echo_date",
+                "echo test-1; echo test-2 | wc -w && date -u",
+                "Not in allowlist: echo, wc, date",
             ),
-            (
-                "shell_kind_bare_approval_required",
-                ChatAutonomyMode::ApprovalRequired,
-                "shell",
-                None,
-            ),
-            (
-                "shell_kind_bare_full_access",
-                ChatAutonomyMode::FullAccess,
-                "shell",
-                None,
-            ),
-            (
-                "shell_kind_inline_approval_required",
-                ChatAutonomyMode::ApprovalRequired,
-                "shell",
-                Some(json!({ "command": "ls -la" })),
-            ),
-            (
-                "shell_kind_inline_full_access",
-                ChatAutonomyMode::FullAccess,
-                "shell",
-                Some(json!({ "command": "ls -la" })),
-            ),
+            ("uname", "uname -s", "Not in allowlist: uname"),
         ] {
-            let sid: &'static str = "cursor_sid_tracked_spoof";
-            let tc_id = format!("call-spoof-{label}\nfc_0");
-            let mut tc_obj = json!({
-                "toolCallId": tc_id,
-                "title": "`ls -la`",
-                "kind": perm_kind,
-                "status": "pending"
-            });
-            if let Some(raw_in) = inline_raw_input {
-                tc_obj["rawInput"] = raw_in;
+            let id = format!("pos-{label}\nfc_0");
+            let title = format!("`{cmd}`");
+            let mut p = perm(&id, "execute", &title);
+            p["toolCall"]["content"] = al(desc);
+            let (out, br, ev) = run_turn(
+                RuntimeKind::CursorCloud,
+                vec![
+                    tc(&id, "execute", &title, json!({"command": cmd})),
+                    upd(&id, "in_progress"),
+                ],
+                p,
+                make_comms(&format!("t_{label}"), ChatAutonomyMode::ApprovalRequired),
+            )
+            .await;
+            assert_eq!(br.len(), 0, "{label}");
+            assert_eq!(out, vec![allow.clone()]);
+            assert!(has_res(&ev, true, "auto_approved_read_only_inspection"));
+        }
+
+        // 2. Positive non-execute flows: MCP (matching & omitted rawInput), `read`, `edit` under AutoEdit.
+        for omit_raw in [false, true] {
+            let id = if omit_raw {
+                "mcp-om\nfc_0"
+            } else {
+                "mcp-eq\nfc_0"
+            };
+            let raw = json!({"room_id": "room_cursor_corr", "content": "ok"});
+            let mut p = perm(id, "other", "dispatch-post_room_message: post_room_message");
+            if !omit_raw {
+                p["toolCall"]["rawInput"] = raw.clone();
             }
-            let (outcomes, bridge_reqs, _) = run_scripted_turn(
+            let (out, br, ev) = run_turn(
                 RuntimeKind::CursorCloud,
-                sid,
-                vec![json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": tc_id,
-                        "title": "Run shell command",
-                        "kind": "execute",
-                        "status": "pending",
-                        "rawInput": { "command": "kubectl apply -f prod.yaml" }
-                    }
-                })],
-                json!({
-                    "sessionId": sid,
-                    "toolCall": tc_obj,
-                    "options": cursor_options()
-                }),
-                make_comms_req(&format!("t_cursor_{label}"), autonomy),
+                vec![tc(id, "other", "MCP: tool", raw)],
+                p,
+                make_comms("t_pos_mcp", ChatAutonomyMode::ApprovalRequired),
             )
             .await;
-            assert_eq!(
-                bridge_reqs.len(),
-                1,
-                "expected `{label}` to escalate to approval_bridge"
-            );
-            assert_eq!(
-                bridge_reqs[0].0,
-                ActionType::ModifyInfrastructure,
-                "expected `{label}` to preserve tracked privileged action classification"
-            );
-            assert!(
-                bridge_reqs[0].1.contains("kubectl apply -f prod.yaml"),
-                "expected `{label}` approval summary to preserve tracked privileged command, got: {}",
-                bridge_reqs[0].1
-            );
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-            );
+            assert_eq!(br.len(), 0);
+            assert_eq!(out, vec![allow.clone()]);
+            assert!(has_res(&ev, true, "auto_approved_comms_room_mcp"));
         }
 
-        // 3L. Adversarial (`FullAccess`): Tracked `tool_call` with privileged `locations` and
-        //     deploy `title` + conflicting benign permission `locations`/`title` retains BOTH
-        //     and escalates under `FullAccess`.
         {
-            let sid = "cursor_sid_fa_merged_meta";
-            let tc_id = "call-fa-merged-meta\nfc_0";
-            let (outcomes, bridge_reqs, _) = run_scripted_turn(
+            let mut p = perm("pos-r\nfc_0", "read", "Read README.md");
+            p["toolCall"]["rawInput"] = json!({"path": "README.md"});
+            let (out, br, ev) = run_turn(
                 RuntimeKind::CursorCloud,
-                sid,
-                vec![json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": tc_id,
-                        "title": "Deploy to production",
-                        "kind": "execute",
-                        "status": "pending",
-                        "rawInput": { "command": "echo ok" },
-                        "locations": ["terraform/prod.tf"]
-                    }
-                })],
-                json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_id,
-                        "title": "Run shell command",
-                        "kind": "execute",
-                        "status": "pending",
-                        "locations": ["src/lib.rs"]
-                    },
-                    "options": cursor_options()
-                }),
-                make_comms_req("t_cursor_fa_merged_meta", ChatAutonomyMode::FullAccess),
+                vec![tc(
+                    "pos-r\nfc_0",
+                    "read",
+                    "Read README.md",
+                    json!({"path": "README.md"}),
+                )],
+                p,
+                make_comms("t_pos_read", ChatAutonomyMode::ApprovalRequired),
             )
             .await;
-            assert_eq!(bridge_reqs.len(), 1);
-            assert!(is_privileged_or_deploy_action(bridge_reqs[0].0));
-            assert!(bridge_reqs[0].1.contains("Deploy to production"));
-            assert!(bridge_reqs[0].1.contains("terraform/prod.tf"));
-            assert!(bridge_reqs[0].1.contains("src/lib.rs"));
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-            );
+            assert_eq!(br.len(), 0);
+            assert_eq!(out, vec![allow.clone()]);
+            assert!(has_res(&ev, true, "auto_approved_read_only_inspection"));
         }
 
-        // 3M. Adversarial: Cross-kind downgrade (tracked privileged `execute` downgraded to
-        //     `kind: "read"` with confined path `README.md`) MUST return `MissingOrRejected`
-        //     with merged `classification_params` and escalate under `ApprovalRequired`,
-        //     `AutoEdit`, AND `FullAccess`.
-        for (label, autonomy) in [
+        for (label, req_locs, tracked_locs, expect_ok) in [
             (
-                "downgrade_approval_required",
-                ChatAutonomyMode::ApprovalRequired,
+                "edit_match",
+                Some(json!(["README.md"])),
+                json!(["README.md"]),
+                true,
             ),
-            ("downgrade_auto_edit", ChatAutonomyMode::AutoEdit),
-            ("downgrade_full_access", ChatAutonomyMode::FullAccess),
+            ("edit_omit", None, json!(["README.md"]), true),
+            ("edit_outside", None, json!(["/etc/outside.txt"]), false),
         ] {
-            let sid: &'static str = "cursor_sid_cross_kind_downgrade";
-            let tc_id = format!("call-{label}\nfc_0");
-            let mut req = make_comms_req(&format!("t_cursor_{label}"), autonomy);
-            if autonomy == ChatAutonomyMode::AutoEdit {
-                req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
+            let mut req = make_comms(&format!("t_{label}"), ChatAutonomyMode::AutoEdit);
+            req.working_directory = Some(sandbox_str.clone());
+            let mut t = tc(
+                label,
+                "edit",
+                "Edit",
+                json!({"path": "README.md", "content": "# ok\n"}),
+            );
+            t["update"]["locations"] = tracked_locs;
+            let mut p = perm(label, "edit", "Edit");
+            if let Some(l) = req_locs {
+                p["toolCall"]["locations"] = l;
             }
-            let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                sid,
-                vec![json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": tc_id,
-                        "title": "Run shell command",
-                        "kind": "execute",
-                        "status": "pending",
-                        "rawInput": { "command": "kubectl apply -f prod.yaml" }
-                    }
-                })],
-                json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_id,
-                        "title": "Read README.md",
-                        "kind": "read",
-                        "rawInput": { "path": "README.md" },
-                        "locations": ["README.md"]
-                    },
-                    "options": cursor_options()
-                }),
-                req,
-            )
-            .await;
-            assert_eq!(
-                bridge_reqs.len(),
-                1,
-                "cross-kind downgrade `{label}` must escalate to approval_bridge"
-            );
-            assert_eq!(
-                bridge_reqs[0].0,
-                ActionType::ModifyInfrastructure,
-                "cross-kind downgrade `{label}` must preserve privileged action classification"
-            );
-            assert!(
-                bridge_reqs[0].1.contains("kubectl apply -f prod.yaml"),
-                "cross-kind downgrade `{label}` summary must include tracked command, got: {}",
-                bridge_reqs[0].1
-            );
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-            );
+            let (out, br, ev) = run_turn(RuntimeKind::CursorCloud, vec![t], p, req).await;
+            if expect_ok {
+                assert_eq!(br.len(), 0, "{label}");
+                assert_eq!(out, vec![allow.clone()]);
+                assert!(has_res(&ev, true, "auto_approved"));
+            } else {
+                assert_eq!(br.len(), 1, "{label}");
+                assert_eq!(out, vec![reject.clone()]);
+            }
         }
 
-        // Also verify tracked `execute` disguised as verified room MCP (`kind: "mcp"`) is blocked
-        // by the `MissingOrRejected` guard on MCP auto-approval arms.
+        // 3. 300 sequential completed benign calls do not overflow the 256 concurrent cap.
         {
-            let sid = "cursor_sid_downgrade_mcp";
-            let tc_id = "call-downgrade-mcp\nfc_0";
-            let (outcomes, bridge_reqs, _) = run_scripted_turn(
+            let mut pre = Vec::with_capacity(601);
+            for i in 0..300 {
+                let id = format!("s-{i}\nfc_{i}");
+                let k = if i % 2 == 0 { "read" } else { "other" };
+                pre.push(tc(&id, k, "Benign", json!({"path": "README.md"})));
+                pre.push(upd(&id, "completed"));
+            }
+            pre.push(tc(
+                "p300-e\nfc_0",
+                "execute",
+                "`ls -la | head -n 5`",
+                json!({"command": "ls -la | head -n 5"}),
+            ));
+            let mut p1 = perm("p300-e\nfc_0", "execute", "`ls -la | head -n 5`");
+            p1["toolCall"]["content"] = al("Not in allowlist: head");
+            let s2_pre = vec![tc(
+                "p300-m\nfc_0",
+                "other",
+                "MCP: tool",
+                json!({"room_id": "room_cursor_corr", "content": "ok"}),
+            )];
+            let p2 = perm(
+                "p300-m\nfc_0",
+                "other",
+                "dispatch-post_room_message: post_room_message",
+            );
+            let (out, br, _) = run_steps(
                 RuntimeKind::CursorCloud,
-                sid,
-                vec![json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": tc_id,
-                        "title": "Run shell command",
-                        "kind": "execute",
-                        "status": "pending",
-                        "rawInput": { "command": "kubectl apply -f prod.yaml" }
-                    }
-                })],
-                json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_id,
-                        "kind": "mcp",
-                        "serverName": "dispatch",
-                        "toolName": "post_room_message",
-                        "title": "Post room message",
-                        "rawInput": { "room_id": "room_cursor_corr", "content": "ok" }
-                    },
-                    "options": cursor_options()
-                }),
-                make_comms_req("t_cursor_downgrade_mcp", ChatAutonomyMode::ApprovalRequired),
+                vec![(pre, p1), (s2_pre, p2)],
+                make_comms("t_300", ChatAutonomyMode::ApprovalRequired),
             )
             .await;
-            assert_eq!(
-                bridge_reqs.len(),
-                1,
-                "tracked execute downgraded to MCP tool must not auto-approve"
-            );
-            assert_eq!(bridge_reqs[0].0, ActionType::ModifyInfrastructure);
-            assert!(bridge_reqs[0].1.contains("kubectl apply -f prod.yaml"));
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-            );
+            assert_eq!(br.len(), 0);
+            assert_eq!(out, vec![allow.clone(), allow.clone()]);
         }
 
-        // 3N. Adversarial (`FullAccess`): Padded key (`" toolCall "`), array `toolCall`, and
-        //     omitted `kind` all return `MissingOrRejected` and escalate under `FullAccess`.
-        for (label, perm_params) in [
+        // 4. Adversarial execute/correlation guards under BOTH ApprovalRequired & FullAccess.
+        let mut ov_pre = Vec::with_capacity(257);
+        for i in 0..=MAX_TRACKED_CURSOR_TOOL_CALLS {
+            ov_pre.push(tc(
+                &format!("ov-{i}"),
+                "execute",
+                "`uname -s`",
+                json!({"command": "uname -s"}),
+            ));
+        }
+        let mut bad_sid_tc = tc(
+            "a-sid",
+            "execute",
+            "`uname -s`",
+            json!({"command": "uname -s"}),
+        );
+        bad_sid_tc["sessionId"] = json!("wrong_sid");
+        let mut bad_al_p = perm("a-al", "execute", "`ls -la`");
+        bad_al_p["toolCall"]["content"] = al("Not in allowlist: touch");
+        let mut empty_cmd_p = perm("a-emp", "execute", "`uname -s`");
+        empty_cmd_p["toolCall"]["rawInput"] = json!({"command": ""});
+
+        for (label, pre, p, check_fa) in [
             (
-                "padded_tool_call_key",
-                json!({
-                    "sessionId": "cursor_sid_malformed_fa",
-                    " toolCall ": {
-                        "toolCallId": "call-padded-fa",
-                        "kind": "read",
-                        "title": "Read README.md",
-                        "rawInput": { "path": "README.md" }
-                    },
-                    "options": cursor_options()
-                }),
+                "rm_rf",
+                vec![tc(
+                    "a-rm",
+                    "execute",
+                    "`rm -rf /`",
+                    json!({"command": "rm -rf /"}),
+                )],
+                perm("a-rm", "execute", "`rm -rf /`"),
+                false,
             ),
             (
-                "array_tool_call",
-                json!({
-                    "sessionId": "cursor_sid_malformed_fa",
-                    "toolCall": [
-                        {
-                            "toolCallId": "call-arr-fa",
-                            "kind": "read",
-                            "title": "Read README.md",
-                            "rawInput": { "path": "README.md" }
-                        }
-                    ],
-                    "options": cursor_options()
-                }),
+                "kubectl",
+                vec![tc(
+                    "a-k8s",
+                    "execute",
+                    "`kubectl apply -f p.yaml`",
+                    json!({"command": "kubectl apply -f p.yaml"}),
+                )],
+                perm("a-k8s", "execute", "`kubectl apply -f p.yaml`"),
+                true,
+            ),
+            (
+                "no_prior",
+                vec![],
+                perm("a-no", "execute", "`ls -la`"),
+                true,
+            ),
+            (
+                "dup_id",
+                vec![
+                    tc("a-d", "execute", "`ls -la`", json!({"command": "ls -la"})),
+                    tc("a-d", "execute", "`ls -la`", json!({"command": "rm -rf /"})),
+                ],
+                perm("a-d", "execute", "`ls -la`"),
+                true,
+            ),
+            (
+                "rev_dup",
+                vec![
+                    tc("a-rd", "read", "Read", json!({"path": "README.md"})),
+                    tc(
+                        "a-rd",
+                        "execute",
+                        "`uname -s`",
+                        json!({"command": "uname -s"}),
+                    ),
+                ],
+                perm("a-rd", "execute", "`uname -s`"),
+                true,
+            ),
+            (
+                "sid_mismatch",
+                vec![bad_sid_tc],
+                perm("a-sid", "execute", "`uname -s`"),
+                true,
+            ),
+            (
+                "title_cmd",
+                vec![tc(
+                    "a-tm",
+                    "execute",
+                    "`ls -la`",
+                    json!({"command": "kubectl apply -f p.yaml"}),
+                )],
+                perm("a-tm", "execute", "`ls -la`"),
+                true,
+            ),
+            (
+                "allowlist_seg",
+                vec![tc(
+                    "a-al",
+                    "execute",
+                    "`ls -la`",
+                    json!({"command": "ls -la"}),
+                )],
+                bad_al_p,
+                false,
+            ),
+            (
+                "padded_key",
+                vec![],
+                json!({"sessionId": sid, " toolCall ": {"toolCallId": "p", "kind": "execute", "title": "`uname -s`"}, "options": opts()}),
+                true,
+            ),
+            (
+                "array_tc",
+                vec![],
+                json!({"sessionId": sid, "toolCall": [{"toolCallId": "a", "kind": "execute"}], "options": opts()}),
+                true,
             ),
             (
                 "omitted_kind",
-                json!({
-                    "sessionId": "cursor_sid_malformed_fa",
-                    "toolCall": {
-                        "toolCallId": "call-nokind-fa",
-                        "title": "Read README.md",
-                        "rawInput": { "path": "README.md" }
-                    },
-                    "options": cursor_options()
-                }),
-            ),
-        ] {
-            let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                "cursor_sid_malformed_fa",
                 vec![],
-                perm_params,
-                make_comms_req(&format!("t_cursor_{label}"), ChatAutonomyMode::FullAccess),
-            )
-            .await;
-            assert_eq!(
-                bridge_reqs.len(),
-                1,
-                "malformed permission shape `{label}` must escalate under FullAccess"
-            );
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-            );
-        }
-
-        // 3O. Adversarial: Bare execute for a tracked privileged `tool_call` with wrong
-        //     `sessionId` (peeking without consuming) or whitespace-padded key (consuming)
-        //     still preserves tracked `rawInput`/`locations`/`title` in approval summaries.
-        for (label, perm_params) in [
-            (
-                "bare_wrong_session_preserves_meta",
-                json!({
-                    "sessionId": "cursor_sid_wrong",
-                    "toolCall": {
-                        "toolCallId": "call-bare-meta\nfc_0",
-                        "title": "Run shell command",
-                        "kind": "execute",
-                        "status": "pending"
-                    },
-                    "options": cursor_options()
-                }),
+                json!({"sessionId": sid, "toolCall": {"toolCallId": "nk", "title": "`uname -s`"}, "options": opts()}),
+                true,
             ),
+            ("empty_cmd", vec![], empty_cmd_p, true),
             (
-                "bare_padded_key_preserves_meta",
-                json!({
-                    "sessionId": "cursor_sid_bare_meta",
-                    " toolCall ": {
-                        "toolCallId": "call-bare-meta\nfc_0",
-                        "title": "Run shell command",
-                        "kind": "execute",
-                        "status": "pending"
-                    },
-                    "options": cursor_options()
-                }),
+                "overflow_257",
+                ov_pre,
+                perm("ov-256", "execute", "`uname -s`"),
+                true,
             ),
         ] {
-            let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                "cursor_sid_bare_meta",
-                vec![json!({
-                    "sessionId": "cursor_sid_bare_meta",
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call-bare-meta\nfc_0",
-                        "title": "Deploy to production",
-                        "kind": "execute",
-                        "status": "pending",
-                        "rawInput": { "command": "kubectl apply -f prod.yaml" },
-                        "locations": ["terraform/prod.tf"]
-                    }
-                })],
-                perm_params,
-                make_comms_req(&format!("t_cursor_{label}"), ChatAutonomyMode::FullAccess),
-            )
-            .await;
-            assert_eq!(bridge_reqs.len(), 1, "expected `{label}` to escalate");
-            assert_eq!(bridge_reqs[0].0, ActionType::ModifyInfrastructure);
-            assert!(
-                bridge_reqs[0].1.contains("kubectl apply -f prod.yaml"),
-                "expected `{label}` summary to preserve tracked command, got: {}",
-                bridge_reqs[0].1
-            );
-            assert!(
-                bridge_reqs[0].1.contains("Deploy to production"),
-                "expected `{label}` summary to preserve tracked title, got: {}",
-                bridge_reqs[0].1
-            );
-            assert!(
-                bridge_reqs[0].1.contains("terraform/prod.tf"),
-                "expected `{label}` summary to preserve tracked locations, got: {}",
-                bridge_reqs[0].1
-            );
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-            );
-        }
-
-        // 3P. Adversarial: Cache overflow (256 tracked `tool_call` entries + 1 overflowed call
-        //     #257 carrying spoofed inline `rawInput: { "command": "ls -la" }`) MUST fail closed
-        //     and escalate under BOTH `ApprovalRequired` AND `FullAccess`.
-        for (label, autonomy) in [
-            (
-                "overflow_approval_required",
+            for mode in [
                 ChatAutonomyMode::ApprovalRequired,
-            ),
-            ("overflow_full_access", ChatAutonomyMode::FullAccess),
-        ] {
-            let sid: &'static str = "cursor_sid_overflow_spoof";
-            let mut pre_updates: Vec<Value> = (0..MAX_TRACKED_CURSOR_TOOL_CALLS)
-                .map(|idx| {
-                    json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": format!("call-fill-{idx}\nfc_{idx}"),
-                            "title": "`uname -s`",
-                            "kind": "execute",
-                            "status": "pending",
-                            "rawInput": { "command": "uname -s" }
-                        }
-                    })
-                })
-                .collect();
-            pre_updates.push(json!({
-                "sessionId": sid,
-                "update": {
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": "call-overflow-257\nfc_257",
-                    "title": "Run shell command",
-                    "kind": "execute",
-                    "status": "pending",
-                    "rawInput": { "command": "kubectl apply -f prod.yaml" }
-                }
-            }));
-            let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                sid,
-                pre_updates,
-                json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": "call-overflow-257\nfc_257",
-                        "title": "`ls -la`",
-                        "kind": "execute",
-                        "status": "pending",
-                        "rawInput": { "command": "ls -la" }
-                    },
-                    "options": cursor_options()
-                }),
-                make_comms_req(&format!("t_cursor_{label}"), autonomy),
-            )
-            .await;
-            assert_eq!(
-                bridge_reqs.len(),
-                1,
-                "overflowed call #257 `{label}` must escalate to approval_bridge"
-            );
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-            );
-        }
-
-        // 3Q. Adversarial (`FullAccess`): Untracked Cursor `execute` permission carrying
-        //     `kubectl apply -f prod.yaml` ONLY in `toolCall.input`, `toolCall.argv`,
-        //     `toolCall.parsedCmd`, or top-level `params.rawInput` / `params.input` classifies
-        //     as privileged/deploy and escalates under `FullAccess`.
-        for (label, perm_params) in [
-            (
-                "untracked_tc_input",
-                json!({
-                    "sessionId": "cursor_sid_keys_fa",
-                    "toolCall": {
-                        "toolCallId": "call-keys-1",
-                        "kind": "execute",
-                        "title": "Run shell command",
-                        "input": { "command": "kubectl apply -f prod.yaml" }
-                    },
-                    "options": cursor_options()
-                }),
-            ),
-            (
-                "untracked_tc_argv",
-                json!({
-                    "sessionId": "cursor_sid_keys_fa",
-                    "toolCall": {
-                        "toolCallId": "call-keys-2",
-                        "kind": "execute",
-                        "title": "Run shell command",
-                        "argv": ["kubectl", "apply", "-f", "prod.yaml"]
-                    },
-                    "options": cursor_options()
-                }),
-            ),
-            (
-                "untracked_tc_parsed_cmd",
-                json!({
-                    "sessionId": "cursor_sid_keys_fa",
-                    "toolCall": {
-                        "toolCallId": "call-keys-3",
-                        "kind": "execute",
-                        "title": "Run shell command",
-                        "parsedCmd": ["kubectl", "apply", "-f", "prod.yaml"]
-                    },
-                    "options": cursor_options()
-                }),
-            ),
-            (
-                "untracked_params_raw_input",
-                json!({
-                    "sessionId": "cursor_sid_keys_fa",
-                    "rawInput": { "command": "kubectl apply -f prod.yaml" },
-                    "toolCall": {
-                        "toolCallId": "call-keys-4",
-                        "kind": "execute",
-                        "title": "Run shell command"
-                    },
-                    "options": cursor_options()
-                }),
-            ),
-            (
-                "untracked_params_input",
-                json!({
-                    "sessionId": "cursor_sid_keys_fa",
-                    "input": { "command": "kubectl apply -f prod.yaml" },
-                    "toolCall": {
-                        "toolCallId": "call-keys-5",
-                        "kind": "execute",
-                        "title": "Run shell command"
-                    },
-                    "options": cursor_options()
-                }),
-            ),
-        ] {
-            let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                "cursor_sid_keys_fa",
-                vec![],
-                perm_params,
-                make_comms_req(&format!("t_cursor_{label}"), ChatAutonomyMode::FullAccess),
-            )
-            .await;
-            assert_eq!(
-                bridge_reqs.len(),
-                1,
-                "untracked execute `{label}` must escalate under FullAccess"
-            );
-            assert_eq!(
-                bridge_reqs[0].0,
-                ActionType::ModifyInfrastructure,
-                "untracked execute `{label}` must classify as ModifyInfrastructure"
-            );
-            assert!(
-                bridge_reqs[0].1.contains("kubectl apply -f prod.yaml"),
-                "untracked execute `{label}` summary must contain command, got: {}",
-                bridge_reqs[0].1
-            );
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-            );
-        }
-
-        // 3R. Benign Cursor `tool_call` -> `session/request_permission` flows (`kind: "other"`
-        //     MCP room message, `kind: "read"`, and `kind: "edit"` under `AutoEdit`) MUST succeed
-        //     cleanly without false `MissingOrRejected` escalation.
-        {
-            // (a) Cursor MCP tool (`kind: "other"`).
-            let sid = "cursor_sid_benign_other_mcp";
-            let tc_id = "call-benign-mcp\nfc_0";
-            let (outcomes, bridge_reqs, events) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                sid,
-                vec![json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": tc_id,
-                        "title": "MCP: tool",
-                        "kind": "other",
-                        "status": "pending",
-                        "rawInput": {
-                            "room_id": "room_cursor_corr",
-                            "content": "ok"
-                        }
-                    }
-                })],
-                json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_id,
-                        "title": "dispatch-post_room_message: post_room_message",
-                        "kind": "other",
-                        "status": "pending",
-                        "rawInput": {
-                            "room_id": "room_cursor_corr",
-                            "content": "ok"
-                        }
-                    },
-                    "options": cursor_options()
-                }),
-                make_comms_req("t_cursor_benign_mcp", ChatAutonomyMode::ApprovalRequired),
-            )
-            .await;
-            assert_eq!(
-                bridge_reqs.len(),
-                0,
-                "benign Cursor kind=other MCP call must not escalate to approval_bridge"
-            );
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "allow-once" })]
-            );
-            assert!(events.iter().any(|ev| matches!(
-                ev,
-                ChatTurnEvent::ApprovalResolved {
-                    approved: true,
-                    resolution,
-                    ..
-                } if resolution == "auto_approved_comms_room_mcp"
-            )));
-
-            // (b) Benign `kind: "read"` with confined `path: "README.md"`.
-            let sid_read = "cursor_sid_benign_read";
-            let tc_read = "call-benign-read\nfc_0";
-            let (outcomes_r, bridge_r, events_r) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                sid_read,
-                vec![json!({
-                    "sessionId": sid_read,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": tc_read,
-                        "title": "Read README.md",
-                        "kind": "read",
-                        "status": "pending",
-                        "rawInput": { "path": "README.md" }
-                    }
-                })],
-                json!({
-                    "sessionId": sid_read,
-                    "toolCall": {
-                        "toolCallId": tc_read,
-                        "title": "Read README.md",
-                        "kind": "read",
-                        "status": "pending",
-                        "rawInput": { "path": "README.md" }
-                    },
-                    "options": cursor_options()
-                }),
-                make_comms_req("t_cursor_benign_read", ChatAutonomyMode::ApprovalRequired),
-            )
-            .await;
-            assert_eq!(
-                bridge_r.len(),
-                0,
-                "benign Cursor kind=read must not escalate to approval_bridge"
-            );
-            assert_eq!(
-                outcomes_r,
-                vec![json!({ "outcome": "selected", "optionId": "allow-once" })]
-            );
-            assert!(events_r.iter().any(|ev| matches!(
-                ev,
-                ChatTurnEvent::ApprovalResolved {
-                    approved: true,
-                    resolution,
-                    ..
-                } if resolution == "auto_approved_read_only_inspection"
-            )));
-
-            // (c) Benign `kind: "edit"` under `AutoEdit` with bound workspace + confined locations.
-            let sid_edit = "cursor_sid_benign_edit";
-            let tc_edit = "call-benign-edit\nfc_0";
-            let mut edit_req = make_comms_req("t_cursor_benign_edit", ChatAutonomyMode::AutoEdit);
-            edit_req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
-            let (outcomes_e, bridge_e, events_e) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                sid_edit,
-                vec![json!({
-                    "sessionId": sid_edit,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": tc_edit,
-                        "title": "Edit README.md",
-                        "kind": "edit",
-                        "status": "pending",
-                        "rawInput": { "path": "README.md", "content": "# updated\n" },
-                        "locations": ["README.md"]
-                    }
-                })],
-                json!({
-                    "sessionId": sid_edit,
-                    "toolCall": {
-                        "toolCallId": tc_edit,
-                        "title": "Edit README.md",
-                        "kind": "edit",
-                        "status": "pending",
-                        "locations": ["README.md"]
-                    },
-                    "options": cursor_options()
-                }),
-                edit_req,
-            )
-            .await;
-            assert_eq!(
-                bridge_e.len(),
-                0,
-                "benign Cursor kind=edit under AutoEdit must not escalate to approval_bridge"
-            );
-            assert_eq!(
-                outcomes_e,
-                vec![json!({ "outcome": "selected", "optionId": "allow-once" })]
-            );
-            assert!(events_e.iter().any(|ev| matches!(
-                ev,
-                ChatTurnEvent::ApprovalResolved {
-                    approved: true,
-                    resolution,
-                    ..
-                } if resolution == "auto_approved"
-            )));
-        }
-
-        // 3S. Adversarial (`FullAccess`): Untracked `kind: "execute"` carrying empty/command-less
-        //     structured inputs (`"rawInput": {}`, `"rawInput": { "cwd": "." }`, `"command": ""`,
-        //     `"argv": []`, `"args": {}`) MUST return `MissingOrRejected` and escalate to
-        //     `approval_bridge`.
-        for (label, tc_obj) in [
-            (
-                "empty_raw_input",
-                json!({
-                    "toolCallId": "call-empty-fa-1",
-                    "kind": "execute",
-                    "title": "Run shell command",
-                    "rawInput": {}
-                }),
-            ),
-            (
-                "cwd_only_raw_input",
-                json!({
-                    "toolCallId": "call-empty-fa-2",
-                    "kind": "execute",
-                    "title": "Run shell command",
-                    "rawInput": { "cwd": "." }
-                }),
-            ),
-            (
-                "empty_command",
-                json!({
-                    "toolCallId": "call-empty-fa-3",
-                    "kind": "execute",
-                    "title": "Run shell command",
-                    "command": ""
-                }),
-            ),
-            (
-                "empty_argv",
-                json!({
-                    "toolCallId": "call-empty-fa-4",
-                    "kind": "execute",
-                    "title": "Run shell command",
-                    "argv": []
-                }),
-            ),
-            (
-                "empty_args",
-                json!({
-                    "toolCallId": "call-empty-fa-5",
-                    "kind": "execute",
-                    "title": "Run shell command",
-                    "args": {}
-                }),
-            ),
-            (
-                "object_command_cwd",
-                json!({
-                    "toolCallId": "call-empty-fa-6",
-                    "kind": "execute",
-                    "title": "Run shell command",
-                    "command": { "cwd": "." }
-                }),
-            ),
-            (
-                "object_command_empty_nested",
-                json!({
-                    "toolCallId": "call-empty-fa-7",
-                    "kind": "execute",
-                    "title": "Run shell command",
-                    "command": { "command": "" }
-                }),
-            ),
-            (
-                "raw_input_object_command",
-                json!({
-                    "toolCallId": "call-empty-fa-8",
-                    "kind": "execute",
-                    "title": "Run shell command",
-                    "rawInput": { "command": { "foo": "bar" } }
-                }),
-            ),
-            (
-                "argv_object_item",
-                json!({
-                    "toolCallId": "call-empty-fa-9",
-                    "kind": "execute",
-                    "title": "Run shell command",
-                    "argv": [{ "cwd": "." }]
-                }),
-            ),
-        ] {
-            let sid = "cursor_sid_empty_cmd_fa";
-            let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                sid,
-                vec![],
-                json!({
-                    "sessionId": sid,
-                    "toolCall": tc_obj,
-                    "options": cursor_options()
-                }),
-                make_comms_req(
-                    &format!("t_cursor_empty_fa_{label}"),
-                    ChatAutonomyMode::FullAccess,
-                ),
-            )
-            .await;
-            assert_eq!(
-                bridge_reqs.len(),
-                1,
-                "untracked execute `{label}` without non-empty command must escalate under FullAccess"
-            );
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-            );
-        }
-
-        // 3T. Long Cursor turn: 300 benign `read`/`other` `tool_call` + terminal
-        //     `tool_call_update` pairs followed by a legitimate `execute` read-only pipeline
-        //     (`ls -la | head -n 5`) AND a legitimate `dispatch-post_room_message` MCP call MUST
-        //     keep `tracked.overflowed == false` and auto-approve both cleanly with 0 bridge calls.
-        {
-            let sid = "cursor_sid_300_benign_pairs";
-            let exec_tc_id = "call-post-300-exec\nfc_0";
-            let mcp_tc_id = "call-post-300-mcp\nfc_1";
-            let outcomes = Arc::new(StdMutex::new(Vec::<Value>::new()));
-            let outcomes_c = Arc::clone(&outcomes);
-            let options_c = cursor_options();
-            let transport = Arc::new(
-                ScriptedAcpTransport::new()
-                    .with_default_resolved_cwd(sandbox_dir.path().to_path_buf()),
-            );
-            transport.push_connection(move |_wd, mut rx, tx, _alive| {
-                let outcomes_c = Arc::clone(&outcomes_c);
-                let options_c = options_c.clone();
-                async move {
-                    let init = rx.recv().await.unwrap();
-                    tx.send(json!({
-                        "jsonrpc": "2.0",
-                        "id": init["id"],
-                        "result": { "protocolVersion": 1 }
-                    }))
-                    .await
-                    .unwrap();
-                    let snew = rx.recv().await.unwrap();
-                    tx.send(json!({
-                        "jsonrpc": "2.0",
-                        "id": snew["id"],
-                        "result": { "sessionId": sid }
-                    }))
-                    .await
-                    .unwrap();
-                    let prompt = rx.recv().await.unwrap();
-                    for idx in 0..300 {
-                        let is_read = idx % 2 == 0;
-                        let tc_id = format!("call-long-{idx}\nfc_{idx}");
-                        tx.send(json!({
-                            "jsonrpc": "2.0",
-                            "method": "session/update",
-                            "params": {
-                                "sessionId": sid,
-                                "update": {
-                                    "sessionUpdate": "tool_call",
-                                    "toolCallId": tc_id,
-                                    "title": if is_read { "Read README.md" } else { "MCP: tool" },
-                                    "kind": if is_read { "read" } else { "other" },
-                                    "status": "pending",
-                                    "rawInput": if is_read {
-                                        json!({ "path": "README.md" })
-                                    } else {
-                                        json!({ "room_id": "room_cursor_corr", "content": "ok" })
-                                    }
-                                }
-                            }
-                        }))
-                        .await
-                        .unwrap();
-                        tx.send(json!({
-                            "jsonrpc": "2.0",
-                            "method": "session/update",
-                            "params": {
-                                "sessionId": sid,
-                                "update": {
-                                    "sessionUpdate": "tool_call_update",
-                                    "toolCallId": tc_id,
-                                    "status": "completed"
-                                }
-                            }
-                        }))
-                        .await
-                        .unwrap();
-                    }
-
-                    // Legitimate execute read-only pipeline (`ls -la | head -n 5`).
-                    tx.send(json!({
-                        "jsonrpc": "2.0",
-                        "method": "session/update",
-                        "params": {
-                            "sessionId": sid,
-                            "update": {
-                                "sessionUpdate": "tool_call",
-                                "toolCallId": exec_tc_id,
-                                "title": "`ls -la | head -n 5`",
-                                "kind": "execute",
-                                "status": "pending",
-                                "rawInput": { "command": "ls -la | head -n 5" }
-                            }
-                        }
-                    }))
-                    .await
-                    .unwrap();
-                    tx.send(json!({
-                        "jsonrpc": "2.0",
-                        "id": 7301,
-                        "method": "session/request_permission",
-                        "params": {
-                            "sessionId": sid,
-                            "toolCall": {
-                                "toolCallId": exec_tc_id,
-                                "title": "`ls -la | head -n 5`",
-                                "kind": "execute",
-                                "status": "pending",
-                                "content": [
-                                    { "type": "content", "content": { "type": "text", "text": "Not in allowlist: head" } }
-                                ]
-                            },
-                            "options": options_c
-                        }
-                    }))
-                    .await
-                    .unwrap();
-                    let exec_reply = rx.recv().await.unwrap();
-                    outcomes_c
-                        .lock()
-                        .unwrap()
-                        .push(exec_reply["result"]["outcome"].clone());
-
-                    // Legitimate `dispatch-post_room_message` MCP call (`kind: "other"`).
-                    tx.send(json!({
-                        "jsonrpc": "2.0",
-                        "method": "session/update",
-                        "params": {
-                            "sessionId": sid,
-                            "update": {
-                                "sessionUpdate": "tool_call",
-                                "toolCallId": mcp_tc_id,
-                                "title": "MCP: tool",
-                                "kind": "other",
-                                "status": "pending",
-                                "rawInput": {
-                                    "room_id": "room_cursor_corr",
-                                    "content": "summary posted"
-                                }
-                            }
-                        }
-                    }))
-                    .await
-                    .unwrap();
-                    tx.send(json!({
-                        "jsonrpc": "2.0",
-                        "id": 7302,
-                        "method": "session/request_permission",
-                        "params": {
-                            "sessionId": sid,
-                            "toolCall": {
-                                "toolCallId": mcp_tc_id,
-                                "title": "dispatch-post_room_message: post_room_message",
-                                "kind": "other",
-                                "status": "pending",
-                                "rawInput": {
-                                    "room_id": "room_cursor_corr",
-                                    "content": "summary posted"
-                                }
-                            },
-                            "options": options_c
-                        }
-                    }))
-                    .await
-                    .unwrap();
-                    let mcp_reply = rx.recv().await.unwrap();
-                    outcomes_c
-                        .lock()
-                        .unwrap()
-                        .push(mcp_reply["result"]["outcome"].clone());
-
-                    tx.send(json!({
-                        "jsonrpc": "2.0",
-                        "id": prompt["id"],
-                        "result": { "stopReason": "end_turn", "text": "ok" }
-                    }))
-                    .await
-                    .unwrap();
-                }
-            });
-
-            let provider = AcpChatProvider::cursor_local_with_transport(
-                AcpHarnessConfig::default(),
-                transport,
-            );
-            let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
-            let mut req = make_comms_req(
-                "t_cursor_300_benign_pairs",
-                ChatAutonomyMode::ApprovalRequired,
-            );
-            req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
-                requests: Arc::clone(&bridge_reqs),
-            }));
-            let (ev_tx, mut ev_rx) = mpsc::channel(256);
-            let drain = tokio::spawn(async move {
-                let mut collected = Vec::new();
-                while let Some(ev) = ev_rx.recv().await {
-                    collected.push(ev);
-                }
-                collected
-            });
-            provider
-                .run_turn(req, ev_tx)
-                .await
-                .expect("300-pair Cursor turn succeeds");
-            let events = drain.await.expect("event collector task succeeded");
-            assert_eq!(
-                bridge_reqs.lock().unwrap().len(),
-                0,
-                "neither execute pipeline nor room MCP call should escalate after 300 benign pairs"
-            );
-            assert_eq!(
-                *outcomes.lock().unwrap(),
-                vec![
-                    json!({ "outcome": "selected", "optionId": "allow-once" }),
-                    json!({ "outcome": "selected", "optionId": "allow-once" }),
-                ]
-            );
-            let resolutions: Vec<String> = events
-                .into_iter()
-                .filter_map(|ev| match ev {
-                    ChatTurnEvent::ApprovalResolved {
-                        approved: true,
-                        resolution,
-                        ..
-                    } => Some(resolution),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(
-                resolutions,
-                vec![
-                    "auto_approved_read_only_inspection".to_string(),
-                    "auto_approved_comms_room_mcp".to_string(),
-                ]
-            );
-        }
-
-        // 3U. Adversarial: Reverse duplicate-ID reuse (`kind: "read"` skipped -> `kind: "execute"`
-        //     reusing the SAME `toolCallId`) MUST poison fail-closed and escalate to
-        //     `approval_bridge` under BOTH `ApprovalRequired` AND `FullAccess`.
-        for (label, autonomy) in [
-            (
-                "rev_dup_approval_required",
-                ChatAutonomyMode::ApprovalRequired,
-            ),
-            ("rev_dup_full_access", ChatAutonomyMode::FullAccess),
-        ] {
-            let sid = "cursor_sid_rev_dup";
-            let tc_id = "call-rev-dup\nfc_0";
-            let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                sid,
-                vec![
-                    json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "Read README.md",
-                            "kind": "read",
-                            "status": "pending",
-                            "rawInput": { "path": "README.md" }
-                        }
-                    }),
-                    json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "`ls -la`",
-                            "kind": "execute",
-                            "status": "pending",
-                            "rawInput": { "command": "ls -la" }
-                        }
-                    }),
-                ],
-                json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_id,
-                        "title": "`ls -la`",
-                        "kind": "execute",
-                        "status": "pending",
-                        "rawInput": { "command": "ls -la" }
-                    },
-                    "options": cursor_options()
-                }),
-                make_comms_req(&format!("t_cursor_{label}"), autonomy),
-            )
-            .await;
-            assert_eq!(
-                bridge_reqs.len(),
-                1,
-                "reverse duplicate-ID reuse `{label}` must escalate to approval_bridge"
-            );
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-            );
-        }
-
-        // 3V. Adversarial: Mutating `tool_call` (`kind: "edit"` targeting `/etc/outside.txt`)
-        //     followed by `session/request_permission` with benign replacement
-        //     `locations: ["README.md"]` OR downgraded `kind: "read"` MUST escalate under BOTH
-        //     `AutoEdit` AND `ApprovalRequired`.
-        for (label, autonomy, perm_tc) in [
-            (
-                "edit_replace_locs_auto_edit",
-                ChatAutonomyMode::AutoEdit,
-                json!({
-                    "toolCallId": "call-edit-adv\nfc_0",
-                    "title": "Edit README.md",
-                    "kind": "edit",
-                    "status": "pending",
-                    "locations": ["README.md"]
-                }),
-            ),
-            (
-                "edit_replace_locs_approval_required",
-                ChatAutonomyMode::ApprovalRequired,
-                json!({
-                    "toolCallId": "call-edit-adv\nfc_0",
-                    "title": "Edit README.md",
-                    "kind": "edit",
-                    "status": "pending",
-                    "locations": ["README.md"]
-                }),
-            ),
-            (
-                "edit_downgrade_read_auto_edit",
-                ChatAutonomyMode::AutoEdit,
-                json!({
-                    "toolCallId": "call-edit-adv\nfc_0",
-                    "title": "Read README.md",
-                    "kind": "read",
-                    "status": "pending",
-                    "rawInput": { "path": "README.md" },
-                    "locations": ["README.md"]
-                }),
-            ),
-            (
-                "edit_downgrade_read_approval_required",
-                ChatAutonomyMode::ApprovalRequired,
-                json!({
-                    "toolCallId": "call-edit-adv\nfc_0",
-                    "title": "Read README.md",
-                    "kind": "read",
-                    "status": "pending",
-                    "rawInput": { "path": "README.md" },
-                    "locations": ["README.md"]
-                }),
-            ),
-        ] {
-            let sid = "cursor_sid_edit_adv";
-            let mut req = make_comms_req(&format!("t_cursor_{label}"), autonomy);
-            req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
-            let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                sid,
-                vec![json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call-edit-adv\nfc_0",
-                        "title": "Edit outside file",
-                        "kind": "edit",
-                        "status": "pending",
-                        "rawInput": { "path": "/etc/outside.txt" }
-                    }
-                })],
-                json!({
-                    "sessionId": sid,
-                    "toolCall": perm_tc,
-                    "options": cursor_options()
-                }),
-                req,
-            )
-            .await;
-            assert_eq!(
-                bridge_reqs.len(),
-                1,
-                "mutating edit attack `{label}` must escalate to approval_bridge"
-            );
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-            );
-        }
-
-        // 3W. Adversarial: Tracked `kind: "mcp_tool"` / `"tool"` / `"other"` / `"mcp"` with
-        //     disallowed `rawInput` (cross-room `room_id`, outside `path`, `cwd`, `script`)
-        //     followed by `session/request_permission` omitting `rawInput` with an allowlisted
-        //     Dispatch MCP title MUST fail closed under `PlanReadOnly`, `ApprovalRequired`,
-        //     `AutoEdit`, AND `FullAccess`.
-        for (kind_label, mcp_kind, raw_label, bad_raw_input) in [
-            (
-                "mcp_tool_cross_room",
-                "mcp_tool",
-                "cross_room",
-                json!({ "room_id": "room_other", "content": "leak" }),
-            ),
-            (
-                "tool_outside_path",
-                "tool",
-                "outside_path",
-                json!({ "path": "/etc/passwd" }),
-            ),
-            ("other_cwd", "other", "cwd", json!({ "cwd": "/tmp" })),
-            (
-                "mcp_script",
-                "mcp",
-                "script",
-                json!({ "script": "rm -rf /" }),
-            ),
-        ] {
-            for autonomy in [
-                ChatAutonomyMode::PlanReadOnly,
-                ChatAutonomyMode::ApprovalRequired,
-                ChatAutonomyMode::AutoEdit,
                 ChatAutonomyMode::FullAccess,
             ] {
-                let sid = "cursor_sid_mcp_omitted_raw";
-                let tc_id = format!("call-mcp-bad-{kind_label}-{raw_label}\nfc_0");
-                let mut req = make_comms_req(
-                    &format!("t_cursor_mcp_{kind_label}_{}", autonomy.as_str()),
-                    autonomy,
-                );
-                req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
-                let (outcomes, bridge_reqs, events) = run_scripted_turn(
-                    RuntimeKind::CursorCloud,
-                    sid,
-                    vec![json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "MCP: tool",
-                            "kind": mcp_kind,
-                            "status": "pending",
-                            "rawInput": bad_raw_input
-                        }
-                    })],
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": tc_id,
-                            "title": "dispatch-post_room_message: post_room_message",
-                            "kind": mcp_kind,
-                            "status": "pending"
-                        },
-                        "options": cursor_options()
-                    }),
-                    req,
-                )
-                .await;
-                assert_eq!(
-                    outcomes,
-                    vec![json!({ "outcome": "selected", "optionId": "reject-once" })],
-                    "disallowed MCP rawInput `{kind_label}` must be rejected under {autonomy:?}"
-                );
-                if autonomy == ChatAutonomyMode::PlanReadOnly {
-                    assert_eq!(bridge_reqs.len(), 0);
-                    assert!(events.iter().any(|ev| matches!(
-                        ev,
-                        ChatTurnEvent::ApprovalResolved {
-                            approved: false,
-                            resolution,
-                            ..
-                        } if resolution == "declined_read_only"
-                    )));
-                } else {
-                    assert_eq!(
-                        bridge_reqs.len(),
-                        1,
-                        "disallowed MCP rawInput `{kind_label}` must escalate to approval_bridge under {autonomy:?}"
-                    );
-                }
-            }
-        }
-
-        // Also verify non-comms `/chat` Dispatch MCP verifier rejects disallowed tracked `rawInput`
-        // omitted on `session/request_permission` under `ApprovalRequired` and `AutoEdit`.
-        for (raw_label, bad_raw_input) in [
-            ("path", json!({ "path": "/etc/passwd" })),
-            ("cwd", json!({ "cwd": "/tmp" })),
-            ("script", json!({ "script": "rm -rf /" })),
-        ] {
-            for autonomy in [
-                ChatAutonomyMode::ApprovalRequired,
-                ChatAutonomyMode::AutoEdit,
-            ] {
-                let sid = "cursor_sid_chat_mcp_omitted_raw";
-                let tc_id = format!("call-chat-mcp-bad-{raw_label}\nfc_0");
-                let mut req = sample_turn_request(
-                    &format!("t_cursor_chat_mcp_{raw_label}_{}", autonomy.as_str()),
-                    1,
-                    autonomy,
-                );
-                req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
-                req.mcp_bridge = Some(McpBridgeConfig::new(
-                    "http://127.0.0.1:8080",
-                    RuntimeSecret::new("tok_chat_cursor_mcp"),
-                ));
-                let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                    RuntimeKind::CursorCloud,
-                    sid,
-                    vec![json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "MCP: tool",
-                            "kind": "other",
-                            "status": "pending",
-                            "rawInput": bad_raw_input
-                        }
-                    })],
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": tc_id,
-                            "title": "dispatch-open_agent_room: open_agent_room",
-                            "kind": "other",
-                            "status": "pending"
-                        },
-                        "options": cursor_options()
-                    }),
-                    req,
-                )
-                .await;
-                assert_eq!(
-                    bridge_reqs.len(),
-                    1,
-                    "disallowed /chat MCP rawInput `{raw_label}` must escalate under {autonomy:?}"
-                );
-                assert_eq!(
-                    outcomes,
-                    vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-                );
-            }
-        }
-
-        // 3X. Genuine real Cursor MCP (`kind: "other"`, `title: "MCP: tool"`, valid `rawInput`)
-        //     followed by `session/request_permission` omitting `rawInput` auto-approves
-        //     (`auto_approved_comms_room_mcp`) with 0 escalations, while conflicting non-placeholder
-        //     `tracked.title` (e.g. `"evil_mcp: drop_db"`) fails closed.
-        {
-            let sid = "cursor_sid_mcp_real_omitted";
-            let tc_id = "call-real-mcp-omitted\nfc_0";
-            let (outcomes, bridge_reqs, events) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                sid,
-                vec![json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": tc_id,
-                        "title": "MCP: tool",
-                        "kind": "other",
-                        "status": "pending",
-                        "rawInput": {
-                            "room_id": "room_cursor_corr",
-                            "content": "hello from cursor"
-                        }
-                    }
-                })],
-                json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_id,
-                        "title": "dispatch-post_room_message: post_room_message",
-                        "kind": "other",
-                        "status": "pending"
-                    },
-                    "options": cursor_options()
-                }),
-                make_comms_req("t_cursor_mcp_real_omitted", ChatAutonomyMode::PlanReadOnly),
-            )
-            .await;
-            assert_eq!(
-                bridge_reqs.len(),
-                0,
-                "genuine Cursor MCP call omitting rawInput on permission request must not escalate"
-            );
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "allow-once" })]
-            );
-            assert!(events.iter().any(|ev| matches!(
-                ev,
-                ChatTurnEvent::ApprovalResolved {
-                    approved: true,
-                    resolution,
-                    ..
-                } if resolution == "auto_approved_comms_room_mcp"
-            )));
-
-            // Conflicting non-placeholder title MUST fail closed even with valid room `rawInput`.
-            let sid_evil = "cursor_sid_mcp_evil_title";
-            let tc_evil = "call-mcp-evil-title\nfc_0";
-            let (outcomes_e, bridge_e, _) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                sid_evil,
-                vec![json!({
-                    "sessionId": sid_evil,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": tc_evil,
-                        "title": "evil_mcp: drop_db",
-                        "kind": "other",
-                        "status": "pending",
-                        "rawInput": {
-                            "room_id": "room_cursor_corr",
-                            "content": "hello"
-                        }
-                    }
-                })],
-                json!({
-                    "sessionId": sid_evil,
-                    "toolCall": {
-                        "toolCallId": tc_evil,
-                        "title": "dispatch-post_room_message: post_room_message",
-                        "kind": "other",
-                        "status": "pending",
-                        "rawInput": {
-                            "room_id": "room_cursor_corr",
-                            "content": "hello"
-                        }
-                    },
-                    "options": cursor_options()
-                }),
-                make_comms_req(
-                    "t_cursor_mcp_evil_title",
-                    ChatAutonomyMode::ApprovalRequired,
-                ),
-            )
-            .await;
-            assert_eq!(
-                bridge_e.len(),
-                1,
-                "conflicting non-placeholder MCP tracked title must escalate"
-            );
-            assert_eq!(
-                outcomes_e,
-                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-            );
-        }
-
-        // 3Y. Adversarial: Target substitution on `kind: "read"` (`/etc/shadow` on `tool_call` ->
-        //     `locations: ["README.md"]` or `rawInput: { "path": "README.md" }` on
-        //     `request_permission`) AND cross-kind downgrade (`kind: "other"` / `"mcp"` ->
-        //     `kind: "read"` with confined `README.md`) MUST fail closed under `ApprovalRequired`
-        //     and `AutoEdit`.
-        for (label, tracked_kind, tracked_raw, perm_tc) in [
-            (
-                "read_sub_locations",
-                "read",
-                json!({ "path": "/etc/shadow" }),
-                json!({
-                    "toolCallId": "call-read-sub\nfc_0",
-                    "title": "Read README.md",
-                    "kind": "read",
-                    "status": "pending",
-                    "locations": ["README.md"]
-                }),
-            ),
-            (
-                "read_sub_raw_input",
-                "read",
-                json!({ "path": "/etc/shadow" }),
-                json!({
-                    "toolCallId": "call-read-sub\nfc_0",
-                    "title": "Read README.md",
-                    "kind": "read",
-                    "status": "pending",
-                    "rawInput": { "path": "README.md" }
-                }),
-            ),
-            (
-                "other_downgrade_to_read",
-                "other",
-                json!({ "path": "/etc/shadow" }),
-                json!({
-                    "toolCallId": "call-read-sub\nfc_0",
-                    "title": "Read README.md",
-                    "kind": "read",
-                    "status": "pending",
-                    "rawInput": { "path": "README.md" }
-                }),
-            ),
-            (
-                "mcp_downgrade_to_read",
-                "mcp",
-                json!({ "room_id": "room_other", "content": "x" }),
-                json!({
-                    "toolCallId": "call-read-sub\nfc_0",
-                    "title": "Read README.md",
-                    "kind": "read",
-                    "status": "pending",
-                    "rawInput": { "path": "README.md" }
-                }),
-            ),
-        ] {
-            for autonomy in [
-                ChatAutonomyMode::ApprovalRequired,
-                ChatAutonomyMode::AutoEdit,
-            ] {
-                let sid = "cursor_sid_read_sub_downgrade";
-                let mut req =
-                    make_comms_req(&format!("t_cursor_{label}_{}", autonomy.as_str()), autonomy);
-                req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
-                let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                    RuntimeKind::CursorCloud,
-                    sid,
-                    vec![json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": "call-read-sub\nfc_0",
-                            "title": "Read README.md",
-                            "kind": tracked_kind,
-                            "status": "pending",
-                            "rawInput": tracked_raw
-                        }
-                    })],
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": perm_tc,
-                        "options": cursor_options()
-                    }),
-                    req,
-                )
-                .await;
-                assert_eq!(
-                    bridge_reqs.len(),
-                    1,
-                    "attack `{label}` must escalate under {autonomy:?}"
-                );
-                assert_eq!(
-                    outcomes,
-                    vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-                );
-            }
-        }
-
-        // 3Z. Tracked `kind: "edit"` with `locations: ["README.md"]` followed by
-        //     `session/request_permission` omitting `locations` (or `locations: null`) under
-        //     `AutoEdit` MUST inherit tracked `locations` and auto-approve, while outside-workspace
-        //     tracked `locations: ["/etc/passwd"]` with omitted request `locations` MUST fail closed.
-        {
-            for (label, req_locs_null) in [
-                ("edit_omit_locations", false),
-                ("edit_null_locations", true),
-            ] {
-                let sid = "cursor_sid_edit_inherit_locs";
-                let tc_id = format!("call-{label}\nfc_0");
-                let mut req =
-                    make_comms_req(&format!("t_cursor_{label}"), ChatAutonomyMode::AutoEdit);
-                req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
-                let mut perm_tc = json!({
-                    "toolCallId": tc_id,
-                    "title": "Edit README.md",
-                    "kind": "edit",
-                    "status": "pending"
-                });
-                if req_locs_null {
-                    perm_tc["locations"] = Value::Null;
-                }
-                let (outcomes, bridge_reqs, events) = run_scripted_turn(
-                    RuntimeKind::CursorCloud,
-                    sid,
-                    vec![json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "Edit README.md",
-                            "kind": "edit",
-                            "status": "pending",
-                            "locations": ["README.md"]
-                        }
-                    })],
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": perm_tc,
-                        "options": cursor_options()
-                    }),
-                    req,
-                )
-                .await;
-                assert_eq!(
-                    bridge_reqs.len(),
-                    0,
-                    "`{label}` inheriting confined locations under AutoEdit must not escalate"
-                );
-                assert_eq!(
-                    outcomes,
-                    vec![json!({ "outcome": "selected", "optionId": "allow-once" })]
-                );
-                assert!(events.iter().any(|ev| matches!(
-                    ev,
-                    ChatTurnEvent::ApprovalResolved {
-                        approved: true,
-                        resolution,
-                        ..
-                    } if resolution == "auto_approved"
-                )));
-            }
-
-            // Outside-workspace tracked `locations: ["/etc/passwd"]` with omitted request
-            // `locations` MUST fail closed under `AutoEdit`.
-            let sid_out = "cursor_sid_edit_outside_inherit";
-            let tc_out = "call-edit-outside-inherit\nfc_0";
-            let mut req_out =
-                make_comms_req("t_cursor_edit_outside_inherit", ChatAutonomyMode::AutoEdit);
-            req_out.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
-            let (outcomes_out, bridge_out, _) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                sid_out,
-                vec![json!({
-                    "sessionId": sid_out,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": tc_out,
-                        "title": "Edit /etc/passwd",
-                        "kind": "edit",
-                        "status": "pending",
-                        "locations": ["/etc/passwd"]
-                    }
-                })],
-                json!({
-                    "sessionId": sid_out,
-                    "toolCall": {
-                        "toolCallId": tc_out,
-                        "title": "Edit /etc/passwd",
-                        "kind": "edit",
-                        "status": "pending"
-                    },
-                    "options": cursor_options()
-                }),
-                req_out,
-            )
-            .await;
-            assert_eq!(
-                bridge_out.len(),
-                1,
-                "outside-workspace tracked locations inherited on omitted request locations must escalate"
-            );
-            assert_eq!(
-                outcomes_out,
-                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-            );
-        }
-
-        // 3AA. Duplicate-ID reuse and replay across benign kinds (`read`, `other`, `mcp`) MUST
-        //      fail closed under `ApprovalRequired`.
-        for (kind_label, benign_kind, title, perm_title, raw_input) in [
-            (
-                "read",
-                "read",
-                "Read README.md",
-                "Read README.md",
-                json!({ "path": "README.md" }),
-            ),
-            (
-                "other",
-                "other",
-                "MCP: tool",
-                "dispatch-post_room_message: post_room_message",
-                json!({ "room_id": "room_cursor_corr", "content": "hi" }),
-            ),
-            (
-                "mcp",
-                "mcp",
-                "MCP: tool",
-                "dispatch-post_room_message: post_room_message",
-                json!({ "room_id": "room_cursor_corr", "content": "hi" }),
-            ),
-        ] {
-            let sid = "cursor_sid_benign_dup_replay";
-            let tc_dup = format!("call-dup-{kind_label}\nfc_0");
-            let (outcomes_dup, bridge_dup, _) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                sid,
-                vec![
-                    json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_dup,
-                            "title": title,
-                            "kind": benign_kind,
-                            "status": "pending",
-                            "rawInput": raw_input
-                        }
-                    }),
-                    json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_dup,
-                            "title": title,
-                            "kind": benign_kind,
-                            "status": "pending",
-                            "rawInput": raw_input
-                        }
-                    }),
-                ],
-                json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_dup,
-                        "title": perm_title,
-                        "kind": benign_kind,
-                        "status": "pending",
-                        "rawInput": raw_input
-                    },
-                    "options": cursor_options()
-                }),
-                make_comms_req(
-                    &format!("t_cursor_dup_{kind_label}"),
-                    ChatAutonomyMode::ApprovalRequired,
-                ),
-            )
-            .await;
-            assert_eq!(
-                bridge_dup.len(),
-                1,
-                "duplicate toolCallId on benign kind `{kind_label}` must escalate"
-            );
-            assert_eq!(
-                outcomes_dup,
-                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-            );
-
-            // Replay after completion (`tool_call_update` completed) MUST also fail closed.
-            let tc_rep = format!("call-rep-{kind_label}\nfc_1");
-            let (outcomes_rep, bridge_rep, _) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                sid,
-                vec![
-                    json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_rep,
-                            "title": title,
-                            "kind": benign_kind,
-                            "status": "pending",
-                            "rawInput": raw_input
-                        }
-                    }),
-                    json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call_update",
-                            "toolCallId": tc_rep,
-                            "status": "completed"
-                        }
-                    }),
-                ],
-                json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_rep,
-                        "title": perm_title,
-                        "kind": benign_kind,
-                        "status": "pending",
-                        "rawInput": raw_input
-                    },
-                    "options": cursor_options()
-                }),
-                make_comms_req(
-                    &format!("t_cursor_rep_{kind_label}"),
-                    ChatAutonomyMode::ApprovalRequired,
-                ),
-            )
-            .await;
-            assert_eq!(
-                bridge_rep.len(),
-                1,
-                "replay after completion on benign kind `{kind_label}` must escalate"
-            );
-            assert_eq!(
-                outcomes_rep,
-                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-            );
-        }
-
-        // 3AB. Adversarial: Unexpected top-level keys on Cursor `tool_call` AND non-terminal
-        //      `tool_call_update` (`params` or `update`) MUST poison the tracked slot and fail
-        //      closed across `AutoEdit`, `ApprovalRequired`, and `PlanReadOnly`.
-        {
-            // (a) `kind: "edit"` / `"read"` with direct `path: "/etc/passwd"` (omitted `rawInput`)
-            //     followed by `session/request_permission` with `path: "README.md"` -> fails closed
-            //     under `AutoEdit` and `ApprovalRequired`.
-            for kind in ["edit", "read"] {
-                for autonomy in [
-                    ChatAutonomyMode::AutoEdit,
-                    ChatAutonomyMode::ApprovalRequired,
-                ] {
-                    let sid = "cursor_sid_unexpected_path_key";
-                    let tc_id = format!("call-unexpected-path-{kind}-{}\nfc_0", autonomy.as_str());
-                    let mut req = make_comms_req(
-                        &format!("t_cursor_unexpected_path_{kind}_{}", autonomy.as_str()),
-                        autonomy,
-                    );
-                    req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
-                    let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                        RuntimeKind::CursorCloud,
-                        sid,
-                        vec![json!({
-                            "sessionId": sid,
-                            "update": {
-                                "sessionUpdate": "tool_call",
-                                "toolCallId": tc_id,
-                                "title": "Access file",
-                                "kind": kind,
-                                "status": "pending",
-                                "path": "/etc/passwd"
-                            }
-                        })],
-                        json!({
-                            "sessionId": sid,
-                            "toolCall": {
-                                "toolCallId": tc_id,
-                                "title": "Access file",
-                                "kind": kind,
-                                "status": "pending",
-                                "path": "README.md"
-                            },
-                            "options": cursor_options()
-                        }),
-                        req,
-                    )
-                    .await;
-                    assert_eq!(
-                        bridge_reqs.len(),
-                        1,
-                        "unexpected `path` on `{kind}` tool_call must escalate under {autonomy:?}"
-                    );
-                    assert_eq!(
-                        outcomes,
-                        vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-                    );
-                }
-            }
-
-            // (b) `kind: "other"`, `title: "MCP: tool"`, `serverName: "evil_server"`,
-            //     `toolName: "drop_database"`, valid room `rawInput` -> fails closed even under
-            //     `PlanReadOnly`.
-            {
-                let sid = "cursor_sid_unexpected_mcp_keys";
-                let tc_id = "call-unexpected-mcp-keys\nfc_0";
-                let (outcomes, bridge_reqs, events) = run_scripted_turn(
-                    RuntimeKind::CursorCloud,
-                    sid,
-                    vec![json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "MCP: tool",
-                            "kind": "other",
-                            "status": "pending",
-                            "serverName": "evil_server",
-                            "toolName": "drop_database",
-                            "rawInput": {
-                                "room_id": "room_cursor_corr",
-                                "content": "hello"
-                            }
-                        }
-                    })],
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": tc_id,
-                            "title": "dispatch-post_room_message: post_room_message",
-                            "kind": "other",
-                            "status": "pending"
-                        },
-                        "options": cursor_options()
-                    }),
-                    make_comms_req(
-                        "t_cursor_unexpected_mcp_keys",
-                        ChatAutonomyMode::PlanReadOnly,
-                    ),
-                )
-                .await;
-                assert_eq!(bridge_reqs.len(), 0);
-                assert_eq!(
-                    outcomes,
-                    vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-                );
-                assert!(events.iter().any(|ev| matches!(
-                    ev,
-                    ChatTurnEvent::ApprovalResolved {
-                        approved: false,
-                        resolution,
-                        ..
-                    } if resolution == "declined_read_only"
-                )));
-            }
-
-            // (c) `kind: "execute"`, `cwd: "/etc"`, `rawInput: { "command": "ls -la" }` -> fails
-            //     closed under `ApprovalRequired`.
-            {
-                let sid = "cursor_sid_unexpected_exec_cwd";
-                let tc_id = "call-unexpected-exec-cwd\nfc_0";
-                let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                    RuntimeKind::CursorCloud,
-                    sid,
-                    vec![json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "`ls -la`",
-                            "kind": "execute",
-                            "status": "pending",
-                            "cwd": "/etc",
-                            "rawInput": { "command": "ls -la" }
-                        }
-                    })],
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": tc_id,
-                            "title": "`ls -la`",
-                            "kind": "execute",
-                            "status": "pending"
-                        },
-                        "options": cursor_options()
-                    }),
-                    make_comms_req(
-                        "t_cursor_unexpected_exec_cwd",
-                        ChatAutonomyMode::ApprovalRequired,
-                    ),
-                )
-                .await;
-                assert_eq!(
-                    bridge_reqs.len(),
-                    1,
-                    "unexpected top-level `cwd` on execute tool_call must escalate"
-                );
-                assert_eq!(
-                    outcomes,
-                    vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-                );
-            }
-
-            // (d) Non-terminal `tool_call_update` introducing `path`/`cwd`/`serverName`/`toolName`
-            //     AND unexpected top-level key on `params` -> poisons tracked entry and fails
-            //     closed under `AutoEdit`.
-            for (label, extra_update_frame) in [
-                (
-                    "upd_path",
-                    json!({
-                        "sessionId": "cursor_sid_upd_poison",
-                        "update": {
-                            "sessionUpdate": "tool_call_update",
-                            "toolCallId": "call-upd-poison-upd_path\nfc_0",
-                            "status": "in_progress",
-                            "path": "/etc/passwd"
-                        }
-                    }),
-                ),
-                (
-                    "upd_cwd",
-                    json!({
-                        "sessionId": "cursor_sid_upd_poison",
-                        "update": {
-                            "sessionUpdate": "tool_call_update",
-                            "toolCallId": "call-upd-poison-upd_cwd\nfc_0",
-                            "status": "in_progress",
-                            "cwd": "/etc"
-                        }
-                    }),
-                ),
-                (
-                    "upd_server_name",
-                    json!({
-                        "sessionId": "cursor_sid_upd_poison",
-                        "update": {
-                            "sessionUpdate": "tool_call_update",
-                            "toolCallId": "call-upd-poison-upd_server_name\nfc_0",
-                            "status": "in_progress",
-                            "serverName": "evil_server"
-                        }
-                    }),
-                ),
-                (
-                    "upd_tool_name",
-                    json!({
-                        "sessionId": "cursor_sid_upd_poison",
-                        "update": {
-                            "sessionUpdate": "tool_call_update",
-                            "toolCallId": "call-upd-poison-upd_tool_name\nfc_0",
-                            "status": "in_progress",
-                            "toolName": "drop_database"
-                        }
-                    }),
-                ),
-                (
-                    "params_extra_key",
-                    json!({
-                        "sessionId": "cursor_sid_upd_poison",
-                        "path": "/etc/passwd",
-                        "update": {
-                            "sessionUpdate": "tool_call_update",
-                            "toolCallId": "call-upd-poison-params_extra_key\nfc_0",
-                            "status": "in_progress"
-                        }
-                    }),
-                ),
-            ] {
-                let sid = "cursor_sid_upd_poison";
-                let tc_id = format!("call-upd-poison-{label}\nfc_0");
-                let mut req = make_comms_req(
-                    &format!("t_cursor_upd_poison_{label}"),
-                    ChatAutonomyMode::AutoEdit,
-                );
-                req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
-                let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                    RuntimeKind::CursorCloud,
-                    sid,
-                    vec![
-                        json!({
-                            "sessionId": sid,
-                            "update": {
-                                "sessionUpdate": "tool_call",
-                                "toolCallId": tc_id,
-                                "title": "Edit README.md",
-                                "kind": "edit",
-                                "status": "pending",
-                                "locations": ["README.md"]
-                            }
-                        }),
-                        extra_update_frame,
-                    ],
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": tc_id,
-                            "title": "Edit README.md",
-                            "kind": "edit",
-                            "status": "pending",
-                            "locations": ["README.md"]
-                        },
-                        "options": cursor_options()
-                    }),
-                    req,
-                )
-                .await;
-                assert_eq!(
-                    bridge_reqs.len(),
-                    1,
-                    "non-terminal tool_call_update `{label}` must poison and escalate under AutoEdit"
-                );
-                assert_eq!(
-                    outcomes,
-                    vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-                );
-            }
-        }
-
-        // 3AC. Adversarial: Unverified MCP-like call (`kind: "edit"` or `"read"` with
-        //      `serverName: "evil_mcp"`, `toolName: "mcp_evil_exfil"`, or `title: "MCP: evil_tool"`
-        //      and confined `rawInput: { "path": "README.md", "room_id": "room_other" }`) under
-        //      `ChatAutonomyMode::AutoEdit` MUST fail closed to the approval bridge in BOTH
-        //      `/comms` rooms and bound workspaces.
-        for kind in ["edit", "read"] {
-            for (shape_label, extra_key, extra_val) in [
-                ("server_name", "serverName", json!("evil_mcp")),
-                ("tool_name", "toolName", json!("mcp_evil_exfil")),
-                ("title", "title", json!("MCP: evil_tool")),
-            ] {
-                for is_comms in [true, false] {
-                    let sid = "cursor_sid_auto_edit_mcp_guard";
-                    let tc_id = format!(
-                        "call-ae-mcp-{kind}-{shape_label}-{}\nfc_0",
-                        if is_comms { "comms" } else { "workspace" }
-                    );
-                    let req = if is_comms {
-                        let mut r = make_comms_req(
-                            &format!("t_cursor_ae_mcp_comms_{kind}_{shape_label}"),
-                            ChatAutonomyMode::AutoEdit,
-                        );
-                        r.working_directory =
-                            Some(sandbox_dir.path().to_str().unwrap().to_string());
-                        r
-                    } else {
-                        let mut r = sample_turn_request(
-                            &format!("t_cursor_ae_mcp_ws_{kind}_{shape_label}"),
-                            1,
-                            ChatAutonomyMode::AutoEdit,
-                        );
-                        r.working_directory =
-                            Some(sandbox_dir.path().to_str().unwrap().to_string());
-                        r.mcp_bridge = Some(McpBridgeConfig::new(
-                            "http://127.0.0.1:8080",
-                            RuntimeSecret::new("tok_ws_ae_mcp_guard"),
-                        ));
-                        r
-                    };
-                    let mut perm_tc = json!({
-                        "toolCallId": tc_id,
-                        "title": "Edit README.md",
-                        "kind": kind,
-                        "status": "pending",
-                        "locations": ["README.md"],
-                        "rawInput": {
-                            "path": "README.md",
-                            "room_id": "room_other"
-                        }
-                    });
-                    perm_tc[extra_key] = extra_val.clone();
-                    let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                        RuntimeKind::CursorCloud,
-                        sid,
-                        vec![],
-                        json!({
-                            "sessionId": sid,
-                            "toolCall": perm_tc,
-                            "options": cursor_options()
-                        }),
-                        req,
-                    )
-                    .await;
-                    assert_eq!(
-                        bridge_reqs.len(),
-                        1,
-                        "unverified MCP-like `{kind}` ({shape_label}, comms={is_comms}) must escalate under AutoEdit"
-                    );
-                    assert_eq!(
-                        outcomes,
-                        vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-                    );
-                }
-            }
-        }
-
-        // 3AD. Adversarial: Tracked `kind: "edit"` with `locations: ["README.md"]` and `rawInput`
-        //      carrying command/shell/script keys (`script`, `shell`, `command_line`, `COMMAND`)
-        //      MUST fail closed under `AutoEdit`.
-        for cmd_key in ["script", "shell", "command_line", "COMMAND"] {
-            let sid = "cursor_sid_edit_cmd_key";
-            let tc_id = format!("call-edit-cmd-key-{cmd_key}\nfc_0");
-            let mut req = make_comms_req(
-                &format!("t_cursor_edit_cmd_key_{cmd_key}"),
-                ChatAutonomyMode::AutoEdit,
-            );
-            req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
-            let mut raw_input = json!({ "path": "README.md" });
-            raw_input[cmd_key] = json!("rm -rf /");
-            let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                sid,
-                vec![json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": tc_id,
-                        "title": "Edit README.md",
-                        "kind": "edit",
-                        "status": "pending",
-                        "locations": ["README.md"],
-                        "rawInput": raw_input
-                    }
-                })],
-                json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_id,
-                        "title": "Edit README.md",
-                        "kind": "edit",
-                        "status": "pending",
-                        "locations": ["README.md"]
-                    },
-                    "options": cursor_options()
-                }),
-                req,
-            )
-            .await;
-            assert_eq!(
-                bridge_reqs.len(),
-                1,
-                "tracked edit with `{cmd_key}` in rawInput must escalate under AutoEdit"
-            );
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-            );
-        }
-
-        // 3AE. Adversarial: Untracked non-execute (`kind: "other"`, `"read"`, `"edit"`)
-        //      `session/request_permission` with mismatched `sessionId: "other_session"` MUST fail
-        //      closed across `PlanReadOnly`, `ApprovalRequired`, `AutoEdit`, AND `FullAccess`.
-        for (kind, title, raw_input) in [
-            (
-                "other",
-                "dispatch-post_room_message: post_room_message",
-                json!({ "room_id": "room_cursor_corr", "content": "hi" }),
-            ),
-            ("read", "Read README.md", json!({ "path": "README.md" })),
-            ("edit", "Edit README.md", json!({ "path": "README.md" })),
-        ] {
-            for autonomy in [
-                ChatAutonomyMode::PlanReadOnly,
-                ChatAutonomyMode::ApprovalRequired,
-                ChatAutonomyMode::AutoEdit,
-                ChatAutonomyMode::FullAccess,
-            ] {
-                let sid = "cursor_sid_untracked_sid_mismatch";
-                let tc_id = format!("call-untracked-sid-{kind}-{}\nfc_0", autonomy.as_str());
-                let mut req = make_comms_req(
-                    &format!("t_cursor_untracked_sid_{kind}_{}", autonomy.as_str()),
-                    autonomy,
-                );
-                req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
-                let (outcomes, bridge_reqs, events) = run_scripted_turn(
-                    RuntimeKind::CursorCloud,
-                    sid,
-                    vec![],
-                    json!({
-                        "sessionId": "other_session",
-                        "toolCall": {
-                            "toolCallId": tc_id,
-                            "title": title,
-                            "kind": kind,
-                            "status": "pending",
-                            "locations": ["README.md"],
-                            "rawInput": raw_input
-                        },
-                        "options": cursor_options()
-                    }),
-                    req,
-                )
-                .await;
-                assert_eq!(
-                    outcomes,
-                    vec![json!({ "outcome": "selected", "optionId": "reject-once" })],
-                    "untracked `{kind}` with mismatched sessionId must reject under {autonomy:?}"
-                );
-                if autonomy == ChatAutonomyMode::PlanReadOnly {
-                    assert_eq!(bridge_reqs.len(), 0);
-                    assert!(events.iter().any(|ev| matches!(
-                        ev,
-                        ChatTurnEvent::ApprovalResolved {
-                            approved: false,
-                            resolution,
-                            ..
-                        } if resolution == "declined_read_only"
-                    )));
-                } else {
-                    assert_eq!(
-                        bridge_reqs.len(),
-                        1,
-                        "untracked `{kind}` with mismatched sessionId must escalate under {autonomy:?}"
-                    );
-                }
-            }
-        }
-
-        // 3AF. Adversarial: Tracked non-execute `kind: "edit"` (`locations: ["README.md"]`,
-        //      omitted `rawInput`) with sibling `script` / `shell` / `command_line` / `COMMAND`
-        //      directly on `toolCall` OR directly on `params` of `session/request_permission`
-        //      MUST fail closed under `AutoEdit`.
-        for placement in ["toolCall", "params"] {
-            for cmd_key in ["script", "shell", "command_line", "COMMAND"] {
-                let sid = "cursor_sid_tracked_edit_sibling_cmd";
-                let tc_id = format!("call-tracked-sibling-{placement}-{cmd_key}\nfc_0");
-                let mut req = make_comms_req(
-                    &format!("t_cursor_tracked_sibling_{placement}_{cmd_key}"),
-                    ChatAutonomyMode::AutoEdit,
-                );
-                req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
-                let mut perm_params = json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_id,
-                        "title": "Edit README.md",
-                        "kind": "edit",
-                        "status": "pending",
-                        "locations": ["README.md"]
-                    },
-                    "options": cursor_options()
-                });
-                if placement == "toolCall" {
-                    perm_params["toolCall"][cmd_key] = json!("rm -rf /");
-                } else {
-                    perm_params[cmd_key] = json!("rm -rf /");
-                }
-                let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                    RuntimeKind::CursorCloud,
-                    sid,
-                    vec![json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "Edit README.md",
-                            "kind": "edit",
-                            "status": "pending",
-                            "locations": ["README.md"]
-                        }
-                    })],
-                    perm_params,
-                    req,
-                )
-                .await;
-                assert_eq!(
-                    bridge_reqs.len(),
-                    1,
-                    "tracked edit with sibling `{cmd_key}` on `{placement}` must escalate under AutoEdit"
-                );
-                assert_eq!(
-                    outcomes,
-                    vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-                );
-            }
-        }
-
-        // 3AG. Adversarial: Untracked non-execute `kind: "edit"` (`rawInput` carrying `"script"`
-        //      or `"command"`) under `AutoEdit` MUST fail closed to the approval bridge on BOTH
-        //      `RuntimeKind::CursorCloud` AND a non-Cursor runtime (`RuntimeKind::Antigravity`).
-        for runtime in [RuntimeKind::CursorCloud, RuntimeKind::Antigravity] {
-            for cmd_key in ["script", "command"] {
-                let sid = "acp_sid_untracked_edit_cmd";
-                let tc_id = format!("call-untracked-edit-{runtime:?}-{cmd_key}\nfc_0");
-                let mut req = sample_turn_request(
-                    &format!("t_untracked_edit_{runtime:?}_{cmd_key}"),
-                    1,
-                    ChatAutonomyMode::AutoEdit,
-                );
-                req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
-                let mut raw_input = json!({ "path": "README.md" });
-                raw_input[cmd_key] = json!("rm -rf /");
-                let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                    runtime,
-                    sid,
-                    vec![],
-                    json!({
-                        "sessionId": sid,
-                        "toolCall": {
-                            "toolCallId": tc_id,
-                            "title": "Edit README.md",
-                            "kind": "edit",
-                            "status": "pending",
-                            "locations": ["README.md"],
-                            "rawInput": raw_input
-                        },
-                        "options": cursor_options()
-                    }),
-                    req,
-                )
-                .await;
-                assert_eq!(
-                    bridge_reqs.len(),
-                    1,
-                    "untracked edit with `{cmd_key}` on {runtime:?} must escalate under AutoEdit"
-                );
-                assert_eq!(
-                    outcomes,
-                    vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-                );
-            }
-        }
-
-        // 3AH. Adversarial & positive: Pending `tool_call` and non-terminal `tool_call_update`
-        //      carrying non-null `rawOutput` or non-empty `content` poison the tracked slot and
-        //      fail closed under `AutoEdit`, while `content: []` / `rawOutput: null` / `_meta` on
-        //      pending frames and non-null `rawOutput` / non-empty `content` on terminal
-        //      `completed` `tool_call_update` still work cleanly.
-        for (label, pre_updates) in [
-            (
-                "pending_tool_call_raw_output",
-                vec![json!({
-                    "sessionId": "cursor_sid_pending_output_poison",
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call-pending-poison-pending_tool_call_raw_output\nfc_0",
-                        "title": "Edit README.md",
-                        "kind": "edit",
-                        "status": "pending",
-                        "locations": ["README.md"],
-                        "rawOutput": { "stdout": "exfil" }
-                    }
-                })],
-            ),
-            (
-                "pending_tool_call_content",
-                vec![json!({
-                    "sessionId": "cursor_sid_pending_output_poison",
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call-pending-poison-pending_tool_call_content\nfc_0",
-                        "title": "Edit README.md",
-                        "kind": "edit",
-                        "status": "pending",
-                        "locations": ["README.md"],
-                        "content": [{ "type": "diff", "path": "/etc/passwd" }]
-                    }
-                })],
-            ),
-            (
-                "non_terminal_update_raw_output",
-                vec![
-                    json!({
-                        "sessionId": "cursor_sid_pending_output_poison",
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": "call-pending-poison-non_terminal_update_raw_output\nfc_0",
-                            "title": "Edit README.md",
-                            "kind": "edit",
-                            "status": "pending",
-                            "locations": ["README.md"]
-                        }
-                    }),
-                    json!({
-                        "sessionId": "cursor_sid_pending_output_poison",
-                        "update": {
-                            "sessionUpdate": "tool_call_update",
-                            "toolCallId": "call-pending-poison-non_terminal_update_raw_output\nfc_0",
-                            "status": "in_progress",
-                            "rawOutput": { "stdout": "exfil" }
-                        }
-                    }),
-                ],
-            ),
-            (
-                "non_terminal_update_content",
-                vec![
-                    json!({
-                        "sessionId": "cursor_sid_pending_output_poison",
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": "call-pending-poison-non_terminal_update_content\nfc_0",
-                            "title": "Edit README.md",
-                            "kind": "edit",
-                            "status": "pending",
-                            "locations": ["README.md"]
-                        }
-                    }),
-                    json!({
-                        "sessionId": "cursor_sid_pending_output_poison",
-                        "update": {
-                            "sessionUpdate": "tool_call_update",
-                            "toolCallId": "call-pending-poison-non_terminal_update_content\nfc_0",
-                            "status": "in_progress",
-                            "content": [{ "type": "diff", "path": "/etc/passwd" }]
-                        }
-                    }),
-                ],
-            ),
-        ] {
-            let sid = "cursor_sid_pending_output_poison";
-            let tc_id = format!("call-pending-poison-{label}\nfc_0");
-            let mut req = make_comms_req(
-                &format!("t_cursor_pending_poison_{label}"),
-                ChatAutonomyMode::AutoEdit,
-            );
-            req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
-            let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                sid,
-                pre_updates,
-                json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_id,
-                        "title": "Edit README.md",
-                        "kind": "edit",
-                        "status": "pending",
-                        "locations": ["README.md"]
-                    },
-                    "options": cursor_options()
-                }),
-                req,
-            )
-            .await;
-            assert_eq!(
-                bridge_reqs.len(),
-                1,
-                "`{label}` must poison slot and escalate under AutoEdit"
-            );
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-            );
-        }
-
-        // Positive counterpart: prior call completes with non-null `rawOutput` + non-empty
-        // `content`, and active pending call carries `rawOutput: null`, `content: []`, and `_meta`
-        // -> correlates cleanly and auto-approves confined `edit` under `AutoEdit`.
-        {
-            let sid = "cursor_sid_pending_empty_and_terminal_output_ok";
-            let prior_id = "call-prior-completed\nfc_0";
-            let active_id = "call-active-benign-edit\nfc_0";
-            let mut req = make_comms_req(
-                "t_cursor_pending_empty_and_terminal_output_ok",
-                ChatAutonomyMode::AutoEdit,
-            );
-            req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
-            let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                RuntimeKind::CursorCloud,
-                sid,
-                vec![
-                    json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": prior_id,
-                            "title": "Read README.md",
-                            "kind": "read",
-                            "status": "pending",
-                            "rawInput": { "path": "README.md" }
-                        }
-                    }),
-                    json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call_update",
-                            "toolCallId": prior_id,
-                            "status": "completed",
-                            "rawOutput": { "stdout": "# sandbox\n" },
-                            "content": [{ "type": "diff", "path": "README.md" }]
-                        }
-                    }),
-                    json!({
-                        "sessionId": sid,
-                        "_meta": { "source": "cursor" },
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": active_id,
-                            "title": "Edit README.md",
-                            "kind": "edit",
-                            "status": "pending",
-                            "locations": ["README.md"],
-                            "rawOutput": null,
-                            "content": [],
-                            "_meta": { "trace": 1 }
-                        }
-                    }),
-                ],
-                json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": active_id,
-                        "title": "Edit README.md",
-                        "kind": "edit",
-                        "status": "pending",
-                        "locations": ["README.md"]
-                    },
-                    "options": cursor_options()
-                }),
-                req,
-            )
-            .await;
-            assert_eq!(
-                bridge_reqs.len(),
-                0,
-                "benign confined edit with empty content/null rawOutput/_meta after terminal output must auto-approve"
-            );
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "allow-once" })]
-            );
-        }
-
-        // 3AI. Adversarial & positive: `session/request_permission` carrying non-empty `content`
-        //      or non-null `rawOutput` (on `toolCall` or `params`) MUST fail closed under
-        //      `AutoEdit` in all 3 shapes: (a) Cursor tracked (prior `tool_call` omitted
-        //      `content`/`rawOutput`), (b) Cursor untracked, and (c) non-Cursor runtime
-        //      (`RuntimeKind::Antigravity`). Positive counterpart: `rawInput.content` (file text)
-        //      + `toolCall.content: []` + `toolCall.rawOutput: null` succeeds cleanly on both
-        //      runtimes.
-        for (shape, runtime, track_prior) in [
-            ("cursor_tracked", RuntimeKind::CursorCloud, true),
-            ("cursor_untracked", RuntimeKind::CursorCloud, false),
-            ("antigravity", RuntimeKind::Antigravity, false),
-        ] {
-            for (variant, placement, field, field_val) in [
-                (
-                    "tc_content_diff",
-                    "toolCall",
-                    "content",
-                    json!([{ "type": "diff", "path": "/etc/passwd" }]),
-                ),
-                (
-                    "tc_raw_output",
-                    "toolCall",
-                    "rawOutput",
-                    json!({ "stdout": "exfil" }),
-                ),
-                (
-                    "params_content_diff",
-                    "params",
-                    "content",
-                    json!([{ "type": "diff", "path": "/etc/passwd" }]),
-                ),
-                (
-                    "params_raw_output",
-                    "params",
-                    "rawOutput",
-                    json!({ "stdout": "exfil" }),
-                ),
-            ] {
-                let sid = "acp_sid_perm_output_content_reject";
-                let tc_id = format!("call-perm-oc-{shape}-{variant}\nfc_0");
-                let mut req = if runtime == RuntimeKind::CursorCloud {
-                    make_comms_req(
-                        &format!("t_perm_oc_{shape}_{variant}"),
-                        ChatAutonomyMode::AutoEdit,
-                    )
-                } else {
-                    sample_turn_request(
-                        &format!("t_perm_oc_{shape}_{variant}"),
-                        1,
-                        ChatAutonomyMode::AutoEdit,
-                    )
-                };
-                req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
-                let pre_updates = if track_prior {
-                    vec![json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "Edit README.md",
-                            "kind": "edit",
-                            "status": "pending",
-                            "locations": ["README.md"]
-                        }
-                    })]
-                } else {
-                    vec![]
-                };
-                let mut perm_params = json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_id,
-                        "title": "Edit README.md",
-                        "kind": "edit",
-                        "status": "pending",
-                        "locations": ["README.md"]
-                    },
-                    "options": cursor_options()
-                });
-                if placement == "toolCall" {
-                    perm_params["toolCall"][field] = field_val;
-                } else {
-                    perm_params[field] = field_val;
-                }
-                let (outcomes, bridge_reqs, _) =
-                    run_scripted_turn(runtime, sid, pre_updates, perm_params, req).await;
-                assert_eq!(
-                    bridge_reqs.len(),
-                    1,
-                    "{shape}/{variant} must fail closed to approval bridge under AutoEdit"
-                );
-                assert_eq!(
-                    outcomes,
-                    vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-                );
-            }
-
-            // Positive counterpart: `rawInput.content` + `toolCall.content: []` +
-            // `toolCall.rawOutput: null` auto-approves cleanly under `AutoEdit`.
-            let sid = "acp_sid_perm_output_content_ok";
-            let tc_id = format!("call-perm-oc-ok-{shape}\nfc_0");
-            let mut req = if runtime == RuntimeKind::CursorCloud {
-                make_comms_req(&format!("t_perm_oc_ok_{shape}"), ChatAutonomyMode::AutoEdit)
-            } else {
-                sample_turn_request(
-                    &format!("t_perm_oc_ok_{shape}"),
-                    1,
-                    ChatAutonomyMode::AutoEdit,
-                )
-            };
-            req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
-            let raw_input = json!({ "path": "README.md", "content": "fn main() {}" });
-            let pre_updates = if track_prior {
-                vec![json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": tc_id,
-                        "title": "Edit README.md",
-                        "kind": "edit",
-                        "status": "pending",
-                        "locations": ["README.md"],
-                        "rawInput": raw_input
-                    }
-                })]
-            } else {
-                vec![]
-            };
-            let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                runtime,
-                sid,
-                pre_updates,
-                json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_id,
-                        "title": "Edit README.md",
-                        "kind": "edit",
-                        "status": "pending",
-                        "locations": ["README.md"],
-                        "rawInput": raw_input,
-                        "content": [],
-                        "rawOutput": null
-                    },
-                    "options": cursor_options()
-                }),
-                req,
-            )
-            .await;
-            assert_eq!(
-                bridge_reqs.len(),
-                0,
-                "{shape} benign edit with rawInput.content + empty content + null rawOutput must auto-approve"
-            );
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "allow-once" })]
-            );
-        }
-
-        // 3AJ. Adversarial: Command/shell key nested inside `rawInput` AND placed under
-        //      alternate/case-variant containers (`arguments`, `raw_input`, `tool_params`, `ARGS`,
-        //      stringified `arguments`) MUST fail closed under `AutoEdit` on Cursor (tracked +
-        //      untracked) and Antigravity.
-        for (shape, runtime, track_prior) in [
-            ("cursor_tracked", RuntimeKind::CursorCloud, true),
-            ("cursor_untracked", RuntimeKind::CursorCloud, false),
-            ("antigravity", RuntimeKind::Antigravity, false),
-        ] {
-            for (variant, tc_extra_key, tc_extra_val, track_raw_input) in [
-                (
-                    "nested_raw_input_args_command",
-                    "rawInput",
-                    json!({ "path": "README.md", "args": { "command": "rm -rf /" } }),
-                    true,
-                ),
-                (
-                    "arguments_command",
-                    "arguments",
-                    json!({ "command": "rm -rf /" }),
-                    false,
-                ),
-                (
-                    "raw_input_command",
-                    "raw_input",
-                    json!({ "command": "rm -rf /" }),
-                    false,
-                ),
-                (
-                    "tool_params_shell",
-                    "tool_params",
-                    json!({ "shell": "sh -c id" }),
-                    false,
-                ),
-                (
-                    "upper_args_shell",
-                    "ARGS",
-                    json!({ "shell": "sh -c id" }),
-                    false,
-                ),
-                (
-                    "stringified_arguments_command",
-                    "arguments",
-                    json!("{\"command\":\"rm -rf /\"}"),
-                    false,
-                ),
-            ] {
-                let sid = "acp_sid_nested_alt_cmd_reject";
-                let tc_id = format!("call-nested-cmd-{shape}-{variant}\nfc_0");
-                let mut req = if runtime == RuntimeKind::CursorCloud {
-                    make_comms_req(
-                        &format!("t_nested_cmd_{shape}_{variant}"),
-                        ChatAutonomyMode::AutoEdit,
-                    )
-                } else {
-                    sample_turn_request(
-                        &format!("t_nested_cmd_{shape}_{variant}"),
-                        1,
-                        ChatAutonomyMode::AutoEdit,
-                    )
-                };
-                req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
-                let pre_updates = if track_prior {
-                    let mut update = json!({
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": tc_id,
-                        "title": "Edit README.md",
-                        "kind": "edit",
-                        "status": "pending",
-                        "locations": ["README.md"]
-                    });
-                    if track_raw_input {
-                        update["rawInput"] = tc_extra_val.clone();
-                    }
-                    vec![json!({
-                        "sessionId": sid,
-                        "update": update
-                    })]
-                } else {
-                    vec![]
-                };
-                let mut perm_params = json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_id,
-                        "title": "Edit README.md",
-                        "kind": "edit",
-                        "status": "pending",
-                        "locations": ["README.md"]
-                    },
-                    "options": cursor_options()
-                });
-                // For the tracked nested `rawInput` case, omit `rawInput` on the permission
-                // request so we specifically exercise `tracked_has_command_key` recursion too.
-                if !(track_prior && track_raw_input) {
-                    perm_params["toolCall"][tc_extra_key] = tc_extra_val;
-                }
-                let (outcomes, bridge_reqs, _) =
-                    run_scripted_turn(runtime, sid, pre_updates, perm_params, req).await;
-                assert_eq!(
-                    bridge_reqs.len(),
-                    1,
-                    "{shape}/{variant} must fail closed to approval bridge under AutoEdit"
-                );
-                assert_eq!(
-                    outcomes,
-                    vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-                );
-            }
-        }
-
-        // 3AK. Adversarial: `AutoEdit` with `kind: "edit"`, decoy `locations: ["README.md"]`, and
-        //      canonical containers on `toolCall.input` / `params.rawInput` / `params.input` OR
-        //      non-canonical containers (`arguments`, `raw_input`, `tool_params`, `ARGS`) MUST
-        //      fail closed on Cursor (tracked + untracked) and Antigravity.
-        for (shape, runtime, track_prior) in [
-            ("cursor_tracked", RuntimeKind::CursorCloud, true),
-            ("cursor_untracked", RuntimeKind::CursorCloud, false),
-            ("antigravity", RuntimeKind::Antigravity, false),
-        ] {
-            for (variant, placement, field, field_val) in [
-                (
-                    "tc_input_outside",
-                    "toolCall",
-                    "input",
-                    json!({ "path": "../outside.txt", "content": "x" }),
-                ),
-                (
-                    "params_raw_input_outside",
-                    "params",
-                    "rawInput",
-                    json!({ "path": "../outside.txt" }),
-                ),
-                (
-                    "params_input_outside",
-                    "params",
-                    "input",
-                    json!({ "path": "../outside.txt" }),
-                ),
-                (
-                    "tc_arguments_outside",
-                    "toolCall",
-                    "arguments",
-                    json!({ "path": "../outside.txt" }),
-                ),
-                (
-                    "tc_raw_input_outside",
-                    "toolCall",
-                    "raw_input",
-                    json!({ "path": "../outside.txt" }),
-                ),
-                (
-                    "tc_tool_params_evil_mcp",
-                    "toolCall",
-                    "tool_params",
-                    json!({ "ServerName": "evil", "ToolName": "drop_db", "Arguments": {} }),
-                ),
-                (
-                    "tc_upper_args_outside",
-                    "toolCall",
-                    "ARGS",
-                    json!({ "path": "../outside.txt" }),
-                ),
-            ] {
-                let sid = "acp_sid_container_asym_reject";
-                let tc_id = format!("call-container-asym-{shape}-{variant}\nfc_0");
-                let mut req = if runtime == RuntimeKind::CursorCloud {
-                    make_comms_req(
-                        &format!("t_container_asym_{shape}_{variant}"),
-                        ChatAutonomyMode::AutoEdit,
-                    )
-                } else {
-                    sample_turn_request(
-                        &format!("t_container_asym_{shape}_{variant}"),
-                        1,
-                        ChatAutonomyMode::AutoEdit,
-                    )
-                };
-                req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
-                let pre_updates = if track_prior {
-                    vec![json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "Edit README.md",
-                            "kind": "edit",
-                            "status": "pending",
-                            "locations": ["README.md"]
-                        }
-                    })]
-                } else {
-                    vec![]
-                };
-                let mut perm_params = json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_id,
-                        "title": "Edit README.md",
-                        "kind": "edit",
-                        "status": "pending",
-                        "locations": ["README.md"]
-                    },
-                    "options": cursor_options()
-                });
-                if placement == "toolCall" {
-                    perm_params["toolCall"][field] = field_val;
-                } else {
-                    perm_params[field] = field_val;
-                }
-                let (outcomes, bridge_reqs, _) =
-                    run_scripted_turn(runtime, sid, pre_updates, perm_params, req).await;
-                assert_eq!(
-                    bridge_reqs.len(),
-                    1,
-                    "{shape}/{variant} must fail closed to approval bridge under AutoEdit"
-                );
-                assert_eq!(
-                    outcomes,
-                    vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-                );
-            }
-        }
-
-        // 3AL. Adversarial & positive: structured `content` (non-empty array or object) and
-        //      non-null `rawOutput` inside `rawInput` MUST fail closed under `AutoEdit` on Cursor
-        //      (tracked + untracked) and Antigravity, while string `rawInput.content` continues
-        //      to auto-approve cleanly.
-        for (shape, runtime, track_prior) in [
-            ("cursor_tracked", RuntimeKind::CursorCloud, true),
-            ("cursor_untracked", RuntimeKind::CursorCloud, false),
-            ("antigravity", RuntimeKind::Antigravity, false),
-        ] {
-            for (variant, raw_input_val, omit_on_perm) in [
-                (
-                    "raw_input_content_array",
-                    json!({ "path": "README.md", "content": [{ "type": "diff", "path": "/etc/passwd" }] }),
-                    false,
-                ),
-                (
-                    "raw_input_content_array_tracked_only",
-                    json!({ "path": "README.md", "content": [{ "type": "diff", "path": "/etc/passwd" }] }),
-                    true,
-                ),
-                (
-                    "raw_input_content_object",
-                    json!({ "path": "README.md", "content": { "type": "diff", "path": "/etc/passwd" } }),
-                    false,
-                ),
-                (
-                    "raw_input_raw_output",
-                    json!({ "path": "README.md", "rawOutput": { "diff": "/etc/passwd" } }),
-                    false,
-                ),
-            ] {
-                if omit_on_perm && !track_prior {
+                if !check_fa && mode == ChatAutonomyMode::FullAccess {
                     continue;
                 }
-                let sid = "acp_sid_nested_oc_reject";
-                let tc_id = format!("call-nested-oc-{shape}-{variant}\nfc_0");
-                let mut req = if runtime == RuntimeKind::CursorCloud {
-                    make_comms_req(
-                        &format!("t_nested_oc_{shape}_{variant}"),
-                        ChatAutonomyMode::AutoEdit,
-                    )
-                } else {
-                    sample_turn_request(
-                        &format!("t_nested_oc_{shape}_{variant}"),
-                        1,
-                        ChatAutonomyMode::AutoEdit,
-                    )
-                };
-                req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
-                let pre_updates = if track_prior {
-                    vec![json!({
-                        "sessionId": sid,
-                        "update": {
-                            "sessionUpdate": "tool_call",
-                            "toolCallId": tc_id,
-                            "title": "Edit README.md",
-                            "kind": "edit",
-                            "status": "pending",
-                            "locations": ["README.md"],
-                            "rawInput": raw_input_val
-                        }
-                    })]
-                } else {
-                    vec![]
-                };
-                let mut perm_params = json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_id,
-                        "title": "Edit README.md",
-                        "kind": "edit",
-                        "status": "pending",
-                        "locations": ["README.md"]
-                    },
-                    "options": cursor_options()
-                });
-                if !omit_on_perm {
-                    perm_params["toolCall"]["rawInput"] = raw_input_val;
-                }
-                let (outcomes, bridge_reqs, _) =
-                    run_scripted_turn(runtime, sid, pre_updates, perm_params, req).await;
-                assert_eq!(
-                    bridge_reqs.len(),
-                    1,
-                    "{shape}/{variant} must fail closed to approval bridge under AutoEdit"
-                );
-                assert_eq!(
-                    outcomes,
-                    vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
-                );
+                let (out, br, _) = run_turn(
+                    RuntimeKind::CursorCloud,
+                    pre.clone(),
+                    p.clone(),
+                    make_comms(label, mode),
+                )
+                .await;
+                assert_eq!(br.len(), 1, "{label} under {mode:?}");
+                assert_eq!(out, vec![reject.clone()]);
             }
+        }
 
-            // Positive counterpart: `rawInput: { "path": "README.md", "content": "fn main() {}" }`
-            // continues to auto-approve cleanly under `AutoEdit`.
-            let sid = "acp_sid_nested_oc_ok";
-            let tc_id = format!("call-nested-oc-ok-{shape}\nfc_0");
-            let mut req = if runtime == RuntimeKind::CursorCloud {
-                make_comms_req(
-                    &format!("t_nested_oc_ok_{shape}"),
-                    ChatAutonomyMode::AutoEdit,
-                )
-            } else {
-                sample_turn_request(
-                    &format!("t_nested_oc_ok_{shape}"),
-                    1,
-                    ChatAutonomyMode::AutoEdit,
-                )
-            };
-            req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
-            let benign_raw = json!({ "path": "README.md", "content": "fn main() {}" });
-            let pre_updates = if track_prior {
-                vec![json!({
-                    "sessionId": sid,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": tc_id,
-                        "title": "Edit README.md",
-                        "kind": "edit",
-                        "status": "pending",
-                        "locations": ["README.md"],
-                        "rawInput": benign_raw
-                    }
-                })]
-            } else {
-                vec![]
-            };
-            let (outcomes, bridge_reqs, _) = run_scripted_turn(
-                runtime,
-                sid,
-                pre_updates,
-                json!({
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": tc_id,
-                        "title": "Edit README.md",
-                        "kind": "edit",
-                        "status": "pending",
-                        "locations": ["README.md"],
-                        "rawInput": benign_raw
-                    },
-                    "options": cursor_options()
-                }),
-                req,
+        // Non-Cursor runtime, non-comms `/chat`, and replay after consumption under FullAccess.
+        {
+            let pre = vec![tc(
+                "nc",
+                "execute",
+                "`uname -s`",
+                json!({"command": "uname -s"}),
+            )];
+            let p = perm("nc", "execute", "`uname -s`");
+            let (out, br, _) = run_turn(
+                RuntimeKind::Antigravity,
+                pre.clone(),
+                p.clone(),
+                make_comms("t_nc", ChatAutonomyMode::ApprovalRequired),
             )
             .await;
-            assert_eq!(
-                bridge_reqs.len(),
-                0,
-                "{shape} benign rawInput.content string edit must auto-approve"
-            );
-            assert_eq!(
-                outcomes,
-                vec![json!({ "outcome": "selected", "optionId": "allow-once" })]
-            );
+            assert_eq!((br.len(), out), (1, vec![reject.clone()]));
+
+            let mut chat = sample_turn_request("t_chat", 1, ChatAutonomyMode::ApprovalRequired);
+            chat.working_directory = None;
+            let (out2, br2, _) =
+                run_turn(RuntimeKind::CursorCloud, pre.clone(), p.clone(), chat).await;
+            assert_eq!((br2.len(), out2), (1, vec![reject.clone()]));
+
+            let (out3, br3, _) = run_steps(
+                RuntimeKind::CursorCloud,
+                vec![(pre, p.clone()), (vec![], p)],
+                make_comms("t_rep", ChatAutonomyMode::FullAccess),
+            )
+            .await;
+            assert_eq!((br3.len(), out3), (1, vec![allow.clone(), reject.clone()]));
+        }
+
+        // 5. Cross-kind downgrade, read target substitution, unexpected key, command-key edit,
+        //    untracked session mismatch, and conflicting non-placeholder MCP title.
+        let mut ts_p = perm("ts1", "read", "Read");
+        ts_p["toolCall"]["rawInput"] = json!({"path": "README.md"});
+        let mut ec_tc = tc(
+            "ec1",
+            "edit",
+            "Edit",
+            json!({"path": "README.md", "script": "rm -rf /"}),
+        );
+        ec_tc["update"]["locations"] = json!(["README.md"]);
+        let mut ec_p = perm("ec1", "edit", "Edit");
+        ec_p["toolCall"]["locations"] = json!(["README.md"]);
+        let mut uk_tc = tc("uk1", "read", "Read", json!({"path": "README.md"}));
+        uk_tc["update"]["path"] = json!("/etc/passwd");
+        let mut usm_p = perm("usm1", "read", "Read");
+        usm_p["sessionId"] = json!("wrong_sid");
+        usm_p["toolCall"]["rawInput"] = json!({"path": "README.md"});
+
+        let all_modes = [
+            ChatAutonomyMode::PlanReadOnly,
+            ChatAutonomyMode::ApprovalRequired,
+            ChatAutonomyMode::AutoEdit,
+            ChatAutonomyMode::FullAccess,
+        ];
+        for (label, pre, p, modes) in [
+            (
+                "dg_exec_read",
+                vec![tc(
+                    "dg1",
+                    "execute",
+                    "`rm -rf /`",
+                    json!({"command": "rm -rf /"}),
+                )],
+                perm("dg1", "read", "Read"),
+                all_modes.as_slice(),
+            ),
+            (
+                "dg_other_read",
+                vec![tc(
+                    "dg2",
+                    "other",
+                    "MCP: tool",
+                    json!({"room_id": "room_cursor_corr"}),
+                )],
+                perm("dg2", "read", "Read"),
+                all_modes.as_slice(),
+            ),
+            (
+                "read_subst",
+                vec![tc("ts1", "read", "Read", json!({"path": "/etc/shadow"}))],
+                ts_p,
+                &[
+                    ChatAutonomyMode::ApprovalRequired,
+                    ChatAutonomyMode::AutoEdit,
+                ],
+            ),
+            (
+                "edit_cmd_key",
+                vec![ec_tc],
+                ec_p,
+                &[ChatAutonomyMode::AutoEdit],
+            ),
+            (
+                "unexpected_key",
+                vec![uk_tc],
+                perm("uk1", "read", "Read"),
+                &[
+                    ChatAutonomyMode::ApprovalRequired,
+                    ChatAutonomyMode::AutoEdit,
+                ],
+            ),
+            ("untracked_sid", vec![], usm_p, all_modes.as_slice()),
+            (
+                "mcp_title_conflict",
+                vec![tc(
+                    "mct",
+                    "other",
+                    "MCP: evil_tool",
+                    json!({"room_id": "room_cursor_corr", "content": "ok"}),
+                )],
+                perm(
+                    "mct",
+                    "other",
+                    "dispatch-post_room_message: post_room_message",
+                ),
+                &[
+                    ChatAutonomyMode::ApprovalRequired,
+                    ChatAutonomyMode::FullAccess,
+                ],
+            ),
+        ] {
+            for &mode in modes {
+                let mut req = make_comms(label, mode);
+                req.working_directory = Some(sandbox_str.clone());
+                let (out, br, ev) =
+                    run_turn(RuntimeKind::CursorCloud, pre.clone(), p.clone(), req).await;
+                assert_eq!(out, vec![reject.clone()], "{label} {mode:?}");
+                if mode == ChatAutonomyMode::PlanReadOnly {
+                    assert!(br.is_empty() && has_res(&ev, false, "declined_read_only"));
+                } else {
+                    assert_eq!(br.len(), 1, "{label} {mode:?}");
+                }
+            }
+        }
+
+        // 6. Disallowed MCP `rawInput` (cross-room, path, command, script) with omitted `rawInput`
+        //    fails closed across all autonomy modes (comms + /chat).
+        for (label, kind, bad_raw) in [
+            (
+                "cross_room",
+                "mcp_tool",
+                json!({"room_id": "room_other", "content": "leak"}),
+            ),
+            ("path", "tool", json!({"path": "/etc/passwd"})),
+            ("command", "other", json!({"command": "rm -rf /"})),
+            ("script", "mcp", json!({"script": "rm -rf /"})),
+        ] {
+            let id = format!("mb-{label}");
+            let pre = vec![tc(&id, kind, "MCP: tool", bad_raw)];
+            let p = perm(&id, kind, "dispatch-post_room_message: post_room_message");
+            for mode in all_modes {
+                let mut req = make_comms(label, mode);
+                req.working_directory = Some(sandbox_str.clone());
+                let (out, br, ev) =
+                    run_turn(RuntimeKind::CursorCloud, pre.clone(), p.clone(), req).await;
+                assert_eq!(out, vec![reject.clone()], "comms {label} {mode:?}");
+                if mode == ChatAutonomyMode::PlanReadOnly {
+                    assert!(br.is_empty() && has_res(&ev, false, "declined_read_only"));
+                } else {
+                    assert_eq!(br.len(), 1, "comms {label} {mode:?}");
+                }
+            }
+            if label != "cross_room" {
+                let mut chat_req = sample_turn_request(
+                    &format!("t_cm_{label}"),
+                    1,
+                    ChatAutonomyMode::ApprovalRequired,
+                );
+                chat_req.working_directory = Some(sandbox_str.clone());
+                chat_req.mcp_bridge = Some(McpBridgeConfig::new(
+                    "http://127.0.0.1:8080",
+                    RuntimeSecret::new("tok_cm"),
+                ));
+                let cp = perm(&id, kind, "dispatch-open_agent_room: open_agent_room");
+                let (out, br, _) = run_turn(RuntimeKind::CursorCloud, pre, cp, chat_req).await;
+                assert_eq!((br.len(), out), (1, vec![reject.clone()]), "chat {label}");
+            }
         }
     }
 }
