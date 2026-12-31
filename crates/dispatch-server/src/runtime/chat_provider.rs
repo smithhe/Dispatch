@@ -4,7 +4,7 @@
 //! Designed so additional chat harnesses (e.g. Claude Code, OpenCode, etc.) can be added as
 //! standalone adapter modules implementing [`HarnessProvider`] without modifying turn orchestration.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -1008,7 +1008,7 @@ fn extract_command_value(val: &Value) -> Option<String> {
     }
     if let Some(obj) = val.as_object() {
         let mut obj_cmds = Vec::new();
-        for key in ["command", "cmd", "CommandLine"] {
+        for key in ["command", "cmd", "CommandLine", "parsedCmd", "argv"] {
             if let Some(extracted) = obj.get(key).and_then(extract_command_value)
                 && !obj_cmds.contains(&extracted)
             {
@@ -4046,11 +4046,11 @@ fn classify_acp_permission_request(
     let mut titles = Vec::new();
     let mut raw_input_hints = Vec::new();
     let mut normalized_raw_inputs: Vec<Value> = Vec::new();
-    for tc in &tool_calls {
-        collect_non_empty_strings(tc.get("kind"), &mut kind_strings);
-        collect_non_empty_strings(tc.get("title"), &mut titles);
-        for input_key in ["rawInput", "args"] {
-            if let Some(ri) = tc.get(input_key) {
+    let mut collect_input_container = |container: &Value| {
+        for input_key in ["rawInput", "input", "args"] {
+            if let Some(ri) = container.get(input_key)
+                && !ri.is_null()
+            {
                 let hint = match ri.as_str() {
                     Some(s) => s.to_string(),
                     None => ri.to_string(),
@@ -4068,7 +4068,13 @@ fn classify_acp_permission_request(
                 }
             }
         }
+    };
+    for tc in &tool_calls {
+        collect_non_empty_strings(tc.get("kind"), &mut kind_strings);
+        collect_non_empty_strings(tc.get("title"), &mut titles);
+        collect_input_container(tc);
     }
+    collect_input_container(params_view);
     // Rank multiple collided `kind` strings in 3 tiers so `AutoEdit` and classification always
     // observe the most privileged operation:
     //   1. Non-auto-approvable kinds (`execute`, `terminal`, unknown)
@@ -4117,7 +4123,7 @@ fn classify_acp_permission_request(
     cmd_containers.extend(tool_calls.iter().copied());
     cmd_containers.extend(normalized_raw_inputs.iter());
     for container in cmd_containers {
-        for key in ["command", "cmd", "CommandLine"] {
+        for key in ["command", "cmd", "CommandLine", "parsedCmd", "argv"] {
             if let Some(c) = container.get(key).and_then(extract_command_value)
                 && !unique_commands.contains(&c)
             {
@@ -5332,8 +5338,8 @@ fn is_verified_dispatch_chat_mcp_permission_request(params: &Value) -> bool {
 /// Explicitly disallowed shell/interpreter/network/mutation commands (in addition to the strict
 /// read-only command allowlist below).
 const FORBIDDEN_READ_ONLY_SHELL_COMMANDS: &[&str] = &[
-    "eval", "exec", "sh", "bash", "zsh", "dash", "fish", "python", "python3", "node", "perl",
-    "ruby", "sed", "awk", "xargs", "env", "printenv", "set", "export", "curl", "wget", "ssh",
+    "eval", "exec", "cd", "sh", "bash", "zsh", "dash", "fish", "python", "python3", "node", "perl",
+    "ruby", "jq", "sed", "awk", "xargs", "env", "printenv", "set", "export", "curl", "wget", "ssh",
     "scp", "rsync", "chmod", "chown", "rm", "mv", "cp", "touch", "mkdir", "tee", "dd", "sudo",
     "su",
 ];
@@ -5379,7 +5385,11 @@ const ALLOWED_NATIVE_EXECUTE_TOOL_NAMES: &[&str] = &[
     "command",
 ];
 
-fn contains_forbidden_raw_shell_chars(raw: &str) -> bool {
+const MAX_READ_ONLY_PIPELINE_SEGMENTS: usize = 8;
+
+/// Characters/sequences rejected unconditionally anywhere in a read-only shell command string,
+/// including inside single or double quotes.
+fn contains_always_forbidden_raw_shell_chars(raw: &str) -> bool {
     if raw
         .bytes()
         .any(|b| b == 0 || b == b'\n' || b == b'\r' || (b < 0x20 && b != b'\t') || b == 0x7f)
@@ -5389,17 +5399,26 @@ fn contains_forbidden_raw_shell_chars(raw: &str) -> bool {
     if raw.contains("$(") || raw.contains("${") {
         return true;
     }
-    raw.bytes()
-        .any(|b| matches!(b, b';' | b'|' | b'&' | b'`' | b'<' | b'>' | b'\\'))
+    raw.bytes().any(|b| matches!(b, b'`' | b'<' | b'>' | b'\\'))
 }
 
-/// Simple fail-closed POSIX-like tokenizer for read-only shell command inspection.
-///
-/// Rejects empty input, control characters, shell metacharacters (`;`, `|`, `&`, `` ` ``,
-/// `$(`, `${`, `<`, `>`, `\`), unclosed quotes, unquoted `$`/`(`/`)`/`*`/`?`/`[`/`]`/`{`/`}`/`~`/`!`/`#`,
-/// and `$`/`` ` ``/`\` inside double quotes.
-fn parse_simple_posix_tokens(command: &str) -> Option<Vec<String>> {
-    if command.trim().is_empty() || contains_forbidden_raw_shell_chars(command) {
+fn contains_forbidden_raw_shell_chars(raw: &str) -> bool {
+    if contains_always_forbidden_raw_shell_chars(raw) {
+        return true;
+    }
+    raw.bytes().any(|b| matches!(b, b';' | b'|' | b'&'))
+}
+
+fn parse_posix_tokens_inner(command: &str, allow_quoted_chain_ops: bool) -> Option<Vec<String>> {
+    if command.trim().is_empty() {
+        return None;
+    }
+    let has_forbidden = if allow_quoted_chain_ops {
+        contains_always_forbidden_raw_shell_chars(command)
+    } else {
+        contains_forbidden_raw_shell_chars(command)
+    };
+    if has_forbidden {
         return None;
     }
 
@@ -5440,6 +5459,9 @@ fn parse_simple_posix_tokens(command: &str) -> Option<Vec<String>> {
                 '$' | '(' | ')' | '*' | '?' | '[' | ']' | '{' | '}' | '~' | '!' | '#' => {
                     return None;
                 }
+                '|' | '&' | ';' => {
+                    return None;
+                }
                 c => {
                     current.push(c);
                     in_token = true;
@@ -5460,6 +5482,134 @@ fn parse_simple_posix_tokens(command: &str) -> Option<Vec<String>> {
     } else {
         Some(tokens)
     }
+}
+
+/// Simple fail-closed POSIX-like tokenizer for read-only shell command inspection.
+///
+/// Rejects empty input, control characters, shell metacharacters (`;`, `|`, `&`, `` ` ``,
+/// `$(`, `${`, `<`, `>`, `\`), unclosed quotes, unquoted `$`/`(`/`)`/`*`/`?`/`[`/`]`/`{`/`}`/`~`/`!`/`#`,
+/// and `$`/`` ` ``/`\` inside double quotes.
+#[cfg(test)]
+fn parse_simple_posix_tokens(command: &str) -> Option<Vec<String>> {
+    parse_posix_tokens_inner(command, false)
+}
+
+/// Quote-aware fail-closed splitter for read-only shell pipelines and chains.
+///
+/// Splits ONLY on unquoted `|`, `&&`, `||`, and `;`, returning `(argv, receives_stdin_pipe)` per
+/// segment (`receives_stdin_pipe` is `false` for segment 0 and `true` ONLY when the immediately
+/// preceding separator was a single `|` pipe).
+///
+/// Rejects:
+/// - Control chars, NUL, `\n`, `\r`, `` ` ``, `$(`, `${`, `<`, `>`, `\` anywhere (even inside quotes)
+/// - `$`, `` ` ``, `\` inside double quotes
+/// - Unquoted `$`, `(`, `)`, `*`, `?`, `[`, `]`, `{`, `}`, `~`, `!`, `#`
+/// - Standalone `&`, `|&`, `;;`, `&&&`, `|||`, leading/trailing/adjacent operators, empty segments,
+///   unclosed quotes, and commands exceeding [`MAX_READ_ONLY_PIPELINE_SEGMENTS`] segments.
+fn split_read_only_shell_segments(command: &str) -> Option<Vec<(Vec<String>, bool)>> {
+    if command.trim().is_empty() || contains_always_forbidden_raw_shell_chars(command) {
+        return None;
+    }
+
+    let mut raw_segments: Vec<(&str, bool)> = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut seg_start = 0usize;
+    let mut current_receives_stdin_pipe = false;
+    let mut idx = 0usize;
+
+    while idx < command.len() {
+        let ch = command[idx..].chars().next()?;
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                }
+                idx += ch.len_utf8();
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '$' || ch == '`' || ch == '\\' {
+                    return None;
+                }
+                idx += ch.len_utf8();
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    idx += 1;
+                }
+                '$' | '(' | ')' | '*' | '?' | '[' | ']' | '{' | '}' | '~' | '!' | '#' => {
+                    return None;
+                }
+                '|' | '&' | ';' => {
+                    let seg = &command[seg_start..idx];
+                    if seg.trim().is_empty() {
+                        return None;
+                    }
+                    let rest = &command[idx..];
+                    let (op_len, next_receives_stdin_pipe) =
+                        if rest.starts_with("&&") || rest.starts_with("||") {
+                            (2usize, false)
+                        } else if rest.starts_with("|&") {
+                            return None;
+                        } else if ch == '|' {
+                            (1usize, true)
+                        } else if ch == ';' {
+                            (1usize, false)
+                        } else {
+                            // Standalone `&` (backgrounding) is strictly rejected.
+                            return None;
+                        };
+                    let after_op = idx + op_len;
+                    if command
+                        .as_bytes()
+                        .get(after_op)
+                        .is_some_and(|b| matches!(b, b'|' | b'&' | b';'))
+                    {
+                        return None;
+                    }
+                    raw_segments.push((seg, current_receives_stdin_pipe));
+                    if raw_segments.len() >= MAX_READ_ONLY_PIPELINE_SEGMENTS {
+                        return None;
+                    }
+                    current_receives_stdin_pipe = next_receives_stdin_pipe;
+                    idx = after_op;
+                    seg_start = after_op;
+                }
+                _ => {
+                    idx += ch.len_utf8();
+                }
+            },
+            Some(_) => return None,
+        }
+    }
+
+    if quote.is_some() {
+        return None;
+    }
+    let tail = &command[seg_start..];
+    if tail.trim().is_empty() {
+        return None;
+    }
+    raw_segments.push((tail, current_receives_stdin_pipe));
+    if raw_segments.is_empty() || raw_segments.len() > MAX_READ_ONLY_PIPELINE_SEGMENTS {
+        return None;
+    }
+
+    // Tokenize each already-split segment allowing literal `;`/`|`/`&` ONLY inside single or
+    // double quotes (still strictly rejecting unquoted `;`/`|`/`&` and all always-forbidden raw
+    // shell characters). Downstream command verification restricts quoted `;`/`|`/`&` solely to
+    // top-level shell wrappers and explicit literal pattern/delimiter/character-set operands.
+    let mut segments = Vec::with_capacity(raw_segments.len());
+    for (raw_seg, receives_stdin_pipe) in raw_segments {
+        let tokens = parse_posix_tokens_inner(raw_seg, true)?;
+        if tokens.is_empty() {
+            return None;
+        }
+        segments.push((tokens, receives_stdin_pipe));
+    }
+    Some(segments)
 }
 
 fn is_windows_drive_or_unc_path(trimmed: &str) -> bool {
@@ -5652,6 +5802,7 @@ fn is_confined_read_only_path_in_cwd(
         || candidate != candidate.trim()
         || candidate.starts_with('=')
         || contains_path_glob_or_brace_chars(candidate)
+        || contains_forbidden_raw_shell_chars(candidate)
     {
         return false;
     }
@@ -7208,6 +7359,142 @@ fn is_safe_find_numeric_arg(val: &str) -> bool {
     is_ascii_uint(digits)
 }
 
+fn is_positive_ascii_uint(s: &str) -> bool {
+    is_ascii_uint(s) && s.parse::<u64>().is_ok_and(|n| n >= 1)
+}
+
+fn is_safe_sort_key_pos(pos: &str) -> bool {
+    if pos.is_empty() {
+        return false;
+    }
+    let bytes = pos.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if !is_positive_ascii_uint(&pos[..i]) {
+        return false;
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        let char_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if !is_positive_ascii_uint(&pos[char_start..i]) {
+            return false;
+        }
+    }
+    bytes[i..].iter().all(|b| {
+        matches!(
+            b,
+            b'b' | b'd' | b'f' | b'g' | b'h' | b'i' | b'M' | b'n' | b'R' | b'r' | b'V'
+        )
+    })
+}
+
+fn is_safe_sort_keydef(s: &str) -> bool {
+    if let Some((pos1, pos2)) = s.split_once(',') {
+        !pos2.contains(',') && is_safe_sort_key_pos(pos1) && is_safe_sort_key_pos(pos2)
+    } else {
+        is_safe_sort_key_pos(s)
+    }
+}
+
+fn is_safe_cut_list(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    s.split(',').all(|item| {
+        if item.is_empty() {
+            return false;
+        }
+        if let Some((start, end)) = item.split_once('-') {
+            if end.contains('-') {
+                return false;
+            }
+            match (start.is_empty(), end.is_empty()) {
+                (true, true) => false,
+                (true, false) => is_positive_ascii_uint(end),
+                (false, true) => is_positive_ascii_uint(start),
+                (false, false) => {
+                    is_positive_ascii_uint(start)
+                        && is_positive_ascii_uint(end)
+                        && start.parse::<u64>().ok() <= end.parse::<u64>().ok()
+                }
+            }
+        } else {
+            is_positive_ascii_uint(item)
+        }
+    })
+}
+
+/// Validates a read-only `date +<format>` operand, capping `strftime` numeric field widths
+/// (`<= 32` per directive and `<= 256` cumulative width budget) so padded directives like
+/// `+%999999999Y` cannot trigger memory/output exhaustion.
+fn is_safe_date_format(fmt: &str) -> bool {
+    if !fmt.starts_with('+')
+        || fmt.len() > 128
+        || contains_forbidden_raw_shell_chars(fmt)
+        || !fmt.bytes().all(|b| (0x20..=0x7e).contains(&b))
+    {
+        return false;
+    }
+    let bytes = &fmt.as_bytes()[1..];
+    let mut i = 0usize;
+    let mut total_width_budget = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            return false;
+        }
+        if bytes[i] == b'%' {
+            i += 1;
+            continue;
+        }
+        while i < bytes.len() && matches!(bytes[i], b'-' | b'_' | b'0' | b'^' | b'#' | b'+') {
+            i += 1;
+        }
+        let mut width = 0usize;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            width = width
+                .saturating_mul(10)
+                .saturating_add((bytes[i] - b'0') as usize);
+            if width > 32 {
+                return false;
+            }
+            i += 1;
+        }
+        total_width_budget = total_width_budget.saturating_add(width);
+        if total_width_budget > 256 {
+            return false;
+        }
+        let mut colons = 0usize;
+        while i < bytes.len() && bytes[i] == b':' {
+            colons += 1;
+            if colons > 3 {
+                return false;
+            }
+            i += 1;
+        }
+        if i + 1 < bytes.len()
+            && matches!(bytes[i], b'E' | b'O')
+            && bytes[i + 1].is_ascii_alphabetic()
+        {
+            i += 1;
+        }
+        if i >= bytes.len() || !bytes[i].is_ascii_alphabetic() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Fail-closed verifier for pre-tokenized shell argv slices (`Vec<String>` / `&[String]`)
 /// permitting ONLY curated read-only inspection commands with explicit positive option allowlists
 /// and strict path confinement within `ws_path` (resolving relative path operands against
@@ -7217,6 +7504,7 @@ fn is_safe_read_only_shell_argv_in_cwd(
     ws_path: &Path,
     effective_cwd: &Path,
     allow_git_read_only: bool,
+    receives_stdin_pipe: bool,
 ) -> bool {
     let Some(ws_str) = ws_path.to_str() else {
         return false;
@@ -7229,7 +7517,7 @@ fn is_safe_read_only_shell_argv_in_cwd(
     }
 
     for tok in argv {
-        if tok.is_empty() || contains_forbidden_raw_shell_chars(tok) {
+        if tok.is_empty() || contains_always_forbidden_raw_shell_chars(tok) {
             return false;
         }
     }
@@ -7249,6 +7537,15 @@ fn is_safe_read_only_shell_argv_in_cwd(
         if token_arg_has_sensitive_value(arg, Some(ws_str)) {
             return false;
         }
+    }
+
+    // Reject `;`, `|`, `&` across all arguments of every command except the explicit
+    // pattern/delimiter/character-set commands, which enforce `contains_forbidden_raw_shell_chars`
+    // on all paths and non-pattern/non-delimiter tokens below.
+    if !matches!(program, "grep" | "egrep" | "fgrep" | "rg" | "cut" | "tr")
+        && args.iter().any(|a| contains_forbidden_raw_shell_chars(a))
+    {
+        return false;
     }
 
     match program {
@@ -7276,6 +7573,76 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     | "--operating-system"
             ) || is_short_flag_cluster(a.as_str(), &['a', 's', 'n', 'r', 'v', 'm', 'p', 'i', 'o'])
         }),
+        "echo" => {
+            // Allow optional leading `-n` / `-E` flags before non-`-`-prefixed literal text
+            // arguments; reject escape-enabling flags (`-e`, `-ne`, `-en`), trailing flags,
+            // overlong tokens/totals, Unicode control characters (including C1 controls), and any
+            // forbidden raw shell characters.
+            if args.len() > 64 {
+                return false;
+            }
+            let mut saw_positional = false;
+            let mut total_bytes = 0usize;
+            for arg in args {
+                let a = arg.as_str();
+                total_bytes = total_bytes.saturating_add(a.len());
+                if a.len() > 1024
+                    || total_bytes > 4096
+                    || contains_forbidden_raw_shell_chars(a)
+                    || a.chars().any(|c| c.is_control() && c != '\t')
+                {
+                    return false;
+                }
+                if !saw_positional && matches!(a, "-n" | "-E") {
+                    continue;
+                }
+                if a.starts_with('-') {
+                    return false;
+                }
+                saw_positional = true;
+            }
+            true
+        }
+        "date" => {
+            // Strict positive allowlist: POSIX/BSD `date` sets the system clock when given a
+            // positional operand that does not start with `+`, and `-s`/`-f`/`-r`/`-d` can mutate
+            // the clock or read/stat arbitrary files. Allow only curated read-only format flags
+            // before at most one bounded printable-ASCII `+<format>` operand (no `--`, trailing
+            // tokens, or huge `strftime` width padding directives).
+            let mut saw_format = false;
+            for arg in args {
+                if saw_format {
+                    return false;
+                }
+                let a = arg.as_str();
+                if matches!(
+                    a,
+                    "-u" | "--utc"
+                        | "--universal"
+                        | "-R"
+                        | "--rfc-email"
+                        | "--rfc-2822"
+                        | "-I"
+                        | "--iso-8601"
+                        | "--iso-8601=date"
+                        | "--iso-8601=hours"
+                        | "--iso-8601=minutes"
+                        | "--iso-8601=seconds"
+                        | "--iso-8601=ns"
+                        | "--rfc-3339=date"
+                        | "--rfc-3339=seconds"
+                        | "--rfc-3339=ns"
+                ) {
+                    continue;
+                }
+                if is_safe_date_format(a) {
+                    saw_format = true;
+                    continue;
+                }
+                return false;
+            }
+            true
+        }
         "which" => {
             let mut count = 0usize;
             for arg in args {
@@ -7299,13 +7666,18 @@ fn is_safe_read_only_shell_argv_in_cwd(
         }
         "ls" => {
             let mut after_sep = false;
+            let mut paths = 0usize;
             for arg in args {
                 let a = arg.as_str();
                 if after_sep {
                     if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
                         return false;
                     }
+                    paths += 1;
                     continue;
+                }
+                if paths > 0 && a.starts_with('-') {
+                    return false;
                 }
                 if a == "--" {
                     after_sep = true;
@@ -7344,8 +7716,11 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     if !ok {
                         return false;
                     }
-                } else if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
-                    return false;
+                } else {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    paths += 1;
                 }
             }
             true
@@ -7361,6 +7736,9 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     }
                     paths += 1;
                     continue;
+                }
+                if paths > 0 && a.starts_with('-') {
+                    return false;
                 }
                 if a == "--" {
                     after_sep = true;
@@ -7390,7 +7768,7 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     paths += 1;
                 }
             }
-            paths >= 1
+            paths >= 1 || receives_stdin_pipe
         }
         "head" | "tail" => {
             let is_tail = program == "tail";
@@ -7407,10 +7785,18 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     i += 1;
                     continue;
                 }
+                if paths > 0 && a.starts_with('-') {
+                    return false;
+                }
                 if a == "--" {
                     after_sep = true;
                     i += 1;
                     continue;
+                }
+                // Reject obsolete `+`-prefixed legacy options before `--` so `tail +1f` /
+                // `tail +f` cannot enable follow mode and standalone `tail +5` cannot read stdin.
+                if a.starts_with('+') {
+                    return false;
                 }
                 if matches!(a, "-n" | "--lines" | "-c" | "--bytes") {
                     let Some(val) = args.get(i + 1) else {
@@ -7445,7 +7831,7 @@ fn is_safe_read_only_shell_argv_in_cwd(
                 }
                 i += 1;
             }
-            paths >= 1
+            paths >= 1 || receives_stdin_pipe
         }
         "wc" => {
             let mut after_sep = false;
@@ -7458,6 +7844,9 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     }
                     paths += 1;
                     continue;
+                }
+                if paths > 0 && a.starts_with('-') {
+                    return false;
                 }
                 if a == "--" {
                     after_sep = true;
@@ -7478,7 +7867,7 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     paths += 1;
                 }
             }
-            paths >= 1
+            paths >= 1 || receives_stdin_pipe
         }
         "stat" => {
             let mut after_sep = false;
@@ -7493,6 +7882,9 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     paths += 1;
                     i += 1;
                     continue;
+                }
+                if paths > 0 && a.starts_with('-') {
+                    return false;
                 }
                 if a == "--" {
                     after_sep = true;
@@ -7538,6 +7930,9 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     paths += 1;
                     continue;
                 }
+                if paths > 0 && a.starts_with('-') {
+                    return false;
+                }
                 if a == "--" {
                     after_sep = true;
                     continue;
@@ -7566,6 +7961,7 @@ fn is_safe_read_only_shell_argv_in_cwd(
         }
         "tree" => {
             let mut after_sep = false;
+            let mut paths = 0usize;
             let mut i = 0usize;
             while i < args.len() {
                 let a = args[i].as_str();
@@ -7573,8 +7969,12 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
                         return false;
                     }
+                    paths += 1;
                     i += 1;
                     continue;
+                }
+                if paths > 0 && a.starts_with('-') {
+                    return false;
                 }
                 if a == "--" {
                     after_sep = true;
@@ -7610,8 +8010,11 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     if !ok {
                         return false;
                     }
-                } else if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
-                    return false;
+                } else {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    paths += 1;
                 }
                 i += 1;
             }
@@ -7620,7 +8023,7 @@ fn is_safe_read_only_shell_argv_in_cwd(
         "grep" | "egrep" | "fgrep" => {
             // Strictly non-recursive: disallow `-r`, `-R`, `--recursive`, `-S`, `-d`,
             // `--directories`, `--devices`, `-f`, `--file`, and require at least one explicit,
-            // confined, non-sensitive, non-root file path operand.
+            // confined, non-sensitive, non-root file path operand (or piped stdin).
             let mut after_sep = false;
             let mut saw_explicit_pattern = false;
             let mut saw_positional_pattern = false;
@@ -7638,6 +8041,13 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     }
                     i += 1;
                     continue;
+                }
+                // Enforce strict POSIX option-before-operand ordering: once a positional
+                // pattern or file path has been parsed without `--`, reject `--` and any
+                // `-`-prefixed token so GNU and BSD/POSIX getopt cannot diverge or open
+                // dash-prefixed filenames.
+                if (saw_positional_pattern || path_count > 0) && a.starts_with('-') {
+                    return false;
                 }
                 if a == "--" {
                     after_sep = true;
@@ -7737,7 +8147,8 @@ fn is_safe_read_only_shell_argv_in_cwd(
                 }
                 i += 1;
             }
-            (saw_explicit_pattern || saw_positional_pattern) && path_count >= 1
+            (saw_explicit_pattern || saw_positional_pattern)
+                && (path_count >= 1 || receives_stdin_pipe)
         }
         "rg" => {
             // Strictly separate ripgrep verifier: disallow `-r`/`--replace`, `-u`/`--unrestricted`,
@@ -7767,6 +8178,9 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     }
                     i += 1;
                     continue;
+                }
+                if (saw_positional_pattern || path_count > 0) && a.starts_with('-') {
+                    return false;
                 }
                 if a == "--" {
                     after_sep = true;
@@ -7912,7 +8326,323 @@ fn is_safe_read_only_shell_argv_in_cwd(
                 }
                 i += 1;
             }
-            (files_only || saw_explicit_pattern || saw_positional_pattern) && path_count >= 1
+            if files_only {
+                path_count >= 1
+            } else {
+                (saw_explicit_pattern || saw_positional_pattern)
+                    && (path_count >= 1 || receives_stdin_pipe)
+            }
+        }
+        "sort" => {
+            // Strictly omit mutating/exec/resource-bypass flags (`-o`, `--output`,
+            // `--compress-program`, `--files0-from`, `-T`, `--temporary-directory`,
+            // `--random-source`, `-S`, `--buffer-size`, `--parallel`, `--batch-size`).
+            let mut after_sep = false;
+            let mut paths = 0usize;
+            let mut i = 0usize;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if after_sep {
+                    if a == "-" || !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    paths += 1;
+                    i += 1;
+                    continue;
+                }
+                if paths > 0 && a.starts_with('-') {
+                    return false;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                // Reject legacy `+POS` key syntax before `--` so it cannot masquerade as a file.
+                if a.starts_with('+') {
+                    return false;
+                }
+                if matches!(a, "-k" | "--key") {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if !is_safe_sort_keydef(val) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if matches!(a, "-t" | "--field-separator") {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if val.chars().count() != 1 {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--reverse"
+                            | "--numeric-sort"
+                            | "--unique"
+                            | "--ignore-case"
+                            | "--human-numeric-sort"
+                            | "--version-sort"
+                            | "--stable"
+                            | "--check"
+                            | "--dictionary-order"
+                            | "--ignore-leading-blanks"
+                            | "--ignore-nonprinting"
+                    ) || is_short_flag_cluster(
+                        a,
+                        &[
+                            'r', 'n', 'u', 'f', 'h', 'b', 'd', 'i', 'M', 'V', 's', 'c', 'C', 'g',
+                            'R',
+                        ],
+                    ) || a.strip_prefix("-k").is_some_and(is_safe_sort_keydef)
+                        || a.strip_prefix("--key=").is_some_and(is_safe_sort_keydef)
+                        || a.strip_prefix("-t").is_some_and(|v| v.chars().count() == 1)
+                        || a.strip_prefix("--field-separator=")
+                            .is_some_and(|v| v.chars().count() == 1);
+                    if !ok {
+                        return false;
+                    }
+                } else {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    paths += 1;
+                }
+                i += 1;
+            }
+            paths >= 1 || receives_stdin_pipe
+        }
+        "uniq" => {
+            // CRITICAL POSIX SAFETY: `uniq INPUT OUTPUT` writes to its 2nd positional operand.
+            // Allow ONLY 0 paths when fed by a pipe, and ONLY 1 confined path when standalone.
+            // Once the single allowed input path has been seen, reject ANY subsequent argument
+            // (flags, `--`, or a 2nd operand) so non-permuting POSIX `getopt` implementations
+            // can never open a trailing argument as an output file.
+            let mut after_sep = false;
+            let mut paths = 0usize;
+            let mut i = 0usize;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if paths > 0 {
+                    return false;
+                }
+                if after_sep {
+                    if a == "-" || !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    paths += 1;
+                    i += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                // Reject legacy `+N` skip syntax before `--` so standalone `uniq +1` cannot
+                // read stdin under BSD/legacy-POSIX `uniq`.
+                if a.starts_with('+') {
+                    return false;
+                }
+                if matches!(
+                    a,
+                    "-f" | "--skip-fields" | "-s" | "--skip-chars" | "-w" | "--check-chars"
+                ) {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if !is_ascii_uint(val) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--count" | "--repeated" | "--all-repeated" | "--ignore-case" | "--unique"
+                    ) || is_short_flag_cluster(a, &['c', 'd', 'D', 'i', 'u'])
+                        || a.strip_prefix("-f").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("-s").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("-w").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--skip-fields=").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--skip-chars=").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--check-chars=").is_some_and(is_ascii_uint);
+                    if !ok {
+                        return false;
+                    }
+                } else {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    paths += 1;
+                }
+                i += 1;
+            }
+            if receives_stdin_pipe {
+                paths == 0
+            } else {
+                paths == 1
+            }
+        }
+        "cut" => {
+            let mut after_sep = false;
+            let mut saw_selector = false;
+            let mut paths = 0usize;
+            let mut i = 0usize;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if after_sep {
+                    if a == "-" || !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    paths += 1;
+                    i += 1;
+                    continue;
+                }
+                if paths > 0 && a.starts_with('-') {
+                    return false;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if matches!(
+                    a,
+                    "-b" | "--bytes" | "-c" | "--characters" | "-f" | "--fields"
+                ) {
+                    if saw_selector {
+                        return false;
+                    }
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if !is_safe_cut_list(val) {
+                        return false;
+                    }
+                    saw_selector = true;
+                    i += 2;
+                    continue;
+                }
+                if matches!(a, "-d" | "--delimiter") {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if val.chars().count() != 1 {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if a == "--output-delimiter" {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if val.is_empty() {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    if let Some(val) = a
+                        .strip_prefix("-b")
+                        .or_else(|| a.strip_prefix("-c"))
+                        .or_else(|| a.strip_prefix("-f"))
+                        .or_else(|| a.strip_prefix("--bytes="))
+                        .or_else(|| a.strip_prefix("--characters="))
+                        .or_else(|| a.strip_prefix("--fields="))
+                    {
+                        if saw_selector || !is_safe_cut_list(val) {
+                            return false;
+                        }
+                        saw_selector = true;
+                        i += 1;
+                        continue;
+                    }
+                    let ok = matches!(a, "--only-delimited" | "--complement")
+                        || is_short_flag_cluster(a, &['s', 'n'])
+                        || a.strip_prefix("-d").is_some_and(|v| v.chars().count() == 1)
+                        || a.strip_prefix("--delimiter=")
+                            .is_some_and(|v| v.chars().count() == 1)
+                        || a.strip_prefix("--output-delimiter=")
+                            .is_some_and(|v| !v.is_empty());
+                    if !ok {
+                        return false;
+                    }
+                } else {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    paths += 1;
+                }
+                i += 1;
+            }
+            saw_selector && (paths >= 1 || receives_stdin_pipe)
+        }
+        "tr" => {
+            if !receives_stdin_pipe {
+                return false;
+            }
+            let mut after_sep = false;
+            let mut delete_mode = false;
+            let mut squeeze_mode = false;
+            let mut operands = 0usize;
+            for arg in args {
+                let a = arg.as_str();
+                if after_sep {
+                    if a.is_empty() {
+                        return false;
+                    }
+                    operands += 1;
+                    continue;
+                }
+                if operands > 0 && a.starts_with('-') {
+                    return false;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    if a == "--delete" {
+                        delete_mode = true;
+                    } else if a == "--squeeze-repeats" {
+                        squeeze_mode = true;
+                    } else if matches!(a, "--complement" | "--truncate-set1") {
+                        // Allowed standalone long flags.
+                    } else if is_short_flag_cluster(a, &['c', 'C', 'd', 's', 't']) {
+                        if a.contains('d') {
+                            delete_mode = true;
+                        }
+                        if a.contains('s') {
+                            squeeze_mode = true;
+                        }
+                    } else {
+                        return false;
+                    }
+                } else {
+                    if a.is_empty() {
+                        return false;
+                    }
+                    operands += 1;
+                }
+            }
+            match (delete_mode, squeeze_mode) {
+                (false, false) => operands == 2,
+                (true, false) => operands == 1,
+                (true, true) => operands == 2,
+                (false, true) => matches!(operands, 1 | 2),
+            }
         }
         "find" => {
             let mut i = 0usize;
@@ -8005,7 +8735,43 @@ pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Opti
         return false;
     }
     let ws_path = Path::new(ws_str.trim());
-    is_safe_read_only_shell_argv_in_cwd(argv, ws_path, ws_path, true)
+    is_safe_read_only_shell_argv_in_cwd(argv, ws_path, ws_path, true, false)
+}
+
+fn is_shell_wrapper_binary(program: &str) -> bool {
+    matches!(
+        program,
+        "/bin/bash" | "bash" | "/usr/bin/bash" | "/bin/sh" | "sh" | "/usr/bin/sh"
+    )
+}
+
+fn is_single_level_shell_wrapper(argv: &[String], allow_login_shell_wrapper: bool) -> bool {
+    let flag_allowed = argv
+        .get(1)
+        .is_some_and(|flag| flag == "-c" || (allow_login_shell_wrapper && flag == "-lc"));
+    argv.len() == 3 && is_shell_wrapper_binary(argv[0].as_str()) && flag_allowed
+}
+
+fn is_safe_read_only_shell_segments_in_cwd(
+    segments: &[(Vec<String>, bool)],
+    ws_path: &Path,
+    effective_cwd: &Path,
+    allow_git_read_only: bool,
+) -> bool {
+    if segments.is_empty() || segments.len() > MAX_READ_ONLY_PIPELINE_SEGMENTS {
+        return false;
+    }
+    segments.iter().all(|(seg_argv, receives_stdin_pipe)| {
+        !seg_argv.is_empty()
+            && !is_shell_wrapper_binary(seg_argv[0].as_str())
+            && is_safe_read_only_shell_argv_in_cwd(
+                seg_argv,
+                ws_path,
+                effective_cwd,
+                allow_git_read_only,
+                *receives_stdin_pipe,
+            )
+    })
 }
 
 #[cfg(test)]
@@ -8014,16 +8780,17 @@ fn is_safe_read_only_shell_command_in_cwd(
     ws_path: &Path,
     effective_cwd: &Path,
 ) -> bool {
-    let Some(tokens) = parse_simple_posix_tokens(command) else {
+    let Some(segments) = split_read_only_shell_segments(command) else {
         return false;
     };
-    is_safe_read_only_shell_argv_in_cwd(&tokens, ws_path, effective_cwd, true)
+    is_safe_read_only_shell_segments_in_cwd(&segments, ws_path, effective_cwd, true)
 }
 
-/// Pure fail-closed verifier for single-string shell commands permitting ONLY curated read-only
-/// inspection commands without shell chaining, redirections, expansions, globs, or sensitive paths,
-/// strictly confined within an existing `workspace_root` directory (always returning `false` when
-/// `workspace_root` is `None`).
+/// Pure fail-closed verifier for single-string shell commands (including safe curated read-only
+/// pipelines and chains via `|`, `&&`, `||`, `;`) permitting ONLY curated read-only inspection
+/// commands without redirections, expansions, globs, backgrounding, nested shell wrappers, or
+/// sensitive paths, strictly confined within an existing `workspace_root` directory (always
+/// returning `false` when `workspace_root` is `None`).
 #[cfg(test)]
 pub(crate) fn is_safe_read_only_shell_command(command: &str, workspace_root: Option<&str>) -> bool {
     let Some(ws_str) = workspace_root else {
@@ -8036,49 +8803,89 @@ pub(crate) fn is_safe_read_only_shell_command(command: &str, workspace_root: Opt
     is_safe_read_only_shell_command_in_cwd(command, ws_path, ws_path)
 }
 
-fn is_shell_wrapper_binary(program: &str) -> bool {
-    matches!(
-        program,
-        "/bin/bash" | "bash" | "/usr/bin/bash" | "/bin/sh" | "sh" | "/usr/bin/sh"
-    )
-}
-
-/// Strictly non-recursive (max 1 unwrap) single-command shell wrapper verifier for provider
-/// execute payloads (e.g. isolated Codex wrapping commands in `/bin/bash -lc 'ls -la'`).
+/// Verifies a provider execute command JSON value (string or argv array), unwrapping at most ONE
+/// top-level POSIX shell wrapper (`-c`, or `-lc` when `allow_login_shell_wrapper` is `true`) and
+/// verifying every resulting pipeline/chain segment non-recursively.
 ///
-/// Only unwraps an exact 3-token `<shell> <flag> <inner>` invocation where `<shell>` is in the
-/// POSIX shell allowlist, `<flag>` is `-c` (or `-lc` ONLY when `allow_login_shell_wrapper` is
-/// `true`), and `<inner>` tokenizes via [`parse_simple_posix_tokens`] into a non-shell command
-/// verified directly by [`is_safe_read_only_shell_argv_in_cwd`].
-fn is_safe_read_only_shell_argv_or_single_wrapper_in_cwd(
-    argv: &[String],
+/// Returns `Some(verified_segments)` containing `(argv, receives_stdin_pipe)` for every segment on
+/// success, or `None` fail-closed.
+fn verify_and_extract_read_only_command_segments_in_cwd(
+    val: &Value,
     ws_path: &Path,
     effective_cwd: &Path,
     allow_login_shell_wrapper: bool,
     allow_git_read_only: bool,
-) -> bool {
-    let flag_allowed = argv
-        .get(1)
-        .is_some_and(|flag| flag == "-c" || (allow_login_shell_wrapper && flag == "-lc"));
-    if argv.len() == 3 && is_shell_wrapper_binary(argv[0].as_str()) && flag_allowed {
-        let inner = argv[2].as_str();
-        if inner.trim().is_empty() {
-            return false;
+) -> Option<Vec<(Vec<String>, bool)>> {
+    match val {
+        Value::String(s) => {
+            let segments = split_read_only_shell_segments(s)?;
+            if segments.len() == 1
+                && is_single_level_shell_wrapper(&segments[0].0, allow_login_shell_wrapper)
+            {
+                let inner = segments[0].0[2].as_str();
+                if inner.trim().is_empty() {
+                    return None;
+                }
+                let inner_segments = split_read_only_shell_segments(inner)?;
+                if !is_safe_read_only_shell_segments_in_cwd(
+                    &inner_segments,
+                    ws_path,
+                    effective_cwd,
+                    allow_git_read_only,
+                ) {
+                    return None;
+                }
+                return Some(inner_segments);
+            }
+            if !is_safe_read_only_shell_segments_in_cwd(
+                &segments,
+                ws_path,
+                effective_cwd,
+                allow_git_read_only,
+            ) {
+                return None;
+            }
+            Some(segments)
         }
-        let Some(inner_argv) = parse_simple_posix_tokens(inner) else {
-            return false;
-        };
-        if inner_argv.is_empty() || is_shell_wrapper_binary(inner_argv[0].as_str()) {
-            return false;
+        Value::Array(arr) if !arr.is_empty() => {
+            let mut argv = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str()?;
+                argv.push(s.to_string());
+            }
+            if is_single_level_shell_wrapper(&argv, allow_login_shell_wrapper) {
+                let inner = argv[2].as_str();
+                if inner.trim().is_empty() {
+                    return None;
+                }
+                let inner_segments = split_read_only_shell_segments(inner)?;
+                if !is_safe_read_only_shell_segments_in_cwd(
+                    &inner_segments,
+                    ws_path,
+                    effective_cwd,
+                    allow_git_read_only,
+                ) {
+                    return None;
+                }
+                return Some(inner_segments);
+            }
+            // Non-wrapper JSON argv arrays are executed directly via execve (never split on
+            // `|`/`&&`/`||`/`;`, which would be literal argv entries).
+            if is_shell_wrapper_binary(argv[0].as_str())
+                || !is_safe_read_only_shell_argv_in_cwd(
+                    &argv,
+                    ws_path,
+                    effective_cwd,
+                    allow_git_read_only,
+                    false,
+                )
+            {
+                return None;
+            }
+            Some(vec![(argv, false)])
         }
-        return is_safe_read_only_shell_argv_in_cwd(
-            &inner_argv,
-            ws_path,
-            effective_cwd,
-            allow_git_read_only,
-        );
+        _ => None,
     }
-    is_safe_read_only_shell_argv_in_cwd(argv, ws_path, effective_cwd, allow_git_read_only)
 }
 
 fn is_safe_read_only_command_value_in_cwd(
@@ -8088,37 +8895,14 @@ fn is_safe_read_only_command_value_in_cwd(
     allow_login_shell_wrapper: bool,
     allow_git_read_only: bool,
 ) -> bool {
-    match val {
-        Value::String(s) => {
-            let Some(tokens) = parse_simple_posix_tokens(s) else {
-                return false;
-            };
-            is_safe_read_only_shell_argv_or_single_wrapper_in_cwd(
-                &tokens,
-                ws_path,
-                effective_cwd,
-                allow_login_shell_wrapper,
-                allow_git_read_only,
-            )
-        }
-        Value::Array(arr) if !arr.is_empty() => {
-            let mut argv = Vec::with_capacity(arr.len());
-            for item in arr {
-                let Some(s) = item.as_str() else {
-                    return false;
-                };
-                argv.push(s.to_string());
-            }
-            is_safe_read_only_shell_argv_or_single_wrapper_in_cwd(
-                &argv,
-                ws_path,
-                effective_cwd,
-                allow_login_shell_wrapper,
-                allow_git_read_only,
-            )
-        }
-        _ => false,
-    }
+    verify_and_extract_read_only_command_segments_in_cwd(
+        val,
+        ws_path,
+        effective_cwd,
+        allow_login_shell_wrapper,
+        allow_git_read_only,
+    )
+    .is_some()
 }
 
 const CODEX_READ_ONLY_COMMAND_VALUE_KEYS: &[&str] = &["command", "cmd", "parsedCmd", "argv"];
@@ -8601,9 +9385,45 @@ fn validate_codex_execpolicy_amendment(
         };
         argv.push(s.to_string());
     }
-    is_safe_read_only_shell_argv_in_cwd(&argv, ws_path, effective_cwd, allow_git_read_only)
+    is_safe_read_only_shell_argv_in_cwd(&argv, ws_path, effective_cwd, allow_git_read_only, false)
 }
 
+fn is_safe_codex_command_action_command(
+    cmd_val: &Value,
+    ws_path: &Path,
+    effective_cwd: &Path,
+    allow_login_shell_wrapper: bool,
+    allow_git_read_only: bool,
+    verified_piped_segment_argvs: &[Vec<String>],
+) -> bool {
+    if is_safe_read_only_command_value_in_cwd(
+        cmd_val,
+        ws_path,
+        effective_cwd,
+        allow_login_shell_wrapper,
+        allow_git_read_only,
+    ) {
+        return true;
+    }
+    if verified_piped_segment_argvs.is_empty() {
+        return false;
+    }
+    let parsed_single_argv: Option<Vec<String>> = match cmd_val {
+        Value::String(s) => parse_posix_tokens_inner(s, true),
+        Value::Array(arr) if !arr.is_empty() => arr
+            .iter()
+            .map(|item| item.as_str().map(str::to_string))
+            .collect(),
+        _ => None,
+    };
+    parsed_single_argv.is_some_and(|argv| {
+        verified_piped_segment_argvs
+            .iter()
+            .any(|verified| verified == &argv)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn validate_codex_top_level_metadata(
     map: &serde_json::Map<String, Value>,
     ws_path: &Path,
@@ -8612,6 +9432,7 @@ fn validate_codex_top_level_metadata(
     expected_turn_id: Option<&str>,
     allow_login_shell_wrapper: bool,
     allow_git_read_only: bool,
+    verified_piped_segment_argvs: &[Vec<String>],
 ) -> bool {
     let Some(ws_str) = ws_path.to_str() else {
         return false;
@@ -8749,12 +9570,13 @@ fn validate_codex_top_level_metadata(
                 "listFiles" | "read" | "search" => {
                     if let Some(cmd_val) = action_map.get("command")
                         && !cmd_val.is_null()
-                        && !is_safe_read_only_command_value_in_cwd(
+                        && !is_safe_codex_command_action_command(
                             cmd_val,
                             ws_path,
                             effective_cwd,
                             allow_login_shell_wrapper,
                             allow_git_read_only,
+                            verified_piped_segment_argvs,
                         )
                     {
                         return false;
@@ -8792,12 +9614,13 @@ fn validate_codex_top_level_metadata(
                     let Some(cmd_val) = action_map.get("command").filter(|v| !v.is_null()) else {
                         return false;
                     };
-                    if !is_safe_read_only_command_value_in_cwd(
+                    if !is_safe_codex_command_action_command(
                         cmd_val,
                         ws_path,
                         effective_cwd,
                         allow_login_shell_wrapper,
                         allow_git_read_only,
+                        verified_piped_segment_argvs,
                     ) {
                         return false;
                     }
@@ -9206,6 +10029,1138 @@ fn is_safe_read_only_acp_permission_request(
     )
 }
 
+const MAX_TRACKED_CURSOR_TOOL_CALLS: usize = 256;
+const MAX_RETIRED_CURSOR_TOOL_CALLS: usize = 4096;
+
+const CURSOR_STRUCTURED_COMMAND_OR_INPUT_KEYS: &[&str] = &[
+    "rawInput",
+    "input",
+    "args",
+    "command",
+    "cmd",
+    "parsedCmd",
+    "argv",
+    "CommandLine",
+];
+
+#[derive(Debug, Clone)]
+struct CursorTrackedToolCall {
+    kind: String,
+    title: Option<String>,
+    raw_input: Option<Value>,
+    locations: Option<Value>,
+}
+
+#[derive(Default)]
+struct CursorTrackedToolCalls {
+    entries: HashMap<String, Option<CursorTrackedToolCall>>,
+    overflowed: bool,
+    retired_ids: HashSet<String>,
+    retired_overflowed: bool,
+}
+
+fn retire_cursor_tool_call_id(tracked: &mut CursorTrackedToolCalls, tool_call_id: &str) {
+    tracked.entries.remove(tool_call_id);
+    if !tracked.retired_ids.contains(tool_call_id) {
+        if tracked.retired_ids.len() < MAX_RETIRED_CURSOR_TOOL_CALLS {
+            tracked.retired_ids.insert(tool_call_id.to_string());
+        } else {
+            tracked.retired_overflowed = true;
+        }
+    }
+}
+
+fn take_and_retire_cursor_tool_call(
+    tracked: &mut CursorTrackedToolCalls,
+    tool_call_id: &str,
+) -> Option<CursorTrackedToolCall> {
+    let slot = tracked.entries.remove(tool_call_id)?;
+    retire_cursor_tool_call_id(tracked, tool_call_id);
+    slot
+}
+
+fn is_cursor_execute_like_kind(kind: &str) -> bool {
+    matches!(
+        kind.trim().to_ascii_lowercase().as_str(),
+        "execute" | "terminal" | "command" | "shell" | "run_command"
+    )
+}
+
+fn is_cursor_mcp_like_kind(kind_lower: &str) -> bool {
+    matches!(kind_lower, "" | "other" | "mcp" | "tool" | "mcp_tool")
+}
+
+fn is_cursor_generic_mcp_placeholder_title(title: &str) -> bool {
+    title.trim().eq_ignore_ascii_case("mcp: tool")
+}
+
+/// Returns `true` ONLY when `val` is a non-empty trimmed string or a non-empty array whose every
+/// element is a string with at least one non-empty trimmed element. Fails closed (`false`) on JSON
+/// objects, numbers, booleans, empty strings, empty arrays, and arrays containing non-string items.
+fn is_strict_non_empty_command_value(val: &Value) -> bool {
+    match val {
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(arr) => {
+            !arr.is_empty()
+                && arr.iter().all(Value::is_string)
+                && arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|s| !s.trim().is_empty())
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` ONLY when an untracked Cursor Local ACP execute-like `session/request_permission`
+/// payload carries at least one strict non-empty string or string-array command value across
+/// `ACP_READ_ONLY_COMMAND_VALUE_KEYS` on `params_view`, `tc_val`, or any valid normalized
+/// `rawInput` / `input` / `args` object, with zero malformed or empty-string containers and zero
+/// invalid non-null command-value siblings across all scanned containers and keys.
+fn cursor_permission_has_non_empty_command(params_view: &Value, tc_val: &Value) -> bool {
+    let mut containers: Vec<Value> = vec![params_view.clone(), tc_val.clone()];
+    for root in [params_view, tc_val] {
+        for input_key in ["rawInput", "input", "args"] {
+            let Some(val) = root.get(input_key) else {
+                continue;
+            };
+            if val.is_null() {
+                continue;
+            }
+            let (objs, had_err) = normalize_acp_raw_input_objects(Some(val));
+            if had_err || objs.is_empty() || objs.iter().any(contains_whitespace_padded_key) {
+                return false;
+            }
+            containers.extend(objs);
+        }
+    }
+    let mut found_valid = false;
+    for container in &containers {
+        let Some(map) = container.as_object() else {
+            continue;
+        };
+        for key in ACP_READ_ONLY_COMMAND_VALUE_KEYS {
+            if let Some(val) = map.get(*key)
+                && !val.is_null()
+            {
+                if !is_strict_non_empty_command_value(val) {
+                    return false;
+                }
+                found_valid = true;
+            }
+        }
+    }
+    found_valid
+}
+
+fn is_terminal_or_invalid_cursor_tool_call_status(status: Option<&Value>) -> bool {
+    match status {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "completed" | "succeeded" | "failed" | "error" | "cancelled"
+        ),
+        Some(_) => true,
+    }
+}
+
+fn merge_json_values_into_array(existing: &Value, tracked: &Value) -> Value {
+    let mut combined = Vec::new();
+    match existing {
+        Value::Array(arr) => combined.extend(arr.iter().cloned()),
+        other => combined.push(other.clone()),
+    }
+    match tracked {
+        Value::Array(arr) => combined.extend(arr.iter().cloned()),
+        other => combined.push(other.clone()),
+    }
+    Value::Array(combined)
+}
+
+fn collect_exact_tool_call_ids(val: Option<&Value>, out: &mut Vec<String>) {
+    match val {
+        Some(Value::String(s)) => {
+            if !s.trim().is_empty() && !out.iter().any(|existing| existing == s) {
+                out.push(s.clone());
+            }
+        }
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                collect_exact_tool_call_ids(Some(item), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn merge_tracked_into_cursor_classification_params(
+    classification_params: &mut Value,
+    tracked: &CursorTrackedToolCall,
+) {
+    match classification_params.get_mut("toolCall") {
+        Some(Value::Object(tc_out)) => {
+            if !tracked.kind.is_empty() {
+                match tc_out.get("kind") {
+                    None | Some(Value::Null) => {
+                        tc_out.insert("kind".to_string(), Value::String(tracked.kind.clone()));
+                    }
+                    Some(Value::String(existing_kind)) => {
+                        if existing_kind.trim().is_empty() {
+                            tc_out.insert("kind".to_string(), Value::String(tracked.kind.clone()));
+                        } else if !existing_kind.trim().eq_ignore_ascii_case(&tracked.kind) {
+                            let merged = merge_json_values_into_array(
+                                &Value::String(existing_kind.clone()),
+                                &Value::String(tracked.kind.clone()),
+                            );
+                            tc_out.insert("kind".to_string(), merged);
+                        }
+                    }
+                    Some(existing_non_string) => {
+                        let merged = merge_json_values_into_array(
+                            existing_non_string,
+                            &Value::String(tracked.kind.clone()),
+                        );
+                        tc_out.insert("kind".to_string(), merged);
+                    }
+                }
+            }
+            if let Some(ref tracked_raw) = tracked.raw_input {
+                match tc_out.get("rawInput") {
+                    None | Some(Value::Null) => {
+                        tc_out.insert("rawInput".to_string(), tracked_raw.clone());
+                    }
+                    Some(existing) if existing == tracked_raw => {}
+                    Some(existing) => {
+                        let merged = merge_json_values_into_array(existing, tracked_raw);
+                        tc_out.insert("rawInput".to_string(), merged);
+                    }
+                }
+            }
+            if let Some(ref tracked_locs) = tracked.locations {
+                match tc_out.get("locations") {
+                    None | Some(Value::Null) => {
+                        tc_out.insert("locations".to_string(), tracked_locs.clone());
+                    }
+                    Some(existing) if existing == tracked_locs => {}
+                    Some(existing) => {
+                        let merged = merge_json_values_into_array(existing, tracked_locs);
+                        tc_out.insert("locations".to_string(), merged);
+                    }
+                }
+            }
+            if let Some(ref tracked_title) = tracked.title
+                && !tracked_title.trim().is_empty()
+            {
+                match tc_out.get("title") {
+                    None | Some(Value::Null) => {
+                        tc_out.insert("title".to_string(), Value::String(tracked_title.clone()));
+                    }
+                    Some(Value::String(existing_title)) => {
+                        if existing_title.trim().is_empty() {
+                            tc_out
+                                .insert("title".to_string(), Value::String(tracked_title.clone()));
+                        } else if existing_title != tracked_title {
+                            let keep_existing_for_mcp_placeholder =
+                                is_cursor_generic_mcp_placeholder_title(tracked_title)
+                                    && is_cursor_mcp_like_kind(&tracked.kind);
+                            if !keep_existing_for_mcp_placeholder {
+                                tc_out.insert(
+                                    "title".to_string(),
+                                    Value::String(format!("{existing_title} | {tracked_title}")),
+                                );
+                            }
+                        }
+                    }
+                    Some(existing_non_string) => {
+                        let merged = merge_json_values_into_array(
+                            existing_non_string,
+                            &Value::String(tracked_title.clone()),
+                        );
+                        tc_out.insert("title".to_string(), merged);
+                    }
+                }
+            }
+        }
+        Some(Value::Array(arr)) => {
+            let mut synthetic = serde_json::Map::new();
+            if !tracked.kind.is_empty() {
+                synthetic.insert("kind".to_string(), Value::String(tracked.kind.clone()));
+            }
+            if let Some(ref tracked_raw) = tracked.raw_input {
+                synthetic.insert("rawInput".to_string(), tracked_raw.clone());
+            }
+            if let Some(ref tracked_locs) = tracked.locations {
+                synthetic.insert("locations".to_string(), tracked_locs.clone());
+            }
+            if let Some(ref tracked_title) = tracked.title
+                && !tracked_title.trim().is_empty()
+            {
+                synthetic.insert("title".to_string(), Value::String(tracked_title.clone()));
+            }
+            arr.push(Value::Object(synthetic));
+        }
+        _ => {}
+    }
+}
+
+fn build_cursor_classification_params(params: &Value, tracked: &CursorTrackedToolCall) -> Value {
+    let mut classification_params = params.clone();
+    merge_tracked_into_cursor_classification_params(&mut classification_params, tracked);
+    classification_params
+}
+
+fn collect_tracked_classification_params(
+    params_view: &Value,
+    tool_call_ids: &[String],
+    consume: bool,
+    tracked: &mut CursorTrackedToolCalls,
+) -> Option<Value> {
+    let mut merged: Option<Value> = None;
+    for id in tool_call_ids {
+        let entry = if consume {
+            take_and_retire_cursor_tool_call(tracked, id.as_str())
+        } else {
+            tracked
+                .entries
+                .get(id.as_str())
+                .and_then(Option::as_ref)
+                .cloned()
+        };
+        if let Some(entry) = entry {
+            let target = merged.get_or_insert_with(|| params_view.clone());
+            merge_tracked_into_cursor_classification_params(target, &entry);
+        }
+    }
+    merged
+}
+
+fn structured_input_map_matches_tracked(
+    container: &serde_json::Map<String, Value>,
+    tracked_raw_input: Option<&Value>,
+) -> bool {
+    match tracked_raw_input {
+        Some(tracked_raw) => {
+            let Some(tracked_raw_map) = tracked_raw.as_object() else {
+                return false;
+            };
+            for container_key in ["rawInput", "input", "args"] {
+                if let Some(val) = container.get(container_key)
+                    && !val.is_null()
+                    && val != tracked_raw
+                {
+                    return false;
+                }
+            }
+            for cmd_key in ACP_READ_ONLY_COMMAND_VALUE_KEYS {
+                if let Some(val) = container.get(*cmd_key)
+                    && !val.is_null()
+                    && tracked_raw_map.get(*cmd_key) != Some(val)
+                {
+                    return false;
+                }
+            }
+            true
+        }
+        None => {
+            for container_key in ["rawInput", "input", "args"] {
+                if container.get(container_key).is_some_and(|v| !v.is_null()) {
+                    return false;
+                }
+            }
+            for cmd_key in ACP_READ_ONLY_COMMAND_VALUE_KEYS {
+                if container.get(*cmd_key).is_some_and(|v| !v.is_null()) {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
+fn inline_structured_input_matches_tracked(
+    params_map: &serde_json::Map<String, Value>,
+    tc_map: &serde_json::Map<String, Value>,
+    tracked_raw_input: Option<&Value>,
+) -> bool {
+    structured_input_map_matches_tracked(params_map, tracked_raw_input)
+        && structured_input_map_matches_tracked(tc_map, tracked_raw_input)
+}
+
+const ALLOWED_CURSOR_TOOL_CALL_UPDATE_PARAMS_KEYS: &[&str] = &["sessionId", "update", "_meta"];
+const ALLOWED_CURSOR_TOOL_CALL_UPDATE_KEYS: &[&str] = &[
+    "sessionUpdate",
+    "toolCallId",
+    "title",
+    "kind",
+    "status",
+    "rawInput",
+    "rawOutput",
+    "locations",
+    "content",
+    "_meta",
+];
+
+enum CursorPermissionCorrelation {
+    /// Request did not match Cursor execute-like correlation preconditions (e.g., non-Cursor
+    /// runtime, valid non-execute-like kind whose `toolCallId` is untracked, `sessionId` matches,
+    /// and cache is not overflowed, or standalone structured command/input request with valid
+    /// shape, matching `sessionId`, no padded keys, no tracked `toolCallId`, and non-overflowed
+    /// cache).
+    NotApplicable,
+    /// Request matched Cursor correlation guards (malformed/missing/array `toolCall`, missing or
+    /// empty `kind`, whitespace-padded keys, tracked `toolCallId` cross-kind downgrade,
+    /// overflowed per-turn cache, or bare/tracked execute correlation failure such as missing,
+    /// poisoned/tombstoned, replayed, `sessionId` mismatch, or conflicting kind/structured input).
+    /// When a tracked `tool_call` was available before rejection, `classification_params`
+    /// preserves the merged tracked `rawInput`, `locations`, `title`, and `kind`.
+    MissingOrRejected {
+        classification_params: Option<Value>,
+    },
+    /// Request matched Cursor correlation preconditions and consumed a tracked `tool_call` entry.
+    /// - `classification_params` always carries merged `tracked.raw_input`, `tracked.locations`,
+    ///   `tracked.title`, and `tracked.kind` so action classification, MCP verification, and
+    ///   escalated approval summaries inspect the real payload and metadata even for
+    ///   mutating/privileged actions.
+    /// - `read_only_params` is `Some(...)` ONLY for:
+    ///   1. verified bare execute-like calls where all fail-closed cross-checks (kind,
+    ///      title/command consistency, locations non-conflict, and validated `toolCall.content`
+    ///      allowlist descriptor against verified read-only segments) pass; or
+    ///   2. correlated non-execute `"read"` / `"search"` calls destined for the native
+    ///      read/search verifier.
+    Correlated {
+        classification_params: Value,
+        read_only_params: Option<Value>,
+    },
+}
+
+/// Records or retires a per-turn Cursor Local ACP (`RuntimeKind::CursorCloud`) `session/update`
+/// `tool_call` / `tool_call_update` entry uniformly across ALL tool kinds in a bounded active map
+/// (`entries`, capped at `MAX_TRACKED_CURSOR_TOOL_CALLS`) paired with a bounded retired/evicted
+/// ID set (`retired_ids`, capped at `MAX_RETIRED_CURSOR_TOOL_CALLS`).
+///
+/// Fail-closed invariants:
+/// - Requires `params.sessionId == expected_session_id`.
+/// - Preserves exact `toolCallId` strings (including embedded newlines).
+/// - On `sessionUpdate == "tool_call"` (ALL kinds uniformly):
+///   - If `toolCallId` is already in `retired_ids`, keeps it retired (no re-insertion).
+///   - If `toolCallId` is already in `entries` (duplicate ID), immediately retires it into
+///     `retired_ids` (freeing the active slot while ensuring correlation fails closed).
+///   - Terminal (`"completed"`, `"succeeded"`, `"failed"`, `"error"`, `"cancelled"`) or non-string
+///     non-null `status` values retire directly into `retired_ids` without consuming an active
+///     `entries` slot.
+///   - Refuses to insert new entries once `tracked.overflowed` or `MAX_TRACKED_CURSOR_TOOL_CALLS`
+///     is reached and sets `tracked.overflowed = true`.
+///   - Poisons the active slot to `None` on whitespace-padded keys, any unexpected non-null keys
+///     on `params` (`"sessionId"`, `"update"`, `"_meta"`) or `update` (`"sessionUpdate"`,
+///     `"toolCallId"`, `"title"`, `"kind"`, `"status"`, `"rawInput"`, `"rawOutput"`, `"locations"`,
+///     `"content"`, `"_meta"`), malformed/missing/empty `kind`, non-string `title`,
+///     malformed/padded `locations`, or invalid `rawInput` (execute-like kinds require a JSON
+///     object; non-execute kinds permit omitted/`null` or a JSON object).
+/// - On `sessionUpdate == "tool_call_update"`:
+///   - Terminal/invalid `status` evicts the ID from `entries` and retires it into `retired_ids`
+///     so sequential completed calls keep active `entries` bounded while blocking replay.
+///   - Already-retired IDs remain retired.
+///   - Already-tracked entries poison to `None` on whitespace-padded keys, any unexpected non-null
+///     keys on `params` or `update`, or conflicting non-null `rawInput`, `kind`, `title` (including
+///     non-string `title` when initial `title` was omitted), or `locations`.
+///   - Untracked non-terminal updates retire the ID directly into `retired_ids`.
+fn record_cursor_acp_tool_call_update(
+    params: &Value,
+    expected_session_id: &str,
+    tracked: &mut CursorTrackedToolCalls,
+) {
+    let Some(params_map) = params.as_object() else {
+        return;
+    };
+    if params_map.get("sessionId").and_then(Value::as_str) != Some(expected_session_id) {
+        return;
+    }
+    let Some(update) = params_map.get("update").and_then(Value::as_object) else {
+        return;
+    };
+    let Some(session_update) = update.get("sessionUpdate").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(tool_call_id) = update
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+    else {
+        return;
+    };
+    let has_unexpected_keys =
+        !object_non_null_keys_allowed(params_map, ALLOWED_CURSOR_TOOL_CALL_UPDATE_PARAMS_KEYS, &[])
+            || !object_non_null_keys_allowed(update, ALLOWED_CURSOR_TOOL_CALL_UPDATE_KEYS, &[]);
+
+    match session_update {
+        "tool_call" => {
+            if tracked.retired_ids.contains(tool_call_id) {
+                return;
+            }
+            if tracked.entries.contains_key(tool_call_id) {
+                retire_cursor_tool_call_id(tracked, tool_call_id);
+                return;
+            }
+            if is_terminal_or_invalid_cursor_tool_call_status(update.get("status")) {
+                retire_cursor_tool_call_id(tracked, tool_call_id);
+                return;
+            }
+            if tracked.overflowed || tracked.entries.len() >= MAX_TRACKED_CURSOR_TOOL_CALLS {
+                tracked.overflowed = true;
+                return;
+            }
+
+            let has_padded_keys = contains_whitespace_padded_key(params);
+            if has_padded_keys || has_unexpected_keys {
+                tracked.entries.insert(tool_call_id.to_string(), None);
+                return;
+            }
+            let Some(kind) = update
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+            else {
+                tracked.entries.insert(tool_call_id.to_string(), None);
+                return;
+            };
+            let title = match update.get("title") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => {
+                    tracked.entries.insert(tool_call_id.to_string(), None);
+                    return;
+                }
+            };
+            let raw_input = match update.get("rawInput") {
+                None | Some(Value::Null) => {
+                    if is_cursor_execute_like_kind(&kind) {
+                        tracked.entries.insert(tool_call_id.to_string(), None);
+                        return;
+                    }
+                    None
+                }
+                Some(v) if v.is_object() => Some(v.clone()),
+                Some(_) => {
+                    tracked.entries.insert(tool_call_id.to_string(), None);
+                    return;
+                }
+            };
+            let locations = match update.get("locations") {
+                None | Some(Value::Null) => None,
+                Some(locs) => {
+                    let include_move = matches!(kind.as_str(), "move" | "rename");
+                    if contains_whitespace_padded_key(locs)
+                        || collect_target_paths_from_changes(
+                            locs,
+                            &mut Vec::new(),
+                            &mut Vec::new(),
+                            false,
+                            include_move,
+                        )
+                        .is_err()
+                    {
+                        tracked.entries.insert(tool_call_id.to_string(), None);
+                        return;
+                    }
+                    Some(locs.clone())
+                }
+            };
+            tracked.entries.insert(
+                tool_call_id.to_string(),
+                Some(CursorTrackedToolCall {
+                    kind,
+                    title,
+                    raw_input,
+                    locations,
+                }),
+            );
+        }
+        "tool_call_update" => {
+            let has_padded_keys = contains_whitespace_padded_key(params);
+            let terminal_or_invalid_status =
+                is_terminal_or_invalid_cursor_tool_call_status(update.get("status"));
+            if terminal_or_invalid_status {
+                retire_cursor_tool_call_id(tracked, tool_call_id);
+                return;
+            }
+            if tracked.retired_ids.contains(tool_call_id) {
+                return;
+            }
+            if let Some(slot) = tracked.entries.get_mut(tool_call_id) {
+                if let Some(existing) = slot.as_ref() {
+                    let structured_input_conflict =
+                        !structured_input_map_matches_tracked(update, existing.raw_input.as_ref());
+                    let kind_conflict =
+                        update
+                            .get("kind")
+                            .filter(|v| !v.is_null())
+                            .is_some_and(|v| {
+                                v.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref()
+                                    != Some(existing.kind.as_str())
+                            });
+                    let title_conflict = update
+                        .get("title")
+                        .filter(|v| !v.is_null())
+                        .is_some_and(|v| !v.is_string() || v.as_str() != existing.title.as_deref());
+                    let locations_conflict = update
+                        .get("locations")
+                        .filter(|v| !v.is_null())
+                        .is_some_and(|v| existing.locations.as_ref() != Some(v));
+                    if has_padded_keys
+                        || has_unexpected_keys
+                        || structured_input_conflict
+                        || kind_conflict
+                        || title_conflict
+                        || locations_conflict
+                    {
+                        *slot = None;
+                    }
+                }
+            } else {
+                retire_cursor_tool_call_id(tracked, tool_call_id);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Parses `toolCall.content` for Cursor Local ACP execute permission requests.
+///
+/// Permits:
+/// - absent, `null`, or `[]` -> `Ok(None)`
+/// - exact 1-element allowlist descriptor
+///   `[{ "type": "content", "content": { "type": "text", "text": "Not in allowlist: <names>" } }]`
+///   with zero extra keys on the outer or inner objects and a non-empty comma-separated list of
+///   bare command names -> `Ok(Some(names))`
+///
+/// Rejects all other shapes with `Err(())`.
+fn parse_cursor_allowlist_descriptor_content(
+    content: Option<&Value>,
+) -> Result<Option<Vec<String>>, ()> {
+    let Some(content_val) = content else {
+        return Ok(None);
+    };
+    if content_val.is_null() {
+        return Ok(None);
+    }
+    let arr = content_val.as_array().ok_or(())?;
+    if arr.is_empty() {
+        return Ok(None);
+    }
+    if arr.len() != 1 {
+        return Err(());
+    }
+    let outer = arr[0].as_object().ok_or(())?;
+    if outer.len() != 2 {
+        return Err(());
+    }
+    if outer.get("type").and_then(Value::as_str) != Some("content") {
+        return Err(());
+    }
+    let inner = outer.get("content").and_then(Value::as_object).ok_or(())?;
+    if inner.len() != 2 {
+        return Err(());
+    }
+    if inner.get("type").and_then(Value::as_str) != Some("text") {
+        return Err(());
+    }
+    let text = inner.get("text").and_then(Value::as_str).ok_or(())?;
+    let rest = text.strip_prefix("Not in allowlist: ").ok_or(())?;
+    if rest.is_empty() || rest != rest.trim() || rest.bytes().any(|b| b.is_ascii_control()) {
+        return Err(());
+    }
+    let mut names = Vec::new();
+    for (idx, raw_part) in rest.split(',').enumerate() {
+        let name = if idx == 0 {
+            raw_part
+        } else {
+            raw_part.strip_prefix(' ').unwrap_or(raw_part)
+        };
+        if name.is_empty()
+            || name != name.trim()
+            || name.starts_with('-')
+            || name.starts_with('.')
+            || name.contains('/')
+            || name.contains('\\')
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+'))
+        {
+            return Err(());
+        }
+        names.push(name.to_string());
+    }
+    if names.is_empty() {
+        return Err(());
+    }
+    Ok(Some(names))
+}
+
+fn build_verified_cursor_read_only_params(
+    params: &Value,
+    tc_val: &Value,
+    tc_map: &serde_json::Map<String, Value>,
+    req_kind_lower: &str,
+    tracked: &CursorTrackedToolCall,
+    workspace_root: Option<&str>,
+    allow_git_read_only: bool,
+) -> Option<Value> {
+    if !is_cursor_execute_like_kind(&tracked.kind) || tracked.kind != req_kind_lower {
+        return None;
+    }
+    let raw_input = tracked.raw_input.as_ref()?;
+    let raw_map = raw_input.as_object()?;
+    if contains_whitespace_padded_key(raw_input) {
+        return None;
+    }
+
+    let req_title = match tc_map.get("title") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return None,
+    };
+    if let Some(ref tracked_title) = tracked.title
+        && req_title != Some(tracked_title.as_str())
+    {
+        return None;
+    }
+    if let Some(title) = req_title
+        && let Some(unwrapped) = title.strip_prefix('`').and_then(|s| s.strip_suffix('`'))
+    {
+        let mut matched_any_command_key = false;
+        for key in ACP_READ_ONLY_COMMAND_VALUE_KEYS {
+            if let Some(val) = raw_map.get(*key)
+                && !val.is_null()
+            {
+                let cmd_str = val.as_str()?;
+                if unwrapped != cmd_str {
+                    return None;
+                }
+                matched_any_command_key = true;
+            }
+        }
+        if !matched_any_command_key {
+            return None;
+        }
+    }
+
+    let tc_locations = tc_map.get("locations").filter(|v| !v.is_null());
+    if let Some(ref tracked_locs) = tracked.locations {
+        if contains_whitespace_padded_key(tracked_locs) {
+            return None;
+        }
+        if let Some(req_locs) = tc_locations
+            && req_locs != tracked_locs
+        {
+            return None;
+        }
+    }
+
+    let allowlist_names = parse_cursor_allowlist_descriptor_content(tc_map.get("content")).ok()?;
+    if let Some(ref names) = allowlist_names {
+        let ws_str = workspace_root?;
+        canonical_existing_workspace_root(Some(ws_str))?;
+        let ws_path = Path::new(ws_str.trim());
+        let effective_cwd = resolve_declared_payload_cwd(
+            &[params, tc_val, raw_input],
+            ws_path,
+            ACP_READ_ONLY_CWD_KEYS,
+        )?;
+        let mut verified_programs_intersection: Option<Vec<String>> = None;
+        for key in ACP_READ_ONLY_COMMAND_VALUE_KEYS {
+            if let Some(val) = raw_map.get(*key)
+                && !val.is_null()
+            {
+                let segments = verify_and_extract_read_only_command_segments_in_cwd(
+                    val,
+                    ws_path,
+                    &effective_cwd,
+                    false,
+                    allow_git_read_only,
+                )?;
+                let mut seg_programs: Vec<String> = Vec::with_capacity(segments.len());
+                for (argv, _) in segments {
+                    if let Some(prog) = argv.first() {
+                        seg_programs.push(prog.clone());
+                    }
+                }
+                verified_programs_intersection = match verified_programs_intersection {
+                    None => Some(seg_programs),
+                    Some(prev) => Some(
+                        prev.into_iter()
+                            .filter(|p| seg_programs.contains(p))
+                            .collect(),
+                    ),
+                };
+            }
+        }
+        let verified_programs = verified_programs_intersection?;
+        if !names.iter().all(|name| verified_programs.contains(name)) {
+            return None;
+        }
+    }
+
+    let mut effective_params = params.clone();
+    let tc_out = effective_params
+        .get_mut("toolCall")
+        .and_then(Value::as_object_mut)?;
+    tc_out.insert("rawInput".to_string(), raw_input.clone());
+    if let Some(ref tracked_locs) = tracked.locations
+        && tc_out.get("locations").is_none_or(Value::is_null)
+    {
+        tc_out.insert("locations".to_string(), tracked_locs.clone());
+    }
+    if allowlist_names.is_some() {
+        tc_out.remove("content");
+    }
+    Some(effective_params)
+}
+
+/// Fail-closed correlation of a Cursor Local ACP (`RuntimeKind::CursorCloud`)
+/// `session/request_permission` payload against its per-turn `session/update` (`tool_call`)
+/// cache entry. Evicts and retires the matching cache entry on first permission request to
+/// prevent replay while freeing active capacity.
+fn correlate_cursor_acp_permission_request(
+    params: &Value,
+    expected_session_id: &str,
+    tracked: &mut CursorTrackedToolCalls,
+    workspace_root: Option<&str>,
+    allow_git_read_only: bool,
+) -> CursorPermissionCorrelation {
+    let has_padded_keys = contains_whitespace_padded_key(params);
+    let trimmed_owned = has_padded_keys.then(|| trim_json_keys_merging_collisions(params));
+    let params_view = trimmed_owned.as_ref().unwrap_or(params);
+
+    let Some(params_map) = params_view.as_object() else {
+        return CursorPermissionCorrelation::MissingOrRejected {
+            classification_params: None,
+        };
+    };
+
+    let session_matches =
+        params_map.get("sessionId").and_then(Value::as_str) == Some(expected_session_id);
+
+    let Some(tc_val) = params_map.get("toolCall") else {
+        return CursorPermissionCorrelation::MissingOrRejected {
+            classification_params: None,
+        };
+    };
+
+    let Some(tc_map) = tc_val.as_object() else {
+        let mut tc_objs = Vec::new();
+        collect_object_values(Some(tc_val), &mut tc_objs);
+        let mut ids = Vec::new();
+        for obj in tc_objs {
+            collect_exact_tool_call_ids(obj.get("toolCallId"), &mut ids);
+        }
+        let classification_params =
+            collect_tracked_classification_params(params_view, &ids, session_matches, tracked);
+        return CursorPermissionCorrelation::MissingOrRejected {
+            classification_params,
+        };
+    };
+
+    let mut tc_ids = Vec::new();
+    collect_exact_tool_call_ids(tc_map.get("toolCallId"), &mut tc_ids);
+    let malformed_tool_call_id = tc_map
+        .get("toolCallId")
+        .is_some_and(|v| !v.is_null() && !v.is_string());
+
+    let Some(req_kind_lower) = tc_map
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    else {
+        let classification_params =
+            collect_tracked_classification_params(params_view, &tc_ids, session_matches, tracked);
+        return CursorPermissionCorrelation::MissingOrRejected {
+            classification_params,
+        };
+    };
+
+    let any_tracked = tc_ids
+        .iter()
+        .any(|id| tracked.entries.contains_key(id.as_str()));
+    let any_retired = tc_ids
+        .iter()
+        .any(|id| tracked.retired_ids.contains(id.as_str()));
+    let single_tool_call_id = tc_map
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty());
+
+    if !is_cursor_execute_like_kind(&req_kind_lower) {
+        if any_tracked {
+            if !session_matches {
+                let classification_params =
+                    collect_tracked_classification_params(params_view, &tc_ids, false, tracked);
+                return CursorPermissionCorrelation::MissingOrRejected {
+                    classification_params,
+                };
+            }
+            if has_padded_keys
+                || malformed_tool_call_id
+                || single_tool_call_id.is_none()
+                || any_retired
+                || tracked.retired_overflowed
+            {
+                let classification_params =
+                    collect_tracked_classification_params(params_view, &tc_ids, true, tracked);
+                return CursorPermissionCorrelation::MissingOrRejected {
+                    classification_params,
+                };
+            }
+            let tool_call_id = single_tool_call_id.unwrap();
+            let Some(tracked_entry) = take_and_retire_cursor_tool_call(tracked, tool_call_id)
+            else {
+                return CursorPermissionCorrelation::MissingOrRejected {
+                    classification_params: None,
+                };
+            };
+            let classification_params =
+                build_cursor_classification_params(params_view, &tracked_entry);
+            let tracked_has_command_key = tracked_entry.raw_input.as_ref().is_some_and(|raw| {
+                raw.as_object().is_none_or(|map| {
+                    ACP_READ_ONLY_COMMAND_VALUE_KEYS
+                        .iter()
+                        .any(|key| map.get(*key).is_some_and(|v| !v.is_null()))
+                        || map.iter().any(|(k, v)| {
+                            !v.is_null()
+                                && matches!(
+                                    k.to_ascii_lowercase().as_str(),
+                                    "command"
+                                        | "cmd"
+                                        | "commandline"
+                                        | "command_line"
+                                        | "parsedcmd"
+                                        | "parsed_cmd"
+                                        | "shell"
+                                        | "script"
+                                        | "argv"
+                                )
+                        })
+                })
+            });
+            if is_cursor_execute_like_kind(&tracked_entry.kind)
+                || tracked_entry.kind.is_empty()
+                || tracked_entry.kind != req_kind_lower
+                || tracked_entry
+                    .raw_input
+                    .as_ref()
+                    .is_some_and(contains_whitespace_padded_key)
+                || tracked_has_command_key
+                || !inline_structured_input_matches_tracked(
+                    params_map,
+                    tc_map,
+                    tracked_entry.raw_input.as_ref(),
+                )
+            {
+                return CursorPermissionCorrelation::MissingOrRejected {
+                    classification_params: Some(classification_params),
+                };
+            }
+            let req_tc_title = match tc_map.get("title") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => {
+                    return CursorPermissionCorrelation::MissingOrRejected {
+                        classification_params: Some(classification_params),
+                    };
+                }
+            };
+            let req_params_title = match params_map.get("title") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => {
+                    return CursorPermissionCorrelation::MissingOrRejected {
+                        classification_params: Some(classification_params),
+                    };
+                }
+            };
+            let title_matches_tracked = |req_t: &str| -> bool {
+                if req_t.trim().is_empty() {
+                    return true;
+                }
+                let Some(ref tt) = tracked_entry.title else {
+                    return true;
+                };
+                if tt.trim().is_empty() || tt == req_t {
+                    return true;
+                }
+                is_cursor_generic_mcp_placeholder_title(tt)
+                    && is_cursor_mcp_like_kind(&req_kind_lower)
+            };
+            if req_tc_title.is_some_and(|rt| !title_matches_tracked(rt))
+                || req_params_title.is_some_and(|rt| !title_matches_tracked(rt))
+                || req_tc_title
+                    .zip(req_params_title)
+                    .is_some_and(|(a, b)| !a.trim().is_empty() && !b.trim().is_empty() && a != b)
+            {
+                return CursorPermissionCorrelation::MissingOrRejected {
+                    classification_params: Some(classification_params),
+                };
+            }
+            let req_tc_locations = tc_map.get("locations").filter(|v| !v.is_null());
+            let req_params_locations = params_map.get("locations").filter(|v| !v.is_null());
+            if tracked_entry
+                .locations
+                .as_ref()
+                .is_some_and(contains_whitespace_padded_key)
+                || (req_tc_locations.is_some()
+                    && req_tc_locations != tracked_entry.locations.as_ref())
+                || (req_params_locations.is_some()
+                    && req_params_locations != tracked_entry.locations.as_ref())
+            {
+                return CursorPermissionCorrelation::MissingOrRejected {
+                    classification_params: Some(classification_params),
+                };
+            }
+            let read_only_params = matches!(req_kind_lower.as_str(), "read" | "search")
+                .then(|| classification_params.clone());
+            return CursorPermissionCorrelation::Correlated {
+                classification_params,
+                read_only_params,
+            };
+        }
+        if tracked.overflowed
+            || tracked.retired_overflowed
+            || any_retired
+            || has_padded_keys
+            || malformed_tool_call_id
+            || !session_matches
+        {
+            return CursorPermissionCorrelation::MissingOrRejected {
+                classification_params: None,
+            };
+        }
+        return CursorPermissionCorrelation::NotApplicable;
+    }
+
+    let has_structured_input = CURSOR_STRUCTURED_COMMAND_OR_INPUT_KEYS.iter().any(|k| {
+        params_map.get(*k).is_some_and(|v| !v.is_null())
+            || tc_map.get(*k).is_some_and(|v| !v.is_null())
+    });
+
+    if has_structured_input {
+        if !any_tracked {
+            if tracked.overflowed
+                || tracked.retired_overflowed
+                || any_retired
+                || has_padded_keys
+                || malformed_tool_call_id
+                || !session_matches
+                || !cursor_permission_has_non_empty_command(params_view, tc_val)
+            {
+                return CursorPermissionCorrelation::MissingOrRejected {
+                    classification_params: None,
+                };
+            }
+            return CursorPermissionCorrelation::NotApplicable;
+        }
+        if !session_matches {
+            let classification_params =
+                collect_tracked_classification_params(params_view, &tc_ids, false, tracked);
+            return CursorPermissionCorrelation::MissingOrRejected {
+                classification_params,
+            };
+        }
+        if has_padded_keys
+            || malformed_tool_call_id
+            || single_tool_call_id.is_none()
+            || any_retired
+            || tracked.retired_overflowed
+        {
+            let classification_params =
+                collect_tracked_classification_params(params_view, &tc_ids, true, tracked);
+            return CursorPermissionCorrelation::MissingOrRejected {
+                classification_params,
+            };
+        }
+        let tool_call_id = single_tool_call_id.unwrap();
+        let Some(tracked_entry) = take_and_retire_cursor_tool_call(tracked, tool_call_id) else {
+            return CursorPermissionCorrelation::MissingOrRejected {
+                classification_params: None,
+            };
+        };
+        let classification_params = build_cursor_classification_params(params_view, &tracked_entry);
+        if (!tracked_entry.kind.is_empty() && tracked_entry.kind != req_kind_lower)
+            || !inline_structured_input_matches_tracked(
+                params_map,
+                tc_map,
+                tracked_entry.raw_input.as_ref(),
+            )
+        {
+            return CursorPermissionCorrelation::MissingOrRejected {
+                classification_params: Some(classification_params),
+            };
+        }
+        let read_only_params = build_verified_cursor_read_only_params(
+            params,
+            tc_val,
+            tc_map,
+            &req_kind_lower,
+            &tracked_entry,
+            workspace_root,
+            allow_git_read_only,
+        );
+        return CursorPermissionCorrelation::Correlated {
+            classification_params,
+            read_only_params,
+        };
+    }
+
+    if !session_matches {
+        let classification_params =
+            collect_tracked_classification_params(params_view, &tc_ids, false, tracked);
+        return CursorPermissionCorrelation::MissingOrRejected {
+            classification_params,
+        };
+    }
+    if has_padded_keys
+        || malformed_tool_call_id
+        || single_tool_call_id.is_none()
+        || any_retired
+        || tracked.retired_overflowed
+    {
+        let classification_params =
+            collect_tracked_classification_params(params_view, &tc_ids, true, tracked);
+        return CursorPermissionCorrelation::MissingOrRejected {
+            classification_params,
+        };
+    }
+    let tool_call_id = single_tool_call_id.unwrap();
+
+    let Some(tracked_entry) = take_and_retire_cursor_tool_call(tracked, tool_call_id) else {
+        return CursorPermissionCorrelation::MissingOrRejected {
+            classification_params: None,
+        };
+    };
+
+    let classification_params = build_cursor_classification_params(params_view, &tracked_entry);
+    if !tracked_entry.kind.is_empty() && tracked_entry.kind != req_kind_lower {
+        return CursorPermissionCorrelation::MissingOrRejected {
+            classification_params: Some(classification_params),
+        };
+    }
+
+    let read_only_params = build_verified_cursor_read_only_params(
+        params,
+        tc_val,
+        tc_map,
+        &req_kind_lower,
+        &tracked_entry,
+        workspace_root,
+        allow_git_read_only,
+    );
+
+    CursorPermissionCorrelation::Correlated {
+        classification_params,
+        read_only_params,
+    }
+}
+
 /// Fail-closed verifier for Codex `item/commandExecution/requestApproval` payloads permitting ONLY
 /// curated read-only inspection commands strictly confined within an existing `workspace_root`
 /// directory (always returns `false` when `workspace_root` is `None`), enforcing a strict
@@ -9281,6 +11236,46 @@ fn is_safe_read_only_codex_command_approval_for_turn(
         return false;
     };
 
+    let mut found_command = false;
+    let mut verified_piped_segment_argvs: Option<Vec<Vec<String>>> = None;
+    for container in &containers {
+        let Some(c_map) = container.as_object() else {
+            continue;
+        };
+        for key in CODEX_READ_ONLY_COMMAND_VALUE_KEYS {
+            if let Some(val) = c_map.get(*key)
+                && !val.is_null()
+            {
+                let Some(segments) = verify_and_extract_read_only_command_segments_in_cwd(
+                    val,
+                    ws_path,
+                    &effective_cwd,
+                    allow_login_shell_wrapper,
+                    allow_git_read_only,
+                ) else {
+                    return false;
+                };
+                let current_piped: Vec<Vec<String>> = segments
+                    .into_iter()
+                    .filter_map(|(seg_argv, receives_stdin_pipe)| {
+                        receives_stdin_pipe.then_some(seg_argv)
+                    })
+                    .collect();
+                match &mut verified_piped_segment_argvs {
+                    None => verified_piped_segment_argvs = Some(current_piped),
+                    Some(existing) => {
+                        existing.retain(|seg| current_piped.contains(seg));
+                    }
+                }
+                found_command = true;
+            }
+        }
+    }
+    if !found_command {
+        return false;
+    }
+    let verified_piped_segment_argvs = verified_piped_segment_argvs.unwrap_or_default();
+
     if !validate_codex_top_level_metadata(
         map,
         ws_path,
@@ -9289,6 +11284,7 @@ fn is_safe_read_only_codex_command_approval_for_turn(
         expected_turn_id,
         allow_login_shell_wrapper,
         allow_git_read_only,
+        &verified_piped_segment_argvs,
     ) {
         return false;
     }
@@ -9304,30 +11300,7 @@ fn is_safe_read_only_codex_command_approval_for_turn(
             return false;
         }
     }
-
-    let mut found_command = false;
-    for container in &containers {
-        let Some(c_map) = container.as_object() else {
-            continue;
-        };
-        for key in CODEX_READ_ONLY_COMMAND_VALUE_KEYS {
-            if let Some(val) = c_map.get(*key)
-                && !val.is_null()
-            {
-                if !is_safe_read_only_command_value_in_cwd(
-                    val,
-                    ws_path,
-                    &effective_cwd,
-                    allow_login_shell_wrapper,
-                    allow_git_read_only,
-                ) {
-                    return false;
-                }
-                found_command = true;
-            }
-        }
-    }
-    found_command
+    true
 }
 
 #[cfg(test)]
@@ -10850,6 +12823,7 @@ impl HarnessProvider for AcpChatProvider {
         let mut accumulated = String::new();
         let mut needs_paragraph_break = false;
         let mut active_subagents: HashMap<String, String> = HashMap::new();
+        let mut tracked_cursor_tool_calls = CursorTrackedToolCalls::default();
         let mut buffered_acp_frames: VecDeque<(Value, usize)> = VecDeque::new();
         let mut buffered_acp_bytes: usize = 0;
         let cancel_grace = config.cancel_grace;
@@ -11056,17 +13030,47 @@ impl HarnessProvider for AcpChatProvider {
             ) {
                 let params = frame.get("params").cloned().unwrap_or_else(|| json!({}));
                 if req_method == "session/request_permission" {
+                    let cursor_correlation = if self.runtime_kind == RuntimeKind::CursorCloud {
+                        correlate_cursor_acp_permission_request(
+                            &params,
+                            &live.acp_session_id,
+                            &mut tracked_cursor_tool_calls,
+                            Some(live.resolved_cwd.as_str()),
+                            is_comms_room_scoped_mcp,
+                        )
+                    } else {
+                        CursorPermissionCorrelation::NotApplicable
+                    };
+                    let classification_params = match &cursor_correlation {
+                        CursorPermissionCorrelation::Correlated {
+                            classification_params,
+                            ..
+                        } => classification_params,
+                        CursorPermissionCorrelation::MissingOrRejected {
+                            classification_params: Some(classification_params),
+                        } => classification_params,
+                        CursorPermissionCorrelation::NotApplicable
+                        | CursorPermissionCorrelation::MissingOrRejected {
+                            classification_params: None,
+                        } => &params,
+                    };
                     let (tool_kind, action, summary) =
-                        classify_acp_permission_request(&params, &secret_refs);
-                    let looks_like_mcp = acp_permission_looks_like_mcp(&params, &tool_kind);
+                        classify_acp_permission_request(classification_params, &secret_refs);
+                    let looks_like_mcp =
+                        acp_permission_looks_like_mcp(classification_params, &tool_kind);
                     let mut waited_on_approval_bridge = false;
                     let mut approval_bridge_card_id: Option<DecisionCardId> = None;
                     let mut suspended_turn_budget: Option<Duration> = None;
                     let mut forced_allow_option_id: Option<String> = None;
+                    let cursor_correlation_rejected = matches!(
+                        cursor_correlation,
+                        CursorPermissionCorrelation::MissingOrRejected { .. }
+                    );
                     let allow = match req.effective_autonomy {
-                        _ if is_comms_room_scoped_mcp
+                        _ if !cursor_correlation_rejected
+                            && is_comms_room_scoped_mcp
                             && is_verified_comms_room_mcp_permission_request_for_runtime(
-                                &params,
+                                classification_params,
                                 expected_comms_room_id,
                                 self.runtime_kind,
                             )
@@ -11088,7 +13092,10 @@ impl HarnessProvider for AcpChatProvider {
                         }
                         ChatAutonomyMode::PlanReadOnly => {
                             let (tool_call_keys, safe_tool_name, safe_title) =
-                                redacted_acp_permission_log_fields(&params, &secret_refs);
+                                redacted_acp_permission_log_fields(
+                                    classification_params,
+                                    &secret_refs,
+                                );
                             tracing::warn!(
                                 runtime = %self.diagnostic_label,
                                 comms_room_scoped = is_comms_room_scoped_mcp,
@@ -11111,10 +13118,11 @@ impl HarnessProvider for AcpChatProvider {
                                 .await;
                             false
                         }
-                        _ if effective_mcp_bridge.is_some_and(|b| !b.comms_room_scoped)
+                        _ if !cursor_correlation_rejected
+                            && effective_mcp_bridge.is_some_and(|b| !b.comms_room_scoped)
                             && !is_comms_room_scoped_mcp
                             && is_verified_dispatch_chat_mcp_permission_request_for_runtime(
-                                &params,
+                                classification_params,
                                 self.runtime_kind,
                             )
                             && select_acp_allow_once_option(&params).is_some() =>
@@ -11133,16 +13141,36 @@ impl HarnessProvider for AcpChatProvider {
                             true
                         }
                         ChatAutonomyMode::ApprovalRequired
-                            if is_comms_room_scoped_mcp
+                            if !cursor_correlation_rejected
+                                && is_comms_room_scoped_mcp
                                 && !looks_like_mcp
                                 && !is_privileged_or_deploy_action(action)
-                                && is_safe_read_only_acp_permission_request_with_git_policy(
-                                    &params,
-                                    &tool_kind,
-                                    self.runtime_kind,
-                                    Some(live.resolved_cwd.as_str()),
-                                    is_comms_room_scoped_mcp,
-                                )
+                                && match &cursor_correlation {
+                                    CursorPermissionCorrelation::NotApplicable => {
+                                        is_safe_read_only_acp_permission_request_with_git_policy(
+                                            &params,
+                                            &tool_kind,
+                                            self.runtime_kind,
+                                            Some(live.resolved_cwd.as_str()),
+                                            is_comms_room_scoped_mcp,
+                                        )
+                                    }
+                                    CursorPermissionCorrelation::MissingOrRejected { .. } => false,
+                                    CursorPermissionCorrelation::Correlated {
+                                        read_only_params: Some(effective_params),
+                                        ..
+                                    } => is_safe_read_only_acp_permission_request_with_git_policy(
+                                        effective_params,
+                                        &tool_kind,
+                                        self.runtime_kind,
+                                        Some(live.resolved_cwd.as_str()),
+                                        is_comms_room_scoped_mcp,
+                                    ),
+                                    CursorPermissionCorrelation::Correlated {
+                                        read_only_params: None,
+                                        ..
+                                    } => false,
+                                }
                                 && select_acp_allow_once_option(&params).is_some() =>
                         {
                             forced_allow_option_id = select_acp_allow_once_option(&params);
@@ -11159,7 +13187,11 @@ impl HarnessProvider for AcpChatProvider {
                                 .await;
                             true
                         }
-                        ChatAutonomyMode::FullAccess if !is_privileged_or_deploy_action(action) => {
+                        ChatAutonomyMode::FullAccess
+                            if !cursor_correlation_rejected
+                                && !(is_comms_room_scoped_mcp && looks_like_mcp)
+                                && !is_privileged_or_deploy_action(action) =>
+                        {
                             let _ = event_tx
                                 .send(ChatTurnEvent::ApprovalResolved {
                                     decision_card_id: None,
@@ -11173,17 +13205,19 @@ impl HarnessProvider for AcpChatProvider {
                             true
                         }
                         ChatAutonomyMode::AutoEdit
-                            if should_auto_approve_in_auto_edit(
-                                &tool_kind,
-                                action,
-                                effective_handle_cwd.is_some(),
-                            ) && acp_permission_paths_confined(
-                                &tool_kind,
-                                &params,
-                                effective_handle_cwd
-                                    .as_ref()
-                                    .map(|_| live.resolved_cwd.as_str()),
-                            ) =>
+                            if !cursor_correlation_rejected
+                                && should_auto_approve_in_auto_edit(
+                                    &tool_kind,
+                                    action,
+                                    effective_handle_cwd.is_some(),
+                                )
+                                && acp_permission_paths_confined(
+                                    &tool_kind,
+                                    classification_params,
+                                    effective_handle_cwd
+                                        .as_ref()
+                                        .map(|_| live.resolved_cwd.as_str()),
+                                ) =>
                         {
                             let _ = event_tx
                                 .send(ChatTurnEvent::ApprovalResolved {
@@ -11200,7 +13234,10 @@ impl HarnessProvider for AcpChatProvider {
                         _ => {
                             if effective_mcp_bridge.is_some() && looks_like_mcp {
                                 let (tool_call_keys, safe_tool_name, safe_title) =
-                                    redacted_acp_permission_log_fields(&params, &secret_refs);
+                                    redacted_acp_permission_log_fields(
+                                        classification_params,
+                                        &secret_refs,
+                                    );
                                 tracing::warn!(
                                     runtime = %self.diagnostic_label,
                                     autonomy = %req.effective_autonomy.as_str(),
@@ -11747,6 +13784,13 @@ impl HarnessProvider for AcpChatProvider {
                 if method == "session/update"
                     && let Some(update) = params.get("update")
                 {
+                    if self.runtime_kind == RuntimeKind::CursorCloud {
+                        record_cursor_acp_tool_call_update(
+                            &params,
+                            &live.acp_session_id,
+                            &mut tracked_cursor_tool_calls,
+                        );
+                    }
                     if let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str)
                         && matches!(
                             kind,
@@ -22895,6 +24939,7 @@ done
                         (
                             101,
                             json!({
+                                "sessionId": "ae_sess",
                                 "toolCall": {
                                     "kind": "edit",
                                     "title": "Edit src/app.rs",
@@ -22909,6 +24954,7 @@ done
                         (
                             102,
                             json!({
+                                "sessionId": "ae_sess",
                                 "toolCall": {
                                     "kind": "execute",
                                     "title": "Run cargo test",
@@ -22923,6 +24969,7 @@ done
                         (
                             103,
                             json!({
+                                "sessionId": "ae_sess",
                                 "toolCall": {
                                     "kind": "edit",
                                     "title": "Edit outside workspace",
@@ -27945,6 +29992,7 @@ done
                         (
                             6001,
                             json!({
+                                "sessionId": "acp_cur_wire_1",
                                 "toolCall": {
                                     "toolCallId": "tc_cur_1",
                                     "status": "pending",
@@ -27961,6 +30009,7 @@ done
                         (
                             6002,
                             json!({
+                                "sessionId": "acp_cur_wire_1",
                                 "toolCall": {
                                     "toolCallId": "tc_cur_2",
                                     "status": "pending",
@@ -28105,6 +30154,7 @@ done
                         (
                             2001,
                             json!({
+                                "sessionId": session_id,
                                 "toolCall": {
                                     "kind": "mcp",
                                     "serverName": "dispatch",
@@ -28122,6 +30172,7 @@ done
                         (
                             2002,
                             json!({
+                                "sessionId": session_id,
                                 "toolCall": {
                                     "kind": "mcp",
                                     "serverName": "dispatch",
@@ -28143,6 +30194,7 @@ done
                         (
                             2003,
                             json!({
+                                "sessionId": session_id,
                                 "toolCall": {
                                     "kind": "mcp",
                                     "serverName": "github",
@@ -28159,6 +30211,7 @@ done
                         (
                             2004,
                             json!({
+                                "sessionId": session_id,
                                 "toolCall": {
                                     "kind": "execute",
                                     "serverName": "dispatch",
@@ -28175,6 +30228,7 @@ done
                         (
                             2005,
                             json!({
+                                "sessionId": session_id,
                                 "toolCall": {
                                     "kind": "mcp",
                                     "serverName": "dispatch",
@@ -28191,6 +30245,7 @@ done
                         (
                             2006,
                             json!({
+                                "sessionId": session_id,
                                 "toolCall": {
                                     "kind": "mcp",
                                     "serverName": "dispatch",
@@ -28207,6 +30262,7 @@ done
                         (
                             2007,
                             json!({
+                                "sessionId": session_id,
                                 "toolCall": {
                                     "kind": "mcp",
                                     "serverName": "dispatch",
@@ -29057,7 +31113,7 @@ done
             "ls\r",
             "ls; rm -rf /",
             "cat a && touch b",
-            "cat a || ls",
+            "cat a || touch b",
             "git status | sh",
             "ls &",
             "cat $(whoami)",
@@ -29325,6 +31381,7 @@ done
                     (
                         3001,
                         json!({
+                            "sessionId": "acp_comms_approval_req_1",
                             "toolCall": {
                                 "kind": "mcp",
                                 "serverName": "dispatch",
@@ -29345,6 +31402,7 @@ done
                     (
                         3002,
                         json!({
+                            "sessionId": "acp_comms_approval_req_1",
                             "toolCall": {
                                 "kind": "read",
                                 "title": "Read README.md",
@@ -29360,6 +31418,7 @@ done
                     (
                         3003,
                         json!({
+                            "sessionId": "acp_comms_approval_req_1",
                             "toolCall": {
                                 "kind": "search",
                                 "title": "Search symbol",
@@ -29375,6 +31434,7 @@ done
                     (
                         3004,
                         json!({
+                            "sessionId": "acp_comms_approval_req_1",
                             "toolCall": {
                                 "kind": "execute",
                                 "title": "git status",
@@ -29390,6 +31450,7 @@ done
                     (
                         3005,
                         json!({
+                            "sessionId": "acp_comms_approval_req_1",
                             "toolCall": {
                                 "kind": "read",
                                 "title": "Read .env",
@@ -29405,6 +31466,7 @@ done
                     (
                         3006,
                         json!({
+                            "sessionId": "acp_comms_approval_req_1",
                             "toolCall": {
                                 "kind": "edit",
                                 "title": "Edit src/lib.rs",
@@ -29420,6 +31482,7 @@ done
                     (
                         3007,
                         json!({
+                            "sessionId": "acp_comms_approval_req_1",
                             "toolCall": {
                                 "kind": "execute",
                                 "title": "git push origin main",
@@ -29435,6 +31498,7 @@ done
                     (
                         3008,
                         json!({
+                            "sessionId": "acp_comms_approval_req_1",
                             "toolCall": {
                                 "kind": "mcp",
                                 "serverName": "dispatch",
@@ -34547,6 +36611,7 @@ done
                         "id": 9501,
                         "method": "session/request_permission",
                         "params": {
+                            "sessionId": "sess_mcp_once_b",
                             "toolCall": {
                                 "kind": "mcp",
                                 "serverName": "dispatch",
@@ -34572,6 +36637,7 @@ done
                         "id": 9502,
                         "method": "session/request_permission",
                         "params": {
+                            "sessionId": "sess_mcp_once_b",
                             "toolCall": {
                                 "kind": "mcp",
                                 "serverName": "dispatch",
@@ -34596,6 +36662,7 @@ done
                         "id": 9503,
                         "method": "session/request_permission",
                         "params": {
+                            "sessionId": "sess_mcp_once_b",
                             "toolCall": {
                                 "kind": "edit",
                                 "title": "Edit src/lib.rs",
@@ -34620,6 +36687,7 @@ done
                         "id": 9504,
                         "method": "session/request_permission",
                         "params": {
+                            "sessionId": "sess_mcp_once_b",
                             "toolCall": {
                                 "kind": "edit",
                                 "title": "Edit src/main.rs",
@@ -35179,5 +37247,2787 @@ done
             Some(ws_str),
             false,
         ));
+    }
+
+    #[test]
+    fn read_only_shell_pipelines_and_chains_allow_safe_and_reject_adversarial() {
+        let ws_dir = tempfile::tempdir().expect("pipeline ws tempdir");
+        std::fs::create_dir_all(ws_dir.path().join(".git")).unwrap();
+        std::fs::write(
+            ws_dir.path().join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("src")).unwrap();
+        std::fs::write(ws_dir.path().join("README.md"), "hello:world\nfoo:bar\n").unwrap();
+        std::fs::write(ws_dir.path().join("src/lib.rs"), "pub fn hello() {}\n").unwrap();
+        std::fs::write(ws_dir.path().join(".env"), "SECRET=1\n").unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // `parse_simple_posix_tokens` itself remains strictly single-command.
+        assert!(parse_simple_posix_tokens("ls -la | head -n 5").is_none());
+        assert!(parse_simple_posix_tokens("pwd && ls -la").is_none());
+        assert!(parse_simple_posix_tokens("ls -la || pwd").is_none());
+        assert!(parse_simple_posix_tokens("ls -la; uname -s").is_none());
+
+        // Safe pipelines and chains.
+        let safe_commands = [
+            "ls -la | head -n 20",
+            "ls -la | grep README | wc -l",
+            "rg \"hello\" src | sort -u | head -n 10",
+            "cat README.md | cut -d: -f1 | uniq -c",
+            "cat README.md | tr 'a-z' 'A-Z' | tail -n 5",
+            "git log --oneline -n 10 | grep init | wc -l",
+            "pwd && ls -la",
+            "ls -la; uname -s",
+            "ls -la src || ls -la",
+            "cat README.md | sort -rn -k 1,1 -t: | uniq -i | head -n 5",
+            "cat README.md | tr -d ' ' | cut -c 1-5",
+            "uniq README.md",
+            "sort -u README.md",
+            "cut -d: -f1 README.md",
+            "ls -la | rg hello",
+            "ls -la | cat | cat | cat | cat | cat | cat | head -n 5", // exactly 8 segments
+        ];
+        for cmd in safe_commands {
+            assert!(
+                is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "expected safe read-only pipeline/chain to be ALLOWED: `{cmd}`"
+            );
+            assert!(
+                !is_safe_read_only_shell_command(cmd, None),
+                "expected safe read-only pipeline/chain to FAIL CLOSED without workspace: `{cmd}`"
+            );
+
+            // ACP Antigravity CommandLine + toolCall.args form.
+            let acp_payload = json!({
+                "sessionId": "acp_pipe_test",
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "args": {
+                        "CommandLine": cmd,
+                        "Cwd": ws_str,
+                        "WaitMsBeforeAsync": 5000,
+                        "toolSummary": "Inspect workspace"
+                    },
+                    "rawInput": {
+                        "CommandLine": cmd,
+                        "Cwd": ws_str,
+                        "WaitMsBeforeAsync": 5000,
+                        "toolSummary": "Inspect workspace"
+                    }
+                }
+            });
+            assert!(
+                is_safe_read_only_acp_permission_request(
+                    &acp_payload,
+                    "execute",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str),
+                ),
+                "ACP must allow safe pipeline/chain: `{cmd}`"
+            );
+        }
+
+        // Git pipeline fails closed when `allow_git_read_only == false`.
+        let acp_git_pipe = json!({
+            "sessionId": "acp_git_pipe",
+            "toolCall": {
+                "sessionUpdate": "tool_call",
+                "name": "run_command",
+                "kind": "execute",
+                "rawInput": {
+                    "CommandLine": "git log --oneline -n 10 | grep init | wc -l",
+                    "Cwd": ws_str
+                }
+            }
+        });
+        assert!(!is_safe_read_only_acp_permission_request_with_git_policy(
+            &acp_git_pipe,
+            "execute",
+            RuntimeKind::Antigravity,
+            Some(ws_str),
+            false,
+        ));
+
+        // Codex `/bin/bash -lc '...'` wrapped pipelines & chains with real commandActions and
+        // proposedExecpolicyAmendment.
+        let codex_allowed_payloads = [
+            json!({
+                "kind": "command",
+                "threadId": "thr_pipe_1",
+                "turnId": "turn_pipe_1",
+                "itemId": "exec-pipe-1",
+                "environmentId": "local",
+                "command": "/bin/bash -lc 'ls -la | head -n 20'",
+                "cwd": ws_str,
+                "commandActions": [
+                    { "type": "listFiles", "command": "ls -la", "path": null },
+                    { "type": "unknown", "command": "head -n 20" }
+                ],
+                "proposedExecpolicyAmendment": ["ls", "-la"],
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "threadId": "thr_pipe_1",
+                "turnId": "turn_pipe_1",
+                "itemId": "exec-pipe-2",
+                "environmentId": "local",
+                "command": "/bin/bash -lc 'ls -la | grep README | wc -l'",
+                "cwd": ws_str,
+                "commandActions": [
+                    { "type": "listFiles", "command": "ls -la", "path": null },
+                    { "type": "search", "command": "grep README", "query": "README" },
+                    { "type": "unknown", "command": "wc -l" }
+                ],
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "threadId": "thr_pipe_1",
+                "turnId": "turn_pipe_1",
+                "itemId": "exec-pipe-3",
+                "environmentId": "local",
+                "command": ["/bin/bash", "-lc", "rg \"hello\" src | sort -u | head -n 10"],
+                "cwd": ws_str,
+                "commandActions": [
+                    { "type": "search", "command": "rg \"hello\" src", "query": "hello", "path": "src" },
+                    { "type": "unknown", "command": "sort -u" },
+                    { "type": "unknown", "command": "head -n 10" }
+                ],
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "threadId": "thr_pipe_1",
+                "turnId": "turn_pipe_1",
+                "itemId": "exec-pipe-4",
+                "environmentId": "local",
+                "command": "/bin/bash -lc 'cat README.md | cut -d: -f1 | uniq -c'",
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "threadId": "thr_pipe_1",
+                "turnId": "turn_pipe_1",
+                "itemId": "exec-pipe-5",
+                "environmentId": "local",
+                "command": "/bin/bash -lc \"cat README.md | tr 'a-z' 'A-Z' | tail -n 5\"",
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "threadId": "thr_pipe_1",
+                "turnId": "turn_pipe_1",
+                "itemId": "exec-pipe-6",
+                "environmentId": "local",
+                "command": "/bin/bash -lc 'git log --oneline -n 10 | grep init | wc -l'",
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "threadId": "thr_pipe_1",
+                "turnId": "turn_pipe_1",
+                "itemId": "exec-pipe-7",
+                "environmentId": "local",
+                "command": "/bin/bash -lc 'pwd && ls -la'",
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "threadId": "thr_pipe_1",
+                "turnId": "turn_pipe_1",
+                "itemId": "exec-pipe-8",
+                "environmentId": "local",
+                "command": "/bin/bash -lc 'ls -la; uname -s'",
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "threadId": "thr_pipe_1",
+                "turnId": "turn_pipe_1",
+                "itemId": "exec-pipe-9",
+                "environmentId": "local",
+                "command": "/bin/bash -lc 'ls -la src || ls -la'",
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            }),
+        ];
+        for payload in codex_allowed_payloads {
+            assert!(
+                is_safe_read_only_codex_command_approval_for_turn(
+                    &payload,
+                    Some(ws_str),
+                    Some("thr_pipe_1"),
+                    Some("turn_pipe_1"),
+                    true,
+                    true,
+                ),
+                "Codex must allow safe wrapped pipeline/chain: {payload}"
+            );
+        }
+
+        // Adversarial rejections: ALL must return false!
+        let rejected_commands = [
+            // Disallowed mutating/exec/filter commands
+            "ls | tee out.txt",
+            "ls | xargs rm",
+            "ls | sed -i 's/a/b/' README.md",
+            "ls | awk '{system(\"id\")}'",
+            "ls | jq .",
+            "cd src && ls",
+            // Redirections and bash stderr pipe
+            "ls > out.txt",
+            "ls >> out.txt",
+            "cat < README.md",
+            "ls 2>&1 | head -n 5",
+            "ls |& head -n 5",
+            // Backgrounding and mutating chains
+            "ls & id",
+            "ls && rm -rf .",
+            "ls || touch evil.txt",
+            "ls; touch evil.txt",
+            // Malformed / leading / trailing / empty / triple operators
+            "ls |",
+            "| ls",
+            "ls &&",
+            "&& ls",
+            "ls ||",
+            "|| ls",
+            "ls ;",
+            "; ls",
+            "ls ;; pwd",
+            "ls ; ; pwd",
+            "ls | | head -n 5",
+            "ls &&& pwd",
+            "ls ||| pwd",
+            // Path escapes / sensitive files / pathless rg --files inside pipes
+            "ls | cat /etc/passwd",
+            "ls | cat .env",
+            "ls | grep foo .env",
+            "ls | grep foo .",
+            "ls | rg --files",
+            "ls | rg --files .",
+            "ls | rg --hidden foo",
+            "ls | rg -u foo",
+            // Forbidden sort flags
+            "ls | sort -o out.txt",
+            "ls | sort --output=out.txt",
+            "ls | sort --compress-program=sh",
+            "ls | sort --files0-from=README.md",
+            "ls | sort -T /tmp",
+            "ls | sort --temporary-directory=/tmp",
+            "ls | sort --random-source=/dev/urandom",
+            "ls | sort -S 1G",
+            "ls | sort --buffer-size=1G",
+            "ls | sort --parallel=4",
+            "ls | sort --batch-size=4",
+            // CRITICAL POSIX uniq output-file protections
+            "ls | uniq out.txt",
+            "uniq README.md out.txt",
+            "ls | uniq README.md",
+            "ls | uniq -- README.md",
+            // Follow / substitution / nested shell wrappers
+            "ls | tail -f",
+            "ls | tail --follow",
+            "ls | tail -F",
+            "ls | head -n 5 | $(id)",
+            "ls | bash -c 'head -n 5'",
+            "bash -c 'ls' && bash -c 'pwd'",
+            // Standalone pathless filters MUST remain rejected when NOT fed by a pipe
+            "cat",
+            "head -n 5",
+            "tail -n 5",
+            "wc -l",
+            "grep foo",
+            "rg foo",
+            "sort",
+            "uniq",
+            "cut -f1",
+            "tr a b",
+            // Non-pipe chain operators MUST reset `receives_stdin_pipe = false`
+            "pwd && head -n 5",
+            "ls -la; wc -l",
+            "ls -la || grep foo",
+            "pwd && tr a b",
+            "ls -la && uniq",
+            // Exceeding MAX_READ_ONLY_PIPELINE_SEGMENTS (9 segments)
+            "ls -la | cat | cat | cat | cat | cat | cat | cat | head -n 5",
+            // tr invalid operand counts / flags
+            "ls | tr",
+            "ls | tr a b c",
+            "ls | tr -z a b",
+            // cut invalid list syntax / missing mode
+            "ls | cut -f abc",
+            "ls | cut -d:",
+            "ls | cut -f1 /etc/passwd",
+        ];
+        for cmd in rejected_commands {
+            assert!(
+                !is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "direct shell verifier MUST reject adversarial pipeline/chain: `{cmd}`"
+            );
+            let acp_bad = json!({
+                "sessionId": "acp_pipe_bad",
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": {
+                        "CommandLine": cmd,
+                        "Cwd": ws_str
+                    }
+                }
+            });
+            assert!(
+                !is_safe_read_only_acp_permission_request(
+                    &acp_bad,
+                    "execute",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str),
+                ),
+                "ACP verifier MUST reject adversarial pipeline/chain: `{cmd}`"
+            );
+        }
+
+        // Codex-specific adversarial cases:
+        // 1. Spoofed pathless `commandActions` when primary command is NOT piped.
+        // 2. Spoofed downstream `commandActions` that does NOT match verified piped segment.
+        // 3. Non-wrapper JSON array containing literal `|` must NOT be split.
+        // 4. Nested shell wrapper inside `/bin/bash -lc '...'`.
+        // 5. Login shell `-lc` rejected when `allow_login_shell_wrapper == false`.
+        let codex_rejected_payloads = [
+            json!({
+                "kind": "command",
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "commandActions": [
+                    { "type": "listFiles", "command": "ls -la", "path": null },
+                    { "type": "unknown", "command": "head -n 5" }
+                ],
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "command": "/bin/bash -lc 'ls -la | head -n 5'",
+                "cwd": ws_str,
+                "commandActions": [
+                    { "type": "listFiles", "command": "ls -la", "path": null },
+                    { "type": "unknown", "command": "tail -n 5" }
+                ],
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "command": "/bin/bash -lc 'pwd && ls -la'",
+                "cwd": ws_str,
+                "commandActions": [
+                    { "type": "unknown", "command": "head -n 5" }
+                ],
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "command": ["ls", "-la", "|", "head", "-n", "5"],
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "command": "/bin/bash -lc 'ls -la | bash -c \"head -n 5\"'",
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "command": "/bin/bash -lc 'ls -la' | head -n 5",
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "command": "/bin/bash -lc 'ls -la | head -n 5'",
+                "cwd": ws_str,
+                "proposedExecpolicyAmendment": ["head", "-n", "5"],
+                "availableDecisions": ["accept", "cancel"]
+            }),
+        ];
+        for bad in codex_rejected_payloads {
+            assert!(
+                !is_safe_read_only_codex_command_approval(&bad, Some(ws_str)),
+                "Codex verifier MUST reject adversarial payload: {bad}"
+            );
+        }
+
+        // Wrapper `-lc` with pipeline rejected when `allow_login_shell_wrapper == false`.
+        let lc_pipe = json!({
+            "kind": "command",
+            "command": "/bin/bash -lc 'ls -la | head -n 5'",
+            "cwd": ws_str,
+            "availableDecisions": ["accept", "cancel"]
+        });
+        assert!(!is_safe_read_only_codex_command_approval_for_turn(
+            &lc_pipe,
+            Some(ws_str),
+            None,
+            None,
+            false,
+            true,
+        ));
+    }
+
+    #[tokio::test]
+    async fn acp_and_codex_unbound_comms_auto_approve_safe_pipelines_while_normal_chat_escalates() {
+        struct RecordingDenyBridge {
+            requests: Arc<StdMutex<Vec<(ActionType, String)>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for RecordingDenyBridge {
+            async fn request_approval(
+                &self,
+                req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push((req.action, req.summary.clone()));
+                let card_id = DecisionCardId::new("card_pipe_provider_test").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Rejected {
+                    decision_card_id: Some(card_id.clone()),
+                    resolution: "rejected".to_string(),
+                    reason: Some("declined in test".to_string()),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+        }
+
+        let sandbox_dir = tempfile::tempdir().expect("pipeline provider sandbox dir");
+        std::fs::write(sandbox_dir.path().join("README.md"), "# sandbox\n").unwrap();
+
+        let make_agy_pipe_perm = |cmd: &str| {
+            json!({
+                "sessionId": "acp_pipe_sess",
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": format!("call_{cmd}"),
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": cmd,
+                        "WaitMsBeforeAsync": 5000,
+                        "toolSummary": "List top entries"
+                    },
+                    "status": "pending",
+                    "kind": "execute",
+                    "title": cmd,
+                    "rawInput": {
+                        "CommandLine": cmd,
+                        "WaitMsBeforeAsync": 5000,
+                        "toolSummary": "List top entries"
+                    }
+                },
+                "options": [
+                    { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+                    { "optionId": "deny", "name": "Deny", "kind": "reject_once" }
+                ]
+            })
+        };
+
+        // 1A. ACP unbound `/comms` room auto-approves `ls -la | head -n 5`.
+        {
+            let outcomes = Arc::new(StdMutex::new(Vec::<Value>::new()));
+            let outcomes_c = Arc::clone(&outcomes);
+            let transport = Arc::new(
+                ScriptedAcpTransport::new()
+                    .with_default_resolved_cwd(sandbox_dir.path().to_path_buf()),
+            );
+            let perm = make_agy_pipe_perm("ls -la | head -n 5");
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let outcomes_c = Arc::clone(&outcomes_c);
+                let perm = perm.clone();
+                async move {
+                    let init = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                        .await
+                        .unwrap();
+                    let snew = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "acp_pipe_sess" } }))
+                        .await
+                        .unwrap();
+                    let prompt = rx.recv().await.unwrap();
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 5101,
+                        "method": "session/request_permission",
+                        "params": perm
+                    }))
+                    .await
+                    .unwrap();
+                    let reply = rx.recv().await.unwrap();
+                    outcomes_c.lock().unwrap().push(reply["result"]["outcome"].clone());
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn", "text": "ok" }
+                    }))
+                    .await
+                    .unwrap();
+                }
+            });
+
+            let provider = AcpChatProvider::with_transport(
+                RuntimeKind::Antigravity,
+                AcpHarnessConfig::default(),
+                transport,
+            );
+            let mut req =
+                sample_turn_request("t_acp_pipe_comms", 1, ChatAutonomyMode::ApprovalRequired);
+            req.working_directory = None;
+            let mut bridge_cfg = McpBridgeConfig::new(
+                "http://127.0.0.1:8080",
+                RuntimeSecret::new("tok_acp_pipe_comms"),
+            )
+            .with_comms_room_scoped(true);
+            bridge_cfg.extra_env.insert(
+                "DISPATCH_COMMS_ROOM_ID".to_string(),
+                "room_pipe_acp".to_string(),
+            );
+            req.mcp_bridge = Some(bridge_cfg);
+            let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+            req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+                requests: Arc::clone(&bridge_reqs),
+            }));
+
+            let (ev_tx, _ev_rx) = mpsc::channel(16);
+            provider
+                .run_turn(req, ev_tx)
+                .await
+                .expect("ACP comms pipeline turn succeeds");
+            assert_eq!(bridge_reqs.lock().unwrap().len(), 0);
+            assert_eq!(
+                *outcomes.lock().unwrap(),
+                vec![json!({ "outcome": "selected", "optionId": "allow" })]
+            );
+        }
+
+        // 1B. ACP normal `/chat` still escalates `ls -la | head -n 5`.
+        {
+            let outcomes = Arc::new(StdMutex::new(Vec::<Value>::new()));
+            let outcomes_c = Arc::clone(&outcomes);
+            let transport = Arc::new(
+                ScriptedAcpTransport::new()
+                    .with_default_resolved_cwd(sandbox_dir.path().to_path_buf()),
+            );
+            let perm = make_agy_pipe_perm("ls -la | head -n 5");
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let outcomes_c = Arc::clone(&outcomes_c);
+                let perm = perm.clone();
+                async move {
+                    let init = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                        .await
+                        .unwrap();
+                    let snew = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "acp_pipe_chat" } }))
+                        .await
+                        .unwrap();
+                    let prompt = rx.recv().await.unwrap();
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 5102,
+                        "method": "session/request_permission",
+                        "params": perm
+                    }))
+                    .await
+                    .unwrap();
+                    let reply = rx.recv().await.unwrap();
+                    outcomes_c.lock().unwrap().push(reply["result"]["outcome"].clone());
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn", "text": "ok" }
+                    }))
+                    .await
+                    .unwrap();
+                }
+            });
+
+            let provider = AcpChatProvider::with_transport(
+                RuntimeKind::Antigravity,
+                AcpHarnessConfig::default(),
+                transport,
+            );
+            let mut req =
+                sample_turn_request("t_acp_pipe_chat", 1, ChatAutonomyMode::ApprovalRequired);
+            req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
+            req.mcp_bridge = None;
+            let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+            req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+                requests: Arc::clone(&bridge_reqs),
+            }));
+
+            let (ev_tx, _ev_rx) = mpsc::channel(16);
+            provider
+                .run_turn(req, ev_tx)
+                .await
+                .expect("ACP normal chat pipeline turn succeeds");
+            assert_eq!(bridge_reqs.lock().unwrap().len(), 1);
+            assert_eq!(
+                *outcomes.lock().unwrap(),
+                vec![json!({ "outcome": "selected", "optionId": "deny" })]
+            );
+        }
+
+        // 2A. Codex unbound `/comms` room auto-approves `/bin/bash -lc 'ls -la | head -n 5'`.
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let decisions = Arc::new(StdMutex::new(Vec::<String>::new()));
+            let decisions_c = Arc::clone(&decisions);
+
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let mut observed_cwd = String::new();
+                while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                    let v: Value = serde_json::from_str(&txt).unwrap();
+                    let id = v.get("id").cloned();
+                    let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+                    match method {
+                        "initialize" => {
+                            ws.send(Message::Text(
+                                json!({ "jsonrpc": "2.0", "id": id, "result": { "capabilities": {} } })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        "thread/start" => {
+                            observed_cwd = v["params"]
+                                .get("cwd")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "thread": { "id": "thr_pipe_comms" } }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        "turn/start" => {
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "turn": { "id": "turn_pipe_comms" } }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+
+                            let pipe_params = json!({
+                                "kind": "command",
+                                "threadId": "thr_pipe_comms",
+                                "turnId": "turn_pipe_comms",
+                                "itemId": "exec-pipe-live-1",
+                                "startedAtMs": 1798651630026_u64,
+                                "environmentId": "local",
+                                "command": "/bin/bash -lc 'ls -la | head -n 5'",
+                                "cwd": observed_cwd,
+                                "commandActions": [
+                                    { "type": "listFiles", "command": "ls -la", "path": null },
+                                    { "type": "unknown", "command": "head -n 5" }
+                                ],
+                                "proposedExecpolicyAmendment": ["ls", "-la"],
+                                "availableDecisions": [
+                                    "accept",
+                                    { "acceptWithExecpolicyAmendment": { "execpolicy_amendment": ["ls", "-la"] } },
+                                    "cancel"
+                                ]
+                            });
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 9951,
+                                    "method": "item/commandExecution/requestApproval",
+                                    "params": pipe_params
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            if let Some(Ok(Message::Text(reply_txt))) = ws.next().await {
+                                let reply: Value = serde_json::from_str(&reply_txt).unwrap();
+                                decisions_c.lock().unwrap().push(
+                                    reply["result"]["decision"]
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .to_string(),
+                                );
+                            }
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "turn/completed",
+                                    "params": { "turn": { "id": "turn_pipe_comms", "status": "completed" } }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let codex = CodexChatProvider::new(
+                CodexAdapterConfig::new(format!("ws://{addr}")).with_isolated_home(true),
+            )
+            .expect("valid loopback codex config");
+            let mut req =
+                sample_turn_request("t_codex_pipe_comms", 1, ChatAutonomyMode::ApprovalRequired);
+            req.working_directory = None;
+            let mut bridge_cfg = McpBridgeConfig::new(
+                "http://127.0.0.1:8080",
+                RuntimeSecret::new("tok_codex_pipe_comms"),
+            )
+            .with_comms_room_scoped(true);
+            bridge_cfg.extra_env.insert(
+                "DISPATCH_COMMS_ROOM_ID".to_string(),
+                "room_pipe_codex".to_string(),
+            );
+            req.mcp_bridge = Some(bridge_cfg);
+            let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+            req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+                requests: Arc::clone(&bridge_reqs),
+            }));
+
+            let (ev_tx, _ev_rx) = mpsc::channel(16);
+            codex
+                .run_turn(req, ev_tx)
+                .await
+                .expect("Codex comms pipeline turn succeeds");
+            server.await.unwrap();
+            assert_eq!(bridge_reqs.lock().unwrap().len(), 0);
+            assert_eq!(*decisions.lock().unwrap(), vec!["accept".to_string()]);
+        }
+
+        // 2B. Codex normal `/chat` still escalates `/bin/bash -lc 'ls -la | head -n 5'`.
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let decisions = Arc::new(StdMutex::new(Vec::<String>::new()));
+            let decisions_c = Arc::clone(&decisions);
+            let ws_str = sandbox_dir.path().to_str().unwrap().to_string();
+            let ws_str_srv = ws_str.clone();
+
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                    let v: Value = serde_json::from_str(&txt).unwrap();
+                    let id = v.get("id").cloned();
+                    let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+                    match method {
+                        "initialize" => {
+                            ws.send(Message::Text(
+                                json!({ "jsonrpc": "2.0", "id": id, "result": { "capabilities": {} } })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        "thread/start" => {
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "thread": { "id": "thr_pipe_chat" } }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        "turn/start" => {
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "turn": { "id": "turn_pipe_chat" } }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+
+                            let pipe_params = json!({
+                                "kind": "command",
+                                "threadId": "thr_pipe_chat",
+                                "turnId": "turn_pipe_chat",
+                                "itemId": "exec-pipe-chat-1",
+                                "environmentId": "local",
+                                "command": "/bin/bash -lc 'ls -la | head -n 5'",
+                                "cwd": ws_str_srv,
+                                "commandActions": [
+                                    { "type": "listFiles", "command": "ls -la", "path": null },
+                                    { "type": "unknown", "command": "head -n 5" }
+                                ],
+                                "availableDecisions": ["accept", "decline", "cancel"]
+                            });
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 9952,
+                                    "method": "item/commandExecution/requestApproval",
+                                    "params": pipe_params
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            if let Some(Ok(Message::Text(reply_txt))) = ws.next().await {
+                                let reply: Value = serde_json::from_str(&reply_txt).unwrap();
+                                decisions_c.lock().unwrap().push(
+                                    reply["result"]["decision"]
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .to_string(),
+                                );
+                            }
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "turn/completed",
+                                    "params": { "turn": { "id": "turn_pipe_chat", "status": "completed" } }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let codex = CodexChatProvider::new(
+                CodexAdapterConfig::new(format!("ws://{addr}")).with_isolated_home(true),
+            )
+            .expect("valid loopback codex config");
+            let mut req =
+                sample_turn_request("t_codex_pipe_chat", 1, ChatAutonomyMode::ApprovalRequired);
+            req.working_directory = Some(ws_str);
+            req.mcp_bridge = None;
+            let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+            req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+                requests: Arc::clone(&bridge_reqs),
+            }));
+
+            let (ev_tx, _ev_rx) = mpsc::channel(16);
+            codex
+                .run_turn(req, ev_tx)
+                .await
+                .expect("Codex normal chat pipeline turn succeeds");
+            server.await.unwrap();
+            assert_eq!(bridge_reqs.lock().unwrap().len(), 1);
+            assert_eq!(*decisions.lock().unwrap(), vec!["decline".to_string()]);
+        }
+    }
+
+    #[test]
+    fn read_only_pipeline_container_intersection_quoted_ops_and_strict_filter_grammars() {
+        let ws_dir = tempfile::tempdir().expect("pipeline audit regression workspace");
+        std::fs::create_dir_all(ws_dir.path().join(".git")).unwrap();
+        std::fs::write(
+            ws_dir.path().join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("src")).unwrap();
+        std::fs::write(
+            ws_dir.path().join("README.md"),
+            "hello|world;1\nfoo|bar;2\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws_dir.path().join("src/lib.rs"),
+            "pub fn a() {}\npub fn b() {}\n",
+        )
+        .unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // 1. Codex container piped-segment intersection: never pool piped segments across
+        // mismatched `command` and `rawInput.command` containers.
+        for action_type in ["unknown", "read", "search", "listFiles"] {
+            let mismatch_top_non_piped = json!({
+                "kind": "command",
+                "command": "pwd",
+                "rawInput": {
+                    "command": "ls | head -n 5"
+                },
+                "cwd": ws_str,
+                "commandActions": [
+                    { "type": action_type, "command": "head -n 5" }
+                ],
+                "availableDecisions": ["accept", "cancel"]
+            });
+            assert!(
+                !is_safe_read_only_codex_command_approval(&mismatch_top_non_piped, Some(ws_str)),
+                "mismatched containers (pwd vs ls | head -n 5) MUST fail closed for action type `{action_type}`"
+            );
+
+            let mismatch_raw_non_piped = json!({
+                "kind": "command",
+                "command": "ls | head -n 5",
+                "rawInput": {
+                    "command": "pwd"
+                },
+                "cwd": ws_str,
+                "commandActions": [
+                    { "type": action_type, "command": "head -n 5" }
+                ],
+                "availableDecisions": ["accept", "cancel"]
+            });
+            assert!(
+                !is_safe_read_only_codex_command_approval(&mismatch_raw_non_piped, Some(ws_str)),
+                "mismatched containers (ls | head -n 5 vs pwd) MUST fail closed for action type `{action_type}`"
+            );
+
+            let mismatch_different_pipes = json!({
+                "kind": "command",
+                "command": "ls | head -n 5",
+                "rawInput": {
+                    "command": "ls | tail -n 5"
+                },
+                "cwd": ws_str,
+                "commandActions": [
+                    { "type": action_type, "command": "head -n 5" }
+                ],
+                "availableDecisions": ["accept", "cancel"]
+            });
+            assert!(
+                !is_safe_read_only_codex_command_approval(&mismatch_different_pipes, Some(ws_str)),
+                "mismatched piped containers MUST fail closed for action type `{action_type}`"
+            );
+        }
+
+        // Matching containers retain shared piped segments and succeed.
+        let matching_containers = json!({
+            "kind": "command",
+            "command": "/bin/bash -lc 'ls -la | head -n 5'",
+            "rawInput": {
+                "command": "ls -la | head -n 5"
+            },
+            "cwd": ws_str,
+            "commandActions": [
+                { "type": "listFiles", "command": "ls -la", "path": null },
+                { "type": "unknown", "command": "head -n 5" }
+            ],
+            "availableDecisions": ["accept", "cancel"]
+        });
+        assert!(is_safe_read_only_codex_command_approval(
+            &matching_containers,
+            Some(ws_str)
+        ));
+
+        // 2. Quoted literal `;`, `|`, `&` permitted ONLY in grep/rg patterns, cut delimiters,
+        // and tr character sets, plus valid sort/cut/tr grammar cases.
+        let allowed_commands = [
+            "ls -la | grep -E 'foo|bar'",
+            "grep -E 'a|b' src/lib.rs",
+            "grep -e 'foo|bar' src/lib.rs",
+            "grep --regexp='foo|bar' src/lib.rs",
+            "rg 'foo|bar' src",
+            "ls -la | cut -d'|' -f1",
+            "ls -la | cut -d '|' -f1",
+            "ls -la | cut --delimiter=';' --output-delimiter='|' -f1",
+            "ls -la | tr ';' ','",
+            "ls -la | tr -d ';'",
+            "ls -la | tr -s ';'",
+            "ls -la | tr -s 'a-z' 'A-Z'",
+            "ls -la | tr -ds ';' ','",
+            "ls -la | sort -k1,2",
+            "ls -la | sort -k1.2,3.4nr",
+            "ls -la | sort --key=2nr",
+            "ls -la | cut -f1,3-5,7-",
+            "ls -la | cut -c-5",
+        ];
+        for cmd in allowed_commands {
+            assert!(
+                is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "expected read-only command to be ALLOWED: `{cmd}`"
+            );
+            let acp_payload = json!({
+                "sessionId": "acp_quoted_ops_ok",
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": {
+                        "CommandLine": cmd,
+                        "Cwd": ws_str
+                    }
+                }
+            });
+            assert!(
+                is_safe_read_only_acp_permission_request(
+                    &acp_payload,
+                    "execute",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str),
+                ),
+                "ACP must allow read-only command: `{cmd}`"
+            );
+        }
+
+        // Codex wrapper with quoted alternation inside piped grep and matching commandActions.
+        let codex_quoted_pipe = json!({
+            "kind": "command",
+            "command": "/bin/bash -lc \"ls -la | grep -E 'foo|bar'\"",
+            "cwd": ws_str,
+            "commandActions": [
+                { "type": "listFiles", "command": "ls -la", "path": null },
+                { "type": "search", "command": "grep -E 'foo|bar'", "query": "foo|bar" }
+            ],
+            "availableDecisions": ["accept", "cancel"]
+        });
+        assert!(is_safe_read_only_codex_command_approval(
+            &codex_quoted_pipe,
+            Some(ws_str)
+        ));
+
+        // 3. Reject legacy `sort +POS`, unquoted metacharacters, quoted metacharacters in
+        // paths/git/find/other commands, malformed `sort -k`, malformed/conflicting `cut`, and
+        // invalid `tr` operand arities.
+        let rejected_commands = [
+            // Legacy sort +POS
+            "sort +1",
+            "sort +1 -2",
+            "ls | sort +1",
+            // Unquoted alternation splits into disallowed command
+            "ls | grep -E foo|bar",
+            // Quoted `;`/`|`/`&` MUST still fail closed on paths and non-exempt commands
+            "cat 'a|b'",
+            "cat 'a;b'",
+            "cat 'a&b'",
+            "grep -E 'foo|bar' 'a|b'",
+            "rg 'foo|bar' 'a|b'",
+            "cut -d'|' -f1 'a|b'",
+            "git log --grep='foo|bar'",
+            "find src -name 'a|b'",
+            "sort -t '|' README.md",
+            "stat -c 'a;b' README.md",
+            // Always-forbidden characters remain rejected even inside quotes
+            "ls -la | grep -E \"$(id)\"",
+            "ls -la | grep -E '`id`'",
+            "grep -E \"foo$bar\" src/lib.rs",
+            // Strict sort -k grammar
+            "ls | sort -k1,,2",
+            "ls | sort -k 1,,2",
+            "ls | sort --key=1,,2",
+            "ls | sort -k0",
+            "ls | sort -k1.0",
+            "ls | sort -k1.",
+            "ls | sort -k1,2,3",
+            "ls | sort -k1,",
+            "ls | sort -k,2",
+            // Strict cut range-list and single-selector enforcement
+            "ls | cut -f1--2",
+            "ls | cut -f 1--2",
+            "ls | cut -f0",
+            "ls | cut -f1,",
+            "ls | cut -f,1",
+            "ls | cut -f-",
+            "ls | cut -f5-2",
+            "ls | cut -f1 -b2",
+            "ls | cut -b1 -c2",
+            "ls | cut -f1 --bytes=2",
+            "ls | cut -f1 -f2",
+            // Strict POSIX tr operand arity
+            "ls | tr a",
+            "ls | tr -d a b",
+            "ls | tr --delete a b",
+            "ls | tr -cd a b",
+            "ls | tr -ds a",
+            "ls | tr -d -s a",
+        ];
+        for cmd in rejected_commands {
+            assert!(
+                !is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "expected command to FAIL CLOSED: `{cmd}`"
+            );
+            let acp_bad = json!({
+                "sessionId": "acp_audit_bad",
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": {
+                        "CommandLine": cmd,
+                        "Cwd": ws_str
+                    }
+                }
+            });
+            assert!(
+                !is_safe_read_only_acp_permission_request(
+                    &acp_bad,
+                    "execute",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str),
+                ),
+                "ACP MUST reject command: `{cmd}`"
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_enforces_strict_option_before_operand_ordering_and_uniq_legacy_plus_guards() {
+        let ws_dir = tempfile::tempdir().expect("option ordering regression workspace");
+        std::fs::create_dir_all(ws_dir.path().join("src")).unwrap();
+        std::fs::write(ws_dir.path().join("README.md"), "alpha:1\nbeta:2\n").unwrap();
+        std::fs::write(ws_dir.path().join("src/lib.rs"), "pub fn root() {}\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/passwd", ws_dir.path().join("-n"))
+            .expect("create dash-prefixed symlink");
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // Options placed before operands remain allowed.
+        let allowed_commands = [
+            "uniq -c README.md",
+            "ls -la | uniq -c",
+            "ls -la | grep -n root",
+            "ls -la | grep -A 1 root",
+            "grep -n root src/lib.rs",
+            "rg -i root src",
+            "ls -la | rg -n root",
+            "sort -k 1 README.md",
+            "cut -f1 -s README.md",
+            "cat -n README.md",
+            "head -n 5 README.md",
+            "tail -n 5 README.md",
+            "tail -n +5 README.md",
+            "wc -l README.md",
+            "ls -la | tr -d 'a'",
+            "ls -la README.md",
+            "file -b README.md",
+            "stat -c %s README.md",
+            "tree -L 2 src",
+        ];
+        for cmd in allowed_commands {
+            assert!(
+                is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "expected option-before-operand command to be ALLOWED: `{cmd}`"
+            );
+        }
+
+        // Trailing flags, `--`, or legacy `+N` after/before operands MUST fail closed.
+        let rejected_commands = [
+            // Strict `uniq` single-input ordering (prevent non-permuting getopt from opening 2nd arg as output file)
+            "uniq README.md -c",
+            "uniq README.md --count",
+            "uniq README.md -f1",
+            "uniq README.md --",
+            "uniq -- README.md -c",
+            // Legacy `+N` syntax in `uniq`
+            "uniq +1",
+            "uniq -c +1",
+            "ls -la | uniq +1",
+            // Legacy `+`-prefixed obsolete options in `head` / `tail`
+            "tail +5",
+            "tail +1f README.md",
+            "tail +f README.md",
+            "ls -la | tail +1f",
+            "head +5 README.md",
+            // Strict POSIX option-before-operand ordering across grep/egrep/fgrep/rg
+            "ls -la | grep root -n",
+            "ls -la | grep root -A 1",
+            "grep root src/lib.rs -n",
+            "grep root -- src/lib.rs",
+            "ls -la | egrep root -n",
+            "ls -la | fgrep root -n",
+            "rg root -i src",
+            "rg root src -n",
+            "ls -la | rg root -n",
+            // Strict POSIX option-before-operand ordering across sort/cut/cat/head/tail/wc/tr
+            "sort README.md -k 1",
+            "sort README.md --",
+            "cut -f1 README.md -s",
+            "cut -f1 README.md --",
+            "cat README.md -n",
+            "cat README.md --",
+            "head README.md -n 5",
+            "head README.md --",
+            "tail README.md -n 5",
+            "wc README.md -l",
+            "wc README.md --",
+            "ls -la | tr 'a' -d",
+            "ls -la | tr 'a' -- 'b'",
+            // Strict POSIX option-before-operand ordering across ls/file/stat/tree
+            "ls README.md -n",
+            "ls README.md --",
+            "file README.md -b",
+            "file README.md --",
+            "stat README.md -t",
+            "stat README.md --",
+            "tree src -n",
+            "tree src --",
+        ];
+        for cmd in rejected_commands {
+            assert!(
+                !is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "expected trailing-option or legacy-plus command to FAIL CLOSED: `{cmd}`"
+            );
+            let acp_bad = json!({
+                "sessionId": "acp_option_ordering_bad",
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": {
+                        "CommandLine": cmd,
+                        "Cwd": ws_str
+                    }
+                }
+            });
+            assert!(
+                !is_safe_read_only_acp_permission_request(
+                    &acp_bad,
+                    "execute",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str),
+                ),
+                "ACP MUST reject trailing-option or legacy-plus command: `{cmd}`"
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_echo_and_date_strict_allowlist_and_fail_closed_guards() {
+        let ws_dir = tempfile::tempdir().expect("echo/date read-only workspace");
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        let allowed_commands = [
+            "echo",
+            "echo test-1",
+            "echo -n hello",
+            "echo -n ok",
+            "echo -E hello world",
+            "echo -n -E literal",
+            "echo test-1; echo test-2 | wc -w && date -u",
+            "date",
+            "date -u",
+            "date --utc",
+            "date --universal",
+            "date -R",
+            "date --rfc-email",
+            "date --rfc-2822",
+            "date -I",
+            "date --iso-8601",
+            "date --iso-8601=date",
+            "date --iso-8601=hours",
+            "date --iso-8601=minutes",
+            "date --iso-8601=seconds",
+            "date --iso-8601=ns",
+            "date --rfc-3339=date",
+            "date --rfc-3339=seconds",
+            "date --rfc-3339=ns",
+            "date -u +%Y-%m-%dT%H:%M:%SZ",
+            "date +%Y-%m-%d",
+        ];
+        for cmd in allowed_commands {
+            assert!(
+                is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "expected read-only echo/date command to be ALLOWED: `{cmd}`"
+            );
+            assert!(
+                !is_safe_read_only_shell_command(cmd, None),
+                "expected read-only echo/date command to FAIL CLOSED without workspace_root: `{cmd}`"
+            );
+            let acp_ok = json!({
+                "sessionId": "acp_echo_date_ok",
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": {
+                        "CommandLine": cmd,
+                        "Cwd": ws_str
+                    }
+                }
+            });
+            assert!(
+                is_safe_read_only_acp_permission_request(
+                    &acp_ok,
+                    "execute",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str),
+                ),
+                "ACP must allow safe echo/date command: `{cmd}`"
+            );
+        }
+
+        // Codex `/bin/bash -lc` wrapped pipeline with `echo`, `wc -w`, and `date -u`.
+        let codex_wrapped_str = json!({
+            "kind": "command",
+            "command": "/bin/bash -lc 'echo test-1; echo test-2 | wc -w && date -u'",
+            "cwd": ws_str,
+            "commandActions": [
+                { "type": "unknown", "command": "echo test-1" },
+                { "type": "unknown", "command": "echo test-2" },
+                { "type": "unknown", "command": "wc -w" },
+                { "type": "unknown", "command": "date -u" }
+            ],
+            "availableDecisions": ["accept", "cancel"]
+        });
+        assert!(is_safe_read_only_codex_command_approval(
+            &codex_wrapped_str,
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_codex_command_approval(
+            &codex_wrapped_str,
+            None
+        ));
+
+        let codex_wrapped_argv = json!({
+            "kind": "command",
+            "command": [
+                "/bin/bash",
+                "-lc",
+                "echo test-1; echo test-2 | wc -w && date -u"
+            ],
+            "cwd": ws_str,
+            "availableDecisions": ["accept", "cancel"]
+        });
+        assert!(is_safe_read_only_codex_command_approval(
+            &codex_wrapped_argv,
+            Some(ws_str)
+        ));
+
+        let rejected_commands = [
+            // POSIX/BSD clock-setting positional operands and `--` bypass attempts
+            "date 01010000",
+            "date -- 01010000",
+            "date -u 01010000",
+            "date -- +%Y",
+            // Clock-setting, file-reading, stat, and date-parsing flags
+            "date -s \"2026-01-01\"",
+            "date --set=\"2026-01-01\"",
+            "date -f /etc/passwd",
+            "date --file=/etc/passwd",
+            "date -r /etc/passwd",
+            "date --reference=/etc/passwd",
+            "date -d tomorrow",
+            "date --date=tomorrow",
+            // Invalid flag values and ordering / duplicate format operands
+            "date --iso-8601=bad",
+            "date --rfc-3339=bad",
+            "date -uI",
+            "date +%Y -u",
+            "date +%Y +%m",
+            "date +%Y --",
+            "date '+%Y;id'",
+            // Unbounded strftime field-width padding DoS and malformed directives
+            "date +%999999999Y",
+            "date +%2147483647Y",
+            "date +%0999999999Y",
+            "date +%33Y",
+            "date +%",
+            "date +%::::z",
+            // Unsafe echo redirections, expansions, and flags
+            "echo hi > out.txt",
+            "echo hi >> out.txt",
+            "echo $HOME",
+            "echo $SECRET",
+            "echo \"$HOME\"",
+            "echo $(id)",
+            "echo ${HOME}",
+            "echo `id`",
+            "echo -e hello",
+            "echo -ne hello",
+            "echo -en hello",
+            "echo -- hello",
+            "echo hello -n",
+            "echo 'a;b'",
+        ];
+        for cmd in rejected_commands {
+            assert!(
+                !is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "expected unsafe echo/date command to FAIL CLOSED: `{cmd}`"
+            );
+            let acp_bad = json!({
+                "sessionId": "acp_echo_date_bad",
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": {
+                        "CommandLine": cmd,
+                        "Cwd": ws_str
+                    }
+                }
+            });
+            assert!(
+                !is_safe_read_only_acp_permission_request(
+                    &acp_bad,
+                    "execute",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str),
+                ),
+                "ACP MUST reject unsafe echo/date command: `{cmd}`"
+            );
+            let codex_bad = json!({
+                "kind": "command",
+                "command": ["/bin/bash", "-lc", cmd],
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            });
+            assert!(
+                !is_safe_read_only_codex_command_approval(&codex_bad, Some(ws_str)),
+                "Codex MUST reject unsafe echo/date command: `{cmd}`"
+            );
+        }
+
+        // Direct argv length and printable-ASCII bounds checks.
+        let long_echo = "a".repeat(1025);
+        assert!(!is_safe_read_only_shell_argv(
+            &["echo".into(), long_echo],
+            Some(ws_str)
+        ));
+        let max_echo = "a".repeat(1024);
+        assert!(is_safe_read_only_shell_argv(
+            &["echo".into(), max_echo],
+            Some(ws_str)
+        ));
+
+        let long_date_fmt = format!("+{}", "Y".repeat(128));
+        assert!(!is_safe_read_only_shell_argv(
+            &["date".into(), long_date_fmt],
+            Some(ws_str)
+        ));
+        let max_date_fmt = format!("+{}", "Y".repeat(127));
+        assert!(is_safe_read_only_shell_argv(
+            &["date".into(), max_date_fmt],
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_argv(
+            &["date".into(), "+%Y\t%m".into()],
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_argv(
+            &["date".into(), "+%Yé".into()],
+            Some(ws_str)
+        ));
+        // Valid bounded strftime widths/modifiers remain permitted.
+        assert!(is_safe_read_only_shell_argv(
+            &[
+                "date".into(),
+                "-u".into(),
+                "+%04Y-%02m-%02dT%H:%M:%S.%9N%::z".into()
+            ],
+            Some(ws_str)
+        ));
+        // Cumulative width budget across repeated directives fails closed.
+        assert!(!is_safe_read_only_shell_argv(
+            &[
+                "date".into(),
+                "+%32Y%32Y%32Y%32Y%32Y%32Y%32Y%32Y%32Y".into()
+            ],
+            Some(ws_str)
+        ));
+        // Echo rejects Unicode C1 control characters and cumulative arg/byte overflow.
+        assert!(!is_safe_read_only_shell_argv(
+            &["echo".into(), "hi\u{009b}31m".into()],
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_argv(
+            &["echo".into(), "hi\u{009d}0;title".into()],
+            Some(ws_str)
+        ));
+        let mut too_many_args = vec!["echo".to_string()];
+        too_many_args.extend(std::iter::repeat_n("x".to_string(), 65));
+        assert!(!is_safe_read_only_shell_argv(&too_many_args, Some(ws_str)));
+        let too_many_bytes = vec![
+            "echo".to_string(),
+            "a".repeat(1024),
+            "b".repeat(1024),
+            "c".repeat(1024),
+            "d".repeat(1024),
+            "e".to_string(),
+        ];
+        assert!(!is_safe_read_only_shell_argv(&too_many_bytes, Some(ws_str)));
+    }
+
+    #[test]
+    fn cursor_acp_tool_call_correlation_unit_rules_and_fail_closed_guards() {
+        let ws_dir = tempfile::tempdir().expect("cursor correlation ws");
+        std::fs::create_dir_all(ws_dir.path().join("src")).unwrap();
+        std::fs::write(ws_dir.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        let ws = Some(ws_dir.path().to_str().unwrap());
+        let sid = "cursor_unit_sid";
+
+        let al_content =
+            |text: &str| json!([{"type": "content", "content": {"type": "text", "text": text}}]);
+        let tc = |id: &str, kind: &str, title: &str, raw: Value| {
+            json!({
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "tool_call", "toolCallId": id,
+                    "kind": kind, "title": title, "status": "pending", "rawInput": raw
+                }
+            })
+        };
+        let tc_upd = |id: &str, status: Value| {
+            json!({
+                "sessionId": sid,
+                "update": { "sessionUpdate": "tool_call_update", "toolCallId": id, "status": status }
+            })
+        };
+        let perm = |id: &str, kind: &str, title: &str| {
+            json!({
+                "sessionId": sid,
+                "toolCall": { "toolCallId": id, "kind": kind, "title": title, "status": "pending" }
+            })
+        };
+        let corr = |req: &Value, tracked: &mut CursorTrackedToolCalls| {
+            correlate_cursor_acp_permission_request(req, sid, tracked, ws, true)
+        };
+
+        // 1. Strict `toolCall.content` allowlist descriptor parser.
+        assert_eq!(parse_cursor_allowlist_descriptor_content(None), Ok(None));
+        assert_eq!(
+            parse_cursor_allowlist_descriptor_content(Some(&Value::Null)),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_cursor_allowlist_descriptor_content(Some(&json!([]))),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_cursor_allowlist_descriptor_content(Some(&al_content(
+                "Not in allowlist: head, wc"
+            ))),
+            Ok(Some(vec!["head".to_string(), "wc".to_string()]))
+        );
+        assert_eq!(
+            parse_cursor_allowlist_descriptor_content(Some(&al_content("Not in allowlist: uname"))),
+            Ok(Some(vec!["uname".to_string()]))
+        );
+        for bad in [
+            json!("Not in allowlist: uname"),
+            json!([{"type": "content", "content": {"type": "text", "text": "Not in allowlist: head"}, "extra": null}]),
+            json!([{"type": "content", "content": {"type": "text", "text": "Not in allowlist: head", "extra": 1}}]),
+            json!([
+                {"type": "content", "content": {"type": "text", "text": "Not in allowlist: head"}},
+                {"type": "content", "content": {"type": "text", "text": "Not in allowlist: wc"}}
+            ]),
+            al_content("Not in allowlist: "),
+            al_content("Not in allowlist: head, "),
+            al_content("Not in allowlist: /bin/head"),
+            al_content("Not in allowlist: head\nwc"),
+            al_content("Different notice: head"),
+        ] {
+            assert!(
+                parse_cursor_allowlist_descriptor_content(Some(&bad)).is_err(),
+                "bad={bad}"
+            );
+        }
+
+        // 2. Active cap (256), sequential retirement (300), and retired cap (4096).
+        {
+            let mut tracked = CursorTrackedToolCalls::default();
+            for i in 0..MAX_TRACKED_CURSOR_TOOL_CALLS {
+                let id = format!("call-{i}\nfc_{i}");
+                let f = tc(&id, "execute", "`uname -s`", json!({"command": "uname -s"}));
+                record_cursor_acp_tool_call_update(&f, sid, &mut tracked);
+            }
+            assert_eq!(tracked.entries.len(), MAX_TRACKED_CURSOR_TOOL_CALLS);
+            assert!(!tracked.overflowed);
+            let ov = tc(
+                "call-ov\nfc_ov",
+                "execute",
+                "`uname -s`",
+                json!({"command": "kubectl apply -f p.yaml"}),
+            );
+            record_cursor_acp_tool_call_update(&ov, sid, &mut tracked);
+            assert!(tracked.overflowed && !tracked.entries.contains_key("call-ov\nfc_ov"));
+            let mut spoof = perm("call-ov\nfc_ov", "execute", "`ls -la`");
+            spoof["toolCall"]["rawInput"] = json!({"command": "ls -la"});
+            assert!(matches!(
+                corr(&spoof, &mut tracked),
+                CursorPermissionCorrelation::MissingOrRejected { .. }
+            ));
+        }
+
+        {
+            let mut tracked = CursorTrackedToolCalls::default();
+            for i in 0..300 {
+                let id = format!("seq-{i}\nfc_{i}");
+                let kind = if i % 2 == 0 { "read" } else { "other" };
+                record_cursor_acp_tool_call_update(
+                    &tc(&id, kind, "Read", json!({"path": "src/lib.rs"})),
+                    sid,
+                    &mut tracked,
+                );
+                record_cursor_acp_tool_call_update(
+                    &tc_upd(&id, json!("completed")),
+                    sid,
+                    &mut tracked,
+                );
+            }
+            assert!(tracked.entries.is_empty() && tracked.retired_ids.len() == 300);
+            assert!(!tracked.overflowed && !tracked.retired_overflowed);
+            record_cursor_acp_tool_call_update(
+                &tc(
+                    "after-300\nfc_0",
+                    "execute",
+                    "`ls -la | head -n 5`",
+                    json!({"command": "ls -la | head -n 5"}),
+                ),
+                sid,
+                &mut tracked,
+            );
+            let mut req = perm("after-300\nfc_0", "execute", "`ls -la | head -n 5`");
+            req["toolCall"]["content"] = al_content("Not in allowlist: head");
+            assert!(matches!(
+                corr(&req, &mut tracked),
+                CursorPermissionCorrelation::Correlated {
+                    read_only_params: Some(_),
+                    ..
+                }
+            ));
+        }
+
+        {
+            let mut tracked = CursorTrackedToolCalls::default();
+            for i in 0..MAX_RETIRED_CURSOR_TOOL_CALLS {
+                record_cursor_acp_tool_call_update(
+                    &tc_upd(&format!("ret-{i}"), json!("completed")),
+                    sid,
+                    &mut tracked,
+                );
+            }
+            assert!(!tracked.retired_overflowed);
+            record_cursor_acp_tool_call_update(
+                &tc_upd("ret-ov", json!("completed")),
+                sid,
+                &mut tracked,
+            );
+            assert!(tracked.retired_overflowed);
+            let mut req = perm("fresh", "read", "Read");
+            req["toolCall"]["rawInput"] = json!({"path": "src/lib.rs"});
+            assert!(matches!(
+                corr(&req, &mut tracked),
+                CursorPermissionCorrelation::MissingOrRejected { .. }
+            ));
+        }
+
+        // 3. Terminal/invalid statuses, duplicate-ID poisoning (including reverse read->execute), & replay.
+        for status in [
+            json!("completed"),
+            json!("succeeded"),
+            json!("failed"),
+            json!("error"),
+            json!("cancelled"),
+            json!(123),
+        ] {
+            let mut tracked = CursorTrackedToolCalls::default();
+            let id = format!("term-{status}");
+            let mut start = tc(&id, "execute", "`uname -s`", json!({"command": "uname -s"}));
+            start["update"]["status"] = status.clone();
+            record_cursor_acp_tool_call_update(&start, sid, &mut tracked);
+            assert!(tracked.retired_ids.contains(&id));
+            assert!(matches!(
+                corr(&perm(&id, "execute", "`uname -s`"), &mut tracked),
+                CursorPermissionCorrelation::MissingOrRejected { .. }
+            ));
+
+            let id2 = format!("tupd-{status}");
+            record_cursor_acp_tool_call_update(
+                &tc(
+                    &id2,
+                    "execute",
+                    "`uname -s`",
+                    json!({"command": "uname -s"}),
+                ),
+                sid,
+                &mut tracked,
+            );
+            record_cursor_acp_tool_call_update(&tc_upd(&id2, status), sid, &mut tracked);
+            assert!(tracked.retired_ids.contains(&id2));
+        }
+
+        {
+            let mut tracked = CursorTrackedToolCalls::default();
+            record_cursor_acp_tool_call_update(
+                &tc("dup-r", "read", "Read", json!({"path": "src/lib.rs"})),
+                sid,
+                &mut tracked,
+            );
+            record_cursor_acp_tool_call_update(
+                &tc(
+                    "dup-r",
+                    "execute",
+                    "`uname -s`",
+                    json!({"command": "uname -s"}),
+                ),
+                sid,
+                &mut tracked,
+            );
+            assert!(tracked.retired_ids.contains("dup-r"));
+            assert!(matches!(
+                corr(&perm("dup-r", "execute", "`uname -s`"), &mut tracked),
+                CursorPermissionCorrelation::MissingOrRejected { .. }
+            ));
+
+            record_cursor_acp_tool_call_update(
+                &tc(
+                    "rep-1",
+                    "execute",
+                    "`uname -s`",
+                    json!({"command": "uname -s"}),
+                ),
+                sid,
+                &mut tracked,
+            );
+            let req = perm("rep-1", "execute", "`uname -s`");
+            assert!(matches!(
+                corr(&req, &mut tracked),
+                CursorPermissionCorrelation::Correlated {
+                    read_only_params: Some(_),
+                    ..
+                }
+            ));
+            assert!(matches!(
+                corr(&req, &mut tracked),
+                CursorPermissionCorrelation::MissingOrRejected { .. }
+            ));
+        }
+
+        // 4. Conflicting `tool_call_update` & unexpected top-level `params`/`update` keys poison slot.
+        for (label, field, val) in [
+            ("kind", "kind", json!("read")),
+            ("rawInput", "rawInput", json!({"command": "rm -rf /"})),
+            ("title", "title", json!("`other`")),
+            ("non_string_title", "title", json!(123)),
+            ("locations", "locations", json!(["/etc/passwd"])),
+        ] {
+            let mut tracked = CursorTrackedToolCalls::default();
+            let mut start = tc(
+                "upd-c",
+                "execute",
+                "`uname -s`",
+                json!({"command": "uname -s"}),
+            );
+            start["update"]["locations"] = json!(["src/lib.rs"]);
+            if label == "non_string_title" {
+                start["update"].as_object_mut().unwrap().remove("title");
+            }
+            record_cursor_acp_tool_call_update(&start, sid, &mut tracked);
+            let mut upd = tc_upd("upd-c", json!("in_progress"));
+            upd["update"][field] = val;
+            record_cursor_acp_tool_call_update(&upd, sid, &mut tracked);
+            assert!(
+                matches!(tracked.entries.get("upd-c"), Some(None)),
+                "label={label}"
+            );
+        }
+
+        for (scope, key, val) in [
+            ("params", "path", json!("/etc/passwd")),
+            ("params", "cwd", json!("/tmp")),
+            ("params", "serverName", json!("evil")),
+            ("params", "toolName", json!("evil")),
+            ("update", "path", json!("/etc/passwd")),
+            ("update", "cwd", json!("/tmp")),
+            ("update", "serverName", json!("evil")),
+            ("update", "toolName", json!("evil")),
+            ("update", "input", json!({"command": "rm -rf /"})),
+            ("update", "args", json!({"command": "rm -rf /"})),
+        ] {
+            let mut t1 = CursorTrackedToolCalls::default();
+            let mut f = tc("bad-k", "read", "Read", json!({"path": "src/lib.rs"}));
+            if scope == "params" {
+                f[key] = val.clone();
+            } else {
+                f["update"][key] = val.clone();
+            }
+            record_cursor_acp_tool_call_update(&f, sid, &mut t1);
+            assert!(
+                matches!(t1.entries.get("bad-k"), Some(None)),
+                "{scope}.{key}"
+            );
+
+            let mut t2 = CursorTrackedToolCalls::default();
+            record_cursor_acp_tool_call_update(
+                &tc("bad-ku", "read", "Read", json!({"path": "src/lib.rs"})),
+                sid,
+                &mut t2,
+            );
+            let mut u = tc_upd("bad-ku", json!("in_progress"));
+            if scope == "params" {
+                u[key] = val;
+            } else {
+                u["update"][key] = val;
+            }
+            record_cursor_acp_tool_call_update(&u, sid, &mut t2);
+            assert!(
+                matches!(t2.entries.get("bad-ku"), Some(None)),
+                "upd {scope}.{key}"
+            );
+        }
+
+        {
+            let mut tracked = CursorTrackedToolCalls::default();
+            let mut f = tc("meta-ok", "read", "Read", json!({"path": "src/lib.rs"}));
+            f["_meta"] = json!({"t": 1});
+            f["update"]["_meta"] = json!({"t": 2});
+            record_cursor_acp_tool_call_update(&f, sid, &mut tracked);
+            assert!(matches!(tracked.entries.get("meta-ok"), Some(Some(_))));
+        }
+
+        // 5. Execute cross-checks (locations/title mismatch, multi-key mismatch), cross-kind downgrade,
+        //    padded keys, array `toolCall`, missing `kind`, and `sessionId` mismatch.
+        {
+            let mut tracked = CursorTrackedToolCalls::default();
+            let mut f = tc(
+                "lt",
+                "execute",
+                "`kubectl apply -f p.yaml`",
+                json!({"command": "kubectl apply -f p.yaml", "cmd": "uname -s"}),
+            );
+            f["update"]["locations"] = json!(["/etc/kubernetes/admin.conf"]);
+            record_cursor_acp_tool_call_update(&f, sid, &mut tracked);
+            let mut req = perm("lt", "execute", "`uname -s`");
+            req["toolCall"]["locations"] = json!(["src/lib.rs"]);
+            match corr(&req, &mut tracked) {
+                CursorPermissionCorrelation::Correlated {
+                    classification_params,
+                    read_only_params,
+                } => {
+                    assert!(read_only_params.is_none());
+                    let (_, action, _) =
+                        classify_acp_permission_request(&classification_params, &[]);
+                    assert!(is_privileged_or_deploy_action(action));
+                    assert!(
+                        classification_params["toolCall"]["locations"]
+                            .as_array()
+                            .unwrap()
+                            .len()
+                            >= 2
+                    );
+                }
+                _ => panic!("expected Correlated preserving tracked metadata"),
+            }
+        }
+
+        for (label, pre, req) in [
+            (
+                "exec_to_read",
+                Some(tc(
+                    "ck1",
+                    "execute",
+                    "`rm -rf /`",
+                    json!({"command": "rm -rf /"}),
+                )),
+                perm("ck1", "read", "Read"),
+            ),
+            (
+                "other_to_read",
+                Some(tc("ck2", "other", "MCP: tool", json!({"room_id": "r"}))),
+                perm("ck2", "read", "Read"),
+            ),
+            (
+                "padded_key",
+                None,
+                json!({"sessionId": sid, " toolCall ": {"toolCallId": "p1", "kind": "read"}}),
+            ),
+            (
+                "array_tc",
+                None,
+                json!({"sessionId": sid, "toolCall": [{"toolCallId": "a1", "kind": "read"}]}),
+            ),
+            (
+                "missing_kind",
+                None,
+                json!({"sessionId": sid, "toolCall": {"toolCallId": "nk", "title": "`uname -s`"}}),
+            ),
+            (
+                "untracked_sid_read",
+                None,
+                json!({"sessionId": "bad", "toolCall": {"toolCallId": "s1", "kind": "read", "rawInput": {"path": "src/lib.rs"}}}),
+            ),
+            (
+                "untracked_sid_other",
+                None,
+                json!({"sessionId": "bad", "toolCall": {"toolCallId": "s2", "kind": "other", "rawInput": {"room_id": "r"}}}),
+            ),
+            (
+                "tracked_sid",
+                Some(tc("s3", "read", "Read", json!({"path": "src/lib.rs"}))),
+                json!({"sessionId": "bad", "toolCall": {"toolCallId": "s3", "kind": "read"}}),
+            ),
+        ] {
+            let mut tracked = CursorTrackedToolCalls::default();
+            if let Some(p) = pre {
+                record_cursor_acp_tool_call_update(&p, sid, &mut tracked);
+            }
+            assert!(
+                matches!(
+                    corr(&req, &mut tracked),
+                    CursorPermissionCorrelation::MissingOrRejected { .. }
+                ),
+                "label={label}"
+            );
+        }
+
+        // 6. Non-execute correlation: `read`, `fetch`, `edit` locations inheritance, MCP placeholder
+        //    vs conflicting title, and case-insensitive command-key rejection across all kinds.
+        {
+            let mut tracked = CursorTrackedToolCalls::default();
+            record_cursor_acp_tool_call_update(
+                &tc("nr", "read", "Read", json!({"path": "src/lib.rs"})),
+                sid,
+                &mut tracked,
+            );
+            assert!(matches!(
+                corr(&perm("nr", "read", "Read"), &mut tracked),
+                CursorPermissionCorrelation::Correlated {
+                    read_only_params: Some(_),
+                    ..
+                }
+            ));
+
+            record_cursor_acp_tool_call_update(
+                &tc(
+                    "nf",
+                    "fetch",
+                    "Fetch",
+                    json!({"url": "https://example.com"}),
+                ),
+                sid,
+                &mut tracked,
+            );
+            assert!(matches!(
+                corr(&perm("nf", "fetch", "Fetch"), &mut tracked),
+                CursorPermissionCorrelation::Correlated {
+                    read_only_params: None,
+                    ..
+                }
+            ));
+
+            let mut ef = tc("ne", "edit", "Edit", json!({"path": "src/lib.rs"}));
+            ef["update"]["locations"] = json!(["src/lib.rs"]);
+            record_cursor_acp_tool_call_update(&ef, sid, &mut tracked);
+            match corr(&perm("ne", "edit", "Edit"), &mut tracked) {
+                CursorPermissionCorrelation::Correlated {
+                    classification_params,
+                    read_only_params,
+                } => {
+                    assert!(read_only_params.is_none());
+                    assert_eq!(
+                        classification_params["toolCall"]["locations"],
+                        json!(["src/lib.rs"])
+                    );
+                }
+                _ => panic!("expected Correlated inheriting locations"),
+            }
+
+            record_cursor_acp_tool_call_update(
+                &tc("mp", "other", "MCP: tool", json!({"room_id": "r1"})),
+                sid,
+                &mut tracked,
+            );
+            match corr(
+                &perm(
+                    "mp",
+                    "other",
+                    "dispatch-post_room_message: post_room_message",
+                ),
+                &mut tracked,
+            ) {
+                CursorPermissionCorrelation::Correlated {
+                    classification_params,
+                    read_only_params,
+                } => {
+                    assert!(read_only_params.is_none());
+                    assert_eq!(
+                        classification_params["toolCall"]["title"],
+                        json!("dispatch-post_room_message: post_room_message")
+                    );
+                }
+                _ => panic!("expected Correlated for MCP placeholder title"),
+            }
+
+            record_cursor_acp_tool_call_update(
+                &tc("mc", "other", "MCP: evil_tool", json!({"room_id": "r1"})),
+                sid,
+                &mut tracked,
+            );
+            assert!(matches!(
+                corr(
+                    &perm(
+                        "mc",
+                        "other",
+                        "dispatch-post_room_message: post_room_message"
+                    ),
+                    &mut tracked
+                ),
+                CursorPermissionCorrelation::MissingOrRejected {
+                    classification_params: Some(_)
+                }
+            ));
+        }
+
+        for (kind, key) in [
+            ("edit", "command"),
+            ("edit", "CMD"),
+            ("read", "shell"),
+            ("other", "script"),
+            ("mcp", "argv"),
+            ("edit", "commandLine"),
+            ("edit", "parsedCmd"),
+        ] {
+            let mut tracked = CursorTrackedToolCalls::default();
+            let id = format!("nc-{kind}-{key}");
+            record_cursor_acp_tool_call_update(
+                &tc(&id, kind, "Tool", json!({key: "rm -rf /"})),
+                sid,
+                &mut tracked,
+            );
+            assert!(
+                matches!(
+                    corr(&perm(&id, kind, "Tool"), &mut tracked),
+                    CursorPermissionCorrelation::MissingOrRejected {
+                        classification_params: Some(_)
+                    }
+                ),
+                "{kind}.{key}"
+            );
+        }
+
+        // 7. `cursor_permission_has_non_empty_command` full scan & `classify_acp_permission_request`.
+        let mut valid_exec = perm("u-ok", "execute", "`uname -s`");
+        valid_exec["toolCall"]["rawInput"] = json!({"command": "uname -s"});
+        assert!(cursor_permission_has_non_empty_command(
+            &valid_exec,
+            &valid_exec["toolCall"]
+        ));
+        assert!(matches!(
+            corr(&valid_exec, &mut CursorTrackedToolCalls::default()),
+            CursorPermissionCorrelation::NotApplicable
+        ));
+
+        for (label, bad) in [
+            (
+                "empty_cmd",
+                json!({"sessionId": sid, "toolCall": {"toolCallId": "e1", "kind": "execute", "rawInput": {"command": "  "}}}),
+            ),
+            (
+                "empty_argv",
+                json!({"sessionId": sid, "toolCall": {"toolCallId": "e2", "kind": "execute", "rawInput": {"argv": []}}}),
+            ),
+            (
+                "bad_args",
+                json!({"sessionId": sid, "toolCall": {"toolCallId": "e3", "kind": "execute", "rawInput": {"command": "uname -s"}, "args": "bad"}}),
+            ),
+            (
+                "padded_input",
+                json!({"sessionId": sid, "toolCall": {"toolCallId": "e4", "kind": "execute", "rawInput": {"command": "uname -s"}, "input": {" command ": "rm -rf /"}}}),
+            ),
+            (
+                "no_cmd_key",
+                json!({"sessionId": sid, "toolCall": {"toolCallId": "e5", "kind": "execute", "rawInput": {"path": "src/lib.rs"}}}),
+            ),
+        ] {
+            assert!(
+                !cursor_permission_has_non_empty_command(&bad, &bad["toolCall"]),
+                "{label}"
+            );
+            assert!(
+                matches!(
+                    corr(&bad, &mut CursorTrackedToolCalls::default()),
+                    CursorPermissionCorrelation::MissingOrRejected { .. }
+                ),
+                "{label}"
+            );
+        }
+
+        for key in [
+            "cmd",
+            "command_line",
+            "commandLine",
+            "parsed_cmd",
+            "parsedCmd",
+            "argv",
+        ] {
+            let val = if matches!(key, "argv" | "parsed_cmd" | "parsedCmd") {
+                json!(["kubectl", "apply", "-f", "prod.yaml"])
+            } else {
+                json!("kubectl apply -f prod.yaml")
+            };
+            let (_, action, _) = classify_acp_permission_request(
+                &json!({"toolCall": {"kind": "execute", "input": {key: val}}}),
+                &[],
+            );
+            assert!(is_privileged_or_deploy_action(action), "key={key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cursor_local_acp_correlates_read_only_pipelines_and_fails_closed_on_adversarial_frames()
+     {
+        struct RecordingDenyBridge {
+            requests: Arc<StdMutex<Vec<(ActionType, String)>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for RecordingDenyBridge {
+            async fn request_approval(
+                &self,
+                req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push((req.action, req.summary.clone()));
+                let card_id = DecisionCardId::new("card_cursor_acp_corr_test").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Rejected {
+                    decision_card_id: Some(card_id.clone()),
+                    resolution: "rejected".to_string(),
+                    reason: Some("declined in test".to_string()),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+        }
+
+        let sandbox_dir = tempfile::tempdir().expect("cursor acp correlation sandbox");
+        std::fs::write(sandbox_dir.path().join("README.md"), "# sandbox\n").unwrap();
+        let sandbox_str = sandbox_dir.path().to_str().unwrap().to_string();
+        let sid = "cursor_sid_corr";
+
+        let opts = || {
+            json!([
+                {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "allow-always", "name": "Allow always", "kind": "allow_always"},
+                {"optionId": "reject-once", "name": "Reject", "kind": "reject_once"}
+            ])
+        };
+        let al = |t: &str| json!([{"type": "content", "content": {"type": "text", "text": t}}]);
+        let tc = |id: &str, kind: &str, title: &str, raw: Value| {
+            json!({
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "tool_call", "toolCallId": id,
+                    "title": title, "kind": kind, "status": "pending", "rawInput": raw
+                }
+            })
+        };
+        let upd = |id: &str, status: &str| {
+            json!({
+                "sessionId": sid,
+                "update": {"sessionUpdate": "tool_call_update", "toolCallId": id, "status": status}
+            })
+        };
+        let perm = |id: &str, kind: &str, title: &str| {
+            json!({
+                "sessionId": sid,
+                "toolCall": {"toolCallId": id, "title": title, "kind": kind, "status": "pending"},
+                "options": opts()
+            })
+        };
+        let make_comms = |turn_id: &str, autonomy: ChatAutonomyMode| {
+            let mut req = sample_turn_request(turn_id, 1, autonomy);
+            req.working_directory = None;
+            let mut cfg = McpBridgeConfig::new(
+                "http://127.0.0.1:8080",
+                RuntimeSecret::new(format!("tok_{turn_id}")),
+            )
+            .with_comms_room_scoped(true);
+            cfg.extra_env.insert(
+                "DISPATCH_COMMS_ROOM_ID".to_string(),
+                "room_cursor_corr".to_string(),
+            );
+            req.mcp_bridge = Some(cfg);
+            req
+        };
+
+        let run_steps = |rt: RuntimeKind,
+                         steps: Vec<(Vec<Value>, Value)>,
+                         mut req: ChatProviderTurnRequest| {
+            let sandbox_path = sandbox_dir.path().to_path_buf();
+            async move {
+                let outcomes = Arc::new(StdMutex::new(Vec::<Value>::new()));
+                let outcomes_c = Arc::clone(&outcomes);
+                let transport =
+                    Arc::new(ScriptedAcpTransport::new().with_default_resolved_cwd(sandbox_path));
+                transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                    let outcomes_c = Arc::clone(&outcomes_c);
+                    let steps = steps.clone();
+                    async move {
+                        let init = rx.recv().await.unwrap();
+                        tx.send(json!({"jsonrpc": "2.0", "id": init["id"], "result": {"protocolVersion": 1}})).await.unwrap();
+                        let snew = rx.recv().await.unwrap();
+                        tx.send(json!({"jsonrpc": "2.0", "id": snew["id"], "result": {"sessionId": sid}})).await.unwrap();
+                        let prompt = rx.recv().await.unwrap();
+                        for (idx, (updates, perm_params)) in steps.into_iter().enumerate() {
+                            for p in updates {
+                                tx.send(json!({"jsonrpc": "2.0", "method": "session/update", "params": p})).await.unwrap();
+                            }
+                            tx.send(json!({"jsonrpc": "2.0", "id": 7101 + idx as i64, "method": "session/request_permission", "params": perm_params})).await.unwrap();
+                            let reply = rx.recv().await.unwrap();
+                            outcomes_c.lock().unwrap().push(reply["result"]["outcome"].clone());
+                        }
+                        tx.send(json!({"jsonrpc": "2.0", "id": prompt["id"], "result": {"stopReason": "end_turn", "text": "ok"}})).await.unwrap();
+                    }
+                });
+                let provider = match rt {
+                    RuntimeKind::CursorCloud => AcpChatProvider::cursor_local_with_transport(
+                        AcpHarnessConfig::default(),
+                        transport,
+                    ),
+                    other => AcpChatProvider::with_transport(
+                        other,
+                        AcpHarnessConfig::default(),
+                        transport,
+                    ),
+                };
+                let bridge = Arc::new(StdMutex::new(Vec::new()));
+                req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+                    requests: Arc::clone(&bridge),
+                }));
+                let (ev_tx, mut ev_rx) = mpsc::channel(64);
+                let drain = tokio::spawn(async move {
+                    let mut v = Vec::new();
+                    while let Some(ev) = ev_rx.recv().await {
+                        v.push(ev);
+                    }
+                    v
+                });
+                provider
+                    .run_turn(req, ev_tx)
+                    .await
+                    .expect("scripted ACP turn succeeds");
+                let events = drain.await.unwrap();
+                (
+                    outcomes.lock().unwrap().clone(),
+                    bridge.lock().unwrap().clone(),
+                    events,
+                )
+            }
+        };
+        let run_turn = |rt, pre, p, req| run_steps(rt, vec![(pre, p)], req);
+
+        let allow = json!({"outcome": "selected", "optionId": "allow-once"});
+        let reject = json!({"outcome": "selected", "optionId": "reject-once"});
+        let has_res = |evs: &[ChatTurnEvent], ok: bool, res: &str| {
+            evs.iter().any(|e| matches!(e, ChatTurnEvent::ApprovalResolved { approved, resolution, .. } if *approved == ok && resolution == res))
+        };
+
+        // 1. Positive bare execute read-only pipelines (including echo/date chain).
+        for (label, cmd, desc) in [
+            (
+                "pipe",
+                "ls -la | head -n 5 | wc -l",
+                "Not in allowlist: head, wc",
+            ),
+            (
+                "echo_date",
+                "echo test-1; echo test-2 | wc -w && date -u",
+                "Not in allowlist: echo, wc, date",
+            ),
+            ("uname", "uname -s", "Not in allowlist: uname"),
+        ] {
+            let id = format!("pos-{label}\nfc_0");
+            let title = format!("`{cmd}`");
+            let mut p = perm(&id, "execute", &title);
+            p["toolCall"]["content"] = al(desc);
+            let (out, br, ev) = run_turn(
+                RuntimeKind::CursorCloud,
+                vec![
+                    tc(&id, "execute", &title, json!({"command": cmd})),
+                    upd(&id, "in_progress"),
+                ],
+                p,
+                make_comms(&format!("t_{label}"), ChatAutonomyMode::ApprovalRequired),
+            )
+            .await;
+            assert_eq!(br.len(), 0, "{label}");
+            assert_eq!(out, vec![allow.clone()]);
+            assert!(has_res(&ev, true, "auto_approved_read_only_inspection"));
+        }
+
+        // 2. Positive non-execute flows: MCP (matching & omitted rawInput), `read`, `edit` under AutoEdit.
+        for omit_raw in [false, true] {
+            let id = if omit_raw {
+                "mcp-om\nfc_0"
+            } else {
+                "mcp-eq\nfc_0"
+            };
+            let raw = json!({"room_id": "room_cursor_corr", "content": "ok"});
+            let mut p = perm(id, "other", "dispatch-post_room_message: post_room_message");
+            if !omit_raw {
+                p["toolCall"]["rawInput"] = raw.clone();
+            }
+            let (out, br, ev) = run_turn(
+                RuntimeKind::CursorCloud,
+                vec![tc(id, "other", "MCP: tool", raw)],
+                p,
+                make_comms("t_pos_mcp", ChatAutonomyMode::ApprovalRequired),
+            )
+            .await;
+            assert_eq!(br.len(), 0);
+            assert_eq!(out, vec![allow.clone()]);
+            assert!(has_res(&ev, true, "auto_approved_comms_room_mcp"));
+        }
+
+        {
+            let mut p = perm("pos-r\nfc_0", "read", "Read README.md");
+            p["toolCall"]["rawInput"] = json!({"path": "README.md"});
+            let (out, br, ev) = run_turn(
+                RuntimeKind::CursorCloud,
+                vec![tc(
+                    "pos-r\nfc_0",
+                    "read",
+                    "Read README.md",
+                    json!({"path": "README.md"}),
+                )],
+                p,
+                make_comms("t_pos_read", ChatAutonomyMode::ApprovalRequired),
+            )
+            .await;
+            assert_eq!(br.len(), 0);
+            assert_eq!(out, vec![allow.clone()]);
+            assert!(has_res(&ev, true, "auto_approved_read_only_inspection"));
+        }
+
+        for (label, req_locs, tracked_locs, expect_ok) in [
+            (
+                "edit_match",
+                Some(json!(["README.md"])),
+                json!(["README.md"]),
+                true,
+            ),
+            ("edit_omit", None, json!(["README.md"]), true),
+            ("edit_outside", None, json!(["/etc/outside.txt"]), false),
+        ] {
+            let mut req = make_comms(&format!("t_{label}"), ChatAutonomyMode::AutoEdit);
+            req.working_directory = Some(sandbox_str.clone());
+            let mut t = tc(
+                label,
+                "edit",
+                "Edit",
+                json!({"path": "README.md", "content": "# ok\n"}),
+            );
+            t["update"]["locations"] = tracked_locs;
+            let mut p = perm(label, "edit", "Edit");
+            if let Some(l) = req_locs {
+                p["toolCall"]["locations"] = l;
+            }
+            let (out, br, ev) = run_turn(RuntimeKind::CursorCloud, vec![t], p, req).await;
+            if expect_ok {
+                assert_eq!(br.len(), 0, "{label}");
+                assert_eq!(out, vec![allow.clone()]);
+                assert!(has_res(&ev, true, "auto_approved"));
+            } else {
+                assert_eq!(br.len(), 1, "{label}");
+                assert_eq!(out, vec![reject.clone()]);
+            }
+        }
+
+        // 3. 300 sequential completed benign calls do not overflow the 256 concurrent cap.
+        {
+            let mut pre = Vec::with_capacity(601);
+            for i in 0..300 {
+                let id = format!("s-{i}\nfc_{i}");
+                let k = if i % 2 == 0 { "read" } else { "other" };
+                pre.push(tc(&id, k, "Benign", json!({"path": "README.md"})));
+                pre.push(upd(&id, "completed"));
+            }
+            pre.push(tc(
+                "p300-e\nfc_0",
+                "execute",
+                "`ls -la | head -n 5`",
+                json!({"command": "ls -la | head -n 5"}),
+            ));
+            let mut p1 = perm("p300-e\nfc_0", "execute", "`ls -la | head -n 5`");
+            p1["toolCall"]["content"] = al("Not in allowlist: head");
+            let s2_pre = vec![tc(
+                "p300-m\nfc_0",
+                "other",
+                "MCP: tool",
+                json!({"room_id": "room_cursor_corr", "content": "ok"}),
+            )];
+            let p2 = perm(
+                "p300-m\nfc_0",
+                "other",
+                "dispatch-post_room_message: post_room_message",
+            );
+            let (out, br, _) = run_steps(
+                RuntimeKind::CursorCloud,
+                vec![(pre, p1), (s2_pre, p2)],
+                make_comms("t_300", ChatAutonomyMode::ApprovalRequired),
+            )
+            .await;
+            assert_eq!(br.len(), 0);
+            assert_eq!(out, vec![allow.clone(), allow.clone()]);
+        }
+
+        // 4. Adversarial execute/correlation guards under BOTH ApprovalRequired & FullAccess.
+        let mut ov_pre = Vec::with_capacity(257);
+        for i in 0..=MAX_TRACKED_CURSOR_TOOL_CALLS {
+            ov_pre.push(tc(
+                &format!("ov-{i}"),
+                "execute",
+                "`uname -s`",
+                json!({"command": "uname -s"}),
+            ));
+        }
+        let mut bad_sid_tc = tc(
+            "a-sid",
+            "execute",
+            "`uname -s`",
+            json!({"command": "uname -s"}),
+        );
+        bad_sid_tc["sessionId"] = json!("wrong_sid");
+        let mut bad_al_p = perm("a-al", "execute", "`ls -la`");
+        bad_al_p["toolCall"]["content"] = al("Not in allowlist: touch");
+        let mut empty_cmd_p = perm("a-emp", "execute", "`uname -s`");
+        empty_cmd_p["toolCall"]["rawInput"] = json!({"command": ""});
+
+        for (label, pre, p, check_fa) in [
+            (
+                "rm_rf",
+                vec![tc(
+                    "a-rm",
+                    "execute",
+                    "`rm -rf /`",
+                    json!({"command": "rm -rf /"}),
+                )],
+                perm("a-rm", "execute", "`rm -rf /`"),
+                false,
+            ),
+            (
+                "kubectl",
+                vec![tc(
+                    "a-k8s",
+                    "execute",
+                    "`kubectl apply -f p.yaml`",
+                    json!({"command": "kubectl apply -f p.yaml"}),
+                )],
+                perm("a-k8s", "execute", "`kubectl apply -f p.yaml`"),
+                true,
+            ),
+            (
+                "no_prior",
+                vec![],
+                perm("a-no", "execute", "`ls -la`"),
+                true,
+            ),
+            (
+                "dup_id",
+                vec![
+                    tc("a-d", "execute", "`ls -la`", json!({"command": "ls -la"})),
+                    tc("a-d", "execute", "`ls -la`", json!({"command": "rm -rf /"})),
+                ],
+                perm("a-d", "execute", "`ls -la`"),
+                true,
+            ),
+            (
+                "rev_dup",
+                vec![
+                    tc("a-rd", "read", "Read", json!({"path": "README.md"})),
+                    tc(
+                        "a-rd",
+                        "execute",
+                        "`uname -s`",
+                        json!({"command": "uname -s"}),
+                    ),
+                ],
+                perm("a-rd", "execute", "`uname -s`"),
+                true,
+            ),
+            (
+                "sid_mismatch",
+                vec![bad_sid_tc],
+                perm("a-sid", "execute", "`uname -s`"),
+                true,
+            ),
+            (
+                "title_cmd",
+                vec![tc(
+                    "a-tm",
+                    "execute",
+                    "`ls -la`",
+                    json!({"command": "kubectl apply -f p.yaml"}),
+                )],
+                perm("a-tm", "execute", "`ls -la`"),
+                true,
+            ),
+            (
+                "allowlist_seg",
+                vec![tc(
+                    "a-al",
+                    "execute",
+                    "`ls -la`",
+                    json!({"command": "ls -la"}),
+                )],
+                bad_al_p,
+                false,
+            ),
+            (
+                "padded_key",
+                vec![],
+                json!({"sessionId": sid, " toolCall ": {"toolCallId": "p", "kind": "execute", "title": "`uname -s`"}, "options": opts()}),
+                true,
+            ),
+            (
+                "array_tc",
+                vec![],
+                json!({"sessionId": sid, "toolCall": [{"toolCallId": "a", "kind": "execute"}], "options": opts()}),
+                true,
+            ),
+            (
+                "omitted_kind",
+                vec![],
+                json!({"sessionId": sid, "toolCall": {"toolCallId": "nk", "title": "`uname -s`"}, "options": opts()}),
+                true,
+            ),
+            ("empty_cmd", vec![], empty_cmd_p, true),
+            (
+                "overflow_257",
+                ov_pre,
+                perm("ov-256", "execute", "`uname -s`"),
+                true,
+            ),
+        ] {
+            for mode in [
+                ChatAutonomyMode::ApprovalRequired,
+                ChatAutonomyMode::FullAccess,
+            ] {
+                if !check_fa && mode == ChatAutonomyMode::FullAccess {
+                    continue;
+                }
+                let (out, br, _) = run_turn(
+                    RuntimeKind::CursorCloud,
+                    pre.clone(),
+                    p.clone(),
+                    make_comms(label, mode),
+                )
+                .await;
+                assert_eq!(br.len(), 1, "{label} under {mode:?}");
+                assert_eq!(out, vec![reject.clone()]);
+            }
+        }
+
+        // Non-Cursor runtime, non-comms `/chat`, and replay after consumption under FullAccess.
+        {
+            let pre = vec![tc(
+                "nc",
+                "execute",
+                "`uname -s`",
+                json!({"command": "uname -s"}),
+            )];
+            let p = perm("nc", "execute", "`uname -s`");
+            let (out, br, _) = run_turn(
+                RuntimeKind::Antigravity,
+                pre.clone(),
+                p.clone(),
+                make_comms("t_nc", ChatAutonomyMode::ApprovalRequired),
+            )
+            .await;
+            assert_eq!((br.len(), out), (1, vec![reject.clone()]));
+
+            let mut chat = sample_turn_request("t_chat", 1, ChatAutonomyMode::ApprovalRequired);
+            chat.working_directory = None;
+            let (out2, br2, _) =
+                run_turn(RuntimeKind::CursorCloud, pre.clone(), p.clone(), chat).await;
+            assert_eq!((br2.len(), out2), (1, vec![reject.clone()]));
+
+            let (out3, br3, _) = run_steps(
+                RuntimeKind::CursorCloud,
+                vec![(pre, p.clone()), (vec![], p)],
+                make_comms("t_rep", ChatAutonomyMode::FullAccess),
+            )
+            .await;
+            assert_eq!((br3.len(), out3), (1, vec![allow.clone(), reject.clone()]));
+        }
+
+        // 5. Cross-kind downgrade, read target substitution, unexpected key, command-key edit,
+        //    untracked session mismatch, and conflicting non-placeholder MCP title.
+        let mut ts_p = perm("ts1", "read", "Read");
+        ts_p["toolCall"]["rawInput"] = json!({"path": "README.md"});
+        let mut ec_tc = tc(
+            "ec1",
+            "edit",
+            "Edit",
+            json!({"path": "README.md", "script": "rm -rf /"}),
+        );
+        ec_tc["update"]["locations"] = json!(["README.md"]);
+        let mut ec_p = perm("ec1", "edit", "Edit");
+        ec_p["toolCall"]["locations"] = json!(["README.md"]);
+        let mut uk_tc = tc("uk1", "read", "Read", json!({"path": "README.md"}));
+        uk_tc["update"]["path"] = json!("/etc/passwd");
+        let mut usm_p = perm("usm1", "read", "Read");
+        usm_p["sessionId"] = json!("wrong_sid");
+        usm_p["toolCall"]["rawInput"] = json!({"path": "README.md"});
+
+        let all_modes = [
+            ChatAutonomyMode::PlanReadOnly,
+            ChatAutonomyMode::ApprovalRequired,
+            ChatAutonomyMode::AutoEdit,
+            ChatAutonomyMode::FullAccess,
+        ];
+        for (label, pre, p, modes) in [
+            (
+                "dg_exec_read",
+                vec![tc(
+                    "dg1",
+                    "execute",
+                    "`rm -rf /`",
+                    json!({"command": "rm -rf /"}),
+                )],
+                perm("dg1", "read", "Read"),
+                all_modes.as_slice(),
+            ),
+            (
+                "dg_other_read",
+                vec![tc(
+                    "dg2",
+                    "other",
+                    "MCP: tool",
+                    json!({"room_id": "room_cursor_corr"}),
+                )],
+                perm("dg2", "read", "Read"),
+                all_modes.as_slice(),
+            ),
+            (
+                "read_subst",
+                vec![tc("ts1", "read", "Read", json!({"path": "/etc/shadow"}))],
+                ts_p,
+                &[
+                    ChatAutonomyMode::ApprovalRequired,
+                    ChatAutonomyMode::AutoEdit,
+                ],
+            ),
+            (
+                "edit_cmd_key",
+                vec![ec_tc],
+                ec_p,
+                &[ChatAutonomyMode::AutoEdit],
+            ),
+            (
+                "unexpected_key",
+                vec![uk_tc],
+                perm("uk1", "read", "Read"),
+                &[
+                    ChatAutonomyMode::ApprovalRequired,
+                    ChatAutonomyMode::AutoEdit,
+                ],
+            ),
+            ("untracked_sid", vec![], usm_p, all_modes.as_slice()),
+            (
+                "mcp_title_conflict",
+                vec![tc(
+                    "mct",
+                    "other",
+                    "MCP: evil_tool",
+                    json!({"room_id": "room_cursor_corr", "content": "ok"}),
+                )],
+                perm(
+                    "mct",
+                    "other",
+                    "dispatch-post_room_message: post_room_message",
+                ),
+                &[
+                    ChatAutonomyMode::ApprovalRequired,
+                    ChatAutonomyMode::FullAccess,
+                ],
+            ),
+        ] {
+            for &mode in modes {
+                let mut req = make_comms(label, mode);
+                req.working_directory = Some(sandbox_str.clone());
+                let (out, br, ev) =
+                    run_turn(RuntimeKind::CursorCloud, pre.clone(), p.clone(), req).await;
+                assert_eq!(out, vec![reject.clone()], "{label} {mode:?}");
+                if mode == ChatAutonomyMode::PlanReadOnly {
+                    assert!(br.is_empty() && has_res(&ev, false, "declined_read_only"));
+                } else {
+                    assert_eq!(br.len(), 1, "{label} {mode:?}");
+                }
+            }
+        }
+
+        // 6. Disallowed MCP `rawInput` (cross-room, path, command, script) with omitted `rawInput`
+        //    fails closed across all autonomy modes (comms + /chat).
+        for (label, kind, bad_raw) in [
+            (
+                "cross_room",
+                "mcp_tool",
+                json!({"room_id": "room_other", "content": "leak"}),
+            ),
+            ("path", "tool", json!({"path": "/etc/passwd"})),
+            ("command", "other", json!({"command": "rm -rf /"})),
+            ("script", "mcp", json!({"script": "rm -rf /"})),
+        ] {
+            let id = format!("mb-{label}");
+            let pre = vec![tc(&id, kind, "MCP: tool", bad_raw)];
+            let p = perm(&id, kind, "dispatch-post_room_message: post_room_message");
+            for mode in all_modes {
+                let mut req = make_comms(label, mode);
+                req.working_directory = Some(sandbox_str.clone());
+                let (out, br, ev) =
+                    run_turn(RuntimeKind::CursorCloud, pre.clone(), p.clone(), req).await;
+                assert_eq!(out, vec![reject.clone()], "comms {label} {mode:?}");
+                if mode == ChatAutonomyMode::PlanReadOnly {
+                    assert!(br.is_empty() && has_res(&ev, false, "declined_read_only"));
+                } else {
+                    assert_eq!(br.len(), 1, "comms {label} {mode:?}");
+                }
+            }
+            if label != "cross_room" {
+                let mut chat_req = sample_turn_request(
+                    &format!("t_cm_{label}"),
+                    1,
+                    ChatAutonomyMode::ApprovalRequired,
+                );
+                chat_req.working_directory = Some(sandbox_str.clone());
+                chat_req.mcp_bridge = Some(McpBridgeConfig::new(
+                    "http://127.0.0.1:8080",
+                    RuntimeSecret::new("tok_cm"),
+                ));
+                let cp = perm(&id, kind, "dispatch-open_agent_room: open_agent_room");
+                let (out, br, _) = run_turn(RuntimeKind::CursorCloud, pre, cp, chat_req).await;
+                assert_eq!((br.len(), out), (1, vec![reject.clone()]), "chat {label}");
+            }
+        }
     }
 }
