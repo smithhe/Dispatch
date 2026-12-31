@@ -49,11 +49,12 @@ use super::ai::WorkspaceAiService;
 use super::backend::{
     AppendChatEventInput, AppendCommsEventInput, AppendCommsMessageInput,
     COMMS_ERR_ESCALATION_CARD_MISMATCH, COMMS_ERR_ROOM_CLOSED, ClaimNextCommsTurnResult,
-    CommsEventRecord, CommsMessageRecord, CommsParticipantRecord, CommsRoomEventSeed,
-    CommsRoomRecord, CommsTurnRecord, CompleteCommsTurnInput, CreateAgentQuestionRecord,
-    DECISION_CARD_ALREADY_RESOLVED_ERR, DecisionCardRecord, EnqueueCommsTurnInput,
-    EscalateCommsRoomInput, NewCommsRoomInput, OWNER_ERR_TRANSIENT_DB_CONFLICT, OwnerBackend,
-    ResolveDecisionCardInput, format_chat_message_preview, terminal_outcome_str,
+    CloseCommsRoomResult, CommsEventRecord, CommsMessageRecord, CommsParticipantRecord,
+    CommsRoomEventSeed, CommsRoomRecord, CommsTurnRecord, CompleteCommsTurnInput,
+    CreateAgentQuestionRecord, DECISION_CARD_ALREADY_RESOLVED_ERR, DecisionCardRecord,
+    EnqueueCommsTurnInput, EscalateCommsRoomInput, NewCommsRoomInput,
+    OWNER_ERR_TRANSIENT_DB_CONFLICT, OwnerBackend, ResolveDecisionCardInput,
+    format_chat_message_preview, terminal_outcome_str,
 };
 use super::chat_engine::{ChatRuntimeEngine, format_chat_event};
 use super::comms_types::{
@@ -66,7 +67,8 @@ use super::comms_types::{
     WorkerOpenCommsRoomResponse, WorkerReachableAgentItem, WorkerReachableAgentsResponse,
 };
 use super::questions::{
-    build_escalation_question_prompt, emit_chat_question_requested, generate_question_id,
+    build_escalation_question_prompt, emit_chat_question_answered, emit_chat_question_requested,
+    generate_question_id,
 };
 use super::service::OwnerService;
 use super::types::{AgentQuestionSourceKind, AgentQuestionStatus};
@@ -1763,20 +1765,26 @@ impl CommsRuntimeEngine {
     pub async fn close_room_as_owner(
         &self,
         owner: &OwnerService,
+        chat_runtime: &ChatRuntimeEngine,
         requested_org_id: Option<&str>,
         room_id: &RoomId,
     ) -> Result<CommsRoomActionResponse, OwnerError> {
         let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
             return Err(OwnerError::NotFound("comms room not found"));
         };
-        self.close_room_internal(
-            owner.backend().as_ref(),
-            &org_id,
-            room_id,
-            "Closed by owner",
-            None,
-        )
-        .await
+        let (resp, _) = self
+            .close_room_internal(
+                owner,
+                chat_runtime,
+                &org_id,
+                room_id,
+                "Closed by owner",
+                None,
+                None,
+                None,
+            )
+            .await?;
+        Ok(resp)
     }
 
     pub async fn invite_participant_as_owner(
@@ -2478,6 +2486,7 @@ impl CommsRuntimeEngine {
             (None, json!({}))
         };
 
+        let question_id = generate_question_id()?;
         let escalated = backend
             .escalate_comms_room(&EscalateCommsRoomInput {
                 org_id: worker.org_id.clone(),
@@ -2529,54 +2538,64 @@ impl CommsRuntimeEngine {
                 &cleaned_options,
                 req.recommended_option.as_deref(),
             );
-            if let Ok(question_id) = generate_question_id()
-                && let Ok(created_q) = backend
-                    .create_agent_question(CreateAgentQuestionRecord {
-                        id: question_id,
-                        org_id: worker.org_id.clone(),
-                        source_kind: AgentQuestionSourceKind::Comms,
-                        chat_session_id: room.parent_chat_session_id.clone(),
-                        comms_room_id: Some(room_id.clone()),
-                        comms_room_title: Some(room.title.clone()),
-                        turn_id: worker
-                            .comms_turn_id
-                            .as_ref()
-                            .map(|id| id.as_str().to_string()),
-                        escalation_card_id: escalated.escalation_card_id.clone(),
-                        asked_by_agent_id: worker.agent_id.clone(),
-                        asked_by_agent_name: agent.name().to_string(),
-                        title: room.title.clone(),
-                        context: Some(reason_bounded),
-                        questions: prompts,
-                    })
-                    .await
+            match backend
+                .create_agent_question(CreateAgentQuestionRecord {
+                    id: question_id,
+                    org_id: worker.org_id.clone(),
+                    source_kind: AgentQuestionSourceKind::Comms,
+                    chat_session_id: room.parent_chat_session_id.clone(),
+                    comms_room_id: Some(room_id.clone()),
+                    comms_room_title: Some(room.title.clone()),
+                    turn_id: worker
+                        .comms_turn_id
+                        .as_ref()
+                        .map(|id| id.as_str().to_string()),
+                    escalation_card_id: escalated.escalation_card_id.clone(),
+                    asked_by_agent_id: worker.agent_id.clone(),
+                    asked_by_agent_name: agent.name().to_string(),
+                    title: room.title.clone(),
+                    context: Some(reason_bounded),
+                    questions: prompts,
+                })
+                .await
             {
-                let _ = self
-                    .record_and_publish_event(
-                        backend.as_ref(),
-                        &worker.org_id,
-                        room_id,
-                        worker.comms_turn_id.clone(),
-                        "question_requested",
-                        json!({
-                            "question_id": created_q.id,
-                            "room_id": room_id,
-                            "status": escalated.room.status,
-                            "escalation_card_id": created_q.escalation_card_id,
-                            "question": created_q,
-                        }),
-                    )
-                    .await;
+                Ok(created_q) => {
+                    let _ = self
+                        .record_and_publish_event(
+                            backend.as_ref(),
+                            &worker.org_id,
+                            room_id,
+                            worker.comms_turn_id.clone(),
+                            "question_requested",
+                            json!({
+                                "question_id": created_q.id,
+                                "room_id": room_id,
+                                "status": escalated.room.status,
+                                "escalation_card_id": created_q.escalation_card_id,
+                                "question": created_q,
+                            }),
+                        )
+                        .await;
 
-                if let Some(ref origin_sid) = room.parent_chat_session_id {
-                    emit_chat_question_requested(
-                        owner,
-                        chat_runtime,
-                        &worker.org_id,
-                        origin_sid,
-                        &created_q,
-                    )
-                    .await;
+                    if let Some(ref origin_sid) = room.parent_chat_session_id {
+                        emit_chat_question_requested(
+                            owner,
+                            chat_runtime,
+                            &worker.org_id,
+                            origin_sid,
+                            &created_q,
+                        )
+                        .await;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        org_id = %worker.org_id,
+                        room_id = %room_id,
+                        card_id = ?escalated.escalation_card_id,
+                        error = ?err,
+                        "failed to create inline agent_question for comms room escalation"
+                    );
                 }
             }
         }
@@ -3911,6 +3930,7 @@ impl CommsRuntimeEngine {
                     tool_summary_json: None,
                     resume_from_owner_input: true,
                     expected_escalation_card_id: Some(record.card.id().clone()),
+                    require_no_escalation_card: false,
                     allow_non_active_for_close: false,
                     delivery_events: vec![
                         CommsRoomEventSeed::RoomResumed {
@@ -4000,7 +4020,6 @@ impl CommsRuntimeEngine {
             ));
         }
 
-        let was_open = room.status != CommsRoomStatus::Closed;
         let mut closing_summary: Option<String> = None;
 
         if let Some(summary) = req
@@ -4027,6 +4046,7 @@ impl CommsRuntimeEngine {
                     tool_summary_json: None,
                     resume_from_owner_input: false,
                     expected_escalation_card_id: None,
+                    require_no_escalation_card: false,
                     allow_non_active_for_close: true,
                     delivery_events: Vec::new(),
                 })
@@ -4045,61 +4065,26 @@ impl CommsRuntimeEngine {
                 .await;
         }
 
-        let res = self
+        let (res, close_res) = self
             .close_room_internal(
-                backend.as_ref(),
+                owner,
+                chat_runtime,
                 &worker.org_id,
                 room_id,
                 &format!("Closed by {}", worker.agent_id),
                 worker.comms_turn_id.as_ref(),
+                closing_summary.as_deref(),
+                Some(agent.name()),
             )
             .await?;
         self.mark_active_turn_room_action(&worker.org_id, room_id, worker.comms_turn_id.as_ref());
 
-        // Originating `/chat` return bridge: when a room spawned from `/chat` transitions to
-        // closed, emit `CommsRoomClosed` on the origin session and enqueue a concise follow-up
+        // Originating `/chat` return bridge: when a worker transitions a chat-originated room to
+        // closed (gated atomically on `transitioned_to_closed`), enqueue a concise follow-up
         // report-back turn so the originating agent briefs the owner directly in `/chat`.
-        if was_open && let Some(ref origin_sid) = room.parent_chat_session_id {
-            let closed_event = ChatTurnEvent::CommsRoomClosed {
-                room_id: room_id.as_str().to_string(),
-                title: room.title.clone(),
-                summary: closing_summary.clone(),
-                closed_by_agent_name: Some(agent.name().to_string()),
-            };
-            match backend
-                .append_chat_event(&AppendChatEventInput {
-                    org_id: worker.org_id.clone(),
-                    session_id: origin_sid.clone(),
-                    turn_id: None,
-                    event_type: closed_event.kind().as_str().to_string(),
-                    payload_json: closed_event.to_payload_json(),
-                    mark_needs_attention: true,
-                })
-                .await
-            {
-                Ok(persisted) => {
-                    let item = format_chat_event(persisted);
-                    if let Ok(Some(origin_session)) =
-                        backend.get_chat_session(&worker.org_id, origin_sid).await
-                    {
-                        chat_runtime.publish_session_and_org_event(
-                            &origin_session,
-                            &item,
-                            "comms_room_closed",
-                        );
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        org_id = %worker.org_id,
-                        room_id = %room_id,
-                        origin_session_id = %origin_sid,
-                        error = ?err,
-                        "failed to append comms_room_closed event to originating chat session"
-                    );
-                }
-            }
-
+        if close_res.transitioned_to_closed
+            && let Some(ref origin_sid) = close_res.room.parent_chat_session_id
+        {
             let bridge_prompt = build_comms_room_closed_chat_bridge_prompt(
                 backend.as_ref(),
                 &worker.org_id,
@@ -4184,6 +4169,7 @@ impl CommsRuntimeEngine {
         mentions: Vec<AgentId>,
         resume_from_owner_input: bool,
         expected_escalation_card_id: Option<DecisionCardId>,
+        require_no_escalation_card: bool,
         allow_non_active_without_resume: bool,
     ) -> Result<PostCommsMessageResponse, OwnerError> {
         self.post_message_internal_with_options(
@@ -4201,6 +4187,7 @@ impl CommsRuntimeEngine {
             mentions,
             resume_from_owner_input,
             expected_escalation_card_id,
+            require_no_escalation_card,
             allow_non_active_without_resume,
         )
         .await
@@ -4243,6 +4230,7 @@ impl CommsRuntimeEngine {
             resume_from_owner_input,
             None,
             false,
+            false,
         )
         .await
     }
@@ -4264,6 +4252,7 @@ impl CommsRuntimeEngine {
         mentions: Vec<AgentId>,
         resume_from_owner_input: bool,
         expected_escalation_card_id: Option<DecisionCardId>,
+        require_no_escalation_card: bool,
         allow_non_active_without_resume: bool,
     ) -> Result<PostCommsMessageResponse, OwnerError> {
         let backend = owner.backend();
@@ -4322,6 +4311,8 @@ impl CommsRuntimeEngine {
                     } else {
                         None
                     },
+                    require_no_escalation_card: resume_from_owner_input
+                        && require_no_escalation_card,
                     allow_non_active_for_close: !resume_from_owner_input
                         && allow_non_active_without_resume,
                     delivery_events: Vec::new(),
@@ -4397,46 +4388,123 @@ impl CommsRuntimeEngine {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn close_room_internal(
         &self,
-        backend: &dyn OwnerBackend,
+        owner: &OwnerService,
+        chat_runtime: &ChatRuntimeEngine,
         org_id: &OrgId,
         room_id: &RoomId,
         reason: &str,
         exclude_turn_id: Option<&RoomTurnId>,
-    ) -> Result<CommsRoomActionResponse, OwnerError> {
-        let Some((closed_room, cancelled_queued)) =
-            backend.close_comms_room(org_id, room_id).await?
-        else {
+        closing_summary: Option<&str>,
+        closed_by_agent_name: Option<&str>,
+    ) -> Result<(CommsRoomActionResponse, CloseCommsRoomResult), OwnerError> {
+        let backend = owner.backend();
+        let Some(close_res) = backend.close_comms_room(org_id, room_id).await? else {
             return Err(OwnerError::NotFound("comms room not found"));
         };
         let interrupted = self
             .interrupt_room_turn(org_id, room_id, reason, exclude_turn_id)
             .await;
-        let _ = self
-            .record_and_publish_event(
-                backend,
-                org_id,
-                room_id,
-                exclude_turn_id.cloned(),
-                "room_closed",
-                json!({
-                    "room_id": room_id,
-                    "status": closed_room.status,
-                    "reason": reason,
-                    "cancelled_queued_turns": cancelled_queued,
-                }),
-            )
-            .await;
+
+        for dismissed_q in &close_res.dismissed_questions {
+            let _ = self
+                .record_and_publish_event(
+                    backend.as_ref(),
+                    org_id,
+                    room_id,
+                    exclude_turn_id.cloned(),
+                    "question_answered",
+                    json!({
+                        "question_id": dismissed_q.id,
+                        "status": dismissed_q.status,
+                        "question": dismissed_q,
+                    }),
+                )
+                .await;
+            if let Some(origin_sid) = dismissed_q
+                .chat_session_id
+                .as_ref()
+                .or(close_res.room.parent_chat_session_id.as_ref())
+            {
+                emit_chat_question_answered(owner, chat_runtime, org_id, origin_sid, dismissed_q)
+                    .await;
+            }
+        }
+
+        if close_res.transitioned_to_closed {
+            let _ = self
+                .record_and_publish_event(
+                    backend.as_ref(),
+                    org_id,
+                    room_id,
+                    exclude_turn_id.cloned(),
+                    "room_closed",
+                    json!({
+                        "room_id": room_id,
+                        "status": close_res.room.status,
+                        "reason": reason,
+                        "cancelled_queued_turns": close_res.cancelled_queued_turns,
+                    }),
+                )
+                .await;
+
+            if let Some(ref origin_sid) = close_res.room.parent_chat_session_id {
+                let closed_event = ChatTurnEvent::CommsRoomClosed {
+                    room_id: room_id.as_str().to_string(),
+                    title: close_res.room.title.clone(),
+                    summary: closing_summary.map(str::to_string),
+                    closed_by_agent_name: closed_by_agent_name.map(str::to_string),
+                };
+                match backend
+                    .append_chat_event(&AppendChatEventInput {
+                        org_id: org_id.clone(),
+                        session_id: origin_sid.clone(),
+                        turn_id: None,
+                        event_type: closed_event.kind().as_str().to_string(),
+                        payload_json: closed_event.to_payload_json(),
+                        mark_needs_attention: closed_by_agent_name.is_some(),
+                    })
+                    .await
+                {
+                    Ok(persisted) => {
+                        let item = format_chat_event(persisted);
+                        if let Ok(Some(origin_session)) =
+                            backend.get_chat_session(org_id, origin_sid).await
+                        {
+                            chat_runtime.publish_session_and_org_event(
+                                &origin_session,
+                                &item,
+                                "comms_room_closed",
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            org_id = %org_id,
+                            room_id = %room_id,
+                            origin_session_id = %origin_sid,
+                            error = ?err,
+                            "failed to append comms_room_closed event to originating chat session"
+                        );
+                    }
+                }
+            }
+        }
 
         let summary = self
-            .build_single_room_summary(backend, org_id, &closed_room)
+            .build_single_room_summary(backend.as_ref(), org_id, &close_res.room)
             .await?;
-        Ok(CommsRoomActionResponse {
-            room: summary,
-            interrupted_active_turn: interrupted,
-            cancelled_queued_turns: cancelled_queued,
-        })
+        let cancelled_queued_turns = close_res.cancelled_queued_turns;
+        Ok((
+            CommsRoomActionResponse {
+                room: summary,
+                interrupted_active_turn: interrupted,
+                cancelled_queued_turns,
+            },
+            close_res,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6149,6 +6217,7 @@ impl CommsRuntimeEngine {
                                         tool_summary_json,
                                         resume_from_owner_input: false,
                                         expected_escalation_card_id: None,
+                                        require_no_escalation_card: false,
                                         allow_non_active_for_close: false,
                                         delivery_events: Vec::new(),
                                     },
@@ -8832,6 +8901,7 @@ mod tests {
                     tool_summary_json: None,
                     resume_from_owner_input: false,
                     expected_escalation_card_id: None,
+                    require_no_escalation_card: false,
                     allow_non_active_for_close: false,
                     delivery_events: Vec::new(),
                 },
@@ -10230,6 +10300,7 @@ mod tests {
                     tool_summary_json: None,
                     resume_from_owner_input: true,
                     expected_escalation_card_id: Some(card_id.clone()),
+                    require_no_escalation_card: false,
                     allow_non_active_for_close: false,
                     delivery_events: vec![
                         CommsRoomEventSeed::RoomResumed {

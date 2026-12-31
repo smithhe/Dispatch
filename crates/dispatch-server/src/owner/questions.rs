@@ -25,8 +25,9 @@ use crate::runtime::ChatTurnEvent;
 use super::OwnerError;
 use super::ai::WorkspaceAiService;
 use super::backend::{
-    AppendChatEventInput, ChatSessionMutation, CreateAgentQuestionRecord, DecisionCardRecord,
-    EscalateCommsRoomInput, ResolveDecisionCardInput,
+    AppendChatEventInput, COMMS_ERR_ESCALATION_CARD_MISMATCH, COMMS_ERR_ROOM_CLOSED,
+    CreateAgentQuestionRecord, DecisionCardRecord, EscalateCommsRoomInput,
+    ResolveDecisionCardInput,
 };
 use super::chat_engine::{ChatRuntimeEngine, format_chat_event};
 use super::comms_engine::CommsRuntimeEngine;
@@ -536,24 +537,12 @@ pub(crate) async fn emit_chat_question_answered(
         .await
     {
         Ok(persisted) => {
+            let answered_seq = persisted.seq;
             let item = format_chat_event(persisted);
-            if let Ok(Some(mut session_rec)) = backend.get_chat_session(org_id, session_id).await {
-                if session_rec.needs_attention
-                    && session_rec.pending_approval_count == 0
-                    && session_rec.pending_question_count == 0
-                    && let Ok(Some(cleared)) = backend
-                        .mutate_chat_session(
-                            org_id,
-                            session_id,
-                            &ChatSessionMutation {
-                                needs_attention: Some(false),
-                                ..Default::default()
-                            },
-                        )
-                        .await
-                {
-                    session_rec = cleared;
-                }
+            if let Ok(Some(session_rec)) = backend
+                .clear_chat_session_attention_if_idle(org_id, session_id, answered_seq)
+                .await
+            {
                 chat_runtime.publish_session_and_org_event(
                     &session_rec,
                     &item,
@@ -754,6 +743,7 @@ pub async fn worker_create_agent_question(
             ));
         }
 
+        let question_id = generate_question_id()?;
         let pause_reason = format!("Awaiting owner answer: {title}");
         let escalated = backend
             .escalate_comms_room(&EscalateCommsRoomInput {
@@ -765,8 +755,13 @@ pub async fn worker_create_agent_question(
             })
             .await?;
 
-        let question_id = generate_question_id()?;
-        let created = backend
+        if escalated.already_escalated {
+            return Err(OwnerError::Conflict(
+                "Room is already waiting for owner input",
+            ));
+        }
+
+        let created = match backend
             .create_agent_question(CreateAgentQuestionRecord {
                 id: question_id,
                 org_id: worker.org_id.clone(),
@@ -785,7 +780,24 @@ pub async fn worker_create_agent_question(
                 context,
                 questions: prompts,
             })
-            .await?;
+            .await
+        {
+            Ok(item) => item,
+            Err(err) => {
+                if let Err(rb_err) = backend
+                    .revert_comms_room_direct_escalation(&worker.org_id, bound_room_id)
+                    .await
+                {
+                    tracing::warn!(
+                        org_id = %worker.org_id,
+                        room_id = %bound_room_id,
+                        error = ?rb_err,
+                        "failed to roll back direct room escalation after create_agent_question error"
+                    );
+                }
+                return Err(err);
+            }
+        };
 
         state.comms_runtime.mark_active_turn_room_action_pub(
             &worker.org_id,
@@ -978,6 +990,37 @@ pub async fn answer_agent_question(
         ));
     }
 
+    // Pre-validate target room / chat session state BEFORE atomically settling the question so
+    // closed rooms or archived chats fail cleanly with `409 Conflict` while preserving state.
+    match existing.source_kind {
+        AgentQuestionSourceKind::Comms => {
+            let Some(ref room_id) = existing.comms_room_id else {
+                return Err(OwnerError::NotFound("comms room not found"));
+            };
+            let Some(room) = backend.get_comms_room(&org_id, room_id).await? else {
+                return Err(OwnerError::NotFound("comms room not found"));
+            };
+            if room.status.is_closed() {
+                return Err(OwnerError::Conflict(
+                    "cannot answer a question in a closed communication room",
+                ));
+            }
+        }
+        AgentQuestionSourceKind::Chat => {
+            let Some(ref session_id) = existing.chat_session_id else {
+                return Err(OwnerError::NotFound("chat session not found"));
+            };
+            let Some(session) = backend.get_chat_session(&org_id, session_id).await? else {
+                return Err(OwnerError::NotFound("chat session not found"));
+            };
+            if session.status != ChatSessionStatus::Active {
+                return Err(OwnerError::Conflict(
+                    "cannot answer a question in an archived chat session",
+                ));
+            }
+        }
+    }
+
     let (validated_answers, clean_note) = validate_agent_question_answers(
         &state.ai_chat,
         &existing,
@@ -1018,14 +1061,6 @@ pub async fn answer_agent_question(
     match updated.source_kind {
         AgentQuestionSourceKind::Chat => {
             if let Some(ref session_id) = updated.chat_session_id {
-                emit_chat_question_answered(
-                    &state.owner,
-                    &state.chat_runtime,
-                    &org_id,
-                    session_id,
-                    &updated,
-                )
-                .await;
                 if let Err(err) = state
                     .chat_runtime
                     .enqueue_bridge_followup_turn(
@@ -1043,12 +1078,27 @@ pub async fn answer_agent_question(
                         session_id = %session_id,
                         question_id = %updated.id,
                         error = ?err,
-                        "failed to enqueue follow-up chat turn after answering inline question"
+                        "failed to enqueue follow-up chat turn after answering inline question; reopening question"
                     );
+                    let _ = backend
+                        .reopen_agent_question_after_delivery_error(&org_id, &updated.id)
+                        .await;
+                    return Err(err);
                 }
+
+                emit_chat_question_answered(
+                    &state.owner,
+                    &state.chat_runtime,
+                    &org_id,
+                    session_id,
+                    &updated,
+                )
+                .await;
             }
         }
         AgentQuestionSourceKind::Comms => {
+            let mut skip_comms_delivery = false;
+            let mut resolved_escalation_card = false;
             if let Some(ref card_id) = updated.escalation_card_id {
                 let resolve_input = build_escalation_card_resolution_input(
                     &updated,
@@ -1057,21 +1107,58 @@ pub async fn answer_agent_question(
                     &formatted_answers,
                     &operator_id,
                 );
-                if let Err(err) = backend
+                match backend
                     .resolve_decision_card_atomic(&org_id, card_id, &resolve_input)
                     .await
                 {
-                    tracing::debug!(
-                        org_id = %org_id,
-                        card_id = %card_id,
-                        question_id = %updated.id,
-                        error = ?err,
-                        "linked escalation card already resolved or unavailable while answering question"
-                    );
+                    Ok(_) => {
+                        resolved_escalation_card = true;
+                    }
+                    Err(OwnerError::Conflict(_)) => {
+                        // A concurrent `POST /api/v1/inbox/{card_id}/resolve` already won the
+                        // escalation card lock and is delivering the resolution to the room;
+                        // skip duplicate room delivery here.
+                        skip_comms_delivery = true;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            org_id = %org_id,
+                            card_id = %card_id,
+                            question_id = %updated.id,
+                            error = ?err,
+                            "linked escalation card unavailable while answering question"
+                        );
+                    }
                 }
             }
 
             if let Some(ref room_id) = updated.comms_room_id {
+                if !skip_comms_delivery
+                    && let Err(err) = deliver_comms_question_outcome(
+                        &state,
+                        &org_id,
+                        room_id,
+                        &updated,
+                        formatted_answers,
+                        true,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        org_id = %org_id,
+                        room_id = %room_id,
+                        question_id = %updated.id,
+                        error = ?err,
+                        "failed to post owner question answer back into comms room"
+                    );
+                    if !resolved_escalation_card {
+                        let _ = backend
+                            .reopen_agent_question_after_delivery_error(&org_id, &updated.id)
+                            .await;
+                    }
+                    return Err(err);
+                }
+
                 let _ = state
                     .comms_runtime
                     .record_and_publish_event_pub(
@@ -1087,16 +1174,6 @@ pub async fn answer_agent_question(
                         }),
                     )
                     .await;
-
-                deliver_comms_question_outcome(
-                    &state,
-                    &org_id,
-                    room_id,
-                    &updated,
-                    formatted_answers,
-                    true,
-                )
-                .await;
             }
 
             if let Some(ref origin_sid) = updated.chat_session_id {
@@ -1171,6 +1248,7 @@ pub async fn dismiss_agent_question(
         ));
     };
 
+    let mut skip_comms_delivery = false;
     if updated.source_kind == AgentQuestionSourceKind::Comms
         && let Some(ref card_id) = updated.escalation_card_id
     {
@@ -1181,17 +1259,25 @@ pub async fn dismiss_agent_question(
             terminal_outcome: None,
             operator_id: operator_id.clone(),
         };
-        if let Err(err) = backend
+        match backend
             .resolve_decision_card_atomic(&org_id, card_id, &resolve_input)
             .await
         {
-            tracing::debug!(
-                org_id = %org_id,
-                card_id = %card_id,
-                question_id = %updated.id,
-                error = ?err,
-                "linked escalation card already resolved or unavailable while dismissing question"
-            );
+            Ok(_) => {}
+            Err(OwnerError::Conflict(_)) => {
+                // Concurrent `/inbox` resolution already won the card lock and is delivering the
+                // resolution to the room; skip duplicate delivery here.
+                skip_comms_delivery = true;
+            }
+            Err(err) => {
+                tracing::debug!(
+                    org_id = %org_id,
+                    card_id = %card_id,
+                    question_id = %updated.id,
+                    error = ?err,
+                    "linked escalation card unavailable while dismissing question"
+                );
+            }
         }
     }
 
@@ -1212,9 +1298,9 @@ pub async fn dismiss_agent_question(
             )
             .await;
 
-        if updated.source_kind == AgentQuestionSourceKind::Comms {
+        if updated.source_kind == AgentQuestionSourceKind::Comms && !skip_comms_delivery {
             let dismissal_note = format!("Owner dismissed inline question: {}", updated.title);
-            deliver_comms_question_outcome(
+            if let Err(err) = deliver_comms_question_outcome(
                 &state,
                 &org_id,
                 room_id,
@@ -1222,7 +1308,16 @@ pub async fn dismiss_agent_question(
                 dismissal_note,
                 false,
             )
-            .await;
+            .await
+            {
+                tracing::warn!(
+                    org_id = %org_id,
+                    room_id = %room_id,
+                    question_id = %updated.id,
+                    error = ?err,
+                    "failed to post owner question dismissal back into comms room"
+                );
+            }
         }
     }
 
@@ -1322,16 +1417,16 @@ async fn deliver_comms_question_outcome(
     question: &AgentQuestionItem,
     content: String,
     wake_asking_agent: bool,
-) {
+) -> Result<(), OwnerError> {
     let backend = state.owner.backend();
-    let Ok(Some(room)) = backend.get_comms_room(org_id, room_id).await else {
-        return;
+    let Some(room) = backend.get_comms_room(org_id, room_id).await? else {
+        return Err(OwnerError::NotFound("comms room not found"));
     };
     if room.status.is_closed() {
-        return;
+        return Err(OwnerError::Conflict(COMMS_ERR_ROOM_CLOSED));
     }
 
-    let (should_resume, expected_escalation_card_id) =
+    let (should_resume, expected_escalation_card_id, require_no_escalation_card) =
         if let Some(ref cid) = question.escalation_card_id {
             let matches_blocking_card = matches!(
                 room.status,
@@ -1340,18 +1435,18 @@ async fn deliver_comms_question_outcome(
             (
                 matches_blocking_card,
                 matches_blocking_card.then(|| cid.clone()),
+                false,
             )
         } else {
             let has_other_pending = backend
                 .list_agent_questions_for_room(org_id, room_id)
-                .await
-                .unwrap_or_default()
+                .await?
                 .iter()
                 .any(|q| q.status == AgentQuestionStatus::Pending && q.id != question.id);
             let can_resume = room.status == CommsRoomStatus::NeedsOwnerInput
                 && room.escalation_card_id.is_none()
                 && !has_other_pending;
-            (can_resume, None)
+            (can_resume, None, can_resume)
         };
 
     let mentions = if wake_asking_agent && (should_resume || room.status == CommsRoomStatus::Active)
@@ -1367,7 +1462,7 @@ async fn deliver_comms_question_outcome(
         Vec::new()
     };
 
-    if let Err(err) = state
+    match state
         .comms_runtime
         .post_message_internal_pub(
             &state.owner,
@@ -1380,21 +1475,44 @@ async fn deliver_comms_question_outcome(
             CommsMessageSenderKind::Owner,
             None,
             None,
-            content,
+            content.clone(),
             mentions,
             should_resume,
             expected_escalation_card_id,
+            require_no_escalation_card,
             !should_resume,
         )
         .await
     {
-        tracing::warn!(
-            org_id = %org_id,
-            room_id = %room_id,
-            question_id = %question.id,
-            error = ?err,
-            "failed to post owner question outcome back into comms room"
-        );
+        Ok(_) => Ok(()),
+        Err(OwnerError::Conflict(COMMS_ERR_ESCALATION_CARD_MISMATCH)) if should_resume => {
+            // A newer escalation card or pending room question raced in before the room lock;
+            // still record the owner's response in the transcript without clearing the newer
+            // blocking escalation.
+            state
+                .comms_runtime
+                .post_message_internal_pub(
+                    &state.owner,
+                    &state.auth,
+                    &state.ai_chat,
+                    &state.chat_runtime,
+                    &state.hosts,
+                    org_id,
+                    room_id,
+                    CommsMessageSenderKind::Owner,
+                    None,
+                    None,
+                    content,
+                    Vec::new(),
+                    false,
+                    None,
+                    false,
+                    true,
+                )
+                .await
+                .map(|_| ())
+        }
+        Err(err) => Err(err),
     }
 }
 

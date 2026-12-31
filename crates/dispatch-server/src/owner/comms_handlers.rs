@@ -572,7 +572,12 @@ pub async fn close_comms_room(
     let query = parse_query(query)?;
     let response = state
         .comms_runtime
-        .close_room_as_owner(&state.owner, query.org_id.as_deref(), &room_id)
+        .close_room_as_owner(
+            &state.owner,
+            &state.chat_runtime,
+            query.org_id.as_deref(),
+            &room_id,
+        )
         .await?;
     Ok(no_store_json(StatusCode::OK, response))
 }

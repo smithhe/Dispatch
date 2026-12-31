@@ -9131,6 +9131,7 @@ async fn migration_0015_agent_comms_rooms_and_team_leads_postgres_parity() {
             tool_summary_json: None,
             resume_from_owner_input: false,
             expected_escalation_card_id: None,
+            require_no_escalation_card: false,
             allow_non_active_for_close: false,
             delivery_events: Vec::new(),
         })
@@ -9413,6 +9414,7 @@ async fn migration_0015_agent_comms_rooms_and_team_leads_postgres_parity() {
                 tool_summary_json: None,
                 resume_from_owner_input: true,
                 expected_escalation_card_id: None,
+                require_no_escalation_card: false,
                 allow_non_active_for_close: false,
                 delivery_events: Vec::new(),
             },
@@ -9427,13 +9429,17 @@ async fn migration_0015_agent_comms_rooms_and_team_leads_postgres_parity() {
     );
 
     // Close cancels remaining queued turn.
-    let (closed, cancelled) = backend
+    let close_res = backend
         .close_comms_room(&org_id, &room_id)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(closed.status, dispatch_core::CommsRoomStatus::Closed);
-    assert_eq!(cancelled, 1);
+    assert_eq!(
+        close_res.room.status,
+        dispatch_core::CommsRoomStatus::Closed
+    );
+    assert_eq!(close_res.cancelled_queued_turns, 1);
+    assert!(close_res.transitioned_to_closed);
 
     db.cleanup().await;
 }

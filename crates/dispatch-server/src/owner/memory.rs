@@ -33,9 +33,9 @@ use super::backend::{
     AgentMetadata, AppendChatEventInput, AppendChatMessageInput, AppendCommsEventInput,
     AppendCommsMessageInput, AppendCommsMessageResult, COMMS_ERR_ESCALATION_CARD_MISMATCH,
     COMMS_ERR_ROOM_CLOSED, COMMS_ERR_ROOM_NOT_ACTIVE, ChatSessionMutation, ClaimNextChatTurnResult,
-    ClaimNextCommsTurnResult, CommsEventRecord, CommsMessageRecord, CommsParticipantRecord,
-    CommsRoomRecord, CommsTurnRecord, CompleteChatTurnInput, CompleteCommsTurnInput,
-    ConsumeHostPairingInput, CreateAgentQuestionRecord, DecisionCardRecord,
+    ClaimNextCommsTurnResult, CloseCommsRoomResult, CommsEventRecord, CommsMessageRecord,
+    CommsParticipantRecord, CommsRoomRecord, CommsTurnRecord, CompleteChatTurnInput,
+    CompleteCommsTurnInput, ConsumeHostPairingInput, CreateAgentQuestionRecord, DecisionCardRecord,
     DecisionCardResolutionPlan, EnqueueChatTurnInput, EnqueueCommsTurnInput,
     EscalateCommsRoomInput, EscalateCommsRoomResult, HostPairingTokenRecord, LinkedHostRecord,
     NewChatSessionInput, NewCommsRoomInput, OrgRuntimeModelPolicyRecord, OwnerBackend,
@@ -3252,7 +3252,11 @@ impl OwnerBackend for InMemoryOwnerBackend {
                     && ev.seq != approval_resolved_seq
                     && (matches!(
                         ev.event_type.as_str(),
-                        "approval_requested" | "turn_failed" | "turn_interrupted"
+                        "approval_requested"
+                            | "question_requested"
+                            | "comms_room_closed"
+                            | "turn_failed"
+                            | "turn_interrupted"
                     ) || (ev.event_type == "approval_resolved"
                         && ev.payload_json.get("approved").and_then(Value::as_bool) == Some(false)))
             })
@@ -3272,6 +3276,47 @@ impl OwnerBackend for InMemoryOwnerBackend {
                 session.last_read_seq = target;
             }
         }
+        session.latest_event_seq = latest_seq;
+        session.pending_approval_count = pending_approvals;
+        session.pending_question_count = pending_questions;
+        if pending_approvals > 0 || pending_questions > 0 {
+            session.needs_attention = true;
+        } else if !has_newer_attention {
+            session.needs_attention = false;
+        }
+        session.updated_at = Utc::now();
+        Ok(Some(session.clone()))
+    }
+
+    async fn clear_chat_session_attention_if_idle(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        answered_seq: i64,
+    ) -> Result<Option<AgentChatSessionRecord>, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (org_id.clone(), session_id.clone());
+        let events = guard.chat_events.get(&key);
+        let latest_seq = events.and_then(|ev| ev.last().map(|e| e.seq)).unwrap_or(0);
+        let has_newer_attention = events.is_some_and(|list| {
+            list.iter().any(|ev| {
+                ev.seq > answered_seq
+                    && (matches!(
+                        ev.event_type.as_str(),
+                        "approval_requested"
+                            | "question_requested"
+                            | "comms_room_closed"
+                            | "turn_failed"
+                            | "turn_interrupted"
+                    ) || (ev.event_type == "approval_resolved"
+                        && ev.payload_json.get("approved").and_then(Value::as_bool) == Some(false)))
+            })
+        });
+        let pending_approvals = count_pending_chat_approvals(&guard, org_id, session_id);
+        let pending_questions = count_pending_chat_questions(&guard, org_id, session_id);
+        let Some(session) = guard.chat_sessions.get_mut(&key) else {
+            return Ok(None);
+        };
         session.latest_event_seq = latest_seq;
         session.pending_approval_count = pending_approvals;
         session.pending_question_count = pending_questions;
@@ -4079,6 +4124,17 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .and_then(|v| v.last().map(|m| m.seq + 1))
             .unwrap_or(1);
 
+        let has_pending_room_questions =
+            if input.resume_from_owner_input && input.require_no_escalation_card {
+                guard.agent_questions.values().any(|q| {
+                    q.org_id == input.org_id
+                        && q.comms_room_id.as_ref() == Some(&input.room_id)
+                        && q.status == AgentQuestionStatus::Pending
+                })
+            } else {
+                false
+            };
+
         let mut resumed_from_owner_input = false;
         let room_snapshot = {
             let room = guard.comms_rooms.get_mut(&key).unwrap();
@@ -4086,7 +4142,11 @@ impl OwnerBackend for InMemoryOwnerBackend {
                 return Err(OwnerError::Conflict(COMMS_ERR_ROOM_CLOSED));
             }
             if room.status == CommsRoomStatus::NeedsOwnerInput && input.resume_from_owner_input {
-                if let Some(ref expected_card_id) = input.expected_escalation_card_id
+                if input.require_no_escalation_card {
+                    if room.escalation_card_id.is_some() || has_pending_room_questions {
+                        return Err(OwnerError::Conflict(COMMS_ERR_ESCALATION_CARD_MISMATCH));
+                    }
+                } else if let Some(ref expected_card_id) = input.expected_escalation_card_id
                     && room.escalation_card_id.as_ref() != Some(expected_card_id)
                 {
                     return Err(OwnerError::Conflict(COMMS_ERR_ESCALATION_CARD_MISMATCH));
@@ -4102,6 +4162,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
                 resumed_from_owner_input = true;
             } else if room.status == CommsRoomStatus::Paused
                 && input.resume_from_owner_input
+                && !input.require_no_escalation_card
                 && let Some(ref expected_card_id) = input.expected_escalation_card_id
             {
                 match room.escalation_card_id.as_ref() {
@@ -4591,6 +4652,26 @@ impl OwnerBackend for InMemoryOwnerBackend {
         })
     }
 
+    async fn revert_comms_room_direct_escalation(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<bool, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (org_id.clone(), room_id.clone());
+        let Some(room) = guard.comms_rooms.get_mut(&key) else {
+            return Ok(false);
+        };
+        if room.status != CommsRoomStatus::NeedsOwnerInput || room.escalation_card_id.is_some() {
+            return Ok(false);
+        }
+        let now = Utc::now();
+        room.status = CommsRoomStatus::Active;
+        room.pause_reason = None;
+        room.updated_at = advance_timestamp(room.updated_at, now);
+        Ok(true)
+    }
+
     async fn continue_comms_room(
         &self,
         org_id: &OrgId,
@@ -4619,21 +4700,22 @@ impl OwnerBackend for InMemoryOwnerBackend {
         &self,
         org_id: &OrgId,
         room_id: &RoomId,
-    ) -> Result<Option<(CommsRoomRecord, u64)>, OwnerError> {
+    ) -> Result<Option<CloseCommsRoomResult>, OwnerError> {
         let mut guard = self.inner.write().await;
         let key = (org_id.clone(), room_id.clone());
         let now = Utc::now();
-        let room_snapshot = {
+        let (room_snapshot, transitioned_to_closed) = {
             let Some(room) = guard.comms_rooms.get_mut(&key) else {
                 return Ok(None);
             };
+            let transitioned = !room.status.is_closed();
             room.status = CommsRoomStatus::Closed;
             room.pause_reason = None;
             room.updated_at = advance_timestamp(room.updated_at, now);
             if room.closed_at.is_none() {
                 room.closed_at = Some(now);
             }
-            room.clone()
+            (room.clone(), transitioned)
         };
         let mut cancelled = 0u64;
         if let Some(turns) = guard.comms_turns.get_mut(&key) {
@@ -4646,7 +4728,29 @@ impl OwnerBackend for InMemoryOwnerBackend {
                 }
             }
         }
-        Ok(Some((room_snapshot, cancelled)))
+        let mut dismissed_questions = Vec::new();
+        for q in guard.agent_questions.values_mut() {
+            if &q.org_id == org_id
+                && q.comms_room_id.as_ref() == Some(room_id)
+                && q.status == AgentQuestionStatus::Pending
+            {
+                q.status = AgentQuestionStatus::Dismissed;
+                q.answered_at = Some(now);
+                q.updated_at = advance_timestamp(q.updated_at, now);
+                dismissed_questions.push(q.clone());
+            }
+        }
+        dismissed_questions.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(Some(CloseCommsRoomResult {
+            room: room_snapshot,
+            cancelled_queued_turns: cancelled,
+            transitioned_to_closed,
+            dismissed_questions,
+        }))
     }
 
     async fn append_comms_event(
@@ -4852,6 +4956,16 @@ impl OwnerBackend for InMemoryOwnerBackend {
         if guard.agent_questions.contains_key(&key) {
             return Err(OwnerError::Conflict("agent question already exists"));
         }
+        if let Some(ref card_id) = req.escalation_card_id
+            && guard
+                .agent_questions
+                .values()
+                .any(|q| q.org_id == req.org_id && q.escalation_card_id.as_ref() == Some(card_id))
+        {
+            return Err(OwnerError::Conflict(
+                "agent question already exists for escalation card",
+            ));
+        }
         let now = Utc::now();
         let item = AgentQuestionItem {
             id: req.id,
@@ -5012,6 +5126,30 @@ impl OwnerBackend for InMemoryOwnerBackend {
         existing.answered_at = Some(now);
         existing.updated_at = advance_timestamp(existing.updated_at, now);
         Ok(Some(existing.clone()))
+    }
+
+    async fn reopen_agent_question_after_delivery_error(
+        &self,
+        org_id: &OrgId,
+        question_id: &str,
+    ) -> Result<bool, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let Some(existing) = guard
+            .agent_questions
+            .get_mut(&(org_id.clone(), question_id.to_string()))
+        else {
+            return Ok(false);
+        };
+        if existing.status != AgentQuestionStatus::Answered {
+            return Ok(false);
+        }
+        let now = Utc::now();
+        existing.status = AgentQuestionStatus::Pending;
+        existing.answers = None;
+        existing.answer_note = None;
+        existing.answered_at = None;
+        existing.updated_at = advance_timestamp(existing.updated_at, now);
+        Ok(true)
     }
 }
 

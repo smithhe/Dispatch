@@ -35,14 +35,14 @@ use super::backend::{
     AgentMetadata, AppendChatEventInput, AppendChatMessageInput, AppendCommsEventInput,
     AppendCommsMessageInput, AppendCommsMessageResult, COMMS_ERR_ESCALATION_CARD_MISMATCH,
     COMMS_ERR_ROOM_CLOSED, COMMS_ERR_ROOM_NOT_ACTIVE, ChatSessionMutation, ClaimNextChatTurnResult,
-    ClaimNextCommsTurnResult, CommsEventRecord, CommsMessageRecord, CommsParticipantRecord,
-    CommsRoomRecord, CommsTurnRecord, CompleteChatTurnInput, CompleteCommsTurnInput,
-    ConsumeHostPairingInput, CreateAgentQuestionRecord, DECISION_CARD_ALREADY_RESOLVED_ERR,
-    DecisionCardRecord, DecisionCardResolutionPlan, EnqueueChatTurnInput, EnqueueCommsTurnInput,
-    EscalateCommsRoomInput, EscalateCommsRoomResult, HostPairingTokenRecord, LinkedHostRecord,
-    NewChatSessionInput, NewCommsRoomInput, OWNER_ERR_TRANSIENT_DB_CONFLICT,
-    OrgRuntimeModelPolicyRecord, OwnerBackend, ProductMutation, ProductPolicyMutation,
-    ResolveDecisionCardInput, ResolveDecisionCardOutcome, RoutineMutation,
+    ClaimNextCommsTurnResult, CloseCommsRoomResult, CommsEventRecord, CommsMessageRecord,
+    CommsParticipantRecord, CommsRoomRecord, CommsTurnRecord, CompleteChatTurnInput,
+    CompleteCommsTurnInput, ConsumeHostPairingInput, CreateAgentQuestionRecord,
+    DECISION_CARD_ALREADY_RESOLVED_ERR, DecisionCardRecord, DecisionCardResolutionPlan,
+    EnqueueChatTurnInput, EnqueueCommsTurnInput, EscalateCommsRoomInput, EscalateCommsRoomResult,
+    HostPairingTokenRecord, LinkedHostRecord, NewChatSessionInput, NewCommsRoomInput,
+    OWNER_ERR_TRANSIENT_DB_CONFLICT, OrgRuntimeModelPolicyRecord, OwnerBackend, ProductMutation,
+    ProductPolicyMutation, ResolveDecisionCardInput, ResolveDecisionCardOutcome, RoutineMutation,
     RuntimeProviderConfigRecord, TeamMutation, TicketMutation, UpdateLinkedHostInput,
     UpdateLinkedHostPresenceInput, extend_turn_limit_if_exhausted, format_chat_message_preview,
     merge_locked_product_policy, resolve_locked_decision_card, resolve_locked_workflow,
@@ -4802,10 +4802,26 @@ impl OwnerBackend for PostgresOwnerBackend {
         .await
         .map_err(|e| map_db_err(e.into()))?;
 
+        let pending_questions: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)::BIGINT
+            FROM agent_questions
+            WHERE org_id = $1
+              AND chat_session_id = $2
+              AND status = 'pending'
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(session_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
         let target = read_seq.unwrap_or(latest_seq).clamp(0, latest_seq);
         let next_read = current_read.max(target);
-        let clear_attention = next_read >= latest_seq && pending_approvals == 0;
-        let force_attention = pending_approvals > 0;
+        let clear_attention =
+            next_read >= latest_seq && pending_approvals == 0 && pending_questions == 0;
+        let force_attention = pending_approvals > 0 || pending_questions > 0;
         let now = Utc::now();
 
         sqlx::query(
@@ -4891,6 +4907,21 @@ impl OwnerBackend for PostgresOwnerBackend {
         .await
         .map_err(|e| map_db_err(e.into()))?;
 
+        let pending_questions: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)::BIGINT
+            FROM agent_questions
+            WHERE org_id = $1
+              AND chat_session_id = $2
+              AND status = 'pending'
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(session_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
         let has_newer_attention: bool = sqlx::query_scalar(
             r#"
             SELECT EXISTS (
@@ -4901,7 +4932,13 @@ impl OwnerBackend for PostgresOwnerBackend {
                   AND seq > $3
                   AND seq <> $4
                   AND (
-                      event_type IN ('approval_requested', 'turn_failed', 'turn_interrupted')
+                      event_type IN (
+                          'approval_requested',
+                          'question_requested',
+                          'comms_room_closed',
+                          'turn_failed',
+                          'turn_interrupted'
+                      )
                       OR (
                           event_type = 'approval_resolved'
                           AND COALESCE(payload_json ->> 'approved', '') = 'false'
@@ -4944,8 +4981,9 @@ impl OwnerBackend for PostgresOwnerBackend {
             let target = approval_resolved_seq.clamp(0, latest_seq);
             current_read.max(target)
         };
-        let clear_attention = pending_approvals == 0 && !has_newer_attention;
-        let force_attention = pending_approvals > 0;
+        let clear_attention =
+            pending_approvals == 0 && pending_questions == 0 && !has_newer_attention;
+        let force_attention = pending_approvals > 0 || pending_questions > 0;
         let now = Utc::now();
 
         sqlx::query(
@@ -4964,6 +5002,125 @@ impl OwnerBackend for PostgresOwnerBackend {
         .bind(org_id.as_str())
         .bind(session_id.as_str())
         .bind(next_read)
+        .bind(clear_attention)
+        .bind(force_attention)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        let updated = fetch_chat_session_in_tx(&mut tx, org_id, session_id)
+            .await
+            .map_err(map_db_err)?;
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        Ok(updated)
+    }
+
+    async fn clear_chat_session_attention_if_idle(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        answered_seq: i64,
+    ) -> Result<Option<AgentChatSessionRecord>, OwnerError> {
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+        let existing = sqlx::query(
+            "SELECT 1 FROM agent_chat_sessions WHERE org_id = $1 AND id = $2 FOR UPDATE",
+        )
+        .bind(org_id.as_str())
+        .bind(session_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+        if existing.is_none() {
+            return Ok(None);
+        }
+
+        let pending_approvals: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)::BIGINT
+            FROM decision_cards
+            WHERE org_id = $1
+              AND resolution IS NULL
+              AND inbox_metadata -> 'chat_approval' ->> 'session_id' = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(session_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let pending_questions: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)::BIGINT
+            FROM agent_questions
+            WHERE org_id = $1
+              AND chat_session_id = $2
+              AND status = 'pending'
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(session_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let has_newer_attention: bool = sqlx::query_scalar(
+            r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM agent_chat_events
+                WHERE org_id = $1
+                  AND session_id = $2
+                  AND seq > $3
+                  AND (
+                      event_type IN (
+                          'approval_requested',
+                          'question_requested',
+                          'comms_room_closed',
+                          'turn_failed',
+                          'turn_interrupted'
+                      )
+                      OR (
+                          event_type = 'approval_resolved'
+                          AND COALESCE(payload_json ->> 'approved', '') = 'false'
+                      )
+                  )
+            )
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(session_id.as_str())
+        .bind(answered_seq)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let clear_attention =
+            pending_approvals == 0 && pending_questions == 0 && !has_newer_attention;
+        let force_attention = pending_approvals > 0 || pending_questions > 0;
+        let now = Utc::now();
+
+        sqlx::query(
+            r#"
+            UPDATE agent_chat_sessions
+            SET needs_attention = CASE
+                    WHEN $3 THEN FALSE
+                    WHEN $4 THEN TRUE
+                    ELSE needs_attention
+                END,
+                updated_at = $5
+            WHERE org_id = $1 AND id = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(session_id.as_str())
         .bind(clear_attention)
         .bind(force_attention)
         .bind(now)
@@ -6352,7 +6509,30 @@ impl OwnerBackend for PostgresOwnerBackend {
         let now = Utc::now();
         let mut resumed_from_owner_input = false;
         if room.status == CommsRoomStatus::NeedsOwnerInput && input.resume_from_owner_input {
-            if let Some(ref expected_card_id) = input.expected_escalation_card_id
+            if input.require_no_escalation_card {
+                if room.escalation_card_id.is_some() {
+                    return Err(OwnerError::Conflict(COMMS_ERR_ESCALATION_CARD_MISMATCH));
+                }
+                let has_pending_questions: bool = sqlx::query_scalar(
+                    r#"
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM agent_questions
+                        WHERE org_id = $1
+                          AND comms_room_id = $2
+                          AND status = 'pending'
+                    )
+                    "#,
+                )
+                .bind(input.org_id.as_str())
+                .bind(input.room_id.as_str())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| map_db_err(e.into()))?;
+                if has_pending_questions {
+                    return Err(OwnerError::Conflict(COMMS_ERR_ESCALATION_CARD_MISMATCH));
+                }
+            } else if let Some(ref expected_card_id) = input.expected_escalation_card_id
                 && room.escalation_card_id.as_ref() != Some(expected_card_id)
             {
                 return Err(OwnerError::Conflict(COMMS_ERR_ESCALATION_CARD_MISMATCH));
@@ -6368,6 +6548,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             resumed_from_owner_input = true;
         } else if room.status == CommsRoomStatus::Paused
             && input.resume_from_owner_input
+            && !input.require_no_escalation_card
             && let Some(ref expected_card_id) = input.expected_escalation_card_id
         {
             match room.escalation_card_id.as_ref() {
@@ -7258,6 +7439,31 @@ impl OwnerBackend for PostgresOwnerBackend {
         })
     }
 
+    async fn revert_comms_room_direct_escalation(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<bool, OwnerError> {
+        let res = sqlx::query(
+            r#"
+            UPDATE agent_comms_rooms
+            SET status = 'active',
+                pause_reason = NULL,
+                updated_at = GREATEST(updated_at + interval '1 microsecond', NOW())
+            WHERE org_id = $1
+              AND id = $2
+              AND status = 'needs_owner_input'
+              AND escalation_card_id IS NULL
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .execute(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+        Ok(res.rows_affected() > 0)
+    }
+
     async fn continue_comms_room(
         &self,
         org_id: &OrgId,
@@ -7329,13 +7535,30 @@ impl OwnerBackend for PostgresOwnerBackend {
         &self,
         org_id: &OrgId,
         room_id: &RoomId,
-    ) -> Result<Option<(CommsRoomRecord, u64)>, OwnerError> {
+    ) -> Result<Option<CloseCommsRoomResult>, OwnerError> {
         let mut tx = self
             .repos
             .pool()
             .begin()
             .await
             .map_err(|e| map_db_err(e.into()))?;
+
+        let existing = sqlx::query(
+            "SELECT status FROM agent_comms_rooms WHERE org_id = $1 AND id = $2 FOR UPDATE",
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let Some(existing) = existing else {
+            return Ok(None);
+        };
+        let prev_status: String = existing
+            .try_get("status")
+            .map_err(|e| map_db_err(e.into()))?;
+        let transitioned_to_closed = prev_status != "closed";
 
         let now = Utc::now();
         let row = sqlx::query(
@@ -7357,13 +7580,9 @@ impl OwnerBackend for PostgresOwnerBackend {
         .bind(org_id.as_str())
         .bind(room_id.as_str())
         .bind(now)
-        .fetch_optional(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
         .map_err(|e| map_db_err(map_write_error(e)))?;
-
-        let Some(row) = row else {
-            return Ok(None);
-        };
 
         let res = sqlx::query(
             r#"
@@ -7379,11 +7598,48 @@ impl OwnerBackend for PostgresOwnerBackend {
         .await
         .map_err(|e| map_db_err(map_write_error(e)))?;
 
+        let dismissed_rows = sqlx::query(
+            r#"
+            UPDATE agent_questions
+            SET
+                status = 'dismissed',
+                answered_at = $3,
+                updated_at = GREATEST(updated_at + interval '1 microsecond', $3)
+            WHERE org_id = $1
+              AND comms_room_id = $2
+              AND status = 'pending'
+            RETURNING
+                id, org_id, source_kind, chat_session_id, comms_room_id, comms_room_title,
+                turn_id, escalation_card_id, asked_by_agent_id, asked_by_agent_name,
+                title, context, questions_json, status, answers_json, answer_note,
+                answered_at, created_at, updated_at
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        let mut dismissed_questions = dismissed_rows
+            .iter()
+            .map(map_agent_question_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)?;
+        dismissed_questions.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
         tx.commit().await.map_err(|e| map_db_err(e.into()))?;
-        Ok(Some((
-            map_comms_room_row(&row).map_err(map_db_err)?,
-            res.rows_affected(),
-        )))
+        Ok(Some(CloseCommsRoomResult {
+            room: map_comms_room_row(&row).map_err(map_db_err)?,
+            cancelled_queued_turns: res.rows_affected(),
+            transitioned_to_closed,
+            dismissed_questions,
+        }))
     }
 
     async fn append_comms_event(
@@ -7925,6 +8181,34 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map(map_agent_question_row)
             .transpose()
             .map_err(map_db_err)
+    }
+
+    async fn reopen_agent_question_after_delivery_error(
+        &self,
+        org_id: &OrgId,
+        question_id: &str,
+    ) -> Result<bool, OwnerError> {
+        let res = sqlx::query(
+            r#"
+            UPDATE agent_questions
+            SET
+                status = 'pending',
+                answers_json = NULL,
+                answer_note = NULL,
+                answered_by_user_id = NULL,
+                answered_at = NULL,
+                updated_at = NOW()
+            WHERE org_id = $1
+              AND id = $2
+              AND status = 'answered'
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(question_id)
+        .execute(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+        Ok(res.rows_affected() > 0)
     }
 }
 

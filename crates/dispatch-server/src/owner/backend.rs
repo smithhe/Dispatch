@@ -787,14 +787,25 @@ pub trait OwnerBackend: Send + Sync {
     ) -> Result<Option<AgentChatSessionRecord>, OwnerError>;
 
     /// Atomically advances `last_read_seq` over `approval_resolved_seq` and clears
-    /// `needs_attention` if and only if zero pending chat approvals remain and no newer
-    /// attention-requiring event arrived after `baseline_seq` (excluding `approval_resolved_seq`).
+    /// `needs_attention` if and only if zero pending chat approvals or questions remain and no
+    /// newer attention-requiring event arrived after `baseline_seq` (excluding
+    /// `approval_resolved_seq`).
     async fn clear_chat_session_attention_after_approval(
         &self,
         org_id: &OrgId,
         session_id: &ChatSessionId,
         baseline_seq: i64,
         approval_resolved_seq: i64,
+    ) -> Result<Option<AgentChatSessionRecord>, OwnerError>;
+
+    /// Atomically clears `needs_attention` on a chat session (without modifying `last_read_seq`)
+    /// if and only if zero pending approvals and zero pending questions remain and no newer
+    /// attention-requiring event arrived after `answered_seq`.
+    async fn clear_chat_session_attention_if_idle(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        answered_seq: i64,
     ) -> Result<Option<AgentChatSessionRecord>, OwnerError>;
 
     async fn set_chat_session_worktree_path(
@@ -1037,6 +1048,14 @@ pub trait OwnerBackend: Send + Sync {
         input: &EscalateCommsRoomInput,
     ) -> Result<EscalateCommsRoomResult, OwnerError>;
 
+    /// Atomically reverts a direct (non-card) `needs_owner_input` room escalation back to
+    /// `active` when follow-up question persistence fails, preventing orphaned paused rooms.
+    async fn revert_comms_room_direct_escalation(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<bool, OwnerError>;
+
     async fn continue_comms_room(
         &self,
         org_id: &OrgId,
@@ -1048,7 +1067,7 @@ pub trait OwnerBackend: Send + Sync {
         &self,
         org_id: &OrgId,
         room_id: &RoomId,
-    ) -> Result<Option<(CommsRoomRecord, u64)>, OwnerError>;
+    ) -> Result<Option<CloseCommsRoomResult>, OwnerError>;
 
     async fn append_comms_event(
         &self,
@@ -1169,6 +1188,14 @@ pub trait OwnerBackend: Send + Sync {
         question_id: &str,
         dismissed_by_user_id: &str,
     ) -> Result<Option<super::types::AgentQuestionItem>, OwnerError>;
+
+    /// Compensating helper: resets a freshly `answered` question back to `pending` when
+    /// post-answer delivery fails so the owner can retry cleanly instead of stranding the answer.
+    async fn reopen_agent_question_after_delivery_error(
+        &self,
+        org_id: &OrgId,
+        question_id: &str,
+    ) -> Result<bool, OwnerError>;
 }
 
 /// Validated input for creating a new inline `agent_questions` row.
@@ -1408,6 +1435,10 @@ pub struct AppendCommsMessageInput {
     /// newer escalation cannot clobber the newer `escalation_card_id`, and a matching `paused`
     /// room can be resumed (extending `turn_limit` if needed) atomically under the same lock.
     pub expected_escalation_card_id: Option<DecisionCardId>,
+    /// When `true` alongside `resume_from_owner_input`, verifies atomically under the room
+    /// lock / transaction that `room.escalation_card_id.is_none()` and zero pending
+    /// `agent_questions` remain for the room before resuming `needs_owner_input -> active`.
+    pub require_no_escalation_card: bool,
     pub allow_non_active_for_close: bool,
     /// Optional room lifecycle events persisted atomically inside the same lock / transaction as
     /// the message append (and returned in `AppendCommsMessageResult.persisted_events`).
@@ -1444,6 +1475,18 @@ pub struct EscalateCommsRoomResult {
     pub room: CommsRoomRecord,
     pub escalation_card_id: Option<DecisionCardId>,
     pub already_escalated: bool,
+}
+
+/// Result of atomically closing a comms room.
+#[derive(Debug, Clone)]
+pub struct CloseCommsRoomResult {
+    pub room: CommsRoomRecord,
+    pub cancelled_queued_turns: u64,
+    /// `true` iff this call transitioned the room from a non-closed status to `closed`
+    /// under the room lock / transaction.
+    pub transitioned_to_closed: bool,
+    /// Pending inline `agent_questions` for this room atomically dismissed during close.
+    pub dismissed_questions: Vec<super::types::AgentQuestionItem>,
 }
 
 /// Input for enqueueing a durable `@mention` turn.

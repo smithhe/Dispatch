@@ -33,7 +33,11 @@ CREATE TABLE agent_questions (
     answered_by_user_id TEXT,
     answered_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT chk_agent_questions_source_target CHECK (
+        (source_kind = 'chat' AND chat_session_id IS NOT NULL AND comms_room_id IS NULL)
+        OR (source_kind = 'comms' AND comms_room_id IS NOT NULL)
+    )
 );
 
 CREATE INDEX idx_agent_questions_org_status
@@ -46,3 +50,7 @@ CREATE INDEX idx_agent_questions_chat
 CREATE INDEX idx_agent_questions_comms
     ON agent_questions (org_id, comms_room_id, created_at DESC)
     WHERE comms_room_id IS NOT NULL;
+
+CREATE UNIQUE INDEX idx_agent_questions_escalation_card
+    ON agent_questions (org_id, escalation_card_id)
+    WHERE escalation_card_id IS NOT NULL;
