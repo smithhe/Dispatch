@@ -413,7 +413,7 @@ describe("InboxView slow resolutions", () => {
     const gate = delayResolve(client);
     await viewer("b");
     await user.click(screen.getByRole("button", { name: "Accept" }));
-    await user.click(screen.getByRole("button", { name: "Open Agent Room" }));
+    await user.click(screen.getByRole("link", { name: "Open in Comms" }));
     await screen.findByText("Comms page");
 
     await act(async () => gate.open());
@@ -530,6 +530,21 @@ describe("InboxView cards from conversations", () => {
       link: "Open in Comms",
       href: "/comms?room=room_1&question=q_1",
     },
+    {
+      name: "a room escalation still linked to the chat that opened the room",
+      card: {
+        kind: "escalation_hold_resolution" as const,
+        source_kind: "comms",
+        comms_room_id: "room_1",
+        chat_session_id: "chat_1",
+        question_id: "q_1",
+        deep_link_url: "/chat?session=chat_1&question=q_1",
+        impact: "Room: Release sync",
+      },
+      badge: "Agent Comms",
+      link: "Open in Comms",
+      href: "/comms?room=room_1&question=q_1",
+    },
   ])(
     "previews $name and links to it instead of offering a decision",
     async ({ card, badge, link, href }) => {
@@ -565,12 +580,13 @@ describe("InboxView cards from conversations", () => {
   );
 
   it.each([
-    ["ticket work", { source_kind: "ticket", ticket_id: "ticket_1" }],
+    ["ticket work", { source_kind: "ticket", ticket_id: "ticket_1" }, []],
     [
       "a room card with no open question",
       { source_kind: "comms", comms_room_id: "room_1" },
+      ["/comms?room=room_1"],
     ],
-  ])("keeps every decision control for %s", async (_, overrides) => {
+  ])("keeps every decision control for %s", async (_, overrides, links) => {
     renderInbox([makeCard("a", overrides)]);
     const card = await viewer("a");
     expect(
@@ -583,6 +599,11 @@ describe("InboxView cards from conversations", () => {
       "Request changes",
       "Ask a question",
     ]);
-    expect(within(card).queryByRole("link", { name: /^Open in/ })).toBeNull();
+    expect(
+      within(card)
+        .queryAllByRole("link", { name: "Open in Comms" })
+        .map((link) => link.getAttribute("href")),
+    ).toEqual(links);
+    expect(within(card).queryByRole("link", { name: "Open in Chat" })).toBeNull();
   });
 });

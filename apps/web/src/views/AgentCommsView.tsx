@@ -3543,7 +3543,6 @@ export function AgentCommsView({
                           <InlineQuestionCard
                             key={`question-${question.id}`}
                             question={question}
-                            surface="comms"
                             className={speakerClass(
                               question.asked_by_agent_id,
                             ).trim()}

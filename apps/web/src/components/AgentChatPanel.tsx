@@ -74,7 +74,7 @@ import {
 } from "../lib/agentAuth";
 import { ActionIcon } from "./ActionIcon";
 import { ChatComposer, type SlashPaletteEntry } from "./ChatComposer";
-import { CommsRoomJump, InlineQuestionCard } from "./InlineQuestionCard";
+import { InlineQuestionCard } from "./InlineQuestionCard";
 import { ModalLayer } from "./ModalLayer";
 import { SafeMarkdown } from "./SafeMarkdown";
 
@@ -113,8 +113,8 @@ export interface AgentChatPanelProps {
   onNavigateAgentSettings?: (agentId: string) => void;
   /** Optional callback to navigate to `Settings → Hosts` (`/settings?tab=hosts`). */
   onNavigateHosts?: () => void;
-  /** Optional callback to open a linked Agent Comms room, at one of its questions if given. */
-  onOpenCommsRoom?: (roomId: string, questionId?: string) => void;
+  /** Optional callback to open a linked Agent Comms room. */
+  onOpenCommsRoom?: (roomId: string) => void;
   /** Question to scroll to and highlight once the transcript loads (`/chat?question=...`). */
   linkedQuestionId?: string | null;
   /** Optional organization scope override. */
@@ -493,10 +493,22 @@ function RoomOutcomeCard({
             : "closed"}{" "}
           {formatRelativeTime(room.createdAt)}
         </span>
-        <CommsRoomJump
-          roomId={room.roomId}
-          onOpenCommsRoom={onOpenCommsRoom}
-        />
+        {onOpenCommsRoom ? (
+          <button
+            type="button"
+            className="room-outcome-jump"
+            onClick={() => onOpenCommsRoom(room.roomId)}
+          >
+            View room
+          </button>
+        ) : (
+          <a
+            className="room-outcome-jump"
+            href={`/comms?room=${encodeURIComponent(room.roomId)}`}
+          >
+            View room
+          </a>
+        )}
       </div>
       {room.summary ? (
         <SafeMarkdown className="room-outcome-summary" content={room.summary} />
@@ -1900,18 +1912,21 @@ export function AgentChatPanel({
     [turns, mergedEvents, initialTelemetry],
   );
 
+  // Room questions are answered in /comms, so only this chat's own are shown.
   // The stream can report an answer before the refetched session shows it.
   const questions = useMemo(
     () =>
       detailQuery.data?.session.id === activeSessionId
-        ? (detailQuery.data.questions ?? []).map((question) => {
-            const liveStatus = runtimeState.questionStatuses.get(question.id);
-            return question.status === "pending" &&
-              liveStatus &&
-              liveStatus !== "pending"
-              ? { ...question, status: liveStatus }
-              : question;
-          })
+        ? (detailQuery.data.questions ?? [])
+            .filter((question) => question.source_kind !== "comms")
+            .map((question) => {
+              const liveStatus = runtimeState.questionStatuses.get(question.id);
+              return question.status === "pending" &&
+                liveStatus &&
+                liveStatus !== "pending"
+                ? { ...question, status: liveStatus }
+                : question;
+            })
         : [],
     [activeSessionId, detailQuery.data, runtimeState.questionStatuses],
   );
@@ -4873,7 +4888,6 @@ export function AgentChatPanel({
                           <InlineQuestionCard
                             key={`question-${question.id}`}
                             question={question}
-                            surface="chat"
                             highlighted={question.id === linkedQuestionId}
                             onAnswer={(item, body) => {
                               setHasInteractedWithSession(true);
@@ -4883,7 +4897,6 @@ export function AgentChatPanel({
                               setHasInteractedWithSession(true);
                               return questionActions.dismiss(item);
                             }}
-                            onOpenCommsRoom={onOpenCommsRoom}
                           />
                         );
                       }

@@ -19,29 +19,22 @@ export function conversationSource(
   return null;
 }
 
-/** Follows the server's link when it names a chat or room, else builds one from the ids. */
+/**
+ * Where a card's conversation lives, from the server's link or else the card's ids.
+ * Anything tied to a room opens in that room, never in the chat that started it.
+ */
 export function conversationTarget(
   card: InboxCardItem,
 ): ConversationTarget | null {
   const [path, query = ""] = (card.deep_link_url ?? "").split("?", 2);
   const params = new URLSearchParams(query);
   const question = params.get("question") ?? card.question_id;
-  const linkedSession = path === "/chat" ? params.get("session") : null;
-  if (linkedSession) {
-    return { surface: "chat", search: { session: linkedSession, question } };
+  if (card.source_kind === "chat") {
+    const linkedSession = path === "/chat" ? params.get("session") : null;
+    const session = linkedSession ?? card.chat_session_id;
+    return session ? { surface: "chat", search: { session, question } } : null;
   }
   const linkedRoom = path === "/comms" ? params.get("room") : null;
-  if (linkedRoom) {
-    return { surface: "comms", search: { room: linkedRoom, question } };
-  }
-  if (card.chat_session_id) {
-    return {
-      surface: "chat",
-      search: { session: card.chat_session_id, question },
-    };
-  }
-  if (card.comms_room_id) {
-    return { surface: "comms", search: { room: card.comms_room_id, question } };
-  }
-  return null;
+  const room = linkedRoom ?? card.comms_room_id;
+  return room ? { surface: "comms", search: { room, question } } : null;
 }

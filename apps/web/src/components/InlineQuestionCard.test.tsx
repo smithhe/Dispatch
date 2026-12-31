@@ -18,7 +18,6 @@ function renderCard(
   const element = (item: AgentQuestionItem) => (
     <InlineQuestionCard
       question={item}
-      surface="chat"
       onAnswer={onAnswer}
       onDismiss={onDismiss}
       {...props}
@@ -206,26 +205,5 @@ describe("InlineQuestionCard", () => {
     expect(within(card).queryByRole("form")).toBeNull();
     expect(within(card).queryByRole("radio")).toBeNull();
     expect(within(card).queryByRole("button")).toBeNull();
-  });
-
-  it("names the room a chat question came from and opens it there", async () => {
-    const onOpenCommsRoom = vi.fn();
-    const bridged = makeQuestion({
-      source_kind: "comms",
-      comms_room_id: "room_1",
-      comms_room_title: "Release sync",
-    });
-    const { user } = renderCard(bridged, { onOpenCommsRoom });
-    expect(screen.getByText("From room: Release sync")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "View room" }));
-    expect(onOpenCommsRoom).toHaveBeenCalledWith("room_1", "q_1");
-  });
-
-  it("leaves the room out when the card is already in that room", () => {
-    renderCard(
-      makeQuestion({ source_kind: "comms", comms_room_id: "room_1" }),
-      { surface: "comms" },
-    );
-    expect(screen.queryByText(/^From room/)).toBeNull();
   });
 });

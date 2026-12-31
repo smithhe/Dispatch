@@ -1738,11 +1738,8 @@ export function ChatHubView({
             onNavigateHosts={() =>
               void navigate({ to: "/settings", search: { tab: "hosts" } })
             }
-            onOpenCommsRoom={(roomId, questionId) =>
-              void navigate({
-                to: "/comms",
-                search: { room: roomId, question: questionId },
-              })
+            onOpenCommsRoom={(roomId) =>
+              void navigate({ to: "/comms", search: { room: roomId } })
             }
             linkedQuestionId={
               selectedSessionId === initialSearch.session

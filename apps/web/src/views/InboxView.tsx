@@ -18,6 +18,7 @@ import {
   conversationSource,
   conversationTarget,
   type ConversationSource,
+  type ConversationTarget,
 } from "../lib/inboxConversation";
 import {
   formatRelativeTime,
@@ -179,6 +180,25 @@ function SourceBadge({ source }: { source: ConversationSource }) {
   );
 }
 
+function ConversationLink({
+  target,
+  className,
+}: {
+  target: ConversationTarget;
+  className: string;
+}) {
+  return (
+    <Link
+      className={className}
+      to={target.surface === "chat" ? "/chat" : "/comms"}
+      search={target.search}
+    >
+      {target.surface === "chat" ? "Open in Chat" : "Open in Comms"}
+      <span aria-hidden="true">→</span>
+    </Link>
+  );
+}
+
 /** Points to the chat or room a question was asked in, where the owner has the context. */
 function ConversationCard({
   card,
@@ -234,14 +254,10 @@ function ConversationCard({
 
       {target ? (
         <div className="inbox-triage-actions">
-          <Link
+          <ConversationLink
+            target={target}
             className="decision-btn is-primary"
-            to={target.surface === "chat" ? "/chat" : "/comms"}
-            search={target.search}
-          >
-            {target.surface === "chat" ? "Open in Chat" : "Open in Comms"}
-            <span aria-hidden="true">→</span>
-          </Link>
+          />
           {isPending ? (
             <span className="decision-field-hint">
               {target.surface === "chat"
@@ -394,6 +410,7 @@ export function InboxView({
     cards[0] ??
     null;
   const activeSource = activeCard ? conversationSource(activeCard) : null;
+  const activeTarget = activeCard ? conversationTarget(activeCard) : null;
   const activeQuestions = activeCard ? promotedQuestions(activeCard) : [];
   const detailEvidence =
     activeCard?.evidence.filter((ev) => !isQuestionEvidence(ev)) ?? [];
@@ -947,20 +964,11 @@ export function InboxView({
                     </span>
                   ) : null}
                 </div>
-                {activeCard.comms_room_id ? (
-                  <button
-                    type="button"
+                {activeTarget ? (
+                  <ConversationLink
+                    target={activeTarget}
                     className="header-action"
-                    onClick={() =>
-                      void navigate({
-                        to: "/comms",
-                        search: { room: activeCard.comms_room_id },
-                      })
-                    }
-                  >
-                    <ActionIcon name="room" />
-                    Open Agent Room
-                  </button>
+                  />
                 ) : null}
               </header>
 

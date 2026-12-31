@@ -180,26 +180,23 @@ describe("AgentChatPanel inline questions", () => {
     expect(within(card).queryByRole("form")).toBeNull();
   });
 
-  it("links a question bridged from a room back to it", async () => {
-    const onOpenCommsRoom = vi.fn();
-    const { user, client } = renderPanel({
-      onOpenCommsRoom,
+  it("leaves room questions to Agent Comms", async () => {
+    renderPanel({
+      onOpenCommsRoom: vi.fn(),
       questions: [
+        makeQuestion(),
         makeQuestion({
+          id: "q_room",
+          title: "Which region goes first?",
           source_kind: "comms",
           comms_room_id: "room_1",
           comms_room_title: "Release sync",
         }),
       ],
     });
-    const card = await questionCard();
-    expect(within(card).getByText("From room: Release sync")).toBeInTheDocument();
-    await user.click(within(card).getByRole("button", { name: "View room" }));
-    expect(onOpenCommsRoom).toHaveBeenCalledWith("room_1", "q_1");
-
-    await user.click(within(card).getByRole("button", { name: "Dismiss" }));
-    expect(client.dismissQuestion).toHaveBeenCalledOnce();
-    expect(await within(card).findByText("Dismissed")).toBeInTheDocument();
+    expect(await questionCard()).toBeInTheDocument();
+    expect(screen.queryByText("Which region goes first?")).toBeNull();
+    expect(screen.queryByText(/Release sync/)).toBeNull();
   });
 
   it("adds a question asked while the thread is open", async () => {
@@ -250,7 +247,7 @@ describe("AgentChatPanel room outcomes", () => {
     // The outcome replaces the chip that said the room was opened.
     expect(screen.queryByText(/Opened Agent Comms room/)).toBeNull();
     await user.click(within(outcome).getByRole("button", { name: "View room" }));
-    expect(onOpenCommsRoom.mock.lastCall?.[0]).toBe("room_1");
+    expect(onOpenCommsRoom).toHaveBeenCalledExactlyOnceWith("room_1");
 
     const note = screen
       .getByText("Room outcome sent to Lead Engineer")

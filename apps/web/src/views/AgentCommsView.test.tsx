@@ -2424,7 +2424,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     ).toBeInTheDocument();
   });
 
-  it("navigates to /comms?room=... from personal /chat comms_room_opened chip and Decision Inbox Open Agent Room link", async () => {
+  it("navigates to /comms?room=... from personal /chat comms_room_opened chip and Decision Inbox Open in Comms link", async () => {
     const user = userEvent.setup();
     const { client } = createCommsMockHarness();
     const history = createMemoryHistory({
@@ -2446,14 +2446,13 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     ).toBeInTheDocument();
     expect(history.location.pathname).toBe("/comms");
 
-    // Navigate to Decision Inbox and verify "Open Agent Room →" link
+    // Navigate to Decision Inbox and verify "Open in Comms →" link
     const nav = screen.getByRole("navigation", { name: "Primary navigation" });
     await user.click(within(nav).getByRole("link", { name: /Inbox/ }));
 
-    const openRoomBtn = await screen.findByRole("button", {
-      name: /Open Agent Room/i,
-    });
-    await user.click(openRoomBtn);
+    await user.click(
+      await screen.findByRole("link", { name: "Open in Comms" }),
+    );
 
     expect(
       await screen.findByRole("heading", { name: "Release Readiness Sync" }),
@@ -4485,7 +4484,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     expect(within(card).getByRole("button", { name: "Accept" })).toBeVisible();
 
     await user.click(
-      await screen.findByRole("button", { name: "Open Agent Room" }),
+      await screen.findByRole("link", { name: "Open in Comms" }),
     );
     expect(history.location.pathname).toBe("/comms");
     expect(history.location.search).toContain("room_active_1");
@@ -4653,7 +4652,6 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
         question.compareDocumentPosition(after) &
           Node.DOCUMENT_POSITION_FOLLOWING,
       ).toBeTruthy();
-      expect(within(question).queryByText(/^From room/)).toBeNull();
 
       await user.click(
         within(question).getByRole("radio", { name: "Canary first" }),

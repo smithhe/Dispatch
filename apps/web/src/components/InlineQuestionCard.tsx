@@ -70,36 +70,6 @@ function errorMessage(err: unknown, fallback: string): string {
   return err instanceof ApiError ? err.message : fallback;
 }
 
-/** Opens the Agent Comms room a chat card came from. */
-export function CommsRoomJump({
-  roomId,
-  questionId,
-  onOpenCommsRoom,
-}: {
-  roomId: string;
-  questionId?: string;
-  onOpenCommsRoom?: (roomId: string, questionId?: string) => void;
-}) {
-  if (onOpenCommsRoom) {
-    return (
-      <button
-        type="button"
-        className="question-room-jump"
-        onClick={() => onOpenCommsRoom(roomId, questionId)}
-      >
-        View room
-      </button>
-    );
-  }
-  const params = new URLSearchParams({ room: roomId });
-  if (questionId) params.set("question", questionId);
-  return (
-    <a className="question-room-jump" href={`/comms?${params.toString()}`}>
-      View room
-    </a>
-  );
-}
-
 function PromptHeading({
   id,
   prompt,
@@ -283,8 +253,6 @@ function PromptOutcome({
 
 export interface InlineQuestionCardProps {
   question: AgentQuestionItem;
-  /** Chat cards name the room a bridged question came from; room cards need not. */
-  surface: "chat" | "comms";
   /** Set when a link (`?question=<id>`) points at this card. */
   highlighted?: boolean;
   className?: string;
@@ -293,18 +261,15 @@ export interface InlineQuestionCardProps {
     body: AnswerAgentQuestionRequest,
   ) => Promise<unknown>;
   onDismiss: (question: AgentQuestionItem) => Promise<unknown>;
-  onOpenCommsRoom?: (roomId: string, questionId?: string) => void;
 }
 
 /** A question an agent asked the owner, answered in place inside a chat or room. */
 export function InlineQuestionCard({
   question,
-  surface,
   highlighted = false,
   className = "",
   onAnswer,
   onDismiss,
-  onOpenCommsRoom,
 }: InlineQuestionCardProps) {
   const idBase = useId();
   const cardRef = useRef<HTMLElement | null>(null);
@@ -379,10 +344,6 @@ export function InlineQuestionCard({
   }
 
   const settledAt = question.answered_at ?? question.updated_at;
-  const bridgedRoomId =
-    surface === "chat" && question.source_kind === "comms"
-      ? question.comms_room_id
-      : undefined;
 
   return (
     <section
@@ -409,19 +370,6 @@ export function InlineQuestionCard({
             {formatRelativeTime(question.created_at)}
           </time>
         </p>
-        {bridgedRoomId ? (
-          <div className="question-room">
-            <ActionIcon name="room" size={14} />
-            <span className="question-room-name">
-              From room: {question.comms_room_title ?? "Agent Comms"}
-            </span>
-            <CommsRoomJump
-              roomId={bridgedRoomId}
-              questionId={question.id}
-              onOpenCommsRoom={onOpenCommsRoom}
-            />
-          </div>
-        ) : null}
       </header>
 
       {isPending && question.context ? (
