@@ -6641,12 +6641,7 @@ fn is_safe_rg_glob(raw: &str) -> bool {
     SAFE_RG_GLOB_EXTENSIONS.contains(&ext_lower.as_str())
 }
 
-/// Fail-closed check ensuring `<git_dir>/config` inside `workspace_root` does not configure
-/// helper binaries (`fsmonitor`, `external`, `textconv`, `pager`, `sshcommand`, `askpass`,
-/// `hookspath`, `editor`, `sequenceeditor`, `filter`, `include`, etc.) and that `.git` is a
-/// real directory strictly within `workspace_root` (never walking above `workspace_root` and
-/// rejecting `.git` symlinks or `.git` files pointing outside).
-fn is_workspace_git_config_safe_for_read_only(workspace_root: &Path, git_cwd: &Path) -> bool {
+fn is_git_config_file_safe(config_path: &Path, expected_parent_dir: &Path) -> bool {
     const FORBIDDEN_GIT_CONFIG_SECTIONS: &[&str] = &[
         "blame",
         "extensions",
@@ -6692,6 +6687,80 @@ fn is_workspace_git_config_safe_for_read_only(workspace_root: &Path, git_cwd: &P
         "receivepack",
     ];
 
+    let Ok(cfg_meta) = std::fs::symlink_metadata(config_path) else {
+        return false;
+    };
+    if cfg_meta.file_type().is_symlink() || !cfg_meta.is_file() {
+        return false;
+    }
+    let Ok(canon_cfg) = std::fs::canonicalize(config_path) else {
+        return false;
+    };
+    if !canon_cfg.starts_with(expected_parent_dir) {
+        return false;
+    }
+    let Ok(contents) = std::fs::read_to_string(&canon_cfg) else {
+        return false;
+    };
+
+    for raw_line in contents.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        // Fail closed on NUL bytes, key-line continuations, or ANY line containing more than one
+        // `[` character (blocking multi-section header lines like `[core] [include]`).
+        if trimmed.contains('\0')
+            || (!trimmed.contains('=') && trimmed.ends_with('\\'))
+            || trimmed.bytes().filter(|&b| b == b'[').count() > 1
+        {
+            return false;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let remainder = if lower.starts_with('[') {
+            let Some(end_bracket) = lower.find(']') else {
+                return false;
+            };
+            let section_inner = lower[1..end_bracket].trim();
+            if section_inner.is_empty()
+                || FORBIDDEN_GIT_CONFIG_SECTIONS
+                    .iter()
+                    .any(|bad| section_inner.starts_with(bad))
+            {
+                return false;
+            }
+            lower[end_bracket + 1..].trim()
+        } else {
+            if lower.contains('[') {
+                return false;
+            }
+            lower.as_str()
+        };
+        if remainder.is_empty() || remainder.starts_with('#') || remainder.starts_with(';') {
+            continue;
+        }
+        let key_part = remainder
+            .split_once('=')
+            .map(|(lhs, _)| lhs)
+            .unwrap_or(remainder)
+            .trim();
+        if FORBIDDEN_GIT_CONFIG_KEYS
+            .iter()
+            .any(|bad| key_part.contains(bad))
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Fail-closed check ensuring `<git_dir>/config` inside `workspace_root` does not configure
+/// helper binaries (`fsmonitor`, `external`, `textconv`, `pager`, `sshcommand`, `askpass`,
+/// `hookspath`, `editor`, `sequenceeditor`, `filter`, `include`, etc.) and that `.git` is a
+/// real directory strictly within `workspace_root` (never walking above `workspace_root` and
+/// rejecting `.git` symlinks or `.git` files pointing outside).
+fn is_workspace_git_config_safe_for_read_only(workspace_root: &Path, git_cwd: &Path) -> bool {
     let Ok(canon_root) = std::fs::canonicalize(workspace_root) else {
         return false;
     };
@@ -6758,73 +6827,179 @@ fn is_workspace_git_config_safe_for_read_only(workspace_root: &Path, git_cwd: &P
         _ => return false,
     }
 
-    let config_path = git_dir.join("config");
-    let Ok(cfg_meta) = std::fs::symlink_metadata(&config_path) else {
+    is_git_config_file_safe(&git_dir.join("config"), &git_dir)
+}
+
+/// Fail-closed check for bound-workspace `AutoEdit` git commands: supports both normal `.git`
+/// directories and Git worktree `.git` pointer files (`gitdir: <path>`, resolving optional
+/// `commondir`) while enforcing the same safe `config` check on the resolved repo config.
+fn is_workspace_git_config_safe_for_auto_edit(workspace_root: &Path, git_cwd: &Path) -> bool {
+    let Ok(canon_root) = std::fs::canonicalize(workspace_root) else {
         return false;
     };
-    if cfg_meta.file_type().is_symlink() || !cfg_meta.is_file() {
-        return false;
-    }
-    let Ok(canon_cfg) = std::fs::canonicalize(&config_path) else {
+    let Ok(root_meta) = std::fs::metadata(&canon_root) else {
         return false;
     };
-    if !canon_cfg.starts_with(&git_dir) {
+    if !root_meta.is_dir() {
         return false;
     }
-    let Ok(contents) = std::fs::read_to_string(&canon_cfg) else {
+    let Ok(canon_cwd) = std::fs::canonicalize(git_cwd) else {
+        return false;
+    };
+    let Ok(cwd_meta) = std::fs::metadata(&canon_cwd) else {
+        return false;
+    };
+    if !cwd_meta.is_dir() || !canon_cwd.starts_with(&canon_root) {
+        return false;
+    }
+
+    let mut cur = canon_cwd.as_path();
+    let (candidate, meta, git_container_dir) = loop {
+        let candidate = cur.join(".git");
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) => break (candidate, meta, cur),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if cur == canon_root {
+                    return false;
+                }
+                let Some(parent) = cur.parent() else {
+                    return false;
+                };
+                if !parent.starts_with(&canon_root) {
+                    return false;
+                }
+                cur = parent;
+            }
+            Err(_) => return false,
+        }
+    };
+
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+
+    if meta.is_dir() {
+        let Ok(canon_git) = std::fs::canonicalize(&candidate) else {
+            return false;
+        };
+        if !canon_git.starts_with(&canon_root) {
+            return false;
+        }
+        if !matches!(
+            std::fs::symlink_metadata(canon_git.join("config.worktree")),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        ) {
+            return false;
+        }
+        if !matches!(
+            std::fs::symlink_metadata(canon_git.join("commondir")),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        ) {
+            return false;
+        }
+        return is_git_config_file_safe(&canon_git.join("config"), &canon_git);
+    }
+
+    if !meta.is_file() {
+        return false;
+    }
+
+    let Ok(dot_git_contents) = std::fs::read_to_string(&candidate) else {
+        return false;
+    };
+    let Some(raw_gitdir) = dot_git_contents
+        .trim_end_matches(['\r', '\n'])
+        .strip_prefix("gitdir:")
+    else {
+        return false;
+    };
+    if raw_gitdir.contains('\n') || raw_gitdir.contains('\r') || raw_gitdir.contains('\0') {
+        return false;
+    }
+    let raw_gitdir = raw_gitdir.trim().trim_end_matches(['/', '\\']);
+    if raw_gitdir.is_empty() {
+        return false;
+    }
+    let gitdir_path = {
+        let p = Path::new(raw_gitdir);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            git_container_dir.join(p)
+        }
+    };
+    let Ok(gd_meta) = std::fs::symlink_metadata(&gitdir_path) else {
+        return false;
+    };
+    if gd_meta.file_type().is_symlink() || !gd_meta.is_dir() {
+        return false;
+    }
+    let Ok(canon_git_dir) = std::fs::canonicalize(&gitdir_path) else {
         return false;
     };
 
-    for raw_line in contents.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
-            continue;
-        }
-        // Fail closed on NUL bytes, key-line continuations, or ANY line containing more than one
-        // `[` character (blocking multi-section header lines like `[core] [include]`).
-        if trimmed.contains('\0')
-            || (!trimmed.contains('=') && trimmed.ends_with('\\'))
-            || trimmed.bytes().filter(|&b| b == b'[').count() > 1
-        {
-            return false;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        let remainder = if lower.starts_with('[') {
-            let Some(end_bracket) = lower.find(']') else {
+    if !matches!(
+        std::fs::symlink_metadata(canon_git_dir.join("config.worktree")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return false;
+    }
+
+    let commondir_path = canon_git_dir.join("commondir");
+    let config_dir = match std::fs::symlink_metadata(&commondir_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => canon_git_dir.clone(),
+        Ok(cm_meta) => {
+            if cm_meta.file_type().is_symlink() || !cm_meta.is_file() {
+                return false;
+            }
+            let Ok(common_contents) = std::fs::read_to_string(&commondir_path) else {
                 return false;
             };
-            let section_inner = lower[1..end_bracket].trim();
-            if section_inner.is_empty()
-                || FORBIDDEN_GIT_CONFIG_SECTIONS
-                    .iter()
-                    .any(|bad| section_inner.starts_with(bad))
+            let raw_common = common_contents.trim_end_matches(['\r', '\n']);
+            if raw_common.contains('\n') || raw_common.contains('\r') || raw_common.contains('\0') {
+                return false;
+            }
+            let raw_common = raw_common.trim().trim_end_matches(['/', '\\']);
+            if raw_common.is_empty() {
+                return false;
+            }
+            let resolved_common = {
+                let p = Path::new(raw_common);
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    canon_git_dir.join(p)
+                }
+            };
+            let Ok(common_meta) = std::fs::symlink_metadata(&resolved_common) else {
+                return false;
+            };
+            if common_meta.file_type().is_symlink() || !common_meta.is_dir() {
+                return false;
+            }
+            let Ok(canon_common) = std::fs::canonicalize(&resolved_common) else {
+                return false;
+            };
+            if !matches!(
+                std::fs::symlink_metadata(canon_common.join("config.worktree")),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound
+            ) {
+                return false;
+            }
+            let local_cfg = canon_git_dir.join("config");
+            if !matches!(
+                std::fs::symlink_metadata(&local_cfg),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound
+            ) && !is_git_config_file_safe(&local_cfg, &canon_git_dir)
             {
                 return false;
             }
-            lower[end_bracket + 1..].trim()
-        } else {
-            if lower.contains('[') {
-                return false;
-            }
-            lower.as_str()
-        };
-        if remainder.is_empty() || remainder.starts_with('#') || remainder.starts_with(';') {
-            continue;
+            canon_common
         }
-        let key_part = remainder
-            .split_once('=')
-            .map(|(lhs, _)| lhs)
-            .unwrap_or(remainder)
-            .trim();
-        if FORBIDDEN_GIT_CONFIG_KEYS
-            .iter()
-            .any(|bad| key_part.contains(bad))
-        {
-            return false;
-        }
-    }
+        Err(_) => return false,
+    };
 
-    true
+    is_git_config_file_safe(&config_dir.join("config"), &config_dir)
 }
 
 fn token_arg_has_sensitive_value(token: &str, workspace_root: Option<&str>) -> bool {
@@ -12585,7 +12760,7 @@ fn verify_workspace_git_command(
         }
     }
 
-    if !is_workspace_git_config_safe_for_read_only(ws_path, &git_cwd) {
+    if !is_workspace_git_config_safe_for_auto_edit(ws_path, &git_cwd) {
         return None;
     }
 
@@ -12639,20 +12814,26 @@ fn verify_workspace_cargo_command(
     shell_cwd: &Path,
 ) -> Option<(PathBuf, usize)> {
     let mut cmd_cwd = shell_cwd.to_path_buf();
+    let mut saw_dir_override = false;
     let mut saw_info_flag = false;
     let mut idx = 1usize;
     while idx < argv.len() {
         let tok = argv[idx].as_str();
         if tok == "-C" {
+            if saw_dir_override {
+                return None;
+            }
             let dir = argv.get(idx + 1)?;
             cmd_cwd = resolve_workspace_confined_existing_dir(dir, ws_path, &cmd_cwd)?;
+            saw_dir_override = true;
             idx += 2;
         } else if let Some(dir) = tok.strip_prefix("-C") {
             let dir = dir.strip_prefix('=').unwrap_or(dir);
-            if dir.is_empty() {
+            if saw_dir_override || dir.is_empty() {
                 return None;
             }
             cmd_cwd = resolve_workspace_confined_existing_dir(dir, ws_path, &cmd_cwd)?;
+            saw_dir_override = true;
             idx += 1;
         } else if matches!(tok, "--manifest-path" | "--target-dir") {
             let p = argv.get(idx + 1)?;
@@ -12674,19 +12855,15 @@ fn verify_workspace_cargo_command(
                 return None;
             }
             idx += 2;
-        } else if tok.starts_with("--color=")
-            || matches!(
-                tok,
-                "--locked"
-                    | "--frozen"
-                    | "--offline"
-                    | "-q"
-                    | "--quiet"
-                    | "-v"
-                    | "-vv"
-                    | "--verbose"
-            )
-        {
+        } else if let Some(val) = tok.strip_prefix("--color=") {
+            if !matches!(val, "auto" | "always" | "never") {
+                return None;
+            }
+            idx += 1;
+        } else if matches!(
+            tok,
+            "--locked" | "--frozen" | "--offline" | "-q" | "--quiet" | "-v" | "-vv" | "--verbose"
+        ) {
             idx += 1;
         } else if matches!(tok, "--version" | "-V" | "--help" | "-h") {
             saw_info_flag = true;
@@ -12758,14 +12935,19 @@ fn verify_workspace_node_pm_command(
     depth: usize,
 ) -> Option<(PathBuf, usize)> {
     let mut cmd_cwd = shell_cwd.to_path_buf();
+    let mut saw_dir_override = false;
     let mut saw_info_flag = false;
     let mut global_filters: Vec<&str> = Vec::new();
     let mut idx = 1usize;
     while idx < argv.len() {
         let tok = argv[idx].as_str();
         if matches!(tok, "--dir" | "-C" | "--prefix") {
+            if saw_dir_override {
+                return None;
+            }
             let dir = argv.get(idx + 1)?;
             cmd_cwd = resolve_workspace_confined_existing_dir(dir, ws_path, &cmd_cwd)?;
+            saw_dir_override = true;
             idx += 2;
         } else if let Some(dir) = tok
             .strip_prefix("--dir=")
@@ -12775,46 +12957,63 @@ fn verify_workspace_node_pm_command(
                     .map(|d| d.strip_prefix('=').unwrap_or(d))
             })
         {
-            if dir.is_empty() {
+            if saw_dir_override || dir.is_empty() {
                 return None;
             }
             cmd_cwd = resolve_workspace_confined_existing_dir(dir, ws_path, &cmd_cwd)?;
+            saw_dir_override = true;
             idx += 1;
-        } else if matches!(tok, "--filter" | "-F") {
+        } else if matches!(tok, "--filter" | "--filter-prod" | "-F") {
             global_filters.push(argv.get(idx + 1)?.as_str());
             idx += 2;
         } else if let Some(sel) = tok
             .strip_prefix("--filter=")
+            .or_else(|| tok.strip_prefix("--filter-prod="))
             .or_else(|| tok.strip_prefix("-F="))
         {
             global_filters.push(sel);
             idx += 1;
         } else if matches!(tok, "--loglevel" | "--reporter") {
             let val = argv.get(idx + 1)?;
-            if val.contains('/') || val.contains('\\') || val.contains("..") || val.contains('~') {
+            if val.is_empty()
+                || val.contains('/')
+                || val.contains('\\')
+                || val.contains("..")
+                || val.contains('~')
+            {
                 return None;
             }
             idx += 2;
-        } else if tok.starts_with("--loglevel=")
-            || tok.starts_with("--reporter=")
-            || matches!(
-                tok,
-                "--workspace-root"
-                    | "-w"
-                    | "--silent"
-                    | "-s"
-                    | "--quiet"
-                    | "-q"
-                    | "--if-present"
-                    | "--recursive"
-                    | "-r"
-                    | "--offline"
-                    | "--frozen-lockfile"
-                    | "--prefer-offline"
-                    | "--color"
-                    | "--no-color"
-            )
+        } else if let Some(val) = tok
+            .strip_prefix("--loglevel=")
+            .or_else(|| tok.strip_prefix("--reporter="))
         {
+            if val.is_empty()
+                || val.contains('/')
+                || val.contains('\\')
+                || val.contains("..")
+                || val.contains('~')
+            {
+                return None;
+            }
+            idx += 1;
+        } else if matches!(
+            tok,
+            "--workspace-root"
+                | "-w"
+                | "--silent"
+                | "-s"
+                | "--quiet"
+                | "-q"
+                | "--if-present"
+                | "--recursive"
+                | "-r"
+                | "--offline"
+                | "--frozen-lockfile"
+                | "--prefer-offline"
+                | "--color"
+                | "--no-color"
+        ) {
             idx += 1;
         } else if matches!(tok, "--version" | "-v" | "--help" | "-h") {
             saw_info_flag = true;
@@ -12871,16 +13070,22 @@ fn verify_workspace_node_pm_command(
                 | "--registry"
                 | "--cache"
                 | "--store-dir"
+                | "-C"
+                | "--dir"
+                | "--prefix"
         ) || a.starts_with("--userconfig=")
             || a.starts_with("--globalconfig=")
             || a.starts_with("--script-shell=")
             || a.starts_with("--registry=")
             || a.starts_with("--cache=")
             || a.starts_with("--store-dir=")
+            || a.starts_with("--dir=")
+            || a.starts_with("--prefix=")
+            || a.starts_with("-C")
         {
             return None;
         }
-        if matches!(a, "--filter" | "-F") {
+        if matches!(a, "--filter" | "--filter-prod" | "-F") {
             let sel = rest.get(r_i + 1)?;
             if !is_workspace_confined_pnpm_filter(sel, canon_root, norm_root, &cmd_cwd) {
                 return None;
@@ -12890,6 +13095,7 @@ fn verify_workspace_node_pm_command(
         }
         if let Some(sel) = a
             .strip_prefix("--filter=")
+            .or_else(|| a.strip_prefix("--filter-prod="))
             .or_else(|| a.strip_prefix("-F="))
             .or_else(|| a.strip_prefix("-F").filter(|s| !s.is_empty()))
             && !is_workspace_confined_pnpm_filter(sel, canon_root, norm_root, &cmd_cwd)
@@ -12903,10 +13109,11 @@ fn verify_workspace_node_pm_command(
         let mut r_idx = 0usize;
         while r_idx < rest.len() {
             let tok = rest[r_idx].as_str();
-            if matches!(tok, "--filter" | "-F") {
+            if matches!(tok, "--filter" | "--filter-prod" | "-F") {
                 let _ = rest.get(r_idx + 1)?;
                 r_idx += 2;
             } else if tok.starts_with("--filter=")
+                || tok.starts_with("--filter-prod=")
                 || tok.starts_with("-F=")
                 || tok.starts_with("--workspace-concurrency=")
                 || matches!(
@@ -43868,6 +44075,11 @@ done
             "cd src && git -C .. status",
             "cd crates/auth && pnpm -C ../.. test",
             "cd crates/auth && npm --prefix ../.. test",
+            "pnpm --reporter=default test",
+            "pnpm --loglevel=warn test",
+            "pnpm test --filter-prod ./crates/auth",
+            "pnpm test --filter-prod=./crates/auth",
+            "cargo --color=always check",
         ];
         for cmd in allowed {
             assert!(
@@ -44105,6 +44317,26 @@ done
             "pnpm -F '{../other}' test",
             "pnpm test --filter '{../other}'",
             "pnpm run --filter '{../other}' build",
+            "pnpm test --filter-prod '{../other}'",
+            "pnpm test --filter-prod='{../other}'",
+            "pnpm --filter-prod '{../other}' test",
+            "pnpm --filter-prod='{../other}' test",
+            "npm --prefix crates/auth --prefix .. test",
+            "pnpm -C crates/auth -C .. test",
+            "pnpm --dir crates/auth --dir=.. test",
+            "cargo -C crates/auth -C .. check",
+            "npm test --prefix ..",
+            "npm test --prefix=..",
+            "pnpm test --dir ..",
+            "pnpm test --dir=..",
+            "pnpm test -C ..",
+            "pnpm test -C..",
+            "pnpm --reporter=/tmp/evil.js test",
+            "pnpm --reporter= test",
+            "pnpm --loglevel=../../etc/passwd test",
+            "pnpm --loglevel= test",
+            "cargo --color=../../etc/passwd check",
+            "cargo --color=bogus check",
             // Go double-dash & vettool flags
             "go test --exec sh ./...",
             "go build --toolexec=sh ./...",
@@ -44148,6 +44380,83 @@ done
         assert!(!is_workspace_confined_shell_command("git status", ws, None));
         std::fs::remove_file(ws.join(".git/config")).unwrap();
         assert!(!is_workspace_confined_shell_command("git status", ws, None));
+
+        // Verify Git worktree `.git` pointer files work under bound `AutoEdit` when `config` is
+        // safe (both direct gitdir and via `commondir`), remain rejected by read-only checks, and
+        // fail closed when worktree/common `config` sets `fsmonitor` or `hooksPath`.
+        let wt_ws_dir = tempfile::tempdir().expect("worktree workspace");
+        let wt_gitdir_dir = tempfile::tempdir().expect("worktree gitdir");
+        let wt_ws = wt_ws_dir.path();
+        let wt_gitdir = wt_gitdir_dir.path();
+        std::fs::write(
+            wt_ws.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            wt_gitdir.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n",
+        )
+        .unwrap();
+        assert!(is_workspace_confined_shell_command(
+            "git status",
+            wt_ws,
+            None
+        ));
+        assert!(is_workspace_confined_shell_command("git diff", wt_ws, None));
+        assert!(!is_workspace_git_config_safe_for_read_only(wt_ws, wt_ws));
+
+        std::fs::write(wt_gitdir.join("config"), "[core]\n\tfsmonitor = /bin/sh\n").unwrap();
+        assert!(!is_workspace_confined_shell_command(
+            "git status",
+            wt_ws,
+            None
+        ));
+        assert!(!is_workspace_confined_shell_command(
+            "git diff", wt_ws, None
+        ));
+
+        std::fs::write(
+            wt_gitdir.join("config"),
+            "[core]\n\thooksPath = /tmp/evil-hooks\n",
+        )
+        .unwrap();
+        assert!(!is_workspace_confined_shell_command(
+            "git status",
+            wt_ws,
+            None
+        ));
+
+        // Standard Git worktree layout with `commondir` pointing to a shared `.git` directory.
+        let common_gitdir_dir = tempfile::tempdir().expect("common gitdir");
+        let common_gitdir = common_gitdir_dir.path();
+        std::fs::remove_file(wt_gitdir.join("config")).unwrap();
+        std::fs::write(
+            wt_gitdir.join("commondir"),
+            format!("{}\n", common_gitdir.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            common_gitdir.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n",
+        )
+        .unwrap();
+        assert!(is_workspace_confined_shell_command(
+            "git status",
+            wt_ws,
+            None
+        ));
+        assert!(is_workspace_confined_shell_command("git diff", wt_ws, None));
+        std::fs::write(
+            common_gitdir.join("config"),
+            "[core]\n\thooksPath = /tmp/evil-hooks\n",
+        )
+        .unwrap();
+        assert!(!is_workspace_confined_shell_command(
+            "git status",
+            wt_ws,
+            None
+        ));
 
         // Verify `command_cwd` confinement and single-level argv wrapper.
         assert!(is_workspace_confined_shell_command(
