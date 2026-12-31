@@ -30,23 +30,23 @@ use sqlx::Row;
 
 use super::OwnerError;
 use super::backend::{
-    AgentChatEventRecord, AgentChatMessageRecord, AgentChatRuntimeHandleRecord,
-    AgentChatSessionRecord, AgentChatTurnRecord, AgentConfigMutation, AgentHarnessAuthRecord,
-    AgentMetadata, AppendChatEventInput, AppendChatMessageInput, AppendCommsEventInput,
-    AppendCommsMessageInput, AppendCommsMessageResult, COMMS_ERR_ESCALATION_CARD_MISMATCH,
-    COMMS_ERR_ROOM_CLOSED, COMMS_ERR_ROOM_NOT_ACTIVE, ChatSessionMutation, ClaimNextChatTurnResult,
-    ClaimNextCommsTurnResult, CloseCommsRoomResult, CommsEventRecord, CommsMessageRecord,
-    CommsParticipantRecord, CommsRoomRecord, CommsTurnRecord, CompleteChatTurnInput,
-    CompleteCommsTurnInput, ConsumeHostPairingInput, CreateAgentQuestionRecord,
-    DECISION_CARD_ALREADY_RESOLVED_ERR, DecisionCardRecord, DecisionCardResolutionPlan,
-    EnqueueChatTurnInput, EnqueueCommsTurnInput, EscalateCommsRoomInput, EscalateCommsRoomResult,
-    HostPairingTokenRecord, LinkedEscalationCardResolution, LinkedHostRecord, NewChatSessionInput,
-    NewCommsRoomInput, OWNER_ERR_TRANSIENT_DB_CONFLICT, OrgRuntimeModelPolicyRecord, OwnerBackend,
-    ProductMutation, ProductPolicyMutation, ResolveDecisionCardInput, ResolveDecisionCardOutcome,
-    RoutineMutation, RuntimeProviderConfigRecord, TeamMutation, TicketMutation,
-    UpdateLinkedHostInput, UpdateLinkedHostPresenceInput, extend_turn_limit_if_exhausted,
-    format_chat_message_preview, merge_locked_product_policy, resolve_locked_decision_card,
-    resolve_locked_workflow,
+    ActiveChatTurnContext, ActiveCommsTurnContext, AgentChatEventRecord, AgentChatMessageRecord,
+    AgentChatRuntimeHandleRecord, AgentChatSessionRecord, AgentChatTurnRecord, AgentConfigMutation,
+    AgentHarnessAuthRecord, AgentMetadata, AppendChatEventInput, AppendChatMessageInput,
+    AppendCommsEventInput, AppendCommsMessageInput, AppendCommsMessageResult,
+    COMMS_ERR_ESCALATION_CARD_MISMATCH, COMMS_ERR_ROOM_CLOSED, COMMS_ERR_ROOM_NOT_ACTIVE,
+    ChatSessionMutation, ClaimNextChatTurnResult, ClaimNextCommsTurnResult, CloseCommsRoomResult,
+    CommsEventRecord, CommsMessageRecord, CommsParticipantRecord, CommsRoomRecord, CommsTurnRecord,
+    CompleteChatTurnInput, CompleteCommsTurnInput, ConsumeHostPairingInput,
+    CreateAgentQuestionRecord, DECISION_CARD_ALREADY_RESOLVED_ERR, DecisionCardRecord,
+    DecisionCardResolutionPlan, EnqueueChatTurnInput, EnqueueCommsTurnInput,
+    EscalateCommsRoomInput, EscalateCommsRoomResult, HostPairingTokenRecord,
+    LinkedEscalationCardResolution, LinkedHostRecord, NewChatSessionInput, NewCommsRoomInput,
+    OWNER_ERR_TRANSIENT_DB_CONFLICT, OrgRuntimeModelPolicyRecord, OwnerBackend, ProductMutation,
+    ProductPolicyMutation, ResolveDecisionCardInput, ResolveDecisionCardOutcome, RoutineMutation,
+    RuntimeProviderConfigRecord, TeamMutation, TicketMutation, UpdateLinkedHostInput,
+    UpdateLinkedHostPresenceInput, extend_turn_limit_if_exhausted, format_chat_message_preview,
+    merge_locked_product_policy, resolve_locked_decision_card, resolve_locked_workflow,
 };
 use super::memory::map_roster_err_to_owner;
 use super::types::{
@@ -3644,6 +3644,58 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(map_db_err)
     }
 
+    async fn list_active_chat_turns_with_context_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<ActiveChatTurnContext>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                t.id, t.org_id, t.session_id, t.turn_seq, t.mode, t.status,
+                t.owner_message_id, t.agent_message_id, t.checkpoint_ref, t.error_summary,
+                t.created_at, t.started_at, t.completed_at,
+                s.agent_id AS session_agent_id,
+                s.title AS session_title,
+                s.project_id AS session_project_id,
+                s.ticket_id AS session_ticket_id
+            FROM agent_chat_turns t
+            INNER JOIN agent_chat_sessions s
+                ON s.org_id = t.org_id AND s.id = t.session_id
+            WHERE t.org_id = $1
+              AND t.status IN ('queued', 'running')
+            ORDER BY t.session_id ASC, t.turn_seq ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        rows.iter()
+            .map(|row| -> Result<ActiveChatTurnContext, DbError> {
+                let turn = map_chat_turn_row(row)?;
+                let agent_id = AgentId::new(row.try_get::<String, _>("session_agent_id")?)?;
+                let session_title: String = row.try_get("session_title")?;
+                let project_id = row
+                    .try_get::<Option<String>, _>("session_project_id")?
+                    .map(ProjectId::new)
+                    .transpose()?;
+                let ticket_id = row
+                    .try_get::<Option<String>, _>("session_ticket_id")?
+                    .map(TicketId::new)
+                    .transpose()?;
+                Ok(ActiveChatTurnContext {
+                    turn,
+                    agent_id,
+                    session_title,
+                    project_id,
+                    ticket_id,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)
+    }
+
     async fn get_chat_turn(
         &self,
         org_id: &OrgId,
@@ -6543,6 +6595,54 @@ impl OwnerBackend for PostgresOwnerBackend {
         .map_err(|e| map_db_err(e.into()))?;
         rows.iter()
             .map(map_comms_turn_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)
+    }
+
+    async fn list_active_comms_turns_with_context_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<ActiveCommsTurnContext>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                t.id, t.org_id, t.room_id, t.target_agent_id, t.triggered_by_message_id,
+                t.status, t.error_message, t.created_at, t.started_at, t.completed_at, t.leased_until,
+                COALESCE(r.title, '') AS room_title,
+                r.project_id AS room_project_id,
+                r.ticket_id AS room_ticket_id
+            FROM agent_comms_turns t
+            LEFT JOIN agent_comms_rooms r
+                ON r.org_id = t.org_id AND r.id = t.room_id
+            WHERE t.org_id = $1
+              AND t.status IN ('queued', 'running')
+            ORDER BY t.created_at ASC, t.id ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        rows.iter()
+            .map(|row| -> Result<ActiveCommsTurnContext, DbError> {
+                let turn = map_comms_turn_row(row)?;
+                let room_title: String = row.try_get("room_title")?;
+                let project_id = row
+                    .try_get::<Option<String>, _>("room_project_id")?
+                    .map(ProjectId::new)
+                    .transpose()?;
+                let ticket_id = row
+                    .try_get::<Option<String>, _>("room_ticket_id")?
+                    .map(TicketId::new)
+                    .transpose()?;
+                Ok(ActiveCommsTurnContext {
+                    turn,
+                    room_title,
+                    project_id,
+                    ticket_id,
+                })
+            })
             .collect::<Result<Vec<_>, _>>()
             .map_err(map_db_err)
     }

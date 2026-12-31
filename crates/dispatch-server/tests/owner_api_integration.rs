@@ -10637,3 +10637,235 @@ async fn unified_live_presence_deduplicates_busy_count_and_isolates_orgs() {
     assert!(!act_ids_b.contains(&alpha_chat_turn.as_str()));
     assert!(!act_ids_b.contains(&alpha_comms_turn.as_str()));
 }
+
+#[tokio::test]
+async fn org_scoped_active_turn_context_queries_preserve_scope_and_isolate_orgs() {
+    use dispatch_core::{
+        ChatMessageId, ChatScopeKind, ChatSessionId, ChatTurnId, ChatTurnMode, ChatTurnStatus,
+        CommsMessageSenderKind, CommsRoomKind, CommsRoomStatus, CommsTurnStatus, RoomId,
+        RoomMessageId, RoomTurnId,
+    };
+    use dispatch_server::owner::OwnerBackend;
+    use dispatch_server::owner::backend::{
+        AppendCommsMessageInput, CommsParticipantRecord, CommsRoomRecord, CompleteChatTurnInput,
+        CompleteCommsTurnInput, EnqueueChatTurnInput, EnqueueCommsTurnInput, NewChatSessionInput,
+        NewCommsRoomInput,
+    };
+
+    let h = setup_harness().await;
+    let now = Utc::now();
+
+    // Ticket-scoped chat session in org_a with one completed turn and one running turn.
+    let scoped_sess = ChatSessionId::new("csess_scoped_ctx").unwrap();
+    h.backend
+        .create_chat_session(&NewChatSessionInput {
+            id: scoped_sess.clone(),
+            org_id: h.org_a.clone(),
+            agent_id: h.agent_antigravity.clone(),
+            scope_kind: ChatScopeKind::Ticket,
+            product_id: Some(h.product_a.clone()),
+            project_id: Some(h.project_a.clone()),
+            ticket_id: Some(h.ticket_code.clone()),
+            title: "Ticket Scoped Chat".into(),
+            pinned: false,
+            repository: None,
+            base_ref: None,
+            autonomy_override: None,
+        })
+        .await
+        .unwrap();
+    let done_chat_turn = ChatTurnId::new("cturn_scoped_done").unwrap();
+    h.backend
+        .enqueue_chat_turn(&EnqueueChatTurnInput {
+            turn_id: done_chat_turn.clone(),
+            owner_message_id: ChatMessageId::new("cmsg_scoped_done").unwrap(),
+            org_id: h.org_a.clone(),
+            session_id: scoped_sess.clone(),
+            mode: ChatTurnMode::Send,
+            initial_status: ChatTurnStatus::Running,
+            content: "First pass".into(),
+        })
+        .await
+        .unwrap();
+    h.backend
+        .complete_chat_turn(&CompleteChatTurnInput {
+            org_id: h.org_a.clone(),
+            session_id: scoped_sess.clone(),
+            turn_id: done_chat_turn.clone(),
+            status: ChatTurnStatus::Completed,
+            agent_message: None,
+            checkpoint_ref: None,
+            error_summary: None,
+            mark_needs_attention: false,
+        })
+        .await
+        .unwrap();
+    let active_chat_turn = ChatTurnId::new("cturn_scoped_active").unwrap();
+    h.backend
+        .enqueue_chat_turn(&EnqueueChatTurnInput {
+            turn_id: active_chat_turn.clone(),
+            owner_message_id: ChatMessageId::new("cmsg_scoped_active").unwrap(),
+            org_id: h.org_a.clone(),
+            session_id: scoped_sess.clone(),
+            mode: ChatTurnMode::Send,
+            initial_status: ChatTurnStatus::Running,
+            content: "Follow up".into(),
+        })
+        .await
+        .unwrap();
+
+    // Ticket-scoped comms room in org_a with one completed turn and one queued turn.
+    let scoped_room = RoomId::new("room_scoped_ctx").unwrap();
+    h.backend
+        .create_comms_room(&NewCommsRoomInput {
+            room: CommsRoomRecord {
+                id: scoped_room.clone(),
+                org_id: h.org_a.clone(),
+                title: "Ticket Scoped Room".into(),
+                topic: "Review implementation".into(),
+                kind: CommsRoomKind::IntraTeam,
+                status: CommsRoomStatus::Active,
+                pause_reason: None,
+                created_by_agent_id: None,
+                created_by_owner: true,
+                parent_chat_session_id: None,
+                product_id: Some(h.product_a.clone()),
+                project_id: Some(h.project_a.clone()),
+                ticket_id: Some(h.ticket_code.clone()),
+                turn_count: 0,
+                turn_limit: 60,
+                escalation_card_id: None,
+                created_at: now,
+                updated_at: now,
+                closed_at: None,
+            },
+            participants: vec![CommsParticipantRecord {
+                room_id: scoped_room.clone(),
+                agent_id: h.agent_antigravity.clone(),
+                org_id: h.org_a.clone(),
+                invited_by_agent_id: None,
+                invited_by_owner: true,
+                joined_at: now,
+            }],
+        })
+        .await
+        .unwrap();
+    let scoped_msg = RoomMessageId::new("rmsg_scoped_ctx").unwrap();
+    h.backend
+        .append_comms_message(&AppendCommsMessageInput {
+            id: scoped_msg.clone(),
+            org_id: h.org_a.clone(),
+            room_id: scoped_room.clone(),
+            sender_kind: CommsMessageSenderKind::Owner,
+            sender_agent_id: None,
+            turn_id: None,
+            content: "@Antigravity Reviewer check diff".into(),
+            mentioned_agent_ids: vec![h.agent_antigravity.clone()],
+            model: None,
+            tool_summary_json: None,
+            resume_from_owner_input: false,
+            expected_escalation_card_id: None,
+            require_no_escalation_card: false,
+            allow_non_active_for_close: false,
+            delivery_events: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let done_comms_turn = RoomTurnId::new("rturn_scoped_done").unwrap();
+    let active_comms_turn = RoomTurnId::new("rturn_scoped_active").unwrap();
+    h.backend
+        .enqueue_comms_turns(&[
+            EnqueueCommsTurnInput {
+                id: done_comms_turn.clone(),
+                org_id: h.org_a.clone(),
+                room_id: scoped_room.clone(),
+                target_agent_id: h.agent_antigravity.clone(),
+                triggered_by_message_id: scoped_msg.clone(),
+            },
+            EnqueueCommsTurnInput {
+                id: active_comms_turn.clone(),
+                org_id: h.org_a.clone(),
+                room_id: scoped_room.clone(),
+                target_agent_id: h.agent_antigravity.clone(),
+                triggered_by_message_id: scoped_msg,
+            },
+        ])
+        .await
+        .unwrap();
+    h.backend
+        .complete_comms_turn(&CompleteCommsTurnInput {
+            org_id: h.org_a.clone(),
+            room_id: scoped_room.clone(),
+            turn_id: done_comms_turn,
+            status: CommsTurnStatus::Completed,
+            error_message: None,
+        })
+        .await
+        .unwrap();
+
+    // Direct org-scoped backend queries return ONLY active org_a rows with full context,
+    // and zero rows for org_b.
+    let chat_ctx_a = h
+        .backend
+        .list_active_chat_turns_with_context_for_org(&h.org_a)
+        .await
+        .unwrap();
+    assert_eq!(chat_ctx_a.len(), 1);
+    assert_eq!(chat_ctx_a[0].turn.id, active_chat_turn);
+    assert_eq!(chat_ctx_a[0].agent_id, h.agent_antigravity);
+    assert_eq!(chat_ctx_a[0].session_title, "Ticket Scoped Chat");
+    assert_eq!(chat_ctx_a[0].project_id.as_ref(), Some(&h.project_a));
+    assert_eq!(chat_ctx_a[0].ticket_id.as_ref(), Some(&h.ticket_code));
+    assert!(
+        h.backend
+            .list_active_chat_turns_with_context_for_org(&h.org_b)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let comms_ctx_a = h
+        .backend
+        .list_active_comms_turns_with_context_for_org(&h.org_a)
+        .await
+        .unwrap();
+    assert_eq!(comms_ctx_a.len(), 1);
+    assert_eq!(comms_ctx_a[0].turn.id, active_comms_turn);
+    assert_eq!(comms_ctx_a[0].room_title, "Ticket Scoped Room");
+    assert_eq!(comms_ctx_a[0].project_id.as_ref(), Some(&h.project_a));
+    assert_eq!(comms_ctx_a[0].ticket_id.as_ref(), Some(&h.ticket_code));
+    assert!(
+        h.backend
+            .list_active_comms_turns_with_context_for_org(&h.org_b)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Dashboard preserves joined project_id and ticket_id on both chat and comms activities.
+    let (dash_st, dash) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/dashboard?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(dash_st, StatusCode::OK);
+    let acts = dash["agent_pulse"]["active_activities"].as_array().unwrap();
+    let chat_act = acts
+        .iter()
+        .find(|a| a["id"] == active_chat_turn.as_str())
+        .unwrap();
+    assert_eq!(chat_act["title"], "Ticket Scoped Chat");
+    assert_eq!(chat_act["project_id"], h.project_a.as_str());
+    assert_eq!(chat_act["ticket_id"], h.ticket_code.as_str());
+
+    let comms_act = acts
+        .iter()
+        .find(|a| a["id"] == active_comms_turn.as_str())
+        .unwrap();
+    assert_eq!(comms_act["title"], "Ticket Scoped Room");
+    assert_eq!(comms_act["project_id"], h.project_a.as_str());
+    assert_eq!(comms_act["ticket_id"], h.ticket_code.as_str());
+}

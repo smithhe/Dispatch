@@ -697,6 +697,14 @@ pub trait OwnerBackend: Send + Sync {
     /// restart recovery, ordered by `(org_id, session_id, turn_seq ASC)`.
     async fn list_active_chat_turns(&self) -> Result<Vec<AgentChatTurnRecord>, OwnerError>;
 
+    /// Lists active (`running` or `queued`) chat turns for `org_id` joined with lightweight
+    /// session metadata (`agent_id`, `title`, `project_id`, `ticket_id`) in a single query,
+    /// ordered by `(session_id ASC, turn_seq ASC)`.
+    async fn list_active_chat_turns_with_context_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<ActiveChatTurnContext>, OwnerError>;
+
     async fn get_chat_turn(
         &self,
         org_id: &OrgId,
@@ -994,6 +1002,14 @@ pub trait OwnerBackend: Send + Sync {
     ) -> Result<Vec<CommsTurnRecord>, OwnerError>;
 
     async fn list_active_comms_turns(&self) -> Result<Vec<CommsTurnRecord>, OwnerError>;
+
+    /// Lists active (`running` or `queued`) comms turns for `org_id` joined with lightweight
+    /// room metadata (`title`, `project_id`, `ticket_id`) in a single query, ordered by
+    /// `(created_at ASC, id ASC)`.
+    async fn list_active_comms_turns_with_context_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<ActiveCommsTurnContext>, OwnerError>;
 
     async fn claim_next_queued_comms_turn(
         &self,
@@ -1302,6 +1318,16 @@ pub struct CommsTurnRecord {
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
     pub leased_until: Option<DateTime<Utc>>,
+}
+
+/// Active (`queued` or `running`) comms room turn joined with the lightweight room metadata
+/// needed for org-scoped live agent presence aggregation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveCommsTurnContext {
+    pub turn: CommsTurnRecord,
+    pub room_title: String,
+    pub project_id: Option<ProjectId>,
+    pub ticket_id: Option<TicketId>,
 }
 
 /// Persisted room stream event (`agent_comms_events`).
@@ -1902,6 +1928,17 @@ pub struct AgentChatTurnRecord {
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
+}
+
+/// Active (`queued` or `running`) chat turn joined with the lightweight session metadata
+/// needed for org-scoped live agent presence aggregation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveChatTurnContext {
+    pub turn: AgentChatTurnRecord,
+    pub agent_id: AgentId,
+    pub session_title: String,
+    pub project_id: Option<ProjectId>,
+    pub ticket_id: Option<TicketId>,
 }
 
 /// Persisted ordered chat stream event row in `agent_chat_events`.

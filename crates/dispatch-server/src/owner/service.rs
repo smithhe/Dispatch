@@ -8,8 +8,8 @@ use chrono::Utc;
 use dispatch_core::{
     Agent, AgentId, AgentStatus, ChatSessionId, ChatTurnStatus, CommsTurnStatus, ExecutionOutcome,
     OrgId, ProductId, ProjectGuardrails, ProjectId, ReviewGate, ReviewGateBlockReason,
-    ReviewGateDecision, RoomId, RuntimeKind, ServerConfig, StopControl, StopScope, TicketId,
-    TicketKind, TicketStage, TicketWorkflow,
+    ReviewGateDecision, RuntimeKind, ServerConfig, StopControl, StopScope, TicketId, TicketKind,
+    TicketStage, TicketWorkflow,
 };
 use rand::TryRngCore as _;
 use rand::rngs::OsRng;
@@ -21,10 +21,7 @@ use crate::db::{
 use crate::runtime::ExecutionSupervisor;
 
 use super::OwnerError;
-use super::backend::{
-    AgentChatSessionRecord, CommsRoomRecord, OwnerBackend, TicketMutation, TicketWorkflowMutation,
-    ValidatedBlocker,
-};
+use super::backend::{OwnerBackend, TicketMutation, TicketWorkflowMutation, ValidatedBlocker};
 use super::types::{
     ActiveExecutionSummary, AgentPresenceState, AgentPulseSummary, AttentionItem,
     AttentionItemKind, AttentionSeverity, BlockerInput, CreateSavedViewRequest,
@@ -1638,10 +1635,12 @@ impl OwnerService {
         }
 
         // 2. Active or queued `/chat` turns strictly scoped to `org_id`.
-        let active_chat_turns = self.backend.list_active_chat_turns().await?;
-        let mut chat_session_cache: HashMap<ChatSessionId, Option<AgentChatSessionRecord>> =
-            HashMap::new();
-        for turn in active_chat_turns {
+        let active_chat_turns = self
+            .backend
+            .list_active_chat_turns_with_context_for_org(org_id)
+            .await?;
+        for ctx in active_chat_turns {
+            let turn = ctx.turn;
             if &turn.org_id != org_id || !turn.status.is_active() {
                 continue;
             }
@@ -1650,26 +1649,11 @@ impl OwnerService {
                 ChatTurnStatus::Queued => "queued",
                 _ => continue,
             };
-            let session = if let Some(cached) = chat_session_cache.get(&turn.session_id) {
-                cached.as_ref()
-            } else {
-                let fetched = self
-                    .backend
-                    .get_chat_session(org_id, &turn.session_id)
-                    .await?;
-                chat_session_cache.insert(turn.session_id.clone(), fetched);
-                chat_session_cache
-                    .get(&turn.session_id)
-                    .and_then(Option::as_ref)
-            };
-            let Some(session) = session else {
-                continue;
-            };
-            let Some(agent) = agent_by_id.get(&session.agent_id).copied() else {
+            let Some(agent) = agent_by_id.get(&ctx.agent_id).copied() else {
                 continue;
             };
             let title = {
-                let trimmed = session.title.trim();
+                let trimmed = ctx.session_title.trim();
                 if trimmed.is_empty() {
                     "Agent Chat".to_string()
                 } else {
@@ -1685,18 +1669,21 @@ impl OwnerService {
                 runtime: agent.runtime(),
                 status: status.to_string(),
                 started_at: turn.started_at.unwrap_or(turn.created_at),
-                ticket_id: session.ticket_id.clone(),
-                project_id: session.project_id.clone(),
-                chat_session_id: Some(turn.session_id.clone()),
+                ticket_id: ctx.ticket_id,
+                project_id: ctx.project_id,
+                chat_session_id: Some(turn.session_id),
                 comms_room_id: None,
                 hold_reason: None,
             });
         }
 
         // 3. Active or queued `/comms` room turns strictly scoped to `org_id`.
-        let active_comms_turns = self.backend.list_active_comms_turns().await?;
-        let mut comms_room_cache: HashMap<RoomId, Option<CommsRoomRecord>> = HashMap::new();
-        for turn in active_comms_turns {
+        let active_comms_turns = self
+            .backend
+            .list_active_comms_turns_with_context_for_org(org_id)
+            .await?;
+        for ctx in active_comms_turns {
+            let turn = ctx.turn;
             if &turn.org_id != org_id || !turn.status.is_active() {
                 continue;
             }
@@ -1708,18 +1695,14 @@ impl OwnerService {
             let Some(agent) = agent_by_id.get(&turn.target_agent_id).copied() else {
                 continue;
             };
-            let room = if let Some(cached) = comms_room_cache.get(&turn.room_id) {
-                cached.as_ref()
-            } else {
-                let fetched = self.backend.get_comms_room(org_id, &turn.room_id).await?;
-                comms_room_cache.insert(turn.room_id.clone(), fetched);
-                comms_room_cache.get(&turn.room_id).and_then(Option::as_ref)
+            let title = {
+                let trimmed = ctx.room_title.trim();
+                if trimmed.is_empty() {
+                    "Agent Room".to_string()
+                } else {
+                    trimmed.to_string()
+                }
             };
-            let title = room
-                .map(|r| r.title.trim())
-                .filter(|t| !t.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| "Agent Room".to_string());
             active_activities.push(LiveActivitySummary {
                 id: turn.id.as_str().to_string(),
                 kind: LiveActivityKind::Comms,
@@ -1729,10 +1712,10 @@ impl OwnerService {
                 runtime: agent.runtime(),
                 status: status.to_string(),
                 started_at: turn.started_at.unwrap_or(turn.created_at),
-                ticket_id: room.and_then(|r| r.ticket_id.clone()),
-                project_id: room.and_then(|r| r.project_id.clone()),
+                ticket_id: ctx.ticket_id,
+                project_id: ctx.project_id,
                 chat_session_id: None,
-                comms_room_id: Some(turn.room_id.clone()),
+                comms_room_id: Some(turn.room_id),
                 hold_reason: None,
             });
         }

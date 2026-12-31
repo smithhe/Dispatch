@@ -28,19 +28,19 @@ use crate::db::{
 
 use super::OwnerError;
 use super::backend::{
-    AgentChatEventRecord, AgentChatMessageRecord, AgentChatRuntimeHandleRecord,
-    AgentChatSessionRecord, AgentChatTurnRecord, AgentConfigMutation, AgentHarnessAuthRecord,
-    AgentMetadata, AppendChatEventInput, AppendChatMessageInput, AppendCommsEventInput,
-    AppendCommsMessageInput, AppendCommsMessageResult, COMMS_ERR_ESCALATION_CARD_MISMATCH,
-    COMMS_ERR_ROOM_CLOSED, COMMS_ERR_ROOM_NOT_ACTIVE, ChatSessionMutation, ClaimNextChatTurnResult,
-    ClaimNextCommsTurnResult, CloseCommsRoomResult, CommsEventRecord, CommsMessageRecord,
-    CommsParticipantRecord, CommsRoomRecord, CommsTurnRecord, CompleteChatTurnInput,
-    CompleteCommsTurnInput, ConsumeHostPairingInput, CreateAgentQuestionRecord, DecisionCardRecord,
-    DecisionCardResolutionPlan, EnqueueChatTurnInput, EnqueueCommsTurnInput,
-    EscalateCommsRoomInput, EscalateCommsRoomResult, HostPairingTokenRecord,
-    LinkedEscalationCardResolution, LinkedHostRecord, NewChatSessionInput, NewCommsRoomInput,
-    OrgRuntimeModelPolicyRecord, OwnerBackend, ProductMutation, ProductPolicyMutation,
-    ResolveDecisionCardInput, ResolveDecisionCardOutcome, RoutineMutation,
+    ActiveChatTurnContext, ActiveCommsTurnContext, AgentChatEventRecord, AgentChatMessageRecord,
+    AgentChatRuntimeHandleRecord, AgentChatSessionRecord, AgentChatTurnRecord, AgentConfigMutation,
+    AgentHarnessAuthRecord, AgentMetadata, AppendChatEventInput, AppendChatMessageInput,
+    AppendCommsEventInput, AppendCommsMessageInput, AppendCommsMessageResult,
+    COMMS_ERR_ESCALATION_CARD_MISMATCH, COMMS_ERR_ROOM_CLOSED, COMMS_ERR_ROOM_NOT_ACTIVE,
+    ChatSessionMutation, ClaimNextChatTurnResult, ClaimNextCommsTurnResult, CloseCommsRoomResult,
+    CommsEventRecord, CommsMessageRecord, CommsParticipantRecord, CommsRoomRecord, CommsTurnRecord,
+    CompleteChatTurnInput, CompleteCommsTurnInput, ConsumeHostPairingInput,
+    CreateAgentQuestionRecord, DecisionCardRecord, DecisionCardResolutionPlan,
+    EnqueueChatTurnInput, EnqueueCommsTurnInput, EscalateCommsRoomInput, EscalateCommsRoomResult,
+    HostPairingTokenRecord, LinkedEscalationCardResolution, LinkedHostRecord, NewChatSessionInput,
+    NewCommsRoomInput, OrgRuntimeModelPolicyRecord, OwnerBackend, ProductMutation,
+    ProductPolicyMutation, ResolveDecisionCardInput, ResolveDecisionCardOutcome, RoutineMutation,
     RuntimeProviderConfigRecord, TeamMutation, TicketMutation, UpdateLinkedHostInput,
     UpdateLinkedHostPresenceInput, extend_turn_limit_if_exhausted, format_chat_message_preview,
     merge_locked_product_policy, resolve_locked_decision_card, resolve_locked_workflow,
@@ -2584,6 +2584,45 @@ impl OwnerBackend for InMemoryOwnerBackend {
         Ok(active)
     }
 
+    async fn list_active_chat_turns_with_context_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<ActiveChatTurnContext>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut active = Vec::new();
+        for ((key_org_id, session_id), turns) in &guard.chat_turns {
+            if key_org_id != org_id {
+                continue;
+            }
+            let Some(session) = guard
+                .chat_sessions
+                .get(&(org_id.clone(), session_id.clone()))
+            else {
+                continue;
+            };
+            for turn in turns {
+                if turn.org_id != *org_id || !turn.status.is_active() {
+                    continue;
+                }
+                active.push(ActiveChatTurnContext {
+                    turn: turn.clone(),
+                    agent_id: session.agent_id.clone(),
+                    session_title: session.title.clone(),
+                    project_id: session.project_id.clone(),
+                    ticket_id: session.ticket_id.clone(),
+                });
+            }
+        }
+        active.sort_by(|a, b| {
+            a.turn
+                .session_id
+                .as_str()
+                .cmp(b.turn.session_id.as_str())
+                .then_with(|| a.turn.turn_seq.cmp(&b.turn.turn_seq))
+        });
+        Ok(active)
+    }
+
     async fn get_chat_turn(
         &self,
         org_id: &OrgId,
@@ -4186,6 +4225,41 @@ impl OwnerBackend for InMemoryOwnerBackend {
             a.created_at
                 .cmp(&b.created_at)
                 .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(out)
+    }
+
+    async fn list_active_comms_turns_with_context_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<ActiveCommsTurnContext>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut out = Vec::new();
+        for ((key_org_id, room_id), list) in &guard.comms_turns {
+            if key_org_id != org_id {
+                continue;
+            }
+            let room = guard.comms_rooms.get(&(org_id.clone(), room_id.clone()));
+            let room_title = room.map(|r| r.title.clone()).unwrap_or_default();
+            let project_id = room.and_then(|r| r.project_id.clone());
+            let ticket_id = room.and_then(|r| r.ticket_id.clone());
+            for turn in list {
+                if turn.org_id != *org_id || !turn.status.is_active() {
+                    continue;
+                }
+                out.push(ActiveCommsTurnContext {
+                    turn: turn.clone(),
+                    room_title: room_title.clone(),
+                    project_id: project_id.clone(),
+                    ticket_id: ticket_id.clone(),
+                });
+            }
+        }
+        out.sort_by(|a, b| {
+            a.turn
+                .created_at
+                .cmp(&b.turn.created_at)
+                .then_with(|| a.turn.id.cmp(&b.turn.id))
         });
         Ok(out)
     }
