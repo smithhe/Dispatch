@@ -6,11 +6,13 @@ import {
   isSessionAttentionOrUnread,
   mergeOrgStreamEvent,
   reconcileOrgChatEvent,
+  sessionNeedsInput,
 } from "../lib/chatRuntime";
 import {
   GlobalChatStreamContext,
   type SessionEventClearWatermark,
 } from "../lib/globalChatStream";
+import { roomNeedsAttention } from "../lib/commsRooms";
 import { initialAiDrawerOpen } from "../lib/layout";
 import { isServerMeta } from "../lib/meta";
 import type { NavSection, OrgChatStreamEvent } from "../types";
@@ -136,16 +138,19 @@ export function ShellLayout() {
   const commsRoomsBadgeQuery = useQuery({
     queryKey: ["comms-rooms", "shell-badge"],
     queryFn: async ({ signal }) => {
-      const [needsInputRes, pausedRes] = await Promise.all([
+      const lists = await Promise.all([
         api.listCommsRooms({ status: "needs_owner_input" }, signal),
         api.listCommsRooms({ status: "paused" }, signal),
+        // A resumed room can still have an unanswered question.
+        api.listCommsRooms({ status: "active" }, signal),
       ]);
-      const attentionIds = new Set<string>();
-      for (const room of [...needsInputRes.rooms, ...pausedRes.rooms]) {
-        if (room.status === "needs_owner_input" || room.status === "paused") {
-          attentionIds.add(room.id);
-        }
-      }
+      // Counts rooms, not questions, so one room is never counted twice.
+      const attentionIds = new Set(
+        lists
+          .flatMap((list) => list.rooms)
+          .filter(roomNeedsAttention)
+          .map((room) => room.id),
+      );
       return { attentionCount: attentionIds.size };
     },
     staleTime: 15_000,
@@ -315,9 +320,22 @@ export function ShellLayout() {
           event.kind === "turn_failed" ||
           event.kind === "turn_interrupted" ||
           event.kind === "approval_requested" ||
-          event.kind === "message_completed"
+          event.kind === "message_completed" ||
+          event.kind === "question_requested" ||
+          event.kind === "question_answered" ||
+          event.kind === "comms_room_closed"
         ) {
           scheduleSessionsRefresh();
+        }
+        // Keep the Inbox and Agent Comms badges in step with the Chat one.
+        if (
+          event.kind === "question_requested" ||
+          event.kind === "question_answered" ||
+          event.kind === "comms_room_closed"
+        ) {
+          void queryClient.invalidateQueries({ queryKey: ["inbox"] });
+          void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+          void queryClient.invalidateQueries({ queryKey: ["comms-rooms"] });
         }
       },
     });
@@ -423,7 +441,7 @@ export function ShellLayout() {
       if (
         !snoozed &&
         (live.needs_attention ||
-          (live.pending_approval_count ?? 0) > 0 ||
+          sessionNeedsInput(live) ||
           unread > 0)
       ) {
         count += 1;

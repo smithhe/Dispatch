@@ -17,10 +17,12 @@ import {
   type DispatchApiClient,
 } from "../api/client";
 import { App } from "../App";
+import { makeQuestion } from "../test/agentQuestionFixture";
 import type {
   AgentChatEventItem,
   AgentChatMessageItem,
   AgentChatSessionSummary,
+  AgentQuestionItem,
   AgentsTeamsResponse,
   CommsMessageItem,
   CommsParticipantItem,
@@ -4583,5 +4585,177 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       "header-action",
       "is-primary",
     );
+  });
+
+  describe("inline questions", () => {
+    const roomQuestion = (overrides: Partial<AgentQuestionItem> = {}) =>
+      makeQuestion({
+        source_kind: "comms",
+        chat_session_id: undefined,
+        comms_room_id: "room_active_1",
+        comms_room_title: "Release Readiness Sync",
+        // Between the room's two messages.
+        created_at: "2026-12-27T17:45:00Z",
+        ...overrides,
+      });
+
+    async function openRoom(
+      questions: AgentQuestionItem[],
+      room: Partial<CommsRoomSummary> = {},
+      url = "/comms?room=room_active_1",
+    ) {
+      const harness = createCommsMockHarness();
+      const base = harness.getRoomDetail("room_active_1")!;
+      const save = (items: AgentQuestionItem[]) =>
+        harness.setRoomDetail("room_active_1", {
+          ...base,
+          room: {
+            ...base.room,
+            ...room,
+            pending_question_count: items.filter((q) => q.status === "pending")
+              .length,
+          },
+          questions: items,
+        });
+      save(questions);
+      const answerQuestion = vi.fn<DispatchApiClient["answerQuestion"]>(
+        async (id, body) => {
+          const answered: AgentQuestionItem = {
+            ...questions.find((q) => q.id === id)!,
+            status: "answered",
+            answers: body.answers,
+            answered_at: "2026-12-27T18:05:00Z",
+          };
+          save(questions.map((q) => (q.id === id ? answered : q)));
+          return answered;
+        },
+      );
+      harness.client.answerQuestion = answerQuestion;
+      const history = createMemoryHistory({ initialEntries: [url] });
+      render(<App apiClient={harness.client} history={history} />);
+      await screen.findByRole("heading", { name: "Release Readiness Sync" });
+      return { harness, history, save, answerQuestion, user: userEvent.setup() };
+    }
+
+    const card = () =>
+      screen.findByRole("region", { name: "Pick a rollout plan" });
+
+    it("answers a question in its place in the room transcript", async () => {
+      const { user, answerQuestion } = await openRoom([roomQuestion()]);
+      const question = await card();
+      const before = screen.getByText(/Schema migration passed locally\. Can QA/);
+      const after = screen.getByText(/Smoke suite is green/);
+      expect(
+        question.compareDocumentPosition(before) &
+          Node.DOCUMENT_POSITION_PRECEDING,
+      ).toBeTruthy();
+      expect(
+        question.compareDocumentPosition(after) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      expect(within(question).queryByText(/^From room/)).toBeNull();
+
+      await user.click(
+        within(question).getByRole("radio", { name: "Canary first" }),
+      );
+      await user.click(
+        within(question).getByRole("button", { name: "Submit answer" }),
+      );
+      expect(answerQuestion).toHaveBeenCalledExactlyOnceWith(
+        "q_1",
+        { answers: [{ question_id: "plan", selected_option_ids: ["canary"] }] },
+        expect.anything(),
+      );
+      expect(
+        await within(question).findByRole("list", { name: "Selected answers" }),
+      ).toHaveTextContent("Canary first");
+      expect(within(question).queryByRole("form")).toBeNull();
+    });
+
+    it("shows a question as soon as the event stream announces it", async () => {
+      const { harness, save } = await openRoom([]);
+      const asked = roomQuestion();
+      expect(screen.queryByText(asked.title)).toBeNull();
+      save([asked]);
+      act(() =>
+        harness.emitCommsEvent({
+          org_id: "org_demo",
+          room_id: "room_active_1",
+          seq: 30,
+          event_type: "question_requested",
+          payload_json: { question_id: asked.id, question: asked },
+          created_at: asked.created_at,
+        }),
+      );
+      expect(await card()).toBeInTheDocument();
+      expect(
+        await screen.findByRole("button", {
+          name: "Jump to unanswered question (1 pending)",
+        }),
+      ).toBeInTheDocument();
+    });
+
+    it("points the owner-input banner at the question, and at the Inbox once it is dismissed", async () => {
+      const room: Partial<CommsRoomSummary> = {
+        status: "needs_owner_input",
+        escalation_card_id: "card_comms_1",
+      };
+      const { user, harness, save } = await openRoom([roomQuestion()], room);
+      const banner = await screen.findByLabelText("Room attention banner");
+      await card();
+      await user.click(
+        within(banner).getByRole("button", { name: "Answer question" }),
+      );
+      expect(document.activeElement).toBe(await card());
+      expect(
+        within(banner).queryByRole("button", { name: "View Decision Card" }),
+      ).toBeNull();
+
+      // The decision card outlives a dismissed question, so it still needs a way in.
+      const dismissed = roomQuestion({ status: "dismissed" });
+      save([dismissed]);
+      act(() =>
+        harness.emitCommsEvent({
+          org_id: "org_demo",
+          room_id: "room_active_1",
+          seq: 31,
+          event_type: "question_answered",
+          payload_json: { question_id: dismissed.id, question: dismissed },
+          created_at: dismissed.created_at,
+        }),
+      );
+      expect(
+        await within(banner).findByRole("button", {
+          name: "View Decision Card",
+        }),
+      ).toBeInTheDocument();
+    });
+
+    it("focuses the question a link names", async () => {
+      await openRoom(
+        [roomQuestion(), roomQuestion({ id: "q_2", title: "Pick a date" })],
+        {},
+        "/comms?room=room_active_1&question=q_2",
+      );
+      await waitFor(() =>
+        expect(screen.getByRole("region", { name: "Pick a date" })).toHaveFocus(),
+      );
+    });
+
+    it("returns to the chat that opened the room, when there is one", async () => {
+      const { user, history } = await openRoom([], {
+        parent_chat_session_id: "chat_1",
+      });
+      await user.click(
+        await screen.findByRole("button", { name: "Back to Chat" }),
+      );
+      await waitFor(() => expect(history.location.pathname).toBe("/chat"));
+      expect(history.location.search).toContain("session=chat_1");
+    });
+
+    it("offers no way back for a room the owner opened directly", async () => {
+      await openRoom([]);
+      expect(screen.queryByRole("button", { name: "Back to Chat" })).toBeNull();
+    });
   });
 });

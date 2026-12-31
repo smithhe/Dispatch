@@ -4022,6 +4022,85 @@ a {
   background: var(--status-stopped);
 }
 
+/* Where a card was raised, for cards that are answered in that conversation. */
+.decision-source {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--accent-primary-border);
+  background: var(--accent-primary-surface);
+  color: var(--accent-primary-text);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.decision-source.is-comms {
+  border-color: color-mix(in srgb, var(--status-review) 40%, transparent);
+  background: var(--status-review-surface);
+  color: var(--text-primary);
+}
+
+/* A pointer to a conversation, so it takes only the height it needs. */
+.inbox-triage {
+  align-self: start;
+  gap: 14px;
+  padding-bottom: clamp(20px, 2vw, 30px);
+}
+
+.inbox-triage .decision-title {
+  font-size: 21px;
+}
+
+.inbox-triage-preview {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 6;
+  overflow: hidden;
+  max-width: 80ch;
+  font-size: 15px;
+  color: var(--text-prose);
+  overflow-wrap: anywhere;
+}
+
+/* Line clamping only counts lines in plain blocks. */
+.inbox-triage-preview .md-root {
+  display: block;
+}
+
+.inbox-triage-preview .md-root > * {
+  margin: 0 0 8px;
+}
+
+.inbox-triage-question {
+  font-weight: 550;
+  color: var(--text-primary);
+}
+
+.inbox-triage-outcome {
+  margin: 0;
+  max-width: 80ch;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--text-prose);
+}
+
+.inbox-triage-outcome strong {
+  color: var(--status-done);
+}
+
+.inbox-triage-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  margin-top: 4px;
+}
+
+.inbox-triage-actions .decision-btn {
+  text-decoration: none;
+}
+
 .inbox-viewer {
   min-width: 0;
   background: var(--bg-surface);
@@ -10976,6 +11055,473 @@ a {
   font-size: 10.5px;
   color: var(--text-muted);
   overflow-wrap: anywhere;
+}
+
+/*
+ * A question an agent asked the owner, inline in a chat or room. While it waits it is the
+ * one raised surface in the transcript; once settled it lies flat like any other record.
+ */
+.question-card {
+  align-self: stretch;
+  width: 100%;
+  max-width: 760px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px 18px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  background: transparent;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.question-card.is-pending {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-card);
+}
+
+.question-card:focus {
+  outline: none;
+}
+
+.question-card:focus-visible,
+.question-card.is-highlighted {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+.question-card.is-highlighted {
+  animation: question-arrive 1.4s ease-out 1;
+}
+
+@keyframes question-arrive {
+  from {
+    outline-offset: 9px;
+    outline-color: transparent;
+  }
+}
+
+.question-card-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.question-card-title-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.question-card-title {
+  margin: 0;
+  min-width: 0;
+  font-size: 15.5px;
+  font-weight: 650;
+  line-height: 1.35;
+  color: var(--text-heading);
+}
+
+.question-card-title-row .pill {
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+/* The stock warning color is below 4.5:1 on a light raised card. */
+.question-card-title-row .pill-blocked {
+  color: var(--status-blocked-text);
+}
+
+.question-card-byline,
+.question-settled {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.question-card-byline strong {
+  font-weight: 600;
+  color: var(--comms-speaker, var(--text-prose));
+}
+
+.question-room {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 6px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.question-room .action-icon,
+.room-outcome-head .action-icon {
+  flex-shrink: 0;
+}
+
+.question-room-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.question-room-jump {
+  appearance: none;
+  flex-shrink: 0;
+  padding: 2px 0;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--accent-primary-text);
+  text-decoration: underline;
+  text-decoration-color: var(--accent-primary-border-hover);
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.question-room-jump:hover {
+  text-decoration-color: currentColor;
+}
+
+.question-room-jump:focus-visible,
+.question-quiet-btn:focus-visible,
+.chat-bridge-note summary:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+.question-context {
+  max-width: 76ch;
+  gap: 8px;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--text-prose);
+}
+
+.question-form,
+.question-outcomes {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.question-prompt,
+.question-outcome,
+.question-note {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.question-prompt-head {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.question-chip {
+  padding: 1px 8px;
+  border-radius: 6px;
+  background: var(--bg-badge);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-prose);
+}
+
+.question-prompt-text {
+  max-width: 76ch;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 550;
+  line-height: 1.5;
+  color: var(--text-primary);
+}
+
+.question-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.question-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  cursor: pointer;
+}
+
+.question-option:hover {
+  border-color: var(--border-strong);
+}
+
+.question-option:has(> input:checked) {
+  border-color: var(--accent-primary);
+  background: var(--accent-primary-surface);
+}
+
+.question-option:has(> input:focus-visible) {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+.question-option > input {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  margin: 2px 0 0;
+  accent-color: var(--accent-primary);
+}
+
+.question-option > input:focus-visible {
+  outline: none;
+}
+
+.question-option:has(> input:disabled) {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.question-option-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.question-option-label {
+  font-size: 13.5px;
+  font-weight: 550;
+  line-height: 1.45;
+}
+
+.question-option-detail {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.question-recommended {
+  margin-right: 8px;
+  font-weight: 600;
+  color: var(--accent-primary-text);
+}
+
+.question-option.is-custom {
+  align-items: center;
+  padding-block: 5px;
+  padding-right: 5px;
+  cursor: default;
+}
+
+.question-option.is-custom > input {
+  margin-top: 0;
+}
+
+.question-text-input {
+  box-sizing: border-box;
+  min-height: 34px;
+  padding: 7px 10px;
+  font-size: 13.5px;
+  line-height: 1.45;
+  field-sizing: content;
+  max-height: 220px;
+}
+
+.question-note label {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.question-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.question-actions .decision-btn {
+  min-height: 36px;
+}
+
+.question-progress {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.question-actions-quiet {
+  display: inline-flex;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.question-quiet-btn {
+  appearance: none;
+  min-height: 36px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  font: inherit;
+  font-size: 13px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.question-quiet-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.question-quiet-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Settled: the answer carries the weight, and what was asked steps back. */
+.question-outcomes {
+  gap: 12px;
+}
+
+.question-outcome {
+  gap: 5px;
+}
+
+.question-outcome .question-prompt-text {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+.question-outcome-choices {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.question-outcome-choices li {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 14px;
+  font-weight: 550;
+  line-height: 1.45;
+}
+
+.question-outcome-choices .action-icon {
+  flex-shrink: 0;
+  margin-top: 3px;
+  color: var(--status-done);
+}
+
+.question-outcome-text,
+.question-outcome-note {
+  margin: 0;
+  max-width: 76ch;
+  font-size: 14px;
+  line-height: 1.5;
+  white-space: pre-line;
+}
+
+.question-outcome-note {
+  font-size: 13px;
+  color: var(--text-prose);
+}
+
+.question-outcome-note strong {
+  margin-right: 4px;
+  color: var(--text-muted);
+}
+
+/* A room opened from a chat, reporting back */
+.room-outcome-card {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 760px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  overflow-wrap: anywhere;
+}
+
+.room-outcome-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.room-outcome-title {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.room-outcome-head .question-room-jump {
+  margin-left: auto;
+}
+
+.room-outcome-summary {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 5;
+  overflow: hidden;
+  max-width: 76ch;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--text-prose);
+}
+
+.chat-bridge-note {
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.chat-bridge-note summary {
+  width: fit-content;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.chat-bridge-note .md-root {
+  margin-top: 8px;
+  max-width: 76ch;
+}
+
+@media (max-width: 640px) {
+  .question-card {
+    padding: 14px;
+  }
+
+  .question-actions .decision-btn {
+    flex: 1 1 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .question-card.is-highlighted {
+    animation: none;
+  }
 }
 
 /* Personal /chat jump chip for opened Agent Comms rooms */

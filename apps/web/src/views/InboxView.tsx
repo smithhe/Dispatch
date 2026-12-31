@@ -5,14 +5,20 @@ import {
   useState,
   type FormEvent,
   type KeyboardEvent,
+  type RefObject,
 } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate, useRouter } from "@tanstack/react-router";
+import { Link, useNavigate, useRouter } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import { ActionIcon } from "../components/ActionIcon";
 import { SafeMarkdown } from "../components/SafeMarkdown";
 import { formatDecisionPacket } from "../lib/decisionPacket";
+import {
+  conversationSource,
+  conversationTarget,
+  type ConversationSource,
+} from "../lib/inboxConversation";
 import {
   formatRelativeTime,
   formatStageLabel,
@@ -165,6 +171,90 @@ function isMonospaceEvidence(kind: string): boolean {
   );
 }
 
+function SourceBadge({ source }: { source: ConversationSource }) {
+  return (
+    <span className={`decision-source is-${source}`}>
+      {source === "chat" ? "Chat" : "Agent Comms"}
+    </span>
+  );
+}
+
+/** Points to the chat or room a question was asked in, where the owner has the context. */
+function ConversationCard({
+  card,
+  source,
+  questions,
+  headingRef,
+}: {
+  card: InboxCardItem;
+  source: ConversationSource;
+  questions: string[];
+  headingRef: RefObject<HTMLHeadingElement | null>;
+}) {
+  const target = conversationTarget(card);
+  const isPending = card.status === "pending";
+  // The server names the room of a room question only in its impact line.
+  const roomTitle = /^Room: (.+)$/.exec(card.impact)?.[1];
+
+  return (
+    <section
+      className="inbox-viewer inbox-triage"
+      aria-label={`Conversation card: ${card.title}`}
+    >
+      <div className="decision-byline">
+        <SourceBadge source={source} />
+        {card.requested_by_name ? (
+          <span>from {card.requested_by_name}</span>
+        ) : null}
+        {roomTitle ? <span>in {roomTitle}</span> : null}
+        <span>{formatRelativeTime(card.created_at)}</span>
+      </div>
+
+      <h2 ref={headingRef} tabIndex={-1} className="decision-title">
+        {card.title}
+      </h2>
+
+      <div className="inbox-triage-preview">
+        {questions.map((question) => (
+          <SafeMarkdown
+            key={question}
+            className="inbox-triage-question"
+            content={formatDecisionPacket(question)}
+          />
+        ))}
+        <SafeMarkdown content={formatDecisionPacket(card.why_you)} />
+      </div>
+
+      {!isPending && card.resolution ? (
+        <p className="inbox-triage-outcome">
+          <strong>{formatResolutionActionLabel(card.resolution.action)}</strong>{" "}
+          {card.resolution.summary}
+        </p>
+      ) : null}
+
+      {target ? (
+        <div className="inbox-triage-actions">
+          <Link
+            className="decision-btn is-primary"
+            to={target.surface === "chat" ? "/chat" : "/comms"}
+            search={target.search}
+          >
+            {target.surface === "chat" ? "Open in Chat" : "Open in Comms"}
+            <span aria-hidden="true">→</span>
+          </Link>
+          {isPending ? (
+            <span className="decision-field-hint">
+              {target.surface === "chat"
+                ? "You answer in the chat."
+                : "You answer in the room."}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
 export function InboxView({
   initialCardId,
 }: {
@@ -303,6 +393,7 @@ export function InboxView({
     cards.find((c) => c.id === firstSuccessorId) ??
     cards[0] ??
     null;
+  const activeSource = activeCard ? conversationSource(activeCard) : null;
   const activeQuestions = activeCard ? promotedQuestions(activeCard) : [];
   const detailEvidence =
     activeCard?.evidence.filter((ev) => !isQuestionEvidence(ev)) ?? [];
@@ -780,7 +871,7 @@ export function InboxView({
           >
             {cards.map((card) => {
               const isSelected = activeCard?.id === card.id;
-              const tone = cardKindTone(card.kind);
+              const source = conversationSource(card);
               return (
                 <button
                   key={card.id}
@@ -795,9 +886,15 @@ export function InboxView({
                   }}
                 >
                   <span className="inbox-queue-head">
-                    <span className={`decision-kind is-${tone}`}>
-                      {formatCardKindLabel(card.kind)}
-                    </span>
+                    {source ? (
+                      <SourceBadge source={source} />
+                    ) : (
+                      <span
+                        className={`decision-kind is-${cardKindTone(card.kind)}`}
+                      >
+                        {formatCardKindLabel(card.kind)}
+                      </span>
+                    )}
                     <span className="inbox-queue-time">
                       {card.status === "resolved"
                         ? "Resolved"
@@ -818,8 +915,17 @@ export function InboxView({
             })}
           </div>
 
+          {activeCard && activeSource ? (
+            <ConversationCard
+              card={activeCard}
+              source={activeSource}
+              questions={activeQuestions}
+              headingRef={viewerHeadingRef}
+            />
+          ) : null}
+
           {/* Decision card: the question, the recommendation with its buttons, then everything else */}
-          {activeCard ? (
+          {activeCard && !activeSource ? (
             <section
               className="inbox-viewer decision-card"
               aria-label={`Decision Card: ${activeCard.title}`}

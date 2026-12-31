@@ -1,7 +1,10 @@
 import type {
   AgentChatEventItem,
+  AgentChatMessageItem,
   AgentChatSessionSummary,
   AgentChatTurnItem,
+  AgentQuestionItem,
+  AgentQuestionStatus,
   ChatAutonomyMode,
   ChatContextUsage,
   ChatSubAgentItem,
@@ -206,6 +209,17 @@ export function getSessionUnreadCount(
   return Math.max(0, latest - read);
 }
 
+/** The owner has something to answer or approve in this thread. */
+export function sessionNeedsInput(session: {
+  pending_approval_count?: number;
+  pending_question_count?: number;
+}): boolean {
+  return (
+    (session.pending_approval_count ?? 0) > 0 ||
+    (session.pending_question_count ?? 0) > 0
+  );
+}
+
 export function isSessionAttentionOrUnread(
   session: AgentChatSessionSummary,
   nowMs: number = Date.now(),
@@ -215,7 +229,7 @@ export function isSessionAttentionOrUnread(
   }
   return (
     Boolean(session.needs_attention) ||
-    (session.pending_approval_count ?? 0) > 0 ||
+    sessionNeedsInput(session) ||
     getSessionUnreadCount(session) > 0
   );
 }
@@ -341,6 +355,9 @@ export function reconcileOrgChatEvent(
       pending_approval_count: tsAtLeastAsFresh
         ? (event.pending_approval_count ?? session.pending_approval_count ?? 0)
         : (session.pending_approval_count ?? 0),
+      pending_question_count: tsAtLeastAsFresh
+        ? (event.pending_question_count ?? session.pending_question_count ?? 0)
+        : (session.pending_question_count ?? 0),
       snoozed_until: tsAtLeastAsFresh
         ? event.snoozed_until
         : session.snoozed_until,
@@ -356,6 +373,8 @@ export function reconcileOrgChatEvent(
       needs_attention: event.needs_attention,
       pending_approval_count:
         event.pending_approval_count ?? session.pending_approval_count ?? 0,
+      pending_question_count:
+        event.pending_question_count ?? session.pending_question_count ?? 0,
       snoozed_until: event.snoozed_until,
     };
   }
@@ -405,21 +424,29 @@ export function mergeSessionSummary(
     (prevIsFresher && incLatest > prevLatest) ||
     (!prevIsFresher && prevLatest > incLatest);
 
-  const prevPending = prev.pending_approval_count ?? 0;
-  const incPending = incoming.pending_approval_count ?? 0;
-  const nextPendingApprovals = isSkewed
-    ? Math.max(prevPending, incPending)
-    : prevIsFresher
-      ? prevPending
-      : incPending;
+  const mergePendingCount = (prevCount = 0, incomingCount = 0) =>
+    isSkewed
+      ? Math.max(prevCount, incomingCount)
+      : prevIsFresher
+        ? prevCount
+        : incomingCount;
+  const pendingCounts = {
+    pending_approval_count: mergePendingCount(
+      prev.pending_approval_count,
+      incoming.pending_approval_count,
+    ),
+    pending_question_count: mergePendingCount(
+      prev.pending_question_count,
+      incoming.pending_question_count,
+    ),
+  };
 
   const baseAttention = isSkewed
     ? Boolean(prev.needs_attention) || Boolean(incoming.needs_attention)
     : prevIsFresher
       ? prev.needs_attention
       : incoming.needs_attention;
-  const nextAttention =
-    nextPendingApprovals > 0 ? true : baseAttention;
+  const nextAttention = sessionNeedsInput(pendingCounts) ? true : baseAttention;
 
   return {
     ...base,
@@ -427,7 +454,7 @@ export function mergeSessionSummary(
     last_read_seq: nextRead,
     unread_count: nextUnread,
     needs_attention: nextAttention,
-    pending_approval_count: nextPendingApprovals,
+    ...pendingCounts,
   };
 }
 
@@ -620,6 +647,16 @@ export interface CommsRoomOpenedCardState {
   createdAt: string;
 }
 
+/** An agent room opened from this thread that has since reported back. */
+export interface CommsRoomClosedCardState {
+  roomId: string;
+  title: string;
+  summary?: string;
+  closedByAgentName?: string;
+  seq: number;
+  createdAt: string;
+}
+
 export interface DerivedChatRuntimeState {
   turnStatuses: Map<string, DerivedTurnStatus>;
   streamingTextByTurn: Map<string, string>;
@@ -628,7 +665,11 @@ export interface DerivedChatRuntimeState {
   toolCalls: ChatToolCallCardState[];
   approvals: ChatApprovalCardState[];
   checkpointsByTurn: Map<string, ChatCheckpointInfo>;
+  /** Rooms still open; a closed room is only listed in `commsRoomsClosed`. */
   commsRoomsOpened: CommsRoomOpenedCardState[];
+  commsRoomsClosed: CommsRoomClosedCardState[];
+  /** Latest status the event stream reported for each inline question. */
+  questionStatuses: Map<string, AgentQuestionStatus>;
   activeTurn: {
     id: string;
     turnSeq: number;
@@ -638,6 +679,82 @@ export interface DerivedChatRuntimeState {
   latestEventSeq: number;
   contextUsage: ChatContextUsage | null;
   subAgents: ChatSubAgentItem[];
+}
+
+export type ChatTranscriptEntry =
+  | { kind: "message"; message: AgentChatMessageItem }
+  | { kind: "question"; question: AgentQuestionItem }
+  | { kind: "room_closed"; room: CommsRoomClosedCardState };
+
+/**
+ * Messages in `seq` order, with questions and room outcomes placed by time after the
+ * messages that preceded them. While older messages are still unloaded, cards from
+ * before the loaded window wait with them, except a question that is unanswered or
+ * linked to.
+ */
+export function buildChatTranscript({
+  messages,
+  questions,
+  closedRooms,
+  hasOlderMessages,
+  linkedQuestionId,
+}: {
+  messages: readonly AgentChatMessageItem[];
+  questions: readonly AgentQuestionItem[];
+  closedRooms: readonly CommsRoomClosedCardState[];
+  hasOlderMessages: boolean;
+  linkedQuestionId?: string | null;
+}): ChatTranscriptEntry[] {
+  const parseTime = (iso: string, fallback: number) => {
+    const ts = Date.parse(iso);
+    return Number.isNaN(ts) ? fallback : ts;
+  };
+  const windowStart =
+    hasOlderMessages && messages[0]
+      ? parseTime(messages[0].created_at, Number.NEGATIVE_INFINITY)
+      : Number.NEGATIVE_INFINITY;
+
+  const cards: { at: number; entry: ChatTranscriptEntry }[] = [];
+  for (const question of questions) {
+    const at = parseTime(question.created_at, Number.POSITIVE_INFINITY);
+    if (
+      at >= windowStart ||
+      question.status === "pending" ||
+      question.id === linkedQuestionId
+    ) {
+      cards.push({ at, entry: { kind: "question", question } });
+    }
+  }
+  for (const room of closedRooms) {
+    const at = parseTime(room.createdAt, Number.POSITIVE_INFINITY);
+    if (at >= windowStart) {
+      cards.push({ at, entry: { kind: "room_closed", room } });
+    }
+  }
+  cards.sort((a, b) => a.at - b.at);
+
+  const timeline: ChatTranscriptEntry[] = [];
+  let nextCard = 0;
+  for (const message of messages) {
+    const messageAt = parseTime(message.created_at, Number.NEGATIVE_INFINITY);
+    while (nextCard < cards.length && cards[nextCard]!.at < messageAt) {
+      timeline.push(cards[nextCard]!.entry);
+      nextCard += 1;
+    }
+    timeline.push({ kind: "message", message });
+  }
+  for (const { entry } of cards.slice(nextCard)) timeline.push(entry);
+  return timeline;
+}
+
+/**
+ * The server wakes the agent with an owner-role message once a room it opened closes.
+ * The owner never typed it, so it must not be shown as theirs.
+ */
+export function isRoomBridgeMessage(message: AgentChatMessageItem): boolean {
+  return (
+    message.role === "owner" && message.content.startsWith("[System Bridge:")
+  );
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -752,6 +869,8 @@ export function deriveChatRuntimeState(
   const approvalOrder: string[] = [];
   const commsRoomsById = new Map<string, CommsRoomOpenedCardState>();
   const commsRoomOrder: string[] = [];
+  const commsRoomsClosedById = new Map<string, CommsRoomClosedCardState>();
+  const questionStatuses = new Map<string, AgentQuestionStatus>();
 
   const telemetryAsOfSeq =
     initialTelemetry?.asOfSeq !== undefined &&
@@ -1077,6 +1196,35 @@ export function deriveChatRuntimeState(
         });
         break;
       }
+      case "comms_room_closed": {
+        const roomId = asTrimmedString(payload.room_id);
+        if (!roomId) break;
+        commsRoomsClosedById.set(roomId, {
+          roomId,
+          title: asTrimmedString(payload.title) ?? "Agent Comms Room",
+          summary: asTrimmedString(payload.summary),
+          closedByAgentName: asTrimmedString(payload.closed_by_agent_name),
+          seq: ev.seq,
+          createdAt: ev.created_at,
+        });
+        break;
+      }
+      case "question_requested": {
+        const questionId = asTrimmedString(payload.question_id);
+        if (questionId && !questionStatuses.has(questionId)) {
+          questionStatuses.set(questionId, "pending");
+        }
+        break;
+      }
+      case "question_answered": {
+        const questionId = asTrimmedString(payload.question_id);
+        if (!questionId) break;
+        questionStatuses.set(
+          questionId,
+          payload.status === "dismissed" ? "dismissed" : "answered",
+        );
+        break;
+      }
       default:
         break;
     }
@@ -1157,7 +1305,11 @@ export function deriveChatRuntimeState(
       .map((k) => toolCallsByKey.get(k)!),
     approvals: approvalOrder.map((k) => approvalsByKey.get(k)!),
     checkpointsByTurn,
-    commsRoomsOpened: commsRoomOrder.map((id) => commsRoomsById.get(id)!),
+    commsRoomsOpened: commsRoomOrder
+      .filter((id) => !commsRoomsClosedById.has(id))
+      .map((id) => commsRoomsById.get(id)!),
+    commsRoomsClosed: Array.from(commsRoomsClosedById.values()),
+    questionStatuses,
     activeTurn,
     queuedTurns,
     latestEventSeq,

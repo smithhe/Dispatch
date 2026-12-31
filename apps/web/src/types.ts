@@ -286,6 +286,16 @@ export type CommsRoomActionResponse =
   components["schemas"]["CommsRoomActionResponse"];
 export type CommsStreamEvent = components["schemas"]["CommsStreamEvent"];
 
+export type AgentQuestionItem = components["schemas"]["AgentQuestionItem"];
+export type AgentQuestionPrompt = components["schemas"]["AgentQuestionPrompt"];
+export type AgentQuestionOption = components["schemas"]["AgentQuestionOption"];
+export type AgentQuestionAnswer = components["schemas"]["AgentQuestionAnswer"];
+export type AgentQuestionStatus = components["schemas"]["AgentQuestionStatus"];
+export type AgentQuestionSourceKind =
+  components["schemas"]["AgentQuestionSourceKind"];
+export type AnswerAgentQuestionRequest =
+  components["schemas"]["AnswerAgentQuestionRequest"];
+
 export const ALL_ACTION_TYPES: readonly ActionType[] = [
   "read_repo",
   "create_branch",
