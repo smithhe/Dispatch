@@ -144,6 +144,30 @@ pub enum ChatTurnEvent {
         #[serde(default)]
         participant_agent_ids: Vec<AgentId>,
     },
+    CommsRoomClosed {
+        room_id: String,
+        title: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        closed_by_agent_name: Option<String>,
+    },
+    QuestionRequested {
+        question_id: String,
+        source_kind: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comms_room_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comms_room_title: Option<String>,
+        title: String,
+    },
+    QuestionAnswered {
+        question_id: String,
+        source_kind: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comms_room_id: Option<String>,
+        status: String,
+    },
     TurnCompleted {
         final_text: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -175,6 +199,9 @@ impl ChatTurnEvent {
             Self::ContextCompacted { .. } => ChatTurnEventKind::ContextCompacted,
             Self::SubAgentUpdated { .. } => ChatTurnEventKind::SubAgentUpdated,
             Self::CommsRoomOpened { .. } => ChatTurnEventKind::CommsRoomOpened,
+            Self::CommsRoomClosed { .. } => ChatTurnEventKind::CommsRoomClosed,
+            Self::QuestionRequested { .. } => ChatTurnEventKind::QuestionRequested,
+            Self::QuestionAnswered { .. } => ChatTurnEventKind::QuestionAnswered,
             Self::TurnCompleted { .. } => ChatTurnEventKind::TurnCompleted,
             Self::TurnInterrupted { .. } => ChatTurnEventKind::TurnInterrupted,
             Self::TurnFailed { .. } => ChatTurnEventKind::TurnFailed,
@@ -3760,6 +3787,41 @@ pub fn sanitize_provider_event(ev: ChatTurnEvent, secrets: &[&str]) -> ChatTurnE
             topic: sanitize_provider_text(&topic, secrets),
             participant_agent_ids,
         },
+        ChatTurnEvent::CommsRoomClosed {
+            room_id,
+            title,
+            summary,
+            closed_by_agent_name,
+        } => ChatTurnEvent::CommsRoomClosed {
+            room_id,
+            title: sanitize_provider_text(&title, secrets),
+            summary: summary.map(|s| sanitize_provider_text(&s, secrets)),
+            closed_by_agent_name: closed_by_agent_name.map(|s| sanitize_provider_text(&s, secrets)),
+        },
+        ChatTurnEvent::QuestionRequested {
+            question_id,
+            source_kind,
+            comms_room_id,
+            comms_room_title,
+            title,
+        } => ChatTurnEvent::QuestionRequested {
+            question_id,
+            source_kind,
+            comms_room_id,
+            comms_room_title: comms_room_title.map(|s| sanitize_provider_text(&s, secrets)),
+            title: sanitize_provider_text(&title, secrets),
+        },
+        ChatTurnEvent::QuestionAnswered {
+            question_id,
+            source_kind,
+            comms_room_id,
+            status,
+        } => ChatTurnEvent::QuestionAnswered {
+            question_id,
+            source_kind,
+            comms_room_id,
+            status,
+        },
         ChatTurnEvent::TurnCompleted { final_text, model } => ChatTurnEvent::TurnCompleted {
             final_text: sanitize_provider_text(&final_text, secrets),
             model: model.map(|m| sanitize_provider_text(&m, secrets)),
@@ -4228,6 +4290,7 @@ const ALLOWED_COMMS_ROOM_MCP_TOOLS: &[&str] = &[
     "invite_to_room",
     "escalate_to_owner",
     "close_agent_room",
+    "ask_question",
 ];
 
 /// Exact allowlist of real MCP tools registered by `crates/dispatch-mcp/src/server.rs`
@@ -4247,6 +4310,7 @@ const ALLOWED_DISPATCH_CHAT_MCP_TOOLS: &[&str] = &[
     "invite_to_room",
     "escalate_to_owner",
     "close_agent_room",
+    "ask_question",
 ];
 
 fn comms_room_scoped_bridge_room_id(bridge: &McpBridgeConfig) -> Option<&str> {
@@ -4325,7 +4389,6 @@ fn is_conflicting_dispatch_tool_ident(ident: &str) -> bool {
         "get_task_context",
         "create_child_ticket",
         "report_progress",
-        "ask_question",
         "ask_owner_question",
         "consult_agent",
         "request_consultation",
@@ -4400,7 +4463,11 @@ fn collect_verified_comms_room_arg_values<'a>(
 ) -> Vec<&'a str> {
     let allows_room_id = matches!(
         matched_tool,
-        "post_room_message" | "invite_to_room" | "escalate_to_owner" | "close_agent_room"
+        "post_room_message"
+            | "invite_to_room"
+            | "escalate_to_owner"
+            | "close_agent_room"
+            | "ask_question"
     );
     let allows_agent_id = matched_tool == "invite_to_room";
     let allows_mentioned_agent_ids = matched_tool == "post_room_message";
@@ -4480,7 +4547,11 @@ fn collect_verified_dispatch_chat_arg_values<'a>(
 ) -> Vec<&'a str> {
     let allows_room_id = matches!(
         matched_tool,
-        "post_room_message" | "invite_to_room" | "escalate_to_owner" | "close_agent_room"
+        "post_room_message"
+            | "invite_to_room"
+            | "escalate_to_owner"
+            | "close_agent_room"
+            | "ask_question"
     );
     let allows_agent_id = matched_tool == "invite_to_room";
     let allows_target_agent_id = matched_tool == "dispatch_consult_agent";
@@ -4502,6 +4573,7 @@ fn collect_verified_dispatch_chat_arg_values<'a>(
     let allows_product_id = matched_tool == "open_agent_room";
     let allows_project_id = matched_tool == "open_agent_room";
     let allows_parent_chat_session_id = matched_tool == "open_agent_room";
+    let allows_chat_session_id = matched_tool == "ask_question";
 
     let mut values = Vec::new();
     let mut push_unique = |val: &'a str| {
@@ -4589,6 +4661,13 @@ fn collect_verified_dispatch_chat_arg_values<'a>(
         }
         if allows_parent_chat_session_id
             && let Some(chat_id) = map.get("parent_chat_session_id").and_then(Value::as_str)
+            && ChatSessionId::new(chat_id).is_ok()
+            && is_canonical_comms_arg_id(chat_id, "chat_")
+        {
+            push_unique(chat_id);
+        }
+        if allows_chat_session_id
+            && let Some(chat_id) = map.get("chat_session_id").and_then(Value::as_str)
             && ChatSessionId::new(chat_id).is_ok()
             && is_canonical_comms_arg_id(chat_id, "chat_")
         {
@@ -4796,6 +4875,13 @@ fn title_conflicts_with_comms_room_tool(
         "pause_reason",
         "recommended_option",
         "comms_room_id",
+        "chat_session_id",
+        "multi_select",
+        "allow_custom",
+        "question_id",
+        "awaiting_owner_answer",
+        "source_kind",
+        "comms_room_title",
     ];
     title_conflicts_with_dispatch_mcp_tool(
         title,
@@ -4823,6 +4909,13 @@ fn title_conflicts_with_dispatch_chat_tool(
         "pause_reason",
         "recommended_option",
         "comms_room_id",
+        "chat_session_id",
+        "multi_select",
+        "allow_custom",
+        "question_id",
+        "awaiting_owner_answer",
+        "source_kind",
+        "comms_room_title",
         "participant_agent_ids",
         "initial_message",
         "parent_chat_session_id",
@@ -40028,6 +40121,170 @@ done
                 let (out, br, _) = run_turn(RuntimeKind::CursorCloud, pre, cp, chat_req).await;
                 assert_eq!((br.len(), out), (1, vec![reject.clone()]), "chat {label}");
             }
+        }
+    }
+
+    #[test]
+    fn ask_question_mcp_allowlist_covers_chat_and_comms_across_acp_and_codex() {
+        // 1. Codex MCP config exposes `ask_question` in both chat and room-scoped modes.
+        let cfg = CodexAdapterConfig::new("ws://127.0.0.1:4500");
+        let chat_bridge = McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("tok_ask_q_chat"),
+        );
+        let mut comms_bridge = McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("tok_ask_q_comms"),
+        )
+        .with_comms_room_scoped(true);
+        comms_bridge
+            .extra_env
+            .insert("DISPATCH_COMMS_ROOM_ID".to_string(), "room_q1".to_string());
+
+        let chat_codex_cfg =
+            build_codex_mcp_config(&cfg, &chat_bridge, ChatAutonomyMode::ApprovalRequired);
+        let comms_codex_cfg =
+            build_codex_mcp_config(&cfg, &comms_bridge, ChatAutonomyMode::ApprovalRequired);
+        let chat_enabled = chat_codex_cfg["mcp_servers"]["dispatch"]["enabled_tools"]
+            .as_array()
+            .expect("chat enabled_tools array");
+        let comms_enabled = comms_codex_cfg["mcp_servers"]["dispatch"]["enabled_tools"]
+            .as_array()
+            .expect("comms enabled_tools array");
+        assert!(chat_enabled.contains(&json!("ask_question")));
+        assert!(comms_enabled.contains(&json!("ask_question")));
+
+        // 2. ACP permission verification auto-approves `ask_question` in `/comms` across both
+        //    Antigravity (`call_mcp_tool`) and Cursor/structured MCP formats when `room_id`
+        //    matches, and fails closed on cross-room `room_id` mismatch.
+        let comms_antigravity_ok = json!({
+            "toolCall": {
+                "toolCallId": "tc_aq_comms_ag",
+                "kind": "execute",
+                "name": "call_mcp_tool",
+                "title": "MCP Tool ask_question",
+                "rawInput": {
+                    "ServerName": "dispatch",
+                    "ToolName": "ask_question",
+                    "Arguments": {
+                        "room_id": "room_q1",
+                        "title": "Clarify scope",
+                        "questions": [{"prompt": "Proceed?", "multi_select": false, "allow_custom": true}]
+                    }
+                }
+            }
+        });
+        assert!(
+            is_verified_comms_room_mcp_permission_request_for_runtime(
+                &comms_antigravity_ok,
+                Some("room_q1"),
+                RuntimeKind::Antigravity,
+            ),
+            "Antigravity call_mcp_tool ask_question with matching room_id must be verified in comms mode"
+        );
+
+        let comms_cursor_ok = json!({
+            "toolCall": {
+                "toolCallId": "tc_aq_comms_cursor",
+                "kind": "mcp_tool",
+                "toolName": "dispatch-ask_question",
+                "title": "dispatch-ask_question: ask_question (room_q1)",
+                "rawInput": {
+                    "room_id": "room_q1",
+                    "title": "Clarify scope",
+                    "questions": [{"prompt": "Proceed?", "multi_select": false, "allow_custom": true}]
+                }
+            }
+        });
+        assert!(
+            is_verified_comms_room_mcp_permission_request_for_runtime(
+                &comms_cursor_ok,
+                Some("room_q1"),
+                RuntimeKind::CursorCloud,
+            ),
+            "Cursor ask_question with matching room_id must be verified in comms mode"
+        );
+
+        let comms_mismatch = json!({
+            "toolCall": {
+                "toolCallId": "tc_aq_comms_bad",
+                "kind": "mcp_tool",
+                "toolName": "dispatch-ask_question",
+                "title": "dispatch-ask_question: ask_question (room_other)",
+                "rawInput": {
+                    "room_id": "room_other",
+                    "title": "Clarify scope",
+                    "questions": [{"prompt": "Proceed?"}]
+                }
+            }
+        });
+        assert!(
+            !is_verified_comms_room_mcp_permission_request_for_runtime(
+                &comms_mismatch,
+                Some("room_q1"),
+                RuntimeKind::CursorCloud,
+            ),
+            "ask_question targeting another room must fail closed"
+        );
+
+        // 3. ACP permission verification auto-approves `ask_question` in `/chat` (Antigravity &
+        //    Cursor naming conventions) with `chat_session_id`.
+        let chat_antigravity_ok = json!({
+            "toolCall": {
+                "toolCallId": "tc_aq_chat_ag",
+                "kind": "execute",
+                "name": "call_mcp_tool",
+                "title": "MCP Tool ask_question",
+                "rawInput": {
+                    "ServerName": "dispatch",
+                    "ToolName": "ask_question",
+                    "Arguments": {
+                        "chat_session_id": "chat_sess_42",
+                        "title": "Pick database",
+                        "questions": [{"prompt": "Postgres or SQLite?", "multi_select": false}]
+                    }
+                }
+            }
+        });
+        assert!(
+            is_verified_dispatch_chat_mcp_permission_request_for_runtime(
+                &chat_antigravity_ok,
+                RuntimeKind::Antigravity,
+            ),
+            "Antigravity call_mcp_tool ask_question must be verified in /chat mode"
+        );
+
+        for (tool_name, title) in [
+            ("mcp__dispatch__ask_question", "mcp__dispatch__ask_question"),
+            (
+                "dispatch-ask_question",
+                "dispatch-ask_question: ask_question",
+            ),
+            (
+                "dispatch-ask_question",
+                "MCP tool: dispatch: ask_question (chat_sess_42)",
+            ),
+        ] {
+            let chat_ok = json!({
+                "toolCall": {
+                    "toolCallId": "tc_aq_chat_ok",
+                    "kind": "mcp_tool",
+                    "toolName": tool_name,
+                    "title": title,
+                    "rawInput": {
+                        "chat_session_id": "chat_sess_42",
+                        "title": "Pick database",
+                        "questions": [{"prompt": "Postgres or SQLite?", "multi_select": false}]
+                    }
+                }
+            });
+            assert!(
+                is_verified_dispatch_chat_mcp_permission_request_for_runtime(
+                    &chat_ok,
+                    RuntimeKind::CursorCloud,
+                ),
+                "ask_question must be verified in /chat mode for tool `{tool_name}` title `{title}`"
+            );
         }
     }
 }

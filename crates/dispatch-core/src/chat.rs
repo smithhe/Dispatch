@@ -616,13 +616,16 @@ pub enum ChatTurnEventKind {
     ContextCompacted,
     SubAgentUpdated,
     CommsRoomOpened,
+    CommsRoomClosed,
+    QuestionRequested,
+    QuestionAnswered,
     TurnCompleted,
     TurnInterrupted,
     TurnFailed,
 }
 
 impl ChatTurnEventKind {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 17] = [
         Self::TurnStarted,
         Self::DeltaText,
         Self::ToolCallStarted,
@@ -634,6 +637,9 @@ impl ChatTurnEventKind {
         Self::ContextCompacted,
         Self::SubAgentUpdated,
         Self::CommsRoomOpened,
+        Self::CommsRoomClosed,
+        Self::QuestionRequested,
+        Self::QuestionAnswered,
         Self::TurnCompleted,
         Self::TurnInterrupted,
         Self::TurnFailed,
@@ -652,6 +658,9 @@ impl ChatTurnEventKind {
             Self::ContextCompacted => "context_compacted",
             Self::SubAgentUpdated => "sub_agent_updated",
             Self::CommsRoomOpened => "comms_room_opened",
+            Self::CommsRoomClosed => "comms_room_closed",
+            Self::QuestionRequested => "question_requested",
+            Self::QuestionAnswered => "question_answered",
             Self::TurnCompleted => "turn_completed",
             Self::TurnInterrupted => "turn_interrupted",
             Self::TurnFailed => "turn_failed",
@@ -681,6 +690,9 @@ impl FromStr for ChatTurnEventKind {
             "context_compacted" => Ok(Self::ContextCompacted),
             "sub_agent_updated" => Ok(Self::SubAgentUpdated),
             "comms_room_opened" => Ok(Self::CommsRoomOpened),
+            "comms_room_closed" => Ok(Self::CommsRoomClosed),
+            "question_requested" => Ok(Self::QuestionRequested),
+            "question_answered" => Ok(Self::QuestionAnswered),
             "turn_completed" => Ok(Self::TurnCompleted),
             "turn_interrupted" => Ok(Self::TurnInterrupted),
             "turn_failed" => Ok(Self::TurnFailed),

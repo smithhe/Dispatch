@@ -11,6 +11,7 @@ const PATHS = {
   room: "M2.5 3.75A1.75 1.75 0 0 1 4.25 2h7.5A1.75 1.75 0 0 1 13.5 3.75v5.5A1.75 1.75 0 0 1 11.75 11H6.2l-2.8 2.4c-.36.3-.9.05-.9-.42V3.75Z",
   check: "M3.5 8.5l3 3 6-6.5",
   chevron: "M6 3.75L10.25 8 6 12.25",
+  back: "M13 8H3.5M7.25 4L3.25 8l4 4",
 } as const;
 
 export type ActionIconName = keyof typeof PATHS;

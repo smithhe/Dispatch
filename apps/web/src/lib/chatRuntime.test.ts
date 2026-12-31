@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
+import { makeQuestion } from "../test/agentQuestionFixture";
 import type {
   AgentChatEventItem,
+  AgentChatMessageItem,
   AgentChatSessionSummary,
   AgentChatTurnItem,
   OrgChatStreamEvent,
 } from "../types";
 import {
+  buildChatTranscript,
   deriveChatRuntimeState,
   formatCompactTokens,
   formatTurnWorkDuration,
@@ -458,7 +461,7 @@ describe("chatRuntime state machine & helpers", () => {
     expect(mergedStale.last_read_seq).toBe(12);
     expect(mergedStale.unread_count).toBe(0);
 
-    // (h) pending_approval_count persists Input needed even when unread_count is 0.
+    // (h) pending_approval_count persists Needs input even when unread_count is 0.
     const withPendingApproval: AgentChatSessionSummary = {
       ...base,
       latest_event_seq: 12,
@@ -804,5 +807,99 @@ describe("chatRuntime state machine & helpers", () => {
 
     const state = deriveChatRuntimeState([], events);
     expect(state.toolCalls).toEqual([]);
+  });
+});
+
+describe("inline questions and room outcomes", () => {
+  const session = {
+    id: "chat_1",
+    status: "active",
+    needs_attention: false,
+    latest_event_seq: 4,
+    last_read_seq: 4,
+    unread_count: 0,
+    updated_at: TS,
+  } as AgentChatSessionSummary;
+
+  it("counts an unanswered question as needing the owner, live and merged", () => {
+    expect(isSessionAttentionOrUnread(session)).toBe(false);
+    const asked = reconcileOrgChatEvent(session, {
+      org_id: "org_demo",
+      session_id: "chat_1",
+      kind: "question_requested",
+      latest_event_seq: 4,
+      last_read_seq: 4,
+      unread_count: 0,
+      needs_attention: false,
+      pending_question_count: 1,
+      timestamp: "2026-12-20T12:00:01Z",
+    });
+    expect(asked.pending_question_count).toBe(1);
+    expect(isSessionAttentionOrUnread(asked)).toBe(true);
+    // An older copy of the session must not hide the question again.
+    const newer = { ...asked, updated_at: "2026-12-20T12:00:02Z" };
+    expect(mergeSessionSummary(newer, session).pending_question_count).toBe(1);
+    expect(mergeSessionSummary(session, newer).pending_question_count).toBe(1);
+  });
+
+  it("folds question statuses and moves a closed room out of the open ones", () => {
+    const events = [
+      makeEvent(1, "comms_room_opened", { room_id: "room_1", title: "Sync" }),
+      makeEvent(2, "comms_room_opened", { room_id: "room_2", title: "Other" }),
+      makeEvent(3, "question_requested", { question_id: "q_1" }),
+      makeEvent(4, "question_requested", { question_id: "q_2" }),
+      makeEvent(5, "question_requested", { question_id: "q_3" }),
+      makeEvent(6, "question_answered", { question_id: "q_1", status: "answered" }),
+      makeEvent(7, "question_answered", { question_id: "q_2", status: "dismissed" }),
+      makeEvent(8, "comms_room_closed", {
+        room_id: "room_1",
+        title: "Sync",
+        summary: "Ship Monday.",
+        closed_by_agent_name: "Lead Engineer",
+      }),
+    ];
+    const state = deriveChatRuntimeState([], events);
+    expect(Object.fromEntries(state.questionStatuses)).toEqual({
+      q_1: "answered",
+      q_2: "dismissed",
+      q_3: "pending",
+    });
+    expect(state.commsRoomsOpened.map((room) => room.roomId)).toEqual(["room_2"]);
+    expect(state.commsRoomsClosed).toEqual([
+      expect.objectContaining({
+        roomId: "room_1",
+        summary: "Ship Monday.",
+        closedByAgentName: "Lead Engineer",
+      }),
+    ]);
+  });
+
+  it("places cards by time and holds settled ones back with unloaded history", () => {
+    const at = (minute: number) => `2026-12-20T12:0${minute}:00Z`;
+    const message = (id: string, minute: number) =>
+      ({ id, created_at: at(minute) }) as AgentChatMessageItem;
+    const order = (hasOlderMessages: boolean, linkedQuestionId?: string) =>
+      buildChatTranscript({
+        messages: [message("m1", 2), message("m2", 4)],
+        questions: [
+          makeQuestion({ id: "late", created_at: at(5) }),
+          makeQuestion({ id: "old", status: "answered", created_at: at(1) }),
+          makeQuestion({ id: "old_open", created_at: at(1) }),
+        ],
+        closedRooms: [
+          { roomId: "room_1", title: "Sync", seq: 1, createdAt: at(3) },
+        ],
+        hasOlderMessages,
+        linkedQuestionId,
+      }).map((entry) =>
+        entry.kind === "message"
+          ? entry.message.id
+          : entry.kind === "question"
+            ? entry.question.id
+            : entry.room.roomId,
+      );
+    expect(order(false)).toEqual(["old", "old_open", "m1", "room_1", "m2", "late"]);
+    expect(order(true)).toEqual(["old_open", "m1", "room_1", "m2", "late"]);
+    expect(order(true, "old")).toContain("old");
   });
 });

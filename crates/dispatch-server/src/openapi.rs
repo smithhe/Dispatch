@@ -50,8 +50,10 @@ use crate::owner::providers::{
 use crate::owner::types::{
     ActiveExecutionSummary, AgentChatEventItem, AgentChatMessageItem,
     AgentChatSessionDetailResponse, AgentChatSessionSummary, AgentChatTurnItem, AgentPresenceState,
-    AgentPulseSummary, AgentWorkerTokenMetadata, AgentsTeamsResponse, AiChatRole, AttentionItem,
-    AttentionItemKind, AttentionSeverity, BlockerInput, ChatContextUsage, ChatEventsListResponse,
+    AgentPulseSummary, AgentQuestionAnswer, AgentQuestionItem, AgentQuestionOption,
+    AgentQuestionPrompt, AgentQuestionSourceKind, AgentQuestionStatus, AgentWorkerTokenMetadata,
+    AgentsTeamsResponse, AiChatRole, AnswerAgentQuestionRequest, AttentionItem, AttentionItemKind,
+    AttentionSeverity, BlockerInput, ChatContextUsage, ChatEventsListResponse,
     ChatProvidersResponse, ChatSessionListResponse, ChatSkillSource, ChatSkillSummary,
     ChatSkillsCatalogResponse, ChatSlashCommandSummary, ChatSubAgentItem, ChatSubAgentStatus,
     ChatTurnDiffResponse, ChatTurnListResponse, CompactChatSessionResponse, CreateAgentRequest,
@@ -78,7 +80,9 @@ use crate::owner::types::{
     TicketExecutionItem, TicketListResponse, TicketPendingQuestionItem, TicketReviewGateItem,
     TicketStopControlItem, TransitionTicketStageRequest, UpdateAgentConfigRequest,
     UpdateChatSessionRequest, UpdateLinearMappingsRequest, UpdateProductPolicyRequest,
-    UpdateProductRequest, UpdateRoutineRequest, UpdateTicketRequest, WorkspaceAiChatRequest,
+    UpdateProductRequest, UpdateRoutineRequest, UpdateTicketRequest,
+    WorkerAgentQuestionOptionInput, WorkerAgentQuestionPromptInput,
+    WorkerCreateAgentQuestionRequest, WorkerCreateAgentQuestionResponse, WorkspaceAiChatRequest,
     WorkspaceAiChatResponse, WorkspaceAiChatStatus, WorkspaceAiContextHint, WorkspaceAiHistoryTurn,
     WorkspaceSearchResponse, WritingPipelineStatusSummary,
 };
@@ -133,6 +137,8 @@ use crate::{HealthResponse, MetaResponse};
         crate::owner::handlers::delete_saved_view,
         crate::owner::handlers::list_inbox,
         crate::owner::handlers::resolve_inbox_card,
+        crate::owner::questions::answer_agent_question,
+        crate::owner::questions::dismiss_agent_question,
         crate::owner::handlers::list_agents_and_teams,
         crate::owner::handlers::create_agent,
         crate::owner::handlers::update_agent_config,
@@ -221,7 +227,8 @@ use crate::{HealthResponse, MetaResponse};
         crate::owner::comms_handlers::worker_post_comms_message,
         crate::owner::comms_handlers::worker_invite_comms_participant,
         crate::owner::comms_handlers::worker_escalate_comms_room,
-        crate::owner::comms_handlers::worker_close_comms_room
+        crate::owner::comms_handlers::worker_close_comms_room,
+        crate::owner::questions::worker_create_agent_question
     ),
     components(
         schemas(
@@ -501,7 +508,18 @@ use crate::{HealthResponse, MetaResponse};
             WorkerOpenCommsRoomResponse,
             WorkerEscalateCommsRoomRequest,
             WorkerEscalateCommsRoomResponse,
-            WorkerCloseCommsRoomRequest
+            WorkerCloseCommsRoomRequest,
+            AgentQuestionOption,
+            AgentQuestionPrompt,
+            AgentQuestionAnswer,
+            AgentQuestionStatus,
+            AgentQuestionSourceKind,
+            AgentQuestionItem,
+            WorkerAgentQuestionOptionInput,
+            WorkerAgentQuestionPromptInput,
+            WorkerCreateAgentQuestionRequest,
+            WorkerCreateAgentQuestionResponse,
+            AnswerAgentQuestionRequest
         )
     ),
     modifiers(&SecurityAddon),

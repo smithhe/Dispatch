@@ -831,6 +831,18 @@ pub struct InboxCardItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub comms_room_id: Option<dispatch_core::RoomId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub source_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub chat_session_id: Option<ChatSessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub question_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub deep_link_url: Option<String>,
     pub is_unknown_outcome_hold: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub follow_up_questions: Vec<InboxFollowUpQuestion>,
@@ -1647,6 +1659,9 @@ pub struct AgentChatSessionSummary {
     /// Number of unresolved pending approval/decision cards linked to this chat session.
     #[serde(default)]
     pub pending_approval_count: u32,
+    /// Number of unresolved pending inline questions linked to this chat session.
+    #[serde(default)]
+    pub pending_question_count: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub repository: Option<String>,
@@ -1840,6 +1855,9 @@ pub struct AgentChatSessionDetailResponse {
     /// Sub-agent activity entries folded from session events.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sub_agents: Vec<ChatSubAgentItem>,
+    /// Inline agent questions asked in this session (or bridged from child comms rooms).
+    #[serde(default)]
+    pub questions: Vec<AgentQuestionItem>,
 }
 
 /// Request body for `PATCH /api/v1/chat/sessions/{session_id}`.
@@ -2122,6 +2140,9 @@ pub struct OrgChatStreamEvent {
     /// Number of unresolved pending approval/decision cards linked to this chat session.
     #[serde(default)]
     pub pending_approval_count: u32,
+    /// Number of unresolved pending inline questions linked to this chat session.
+    #[serde(default)]
+    pub pending_question_count: u32,
     pub last_read_seq: i64,
     pub latest_event_seq: i64,
     #[serde(default)]
@@ -2140,4 +2161,235 @@ pub struct OrgChatStreamEvent {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_turn_ids: Vec<ChatTurnId>,
     pub timestamp: DateTime<Utc>,
+}
+
+// ---------------------------------------------------------------------------
+// Inline Agent Questions (`ask_question`) DTOs
+// ---------------------------------------------------------------------------
+
+fn default_allow_custom_true() -> bool {
+    true
+}
+
+/// Selectable choice presented inside an inline [`AgentQuestionPrompt`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AgentQuestionOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub recommended: bool,
+}
+
+/// Single structured prompt inside an inline [`AgentQuestionItem`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AgentQuestionPrompt {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub header: Option<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub multi_select: bool,
+    #[serde(default = "default_allow_custom_true")]
+    pub allow_custom: bool,
+    #[serde(default)]
+    pub options: Vec<AgentQuestionOption>,
+}
+
+/// Owner answer corresponding to a single [`AgentQuestionPrompt`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentQuestionAnswer {
+    pub question_id: String,
+    #[serde(default)]
+    pub selected_option_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub custom_text: Option<String>,
+}
+
+/// Lifecycle state of an inline [`AgentQuestionItem`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentQuestionStatus {
+    Pending,
+    Answered,
+    Dismissed,
+}
+
+impl AgentQuestionStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Answered => "answered",
+            Self::Dismissed => "dismissed",
+        }
+    }
+}
+
+impl std::fmt::Display for AgentQuestionStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for AgentQuestionStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "pending" => Ok(Self::Pending),
+            "answered" => Ok(Self::Answered),
+            "dismissed" => Ok(Self::Dismissed),
+            other => Err(format!("invalid agent question status: {other}")),
+        }
+    }
+}
+
+/// Origin surface of an inline [`AgentQuestionItem`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentQuestionSourceKind {
+    Chat,
+    Comms,
+}
+
+impl AgentQuestionSourceKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Comms => "comms",
+        }
+    }
+}
+
+impl std::fmt::Display for AgentQuestionSourceKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for AgentQuestionSourceKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "chat" => Ok(Self::Chat),
+            "comms" => Ok(Self::Comms),
+            other => Err(format!("invalid agent question source kind: {other}")),
+        }
+    }
+}
+
+/// Persisted inline agent question surfaced in `/chat`, `/comms`, and `/inbox` triage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AgentQuestionItem {
+    pub id: String,
+    pub org_id: OrgId,
+    pub source_kind: AgentQuestionSourceKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub chat_session_id: Option<ChatSessionId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub comms_room_id: Option<dispatch_core::RoomId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub comms_room_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub turn_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub escalation_card_id: Option<DecisionCardId>,
+    pub asked_by_agent_id: AgentId,
+    pub asked_by_agent_name: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub context: Option<String>,
+    pub questions: Vec<AgentQuestionPrompt>,
+    pub status: AgentQuestionStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub answers: Option<Vec<AgentQuestionAnswer>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub answer_note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub answered_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Option input supplied by a worker calling `POST /api/v1/worker/questions`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerAgentQuestionOptionInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub recommended: bool,
+}
+
+/// Prompt input supplied by a worker calling `POST /api/v1/worker/questions`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerAgentQuestionPromptInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub header: Option<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub multi_select: bool,
+    #[serde(default = "default_allow_custom_true")]
+    pub allow_custom: bool,
+    #[serde(default)]
+    pub options: Vec<WorkerAgentQuestionOptionInput>,
+}
+
+/// Request payload for `POST /api/v1/worker/questions`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerCreateAgentQuestionRequest {
+    pub title: String,
+    #[serde(default)]
+    pub context: Option<String>,
+    pub questions: Vec<WorkerAgentQuestionPromptInput>,
+    #[serde(default)]
+    pub room_id: Option<dispatch_core::RoomId>,
+    #[serde(default)]
+    pub chat_session_id: Option<ChatSessionId>,
+}
+
+/// Immediate non-blocking yield response returned by `POST /api/v1/worker/questions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct WorkerCreateAgentQuestionResponse {
+    pub question_id: String,
+    pub status: String,
+    pub source_kind: AgentQuestionSourceKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub chat_session_id: Option<ChatSessionId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub comms_room_id: Option<dispatch_core::RoomId>,
+    pub instruction: String,
+}
+
+/// Request payload for `POST /api/v1/questions/{question_id}/answer`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerAgentQuestionRequest {
+    pub answers: Vec<AgentQuestionAnswer>,
+    #[serde(default)]
+    pub note: Option<String>,
 }

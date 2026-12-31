@@ -1376,6 +1376,47 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/questions/{question_id}/answer": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/questions/{question_id}/answer` — validates and records the owner's answers
+         *     atomically (`409 Conflict` if already answered or dismissed), delivers them to the originating
+         *     `/chat` session or `/comms` room, and resumes agent execution.
+         */
+        post: operations["answer_agent_question"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/questions/{question_id}/dismiss": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/questions/{question_id}/dismiss` — atomically dismisses a pending inline agent
+         *     question (`409 Conflict` if already answered or dismissed) and emits `question_answered`.
+         */
+        post: operations["dismiss_agent_question"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/routines": {
         parameters: {
             query?: never;
@@ -1765,6 +1806,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/worker/questions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/worker/questions` — creates an inline structured question scoped strictly to the
+         *     caller's cryptographically bound `/chat` turn or `/comms` room turn and returns immediately.
+         */
+        post: operations["worker_create_agent_question"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/worker/tasks/{ticket_id}/artifacts": {
         parameters: {
             query?: never;
@@ -1996,6 +2057,8 @@ export interface components {
              * @description Sequence number of the earliest message included in `messages`, if any.
              */
             oldest_seq?: number;
+            /** @description Inline agent questions asked in this session (or bridged from child comms rooms). */
+            questions?: components["schemas"]["AgentQuestionItem"][];
             session: components["schemas"]["AgentChatSessionSummary"];
             /** @description Sub-agent activity entries folded from session events. */
             sub_agents?: components["schemas"]["ChatSubAgentItem"][];
@@ -2031,6 +2094,11 @@ export interface components {
              * @description Number of unresolved pending approval/decision cards linked to this chat session.
              */
             pending_approval_count?: number;
+            /**
+             * Format: int32
+             * @description Number of unresolved pending inline questions linked to this chat session.
+             */
+            pending_question_count?: number;
             pinned: boolean;
             product_id?: components["schemas"]["ProductId"];
             product_name?: string;
@@ -2173,6 +2241,63 @@ export interface components {
             /** Format: int64 */
             total_agents: number;
         };
+        /** @description Owner answer corresponding to a single [`AgentQuestionPrompt`]. */
+        AgentQuestionAnswer: {
+            custom_text?: string;
+            question_id: string;
+            selected_option_ids?: string[];
+        };
+        /** @description Persisted inline agent question surfaced in `/chat`, `/comms`, and `/inbox` triage. */
+        AgentQuestionItem: {
+            answer_note?: string;
+            /** Format: date-time */
+            answered_at?: string;
+            answers?: components["schemas"]["AgentQuestionAnswer"][];
+            asked_by_agent_id: components["schemas"]["AgentId"];
+            asked_by_agent_name: string;
+            chat_session_id?: components["schemas"]["ChatSessionId"];
+            comms_room_id?: components["schemas"]["RoomId"];
+            comms_room_title?: string;
+            context?: string;
+            /** Format: date-time */
+            created_at: string;
+            escalation_card_id?: components["schemas"]["DecisionCardId"];
+            id: string;
+            org_id: components["schemas"]["OrgId"];
+            questions: components["schemas"]["AgentQuestionPrompt"][];
+            source_kind: components["schemas"]["AgentQuestionSourceKind"];
+            status: components["schemas"]["AgentQuestionStatus"];
+            title: string;
+            turn_id?: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        /** @description Selectable choice presented inside an inline [`AgentQuestionPrompt`]. */
+        AgentQuestionOption: {
+            description?: string;
+            id: string;
+            label: string;
+            recommended?: boolean;
+        };
+        /** @description Single structured prompt inside an inline [`AgentQuestionItem`]. */
+        AgentQuestionPrompt: {
+            allow_custom?: boolean;
+            header?: string;
+            id: string;
+            multi_select?: boolean;
+            options?: components["schemas"]["AgentQuestionOption"][];
+            prompt: string;
+        };
+        /**
+         * @description Origin surface of an inline [`AgentQuestionItem`].
+         * @enum {string}
+         */
+        AgentQuestionSourceKind: "chat" | "comms";
+        /**
+         * @description Lifecycle state of an inline [`AgentQuestionItem`].
+         * @enum {string}
+         */
+        AgentQuestionStatus: "pending" | "answered" | "dismissed";
         /** @description Non-secret metadata for an agent's worker bearer token. */
         AgentWorkerTokenMetadata: {
             active: boolean;
@@ -2196,6 +2321,11 @@ export interface components {
          * @enum {string}
          */
         AiChatRole: "user" | "assistant";
+        /** @description Request payload for `POST /api/v1/questions/{question_id}/answer`. */
+        AnswerAgentQuestionRequest: {
+            answers: components["schemas"]["AgentQuestionAnswer"][];
+            note?: string | null;
+        };
         /** @description Individual attention item surfaced in `GET /api/v1/dashboard`. */
         AttentionItem: {
             /** Format: date-time */
@@ -2357,7 +2487,7 @@ export interface components {
          *     `agent_chat_events`.
          * @enum {string}
          */
-        ChatTurnEventKind: "turn_started" | "delta_text" | "tool_call_started" | "tool_call_completed" | "approval_requested" | "approval_resolved" | "checkpoint_created" | "context_usage_updated" | "context_compacted" | "sub_agent_updated" | "comms_room_opened" | "turn_completed" | "turn_interrupted" | "turn_failed";
+        ChatTurnEventKind: "turn_started" | "delta_text" | "tool_call_started" | "tool_call_completed" | "approval_requested" | "approval_resolved" | "checkpoint_created" | "context_usage_updated" | "context_compacted" | "sub_agent_updated" | "comms_room_opened" | "comms_room_closed" | "question_requested" | "question_answered" | "turn_completed" | "turn_interrupted" | "turn_failed";
         /** @description Strongly typed interactive agent chat turn identifier. */
         ChatTurnId: string;
         /** @description Response returned by `GET /api/v1/chat/sessions/{session_id}/turns`. */
@@ -2453,6 +2583,7 @@ export interface components {
             events: components["schemas"]["CommsEventItem"][];
             messages: components["schemas"]["CommsMessageItem"][];
             participants: components["schemas"]["CommsParticipantItem"][];
+            questions?: components["schemas"]["AgentQuestionItem"][];
             room: components["schemas"]["CommsRoomSummary"];
             turns: components["schemas"]["CommsTurnItem"][];
         };
@@ -2494,6 +2625,8 @@ export interface components {
             parent_chat_session_id?: components["schemas"]["ChatSessionId"];
             participants: components["schemas"]["CommsParticipantSummary"][];
             pause_reason?: string;
+            /** Format: int32 */
+            pending_question_count?: number;
             product_id?: components["schemas"]["ProductId"];
             project_id?: components["schemas"]["ProjectId"];
             status: components["schemas"]["CommsRoomStatus"];
@@ -2922,9 +3055,11 @@ export interface components {
         /** @description Human-action-only Decision Inbox card with structured decision context. */
         InboxCardItem: {
             after_your_answer: string;
+            chat_session_id?: components["schemas"]["ChatSessionId"];
             comms_room_id?: components["schemas"]["RoomId"];
             /** Format: date-time */
             created_at: string;
+            deep_link_url?: string;
             evidence: components["schemas"]["InboxEvidenceItem"][];
             execution_id?: components["schemas"]["ExecutionId"];
             follow_up_questions?: components["schemas"]["InboxFollowUpQuestion"][];
@@ -2939,6 +3074,7 @@ export interface components {
             product_name?: string;
             project_id?: components["schemas"]["ProjectId"];
             project_title?: string;
+            question_id?: string;
             recommendation: string;
             repository?: string;
             requested_by?: components["schemas"]["AgentId"];
@@ -2946,6 +3082,7 @@ export interface components {
             resolution?: components["schemas"]["InboxResolutionSummary"];
             /** Format: date-time */
             resolved_at?: string;
+            source_kind?: string;
             status: components["schemas"]["InboxCardStatus"];
             target_environment?: components["schemas"]["TargetEnvironment"];
             ticket_id?: components["schemas"]["TicketId"];
@@ -3132,6 +3269,11 @@ export interface components {
              * @description Number of unresolved pending approval/decision cards linked to this chat session.
              */
             pending_approval_count?: number;
+            /**
+             * Format: int32
+             * @description Number of unresolved pending inline questions linked to this chat session.
+             */
+            pending_question_count?: number;
             session_id: components["schemas"]["ChatSessionId"];
             /** Format: date-time */
             snoozed_until?: string;
@@ -4103,6 +4245,22 @@ export interface components {
             title?: string | null;
             verified?: boolean | null;
         };
+        /** @description Option input supplied by a worker calling `POST /api/v1/worker/questions`. */
+        WorkerAgentQuestionOptionInput: {
+            description?: string | null;
+            id?: string | null;
+            label: string;
+            recommended?: boolean;
+        };
+        /** @description Prompt input supplied by a worker calling `POST /api/v1/worker/questions`. */
+        WorkerAgentQuestionPromptInput: {
+            allow_custom?: boolean;
+            header?: string | null;
+            id?: string | null;
+            multi_select?: boolean;
+            options?: components["schemas"]["WorkerAgentQuestionOptionInput"][];
+            prompt: string;
+        };
         /**
          * @description Artifact retention category accepted from workers.
          * @enum {string}
@@ -4166,6 +4324,23 @@ export interface components {
             ticket_id: components["schemas"]["TicketId"];
             topic: string;
         };
+        /** @description Request payload for `POST /api/v1/worker/questions`. */
+        WorkerCreateAgentQuestionRequest: {
+            chat_session_id?: components["schemas"]["ChatSessionId"] | null;
+            context?: string | null;
+            questions: components["schemas"]["WorkerAgentQuestionPromptInput"][];
+            room_id?: components["schemas"]["RoomId"] | null;
+            title: string;
+        };
+        /** @description Immediate non-blocking yield response returned by `POST /api/v1/worker/questions`. */
+        WorkerCreateAgentQuestionResponse: {
+            chat_session_id?: components["schemas"]["ChatSessionId"];
+            comms_room_id?: components["schemas"]["RoomId"];
+            instruction: string;
+            question_id: string;
+            source_kind: components["schemas"]["AgentQuestionSourceKind"];
+            status: string;
+        };
         /** @description Request payload for `POST /api/v1/worker/tasks/{ticket_id}/child-tickets`. */
         WorkerCreateChildTicketRequest: {
             assigned_agent_id?: components["schemas"]["AgentId"] | null;
@@ -4196,6 +4371,7 @@ export interface components {
             options?: string[];
             question?: string | null;
             reason: string;
+            recommended_option?: string | null;
         };
         /** @description Response returned by `POST /api/v1/worker/comms/rooms/{room_id}/escalate`. */
         WorkerEscalateCommsRoomResponse: {
@@ -9300,6 +9476,150 @@ export interface operations {
             };
         };
     };
+    answer_agent_question: {
+        parameters: {
+            query?: {
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Inline agent question identifier */
+                question_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AnswerAgentQuestionRequest"];
+            };
+        };
+        responses: {
+            /** @description Question answered and delivered back to the agent */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentQuestionItem"];
+                };
+            };
+            /** @description Invalid answer payload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Question or organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Question has already been answered or dismissed */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    dismiss_agent_question: {
+        parameters: {
+            query?: {
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Inline agent question identifier */
+                question_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Question dismissed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentQuestionItem"];
+                };
+            };
+            /** @description Invalid question_id or query parameters */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Question or organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Question has already been answered or dismissed */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     list_routines: {
         parameters: {
             query?: {
@@ -10881,6 +11201,75 @@ export interface operations {
             };
             /** @description Worker bearer authentication required */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    worker_create_agent_question: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkerCreateAgentQuestionRequest"];
+            };
+        };
+        responses: {
+            /** @description Question created and delivered to owner; worker should yield and wait */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkerCreateAgentQuestionResponse"];
+                };
+            };
+            /** @description Invalid question payload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Worker bearer authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Token scope mismatch or worker not authorized for target chat/room */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Chat session or comms room not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Target chat session is archived or comms room is not active */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

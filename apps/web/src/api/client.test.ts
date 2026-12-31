@@ -1257,6 +1257,43 @@ describe("createApiClient", () => {
     await expect(client.listAgentModels("../bad")).rejects.toThrow(TypeError);
   });
 
+  it("answers and dismisses agent questions with CSRF, org scope, and ID validation", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () =>
+      jsonResponse({ id: "q_1", status: "answered" }),
+    );
+    const client = createApiClient({
+      baseUrl: "http://127.0.0.1:8080",
+      fetchImpl,
+      getCsrfToken: () => "csrf_token_123",
+    });
+    const body = {
+      answers: [{ question_id: "plan", selected_option_ids: ["canary"] }],
+      note: "Go",
+    };
+    await client.answerQuestion("q_1", body, { orgId: "org_demo" });
+    await client.dismissQuestion("q_2");
+
+    const [answer, dismiss] = fetchImpl.mock.calls;
+    expect(answer![0]).toBe(
+      "http://127.0.0.1:8080/api/v1/questions/q_1/answer?org_id=org_demo",
+    );
+    expect(answer![1]?.method).toBe("POST");
+    expect(JSON.parse(String(answer![1]?.body))).toEqual(body);
+    expect(dismiss![0]).toBe(
+      "http://127.0.0.1:8080/api/v1/questions/q_2/dismiss",
+    );
+    expect(dismiss![1]?.method).toBe("POST");
+    for (const [, init] of [answer!, dismiss!]) {
+      expect((init?.headers as Headers).get(CSRF_HEADER_NAME)).toBe(
+        "csrf_token_123",
+      );
+    }
+
+    await expect(client.answerQuestion("../x", body)).rejects.toThrow();
+    await expect(client.dismissQuestion("")).rejects.toThrow();
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
   it("wires updateTeam and all Agent Comms REST & SSE endpoints with CSRF and ID validation", async () => {
     const fetchMock = vi.fn(
       async (input: RequestInfo | URL, _init?: RequestInit) => {

@@ -18,8 +18,16 @@ import {
   type MentionPaletteEntry,
   type SlashPaletteEntry,
 } from "../components/ChatComposer";
+import { InlineQuestionCard } from "../components/InlineQuestionCard";
 import { ModalLayer } from "../components/ModalLayer";
 import { SafeMarkdown } from "../components/SafeMarkdown";
+import {
+  isAgentQuestionItem,
+  questionElementId,
+  upsertAgentQuestion,
+  useAgentQuestionActions,
+} from "../lib/agentQuestions";
+import { roomNeedsAttention } from "../lib/commsRooms";
 import { assignSpeakerSlots } from "../lib/commsSpeakers";
 import {
   formatActionName,
@@ -27,6 +35,11 @@ import {
   formatRelativeTime,
 } from "../lib/format";
 import { formatAgentRoleLabel } from "../lib/formatRole";
+import {
+  snapshotRoom,
+  useGlobalCommsStream,
+  type CommsStreamListener,
+} from "../lib/globalCommsStream";
 import {
   MAX_MENTIONS,
   completeMention,
@@ -40,6 +53,7 @@ import {
 } from "../lib/mentions";
 import { formatModelDisplayLabel } from "../lib/modelOptions";
 import type {
+  AgentQuestionItem,
   CommsEventItem,
   CommsMessageItem,
   CommsParticipantItem,
@@ -59,13 +73,15 @@ const TRANSCRIPT_PIN_THRESHOLD_PX = 64;
 const NOTICE_JUMP_START_MS = 1000;
 const NOTICE_JUMP_IDLE_MS = 200;
 
-type NoticeJumpKind = "failed" | "cancelled" | "approval";
+type NoticeJumpKind = "failed" | "cancelled" | "approval" | "question";
 
 export type CommsRoomBucket = "all" | "needs_input" | "active" | "closed";
 
 export interface AgentCommsSearchParams {
   room?: string;
   status?: CommsRoomBucket;
+  /** Inline question to scroll to in the open room. */
+  question?: string;
 }
 
 /** A mention query the owner closed, by Escape or by completing it. */
@@ -213,16 +229,6 @@ function renderHighlightedText(text: string, query: string) {
   );
 }
 
-function isRoomSummaryObject(value: unknown): value is CommsRoomSummary {
-  const rec = asRecord(value);
-  return (
-    typeof rec.id === "string" &&
-    typeof rec.title === "string" &&
-    typeof rec.status === "string" &&
-    Array.isArray(rec.participants)
-  );
-}
-
 function isCommsMessageObject(value: unknown): value is CommsMessageItem {
   const rec = asRecord(value);
   return (
@@ -257,7 +263,8 @@ function parsePersistedTools(
 type TranscriptEntry =
   | { kind: "message"; message: CommsMessageItem }
   | { kind: "notice"; turn: CommsTurnItem }
-  | { kind: "approval"; card: CommsApprovalCardState };
+  | { kind: "approval"; card: CommsApprovalCardState }
+  | { kind: "question"; question: AgentQuestionItem };
 
 function parseTimestamp(value: string | null | undefined): number | null {
   const t = value ? Date.parse(value) : Number.NaN;
@@ -265,13 +272,14 @@ function parseTimestamp(value: string | null | undefined): number | null {
 }
 
 /**
- * Messages in `seq` order, with each failed/cancelled turn notice and approval card
- * placed by time but never ahead of the message that triggered its turn.
+ * Messages in `seq` order, with each failed/cancelled turn notice, approval card, and
+ * question placed by time but never ahead of the message that triggered its turn.
  */
 function buildTranscriptTimeline(
   messages: CommsMessageItem[],
   noticeTurns: CommsTurnItem[],
   approvalCards: CommsApprovalCardState[],
+  questions: AgentQuestionItem[],
   turnsById: ReadonlyMap<string, CommsTurnItem>,
 ): TranscriptEntry[] {
   const positioned: {
@@ -312,19 +320,35 @@ function buildTranscriptTimeline(
       id: turn.id,
     });
   }
-  for (const card of approvalCards) {
-    const triggerId = card.turnId
-      ? turnsById.get(card.turnId)?.triggered_by_message_id
+  const placeTurnCard = (
+    entry: TranscriptEntry,
+    id: string,
+    turnId: string | undefined,
+    createdAtIso: string,
+  ) => {
+    const triggerId = turnId
+      ? turnsById.get(turnId)?.triggered_by_message_id
       : undefined;
     const trigger = triggerId ? messageById.get(triggerId) : undefined;
-    const createdAt = parseTimestamp(card.createdAt) ?? 0;
+    const createdAt = parseTimestamp(createdAtIso) ?? 0;
     positioned.push({
-      entry: { kind: "approval", card },
+      entry,
       at: Math.max(createdAt, trigger?.at ?? 0),
       seq: trigger?.seq ?? Number.MAX_SAFE_INTEGER,
       createdAt,
-      id: card.key,
+      id,
     });
+  };
+  for (const card of approvalCards) {
+    placeTurnCard({ kind: "approval", card }, card.key, card.turnId, card.createdAt);
+  }
+  for (const question of questions) {
+    placeTurnCard(
+      { kind: "question", question },
+      question.id,
+      question.turn_id,
+      question.created_at,
+    );
   }
   return positioned
     .sort((a, b) => {
@@ -1242,14 +1266,14 @@ export function AgentCommsView({
   }, [rooms, searchQuery]);
 
   const needsInputRooms = useMemo(
-    () =>
-      filteredRooms.filter(
-        (r) => r.status === "needs_owner_input" || r.status === "paused",
-      ),
+    () => filteredRooms.filter(roomNeedsAttention),
     [filteredRooms],
   );
   const activeRooms = useMemo(
-    () => filteredRooms.filter((r) => r.status === "active"),
+    () =>
+      filteredRooms.filter(
+        (r) => r.status === "active" && !roomNeedsAttention(r),
+      ),
     [filteredRooms],
   );
   const closedRooms = useMemo(
@@ -1390,12 +1414,22 @@ export function AgentCommsView({
     }
   }, [detailQuery.data, effectiveRoomId]);
 
-  // Live org-scoped SSE subscription for `/api/v1/comms/events/stream`
+  const sharedStream = useGlobalCommsStream();
+  const subscribeShared = sharedStream?.subscribe;
+  const scheduleSharedRoomsRefresh = sharedStream?.scheduleRoomsRefresh;
+  // The shell picks the org of the shared stream.
+  const ownStreamOrgId = sharedStream ? undefined : orgId;
+
+  // Live `/api/v1/comms/events/stream` updates, over the shell's connection when there is one
   useEffect(() => {
     let sawDisconnect = false;
     let invalidateRoomsTimer: number | null = null;
     const seenSnapshotRoomIds = new Set<string>();
     const scheduleRoomsRefresh = () => {
+      if (scheduleSharedRoomsRefresh) {
+        scheduleSharedRoomsRefresh();
+        return;
+      }
       if (invalidateRoomsTimer !== null) return;
       invalidateRoomsTimer = window.setTimeout(() => {
         invalidateRoomsTimer = null;
@@ -1475,6 +1509,14 @@ export function AgentCommsView({
       });
     };
 
+    // The shell already refreshes these for every event on its stream.
+    const refreshOwnerQueues = () => {
+      if (subscribeShared) return;
+      void queryClient.invalidateQueries({ queryKey: ["inbox"] });
+      void queryClient.invalidateQueries({ queryKey: ["decision-cards"] });
+      void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+    };
+
     const clearLiveTurn = (roomId: string, turnId: string) => {
       setLiveTurnEventsByRoom((prev) => {
         const roomTurns = prev[roomId];
@@ -1485,8 +1527,7 @@ export function AgentCommsView({
       });
     };
 
-    const subscription = api.openCommsEventsStream({
-      orgId,
+    const listener: Required<CommsStreamListener> = {
       onStateChange: (state) => {
         if (state === "reconnecting" || state === "error") {
           sawDisconnect = true;
@@ -1506,8 +1547,8 @@ export function AgentCommsView({
 
         switch (event.event_type) {
           case "room_snapshot": {
-            const roomSnap = payload.room;
-            if (isRoomSummaryObject(roomSnap)) {
+            const roomSnap = snapshotRoom(event);
+            if (roomSnap) {
               setLiveRoomSnapshots((prev) => ({
                 ...prev,
                 [roomSnap.id]: roomSnap,
@@ -1527,7 +1568,9 @@ export function AgentCommsView({
                   cachedRoom.status !== roomSnap.status ||
                   cachedRoom.turn_count !== roomSnap.turn_count ||
                   cachedRoom.active_turn_count !== roomSnap.active_turn_count ||
-                  cachedRoom.message_count !== roomSnap.message_count);
+                  cachedRoom.message_count !== roomSnap.message_count ||
+                  (cachedRoom.pending_question_count ?? 0) !==
+                    (roomSnap.pending_question_count ?? 0));
               if (hasSeenSnapshot || snapshotDiffersFromDetail) {
                 // Rooms that are not open are only marked stale, and refetch when opened.
                 void queryClient.invalidateQueries({
@@ -1622,11 +1665,27 @@ export function AgentCommsView({
             void queryClient.invalidateQueries({
               queryKey: ["comms-room-detail", roomId],
             });
-            void queryClient.invalidateQueries({ queryKey: ["inbox"] });
+            refreshOwnerQueues();
+            break;
+          }
+          case "question_requested":
+          case "question_answered": {
+            const { question } = payload;
+            if (isAgentQuestionItem(question)) {
+              queryClient.setQueryData<CommsRoomDetailResponse>(
+                ["comms-room-detail", roomId],
+                (prev) =>
+                  prev && {
+                    ...prev,
+                    questions: upsertAgentQuestion(prev.questions, question),
+                  },
+              );
+            }
+            scheduleRoomsRefresh();
             void queryClient.invalidateQueries({
-              queryKey: ["decision-cards"],
+              queryKey: ["comms-room-detail", roomId],
             });
-            void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+            refreshOwnerQueues();
             break;
           }
           case "room_created":
@@ -1646,16 +1705,28 @@ export function AgentCommsView({
             break;
         }
       },
-    });
+    };
+
+    const ownSubscription = subscribeShared
+      ? null
+      : api.openCommsEventsStream({ orgId: ownStreamOrgId, ...listener });
+    const unsubscribeShared = subscribeShared?.(listener);
 
     return () => {
       if (invalidateRoomsTimer !== null) {
         window.clearTimeout(invalidateRoomsTimer);
         invalidateRoomsTimer = null;
       }
-      subscription.close();
+      ownSubscription?.close();
+      unsubscribeShared?.();
     };
-  }, [api, orgId, queryClient]);
+  }, [
+    api,
+    ownStreamOrgId,
+    queryClient,
+    scheduleSharedRoomsRefresh,
+    subscribeShared,
+  ]);
 
   const newRoomParticipants = useMemo<MentionParticipant[]>(
     () =>
@@ -2119,6 +2190,10 @@ export function AgentCommsView({
     [detail, effectiveRoomId],
   );
 
+  const questions = useMemo(
+    () => (detail?.room.id === effectiveRoomId ? (detail.questions ?? []) : []),
+    [detail, effectiveRoomId],
+  );
   // Cards of a turn still on screen as a live overlay are shown inside it instead.
   const transcriptTimeline = useMemo(() => {
     const liveTurnIds = new Set(activeLiveTurns.map((t) => t.turnId));
@@ -2128,15 +2203,26 @@ export function AgentCommsView({
       approvalCards.filter(
         (card) => !card.turnId || !liveTurnIds.has(card.turnId),
       ),
+      questions,
       roomTurnsById,
     );
   }, [
     activeLiveTurns,
     approvalCards,
     detail,
+    questions,
     roomTurnsById,
     terminalNoticeTurns,
   ]);
+
+  const pendingQuestionIds = transcriptTimeline.flatMap((entry) =>
+    entry.kind === "question" && entry.question.status === "pending"
+      ? [questionElementId(entry.question.id)]
+      : [],
+  );
+  const questionActions = useAgentQuestionActions(orgId);
+  const linkedQuestionId =
+    effectiveRoomId === initialSearch.room ? initialSearch.question : undefined;
 
   // Taken from the timeline so the header pills step through notices in transcript order.
   const { failedNoticeTurns, cancelledNoticeTurns } = useMemo(() => {
@@ -2221,10 +2307,11 @@ export function AgentCommsView({
 
     // Scroll only the transcript: scrollIntoView would move its ancestors too.
     const elRect = el.getBoundingClientRect();
+    // Centered, or at its top when it is taller than the transcript.
     const centered =
       container.scrollTop +
       (elRect.top - container.getBoundingClientRect().top) -
-      (container.clientHeight - elRect.height) / 2;
+      Math.max(12, (container.clientHeight - elRect.height) / 2);
     const top = Math.min(
       Math.max(0, centered),
       Math.max(0, container.scrollHeight - container.clientHeight),
@@ -2241,6 +2328,7 @@ export function AgentCommsView({
     } else {
       container.scrollTop = top;
     }
+    if (kind === "question") el.focus({ preventScroll: true });
   }
 
   // Snap to the bottom when a room's detail first shows, then follow new content while pinned.
@@ -2251,6 +2339,24 @@ export function AgentCommsView({
       scrollTranscriptToBottom();
     }
   }, [loadedRoomId, detail, activeLiveTurns, approvalCards]);
+
+  // Bring a linked question into view once per link, overriding the snap to the bottom.
+  const scrolledQuestionRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!linkedQuestionId) {
+      scrolledQuestionRef.current = null;
+      return;
+    }
+    const linkKey = `${loadedRoomId ?? ""}:${linkedQuestionId}`;
+    if (
+      scrolledQuestionRef.current === linkKey ||
+      !questions.some((q) => q.id === linkedQuestionId)
+    ) {
+      return;
+    }
+    scrolledQuestionRef.current = linkKey;
+    jumpToNotice("question", [questionElementId(linkedQuestionId)]);
+  }, [linkedQuestionId, loadedRoomId, questions]);
 
   // Stay pinned when the transcript is resized (composer growth, banners) or content grows late.
   useEffect(() => {
@@ -2823,8 +2929,9 @@ export function AgentCommsView({
 
   function renderRoomRow(room: CommsRoomSummary) {
     const isSelected = effectiveRoomId === room.id;
-    const isNeedsAttention =
-      room.status === "needs_owner_input" || room.status === "paused";
+    const isNeedsAttention = roomNeedsAttention(room);
+    const hasPendingQuestion =
+      room.status !== "closed" && (room.pending_question_count ?? 0) > 0;
     const isClosed = room.status === "closed";
     const hasLiveTurn =
       room.active_turn_count > 0 ||
@@ -2892,7 +2999,7 @@ export function AgentCommsView({
               <span className="chat-hub-row-agent">
                 {renderHighlightedText(participantLabel, searchQuery)}
               </span>
-              {room.status === "needs_owner_input" ? (
+              {room.status === "needs_owner_input" || hasPendingQuestion ? (
                 <span className="chat-hub-row-status is-attention">
                   <span
                     className="chat-hub-row-status-dot"
@@ -3224,6 +3331,21 @@ export function AgentCommsView({
                         Limit Hit
                       </span>
                     ) : null}
+                    {pendingQuestionIds.length > 0 &&
+                    activeRoom.status !== "needs_owner_input" ? (
+                      <button
+                        type="button"
+                        className="pill pill-blocked comms-turn-notice-pill"
+                        aria-label={`Jump to unanswered question (${pendingQuestionIds.length} pending)`}
+                        onClick={() =>
+                          jumpToNotice("question", pendingQuestionIds)
+                        }
+                      >
+                        {pendingQuestionIds.length === 1
+                          ? "1 Question Pending"
+                          : `${pendingQuestionIds.length} Questions Pending`}
+                      </button>
+                    ) : null}
                     {pendingApprovalCards.length > 0 ? (
                       <button
                         type="button"
@@ -3291,6 +3413,21 @@ export function AgentCommsView({
                 </div>
 
                 <div className="header-actions">
+                  {activeRoom.parent_chat_session_id ? (
+                    <button
+                      type="button"
+                      className="header-action"
+                      onClick={() =>
+                        void navigate({
+                          to: "/chat",
+                          search: { session: activeRoom.parent_chat_session_id },
+                        })
+                      }
+                    >
+                      <ActionIcon name="back" />
+                      Back to Chat
+                    </button>
+                  ) : null}
                   {activeRoom.status === "active" ? (
                     <button
                       type="button"
@@ -3418,6 +3555,21 @@ export function AgentCommsView({
                     transcriptTimeline.map((entry) => {
                       if (entry.kind === "approval") {
                         return renderApprovalCard(entry.card);
+                      }
+                      if (entry.kind === "question") {
+                        const { question } = entry;
+                        return (
+                          <InlineQuestionCard
+                            key={`question-${question.id}`}
+                            question={question}
+                            className={speakerClass(
+                              question.asked_by_agent_id,
+                            ).trim()}
+                            highlighted={question.id === linkedQuestionId}
+                            onAnswer={questionActions.answer}
+                            onDismiss={questionActions.dismiss}
+                          />
+                        );
                       }
 
                       // Persisted failed / cancelled turn
@@ -3796,7 +3948,17 @@ export function AgentCommsView({
                       </p>
                     </div>
                     <div className="comms-pause-banner-actions">
-                      {activeRoom.escalation_card_id ? (
+                      {pendingQuestionIds.length > 0 ? (
+                        <button
+                          type="button"
+                          className="header-action is-accent"
+                          onClick={() =>
+                            jumpToNotice("question", pendingQuestionIds)
+                          }
+                        >
+                          Answer question
+                        </button>
+                      ) : activeRoom.escalation_card_id ? (
                         <button
                           type="button"
                           className="header-action is-accent"

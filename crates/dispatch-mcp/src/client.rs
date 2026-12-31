@@ -233,6 +233,15 @@ impl DispatchWorkerClient {
         self.send_json(Method::POST, &path, Some(body), true).await
     }
 
+    /// `POST /api/v1/worker/questions`
+    pub async fn ask_inline_question<B: Serialize>(
+        &self,
+        body: &B,
+    ) -> Result<Value, WorkerClientError> {
+        self.send_json(Method::POST, "/api/v1/worker/questions", Some(body), true)
+            .await
+    }
+
     async fn send_json<B, R>(
         &self,
         method: Method,

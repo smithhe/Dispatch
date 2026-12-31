@@ -32,6 +32,7 @@ import {
   getSessionUnreadCount,
   isSessionAttentionOrUnread,
   isSessionSnoozed,
+  sessionNeedsInput,
   mergeSessionSummary,
   parseCustomSnoozeIso,
   reconcileOrgChatEvent,
@@ -56,6 +57,8 @@ export interface ChatHubSearchParams {
   projectId?: string;
   ticketId?: string;
   bucket?: ChatHubBucket;
+  /** Inline question to scroll to in the open thread. */
+  question?: string;
 }
 
 const BUCKET_OPTIONS: readonly {
@@ -105,20 +108,23 @@ function getRowStatusIndicator(
     (!session.last_message_at ||
       (!Number.isNaN(lastMessageTs) && lastMessageTs <= snoozeTs));
 
-  const hasPendingApproval = (session.pending_approval_count ?? 0) > 0;
+  const needsInput = sessionNeedsInput(session);
   if (
     session.status === "active" &&
     snoozeExpiredUnsuperseded &&
-    (hasPendingApproval || Boolean(session.needs_attention) || unreadCount > 0)
+    (needsInput || Boolean(session.needs_attention) || unreadCount > 0)
   ) {
     return { label: "Woke up", tone: "attention" };
   }
   if (
     session.status === "active" &&
     !snoozed &&
-    (hasPendingApproval || session.needs_attention)
+    (needsInput || session.needs_attention)
   ) {
-    return { label: "Input needed", tone: "attention" };
+    return {
+      label: needsInput ? "Needs input" : "Needs attention",
+      tone: "attention",
+    };
   }
   if (session.status === "active" && !snoozed && unreadCount > 0) {
     return { label: "Unread", tone: "unread" };
@@ -1734,6 +1740,11 @@ export function ChatHubView({
             }
             onOpenCommsRoom={(roomId) =>
               void navigate({ to: "/comms", search: { room: roomId } })
+            }
+            linkedQuestionId={
+              selectedSessionId === initialSearch.session
+                ? initialSearch.question
+                : null
             }
           />
         </section>

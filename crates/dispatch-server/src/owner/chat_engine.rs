@@ -760,6 +760,17 @@ impl ChatRuntimeEngine {
         self.publish_org_event(org_event_from_session(session, kind, None, None));
     }
 
+    /// Publishes an event onto a `/chat` session's live stream and org stream.
+    pub fn publish_session_and_org_event(
+        &self,
+        session: &AgentChatSessionRecord,
+        event: &AgentChatEventItem,
+        kind: &str,
+    ) {
+        self.publish_session_event(event);
+        self.publish_org_event(org_event_from_session(session, kind, None, None));
+    }
+
     /// Publishes a `comms_room_opened` telemetry event onto a parent `/chat` session's live
     /// session stream and org stream so `/chat` renders a jump link chip immediately.
     pub fn publish_comms_room_opened(
@@ -767,13 +778,89 @@ impl ChatRuntimeEngine {
         session: &AgentChatSessionRecord,
         event: &AgentChatEventItem,
     ) {
-        self.publish_session_event(event);
+        self.publish_session_and_org_event(session, event, "comms_room_opened");
+    }
+
+    /// Enqueues a follow-up bridge turn on an active `/chat` session (used when answering inline
+    /// questions or reporting back after a child comms room closes) and starts the session worker.
+    ///
+    /// Returns `Ok(None)` without failing if the session or its agent is missing/inactive/archived.
+    pub async fn enqueue_bridge_followup_turn(
+        &self,
+        owner: &OwnerService,
+        auth: &AuthService,
+        ai_service: &WorkspaceAiService,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        content: String,
+    ) -> Result<Option<AgentChatTurnItem>, OwnerError> {
+        let Some((resolved_org_id, org_name)) = owner.resolve_org(Some(org_id.as_str())).await?
+        else {
+            return Ok(None);
+        };
+        let backend = owner.backend();
+        let Some(session) = backend
+            .get_chat_session(&resolved_org_id, session_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if session.status != dispatch_core::ChatSessionStatus::Active {
+            return Ok(None);
+        }
+        let Some(agent) = backend
+            .get_agent(&resolved_org_id, &session.agent_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if agent.status() != AgentStatus::Active {
+            return Ok(None);
+        }
+
+        let (redacted, _) = ai_service.redact_text(&content);
+        let safe_content = truncate_utf8_bytes(
+            redacted.replace('\0', "").trim(),
+            dispatch_core::MAX_CHAT_MESSAGE_CONTENT_LEN,
+        );
+        if safe_content.is_empty() {
+            return Ok(None);
+        }
+
+        let turn_id =
+            ChatTurnId::new(generate_random_hex_id("turn_")?).map_err(|_| OwnerError::Internal)?;
+        let owner_msg_id = ChatMessageId::new(generate_random_hex_id("cmsg_")?)
+            .map_err(|_| OwnerError::Internal)?;
+
+        let (session_rec, _owner_msg, turn_rec) = backend
+            .enqueue_chat_turn(&EnqueueChatTurnInput {
+                turn_id,
+                owner_message_id: owner_msg_id,
+                org_id: resolved_org_id.clone(),
+                session_id: session_id.clone(),
+                mode: ChatTurnMode::Send,
+                initial_status: ChatTurnStatus::Queued,
+                content: safe_content,
+            })
+            .await?;
+
         self.publish_org_event(org_event_from_session(
-            session,
-            "comms_room_opened",
-            None,
-            None,
+            &session_rec,
+            "turn_queued",
+            Some(turn_rec.id.clone()),
+            Some(turn_rec.status),
         ));
+
+        self.ensure_session_worker_running(
+            owner.clone(),
+            auth.clone(),
+            ai_service.clone(),
+            resolved_org_id,
+            org_name,
+            session_id.clone(),
+        );
+
+        Ok(Some(format_chat_turn(turn_rec)))
     }
 
     /// Recovers stale `running` turns left behind by a prior server crash/restart (finalizing them
@@ -4009,9 +4096,11 @@ impl ChatRuntimeEngine {
         {
             let label = format!("chat:{}:{}", session_id.as_str(), turn.turn_seq);
             match auth
-                .issue_worker_token(
+                .issue_chat_turn_worker_token(
                     org_id.clone(),
                     agent.id().clone(),
+                    session_id.clone(),
+                    turn.id.clone(),
                     Some(label),
                     Some(EPHEMERAL_CHAT_MCP_TOKEN_TTL_SECS),
                 )
@@ -5197,6 +5286,51 @@ fn sanitize_chat_event(
             },
             false,
         ),
+        ChatTurnEvent::CommsRoomClosed {
+            room_id,
+            title,
+            summary,
+            closed_by_agent_name,
+        } => (
+            ChatTurnEvent::CommsRoomClosed {
+                room_id,
+                title: redact(&title, dispatch_core::MAX_COMMS_ROOM_TITLE_LEN),
+                summary: summary.map(|s| redact(&s, 2000)),
+                closed_by_agent_name: closed_by_agent_name.map(|s| redact(&s, 128)),
+            },
+            true,
+        ),
+        ChatTurnEvent::QuestionRequested {
+            question_id,
+            source_kind,
+            comms_room_id,
+            comms_room_title,
+            title,
+        } => (
+            ChatTurnEvent::QuestionRequested {
+                question_id,
+                source_kind,
+                comms_room_id,
+                comms_room_title: comms_room_title
+                    .map(|s| redact(&s, dispatch_core::MAX_COMMS_ROOM_TITLE_LEN)),
+                title: redact(&title, 160),
+            },
+            true,
+        ),
+        ChatTurnEvent::QuestionAnswered {
+            question_id,
+            source_kind,
+            comms_room_id,
+            status,
+        } => (
+            ChatTurnEvent::QuestionAnswered {
+                question_id,
+                source_kind,
+                comms_room_id,
+                status,
+            },
+            false,
+        ),
         ChatTurnEvent::TurnCompleted { final_text, model } => (
             ChatTurnEvent::TurnCompleted {
                 final_text: redact(&final_text, dispatch_core::MAX_CHAT_MESSAGE_CONTENT_LEN),
@@ -5423,6 +5557,7 @@ pub(crate) fn org_event_from_session_with_turns(
         kind: kind.to_string(),
         needs_attention: session.needs_attention,
         pending_approval_count: session.pending_approval_count,
+        pending_question_count: session.pending_question_count,
         last_read_seq: session.last_read_seq,
         latest_event_seq: session.latest_event_seq,
         unread_count,

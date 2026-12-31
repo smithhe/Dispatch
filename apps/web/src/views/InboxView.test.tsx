@@ -118,8 +118,13 @@ function renderInbox(
     path: "/comms",
     component: () => <p>Comms page</p>,
   });
+  const chatRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/chat",
+    component: () => <p>Chat page</p>,
+  });
   const router = createRouter({
-    routeTree: rootRoute.addChildren([inboxRoute, commsRoute]),
+    routeTree: rootRoute.addChildren([inboxRoute, chatRoute, commsRoute]),
     history,
   });
   render(
@@ -408,7 +413,7 @@ describe("InboxView slow resolutions", () => {
     const gate = delayResolve(client);
     await viewer("b");
     await user.click(screen.getByRole("button", { name: "Accept" }));
-    await user.click(screen.getByRole("button", { name: "Open Agent Room" }));
+    await user.click(screen.getByRole("link", { name: "Open in Comms" }));
     await screen.findByText("Comms page");
 
     await act(async () => gate.open());
@@ -492,5 +497,113 @@ describe("InboxView decision packets", () => {
     ]);
     const lists = (await viewer("a")).querySelectorAll("ol");
     expect(lists[1]).toHaveAttribute("start", "2");
+  });
+});
+
+describe("InboxView cards from conversations", () => {
+  const decisionButton =
+    /^(Accept|Choose alternative|Request changes|Ask a question)$/;
+
+  it.each([
+    {
+      name: "a chat question",
+      card: {
+        source_kind: "chat",
+        chat_session_id: "chat_1",
+        question_id: "q_1",
+        deep_link_url: "/chat?session=chat_1&question=q_1",
+      },
+      badge: "Chat",
+      link: "Open in Chat",
+      href: "/chat?session=chat_1&question=q_1",
+    },
+    {
+      name: "a room question",
+      card: {
+        source_kind: "comms",
+        comms_room_id: "room_1",
+        question_id: "q_1",
+        deep_link_url: "/comms?room=room_1",
+        impact: "Room: Release sync",
+      },
+      badge: "Agent Comms",
+      link: "Open in Comms",
+      href: "/comms?room=room_1&question=q_1",
+    },
+    {
+      name: "a room escalation still linked to the chat that opened the room",
+      card: {
+        kind: "escalation_hold_resolution" as const,
+        source_kind: "comms",
+        comms_room_id: "room_1",
+        chat_session_id: "chat_1",
+        question_id: "q_1",
+        deep_link_url: "/chat?session=chat_1&question=q_1",
+        impact: "Room: Release sync",
+      },
+      badge: "Agent Comms",
+      link: "Open in Comms",
+      href: "/comms?room=room_1&question=q_1",
+    },
+  ])(
+    "previews $name and links to it instead of offering a decision",
+    async ({ card, badge, link, href }) => {
+      renderInbox([
+        makeCard("a", {
+          ...card,
+          requested_by_name: "Lead Engineer",
+          why_you: "Two regions are ready.",
+          evidence: [
+            { label: "Question", kind: "question", reference: "Ship today?" },
+          ],
+        }),
+      ]);
+      const triage = await screen.findByRole("region", {
+        name: "Conversation card: Title a",
+      });
+      expect(within(triage).getByText(badge)).toBeInTheDocument();
+      expect(triage).toHaveTextContent("from Lead Engineer");
+      expect(triage).toHaveTextContent("Ship today?");
+      expect(triage).toHaveTextContent("Two regions are ready.");
+      if (badge === "Agent Comms") {
+        expect(triage).toHaveTextContent("in Release sync");
+      }
+      expect(within(triage).getByRole("link", { name: link })).toHaveAttribute(
+        "href",
+        href,
+      );
+      expect(screen.queryByRole("button", { name: decisionButton })).toBeNull();
+      expect(
+        within(screen.getByRole("option", { name: /Title a/ })).getByText(badge),
+      ).toBeInTheDocument();
+    },
+  );
+
+  it.each([
+    ["ticket work", { source_kind: "ticket", ticket_id: "ticket_1" }, []],
+    [
+      "a room card with no open question",
+      { source_kind: "comms", comms_room_id: "room_1" },
+      ["/comms?room=room_1"],
+    ],
+  ])("keeps every decision control for %s", async (_, overrides, links) => {
+    renderInbox([makeCard("a", overrides)]);
+    const card = await viewer("a");
+    expect(
+      within(card)
+        .getAllByRole("button", { name: decisionButton })
+        .map((button) => button.textContent),
+    ).toEqual([
+      "Accept",
+      "Choose alternative",
+      "Request changes",
+      "Ask a question",
+    ]);
+    expect(
+      within(card)
+        .queryAllByRole("link", { name: "Open in Comms" })
+        .map((link) => link.getAttribute("href")),
+    ).toEqual(links);
+    expect(within(card).queryByRole("link", { name: "Open in Chat" })).toBeNull();
   });
 });

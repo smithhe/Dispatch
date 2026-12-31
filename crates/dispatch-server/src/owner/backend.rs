@@ -787,14 +787,25 @@ pub trait OwnerBackend: Send + Sync {
     ) -> Result<Option<AgentChatSessionRecord>, OwnerError>;
 
     /// Atomically advances `last_read_seq` over `approval_resolved_seq` and clears
-    /// `needs_attention` if and only if zero pending chat approvals remain and no newer
-    /// attention-requiring event arrived after `baseline_seq` (excluding `approval_resolved_seq`).
+    /// `needs_attention` if and only if zero pending chat approvals or questions remain and no
+    /// newer attention-requiring event arrived after `baseline_seq` (excluding
+    /// `approval_resolved_seq`).
     async fn clear_chat_session_attention_after_approval(
         &self,
         org_id: &OrgId,
         session_id: &ChatSessionId,
         baseline_seq: i64,
         approval_resolved_seq: i64,
+    ) -> Result<Option<AgentChatSessionRecord>, OwnerError>;
+
+    /// Atomically clears `needs_attention` on a chat session (without modifying `last_read_seq`)
+    /// if and only if zero pending approvals and zero pending questions remain and no newer
+    /// attention-requiring event arrived after `answered_seq`.
+    async fn clear_chat_session_attention_if_idle(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        answered_seq: i64,
     ) -> Result<Option<AgentChatSessionRecord>, OwnerError>;
 
     async fn set_chat_session_worktree_path(
@@ -1037,6 +1048,14 @@ pub trait OwnerBackend: Send + Sync {
         input: &EscalateCommsRoomInput,
     ) -> Result<EscalateCommsRoomResult, OwnerError>;
 
+    /// Atomically reverts a direct (non-card) `needs_owner_input` room escalation back to
+    /// `active` when follow-up question persistence fails, preventing orphaned paused rooms.
+    async fn revert_comms_room_direct_escalation(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<bool, OwnerError>;
+
     async fn continue_comms_room(
         &self,
         org_id: &OrgId,
@@ -1048,7 +1067,7 @@ pub trait OwnerBackend: Send + Sync {
         &self,
         org_id: &OrgId,
         room_id: &RoomId,
-    ) -> Result<Option<(CommsRoomRecord, u64)>, OwnerError>;
+    ) -> Result<Option<CloseCommsRoomResult>, OwnerError>;
 
     async fn append_comms_event(
         &self,
@@ -1115,6 +1134,98 @@ pub trait OwnerBackend: Send + Sync {
         room_id: &RoomId,
         turn_id: &RoomTurnId,
     ) -> Result<u64, OwnerError>;
+
+    // -----------------------------------------------------------------------
+    // Inline Agent Questions (`0017`)
+    // -----------------------------------------------------------------------
+
+    async fn create_agent_question(
+        &self,
+        req: CreateAgentQuestionRecord,
+    ) -> Result<super::types::AgentQuestionItem, OwnerError>;
+
+    async fn get_agent_question(
+        &self,
+        org_id: &OrgId,
+        question_id: &str,
+    ) -> Result<Option<super::types::AgentQuestionItem>, OwnerError>;
+
+    async fn list_agent_questions_for_chat(
+        &self,
+        org_id: &OrgId,
+        chat_session_id: &ChatSessionId,
+    ) -> Result<Vec<super::types::AgentQuestionItem>, OwnerError>;
+
+    async fn list_agent_questions_for_room(
+        &self,
+        org_id: &OrgId,
+        comms_room_id: &RoomId,
+    ) -> Result<Vec<super::types::AgentQuestionItem>, OwnerError>;
+
+    async fn list_pending_agent_questions_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<super::types::AgentQuestionItem>, OwnerError>;
+
+    async fn find_agent_question_by_escalation_card(
+        &self,
+        org_id: &OrgId,
+        escalation_card_id: &DecisionCardId,
+    ) -> Result<Option<super::types::AgentQuestionItem>, OwnerError>;
+
+    async fn answer_agent_question_atomic(
+        &self,
+        org_id: &OrgId,
+        question_id: &str,
+        answers: Vec<super::types::AgentQuestionAnswer>,
+        note: Option<String>,
+        answered_by_user_id: &str,
+        linked_card: Option<&LinkedEscalationCardResolution>,
+    ) -> Result<Option<super::types::AgentQuestionItem>, OwnerError>;
+
+    async fn dismiss_agent_question_atomic(
+        &self,
+        org_id: &OrgId,
+        question_id: &str,
+        dismissed_by_user_id: &str,
+        linked_card: Option<&LinkedEscalationCardResolution>,
+    ) -> Result<Option<super::types::AgentQuestionItem>, OwnerError>;
+
+    /// Compensating helper: resets a freshly `answered` question back to `pending` when
+    /// post-answer delivery fails so the owner can retry cleanly instead of stranding the answer.
+    /// For `Comms` questions whose room was concurrently closed (or removed), transitions the
+    /// question to `dismissed` (clearing recorded answers) instead of reopening onto a closed room.
+    async fn reopen_agent_question_after_delivery_error(
+        &self,
+        org_id: &OrgId,
+        question_id: &str,
+    ) -> Result<Option<super::types::AgentQuestionItem>, OwnerError>;
+}
+
+/// Optional linked escalation `DecisionCard` resolution settled atomically in the same
+/// transaction as answering or dismissing an inline `agent_questions` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedEscalationCardResolution {
+    pub card_id: DecisionCardId,
+    pub input: ResolveDecisionCardInput,
+}
+
+/// Validated input for creating a new inline `agent_questions` row.
+#[derive(Debug, Clone)]
+pub struct CreateAgentQuestionRecord {
+    pub id: String,
+    pub org_id: OrgId,
+    pub source_kind: super::types::AgentQuestionSourceKind,
+    pub chat_session_id: Option<ChatSessionId>,
+    pub comms_room_id: Option<RoomId>,
+    pub comms_room_title: Option<String>,
+    pub turn_id: Option<String>,
+    pub escalation_card_id: Option<DecisionCardId>,
+    pub asked_by_agent_id: AgentId,
+    pub asked_by_agent_name: String,
+    pub title: String,
+    pub context: Option<String>,
+    pub questions: Vec<super::types::AgentQuestionPrompt>,
 }
 
 /// Atomic team metadata/lead update evaluated under lock.
@@ -1336,6 +1447,10 @@ pub struct AppendCommsMessageInput {
     /// newer escalation cannot clobber the newer `escalation_card_id`, and a matching `paused`
     /// room can be resumed (extending `turn_limit` if needed) atomically under the same lock.
     pub expected_escalation_card_id: Option<DecisionCardId>,
+    /// When `true` alongside `resume_from_owner_input`, verifies atomically under the room
+    /// lock / transaction that `room.escalation_card_id.is_none()` and zero pending
+    /// `agent_questions` remain for the room before resuming `needs_owner_input -> active`.
+    pub require_no_escalation_card: bool,
     pub allow_non_active_for_close: bool,
     /// Optional room lifecycle events persisted atomically inside the same lock / transaction as
     /// the message append (and returned in `AppendCommsMessageResult.persisted_events`).
@@ -1372,6 +1487,18 @@ pub struct EscalateCommsRoomResult {
     pub room: CommsRoomRecord,
     pub escalation_card_id: Option<DecisionCardId>,
     pub already_escalated: bool,
+}
+
+/// Result of atomically closing a comms room.
+#[derive(Debug, Clone)]
+pub struct CloseCommsRoomResult {
+    pub room: CommsRoomRecord,
+    pub cancelled_queued_turns: u64,
+    /// `true` iff this call transitioned the room from a non-closed status to `closed`
+    /// under the room lock / transaction.
+    pub transitioned_to_closed: bool,
+    /// Pending inline `agent_questions` for this room atomically dismissed during close.
+    pub dismissed_questions: Vec<super::types::AgentQuestionItem>,
 }
 
 /// Input for enqueueing a durable `@mention` turn.
@@ -1733,6 +1860,7 @@ pub struct AgentChatSessionRecord {
     pub latest_event_seq: i64,
     pub needs_attention: bool,
     pub pending_approval_count: u32,
+    pub pending_question_count: u32,
     pub repository: Option<String>,
     pub base_ref: Option<String>,
     pub worktree_path: Option<String>,

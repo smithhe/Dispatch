@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::ToSchema;
 
-use super::types::OwnerAgentStatus;
+use super::types::{AgentQuestionItem, OwnerAgentStatus};
 
 /// Compact participant summary included in room lists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -91,6 +91,8 @@ pub struct CommsRoomSummary {
     pub latest_message_at: Option<DateTime<Utc>>,
     pub message_count: u64,
     pub active_turn_count: u64,
+    #[serde(default)]
+    pub pending_question_count: u32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -175,6 +177,8 @@ pub struct CommsRoomDetailResponse {
     pub messages: Vec<CommsMessageItem>,
     pub turns: Vec<CommsTurnItem>,
     pub events: Vec<CommsEventItem>,
+    #[serde(default)]
+    pub questions: Vec<AgentQuestionItem>,
 }
 
 /// Request payload for owner `POST /api/v1/comms/rooms`.
@@ -346,6 +350,8 @@ pub struct WorkerEscalateCommsRoomRequest {
     pub question: Option<String>,
     #[serde(default)]
     pub options: Vec<String>,
+    #[serde(default)]
+    pub recommended_option: Option<String>,
 }
 
 /// Response returned by `POST /api/v1/worker/comms/rooms/{room_id}/escalate`.

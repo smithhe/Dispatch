@@ -98,7 +98,19 @@ impl OwnerService {
         let status_filter = query.status.unwrap_or_default();
 
         let records = self.backend.list_decision_cards_for_org(&org_id).await?;
+        let pending_agent_questions = self
+            .backend
+            .list_pending_agent_questions_for_org(&org_id)
+            .await?;
         let ctx = self.load_inbox_enrichment(&org_id).await?;
+
+        let question_by_card_id: HashMap<&DecisionCardId, &super::types::AgentQuestionItem> =
+            pending_agent_questions
+                .iter()
+                .filter_map(|q| q.escalation_card_id.as_ref().map(|cid| (cid, q)))
+                .collect();
+        let existing_card_ids: std::collections::HashSet<&DecisionCardId> =
+            records.iter().map(|r| r.card.id()).collect();
 
         let mut pending_count = 0u64;
         let mut resolved_count = 0u64;
@@ -136,7 +148,210 @@ impl OwnerService {
                 continue;
             }
 
-            cards.push(ctx.format_card(rec));
+            let mut item = ctx.format_card(rec);
+            if let Some(ref rid) = item.comms_room_id {
+                item.source_kind = Some("comms".to_string());
+                item.chat_session_id = None;
+                if let Some(linked_q) = question_by_card_id.get(rec.card.id()) {
+                    item.question_id = Some(linked_q.id.clone());
+                    item.deep_link_url = Some(format!(
+                        "/comms?room={}&question={}",
+                        rid.as_str(),
+                        linked_q.id
+                    ));
+                } else {
+                    item.deep_link_url = Some(format!("/comms?room={}", rid.as_str()));
+                }
+            } else {
+                item.source_kind = Some("ticket".to_string());
+            }
+            cards.push(item);
+        }
+
+        // Option A lightweight triage projection: project pending `agent_questions` that are NOT
+        // already represented by an existing `DecisionCard` (including workspace-scoped `/chat`
+        // questions with `product_id: None`) so `/inbox` surfaces every pending owner question
+        // with zero double-counting.
+        let unlinked_questions: Vec<&super::types::AgentQuestionItem> = pending_agent_questions
+            .iter()
+            .filter(|q| {
+                !q.escalation_card_id
+                    .as_ref()
+                    .is_some_and(|cid| existing_card_ids.contains(cid))
+            })
+            .collect();
+
+        if !unlinked_questions.is_empty() {
+            let chat_sessions = self.backend.list_chat_sessions_for_org(&org_id).await?;
+            let chat_by_id: HashMap<&ChatSessionId, &super::backend::AgentChatSessionRecord> =
+                chat_sessions.iter().map(|s| (&s.id, s)).collect();
+            let mut room_by_id: HashMap<dispatch_core::RoomId, super::backend::CommsRoomRecord> =
+                HashMap::new();
+            let mut seen_room_ids: HashSet<&dispatch_core::RoomId> = HashSet::new();
+            for q in &unlinked_questions {
+                if let Some(ref rid) = q.comms_room_id
+                    && seen_room_ids.insert(rid)
+                    && let Some(room) = self.backend.get_comms_room(&org_id, rid).await?
+                {
+                    room_by_id.insert(rid.clone(), room);
+                }
+            }
+
+            for q in unlinked_questions {
+                pending_count += 1;
+
+                if !matches!(
+                    status_filter,
+                    InboxStatusFilter::Pending | InboxStatusFilter::All
+                ) {
+                    continue;
+                }
+                if let Some(kind_filter) = query.kind
+                    && kind_filter != OwnerDecisionCardKind::ClarificationQuestion
+                {
+                    continue;
+                }
+
+                let (resolved_product_id, resolved_project_id, resolved_ticket_id) =
+                    if let Some(ref rid) = q.comms_room_id
+                        && let Some(room) = room_by_id.get(rid)
+                    {
+                        (
+                            room.product_id.clone(),
+                            room.project_id.clone(),
+                            room.ticket_id.clone(),
+                        )
+                    } else if let Some(ref sid) = q.chat_session_id
+                        && let Some(session) = chat_by_id.get(sid)
+                    {
+                        (
+                            session.product_id.clone(),
+                            session.project_id.clone(),
+                            session.ticket_id.clone(),
+                        )
+                    } else {
+                        (None, None, None)
+                    };
+
+                if let Some(ref filter_pid) = product_filter
+                    && resolved_product_id.as_ref() != Some(filter_pid)
+                {
+                    continue;
+                }
+                if let Some(ref filter_proj) = project_filter
+                    && resolved_project_id.as_ref() != Some(filter_proj)
+                {
+                    continue;
+                }
+
+                let Ok(card_id) = DecisionCardId::new(q.id.clone()) else {
+                    continue;
+                };
+                let product_name = resolved_product_id
+                    .as_ref()
+                    .and_then(|pid| ctx.product_name_by_id.get(pid).cloned())
+                    .or_else(|| Some("Workspace".to_string()));
+                let product_id = resolved_product_id
+                    .unwrap_or_else(|| ProductId::new("workspace").expect("valid workspace id"));
+                let project_title = resolved_project_id
+                    .as_ref()
+                    .and_then(|pid| ctx.project_title_by_id.get(pid).cloned());
+                let ticket = resolved_ticket_id
+                    .as_ref()
+                    .and_then(|tid| ctx.ticket_by_id.get(tid));
+
+                let (projected_chat_session_id, deep_link_url) = match q.source_kind {
+                    super::types::AgentQuestionSourceKind::Chat => (
+                        q.chat_session_id.clone(),
+                        q.chat_session_id
+                            .as_ref()
+                            .map(|sid| format!("/chat?session={}&question={}", sid.as_str(), q.id)),
+                    ),
+                    super::types::AgentQuestionSourceKind::Comms => (
+                        None,
+                        q.comms_room_id
+                            .as_ref()
+                            .map(|rid| format!("/comms?room={}&question={}", rid.as_str(), q.id)),
+                    ),
+                };
+
+                let why_you = q
+                    .context
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| q.questions.first().map(|p| p.prompt.clone()))
+                    .unwrap_or_else(|| q.title.clone());
+                let recommendation = q
+                    .questions
+                    .first()
+                    .and_then(|p| p.options.iter().find(|o| o.recommended))
+                    .map(|o| format!("Recommended: {}", o.label))
+                    .unwrap_or_else(|| {
+                        "Open the conversation to answer this structured question.".to_string()
+                    });
+                let options = if q.questions.len() == 1 {
+                    q.questions[0]
+                        .options
+                        .iter()
+                        .map(|o| o.label.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let evidence = q
+                    .questions
+                    .iter()
+                    .map(|p| InboxEvidenceItem {
+                        kind: "question".to_string(),
+                        label: p.header.clone().unwrap_or_else(|| "Question".to_string()),
+                        reference: p.prompt.clone(),
+                    })
+                    .collect();
+                let impact = q
+                    .comms_room_title
+                    .as_ref()
+                    .map(|t| format!("Room: {t}"))
+                    .unwrap_or_else(|| "Inline agent question awaiting your response.".to_string());
+
+                cards.push(InboxCardItem {
+                    id: card_id,
+                    org_id: q.org_id.clone(),
+                    product_id,
+                    product_name,
+                    project_id: resolved_project_id,
+                    project_title,
+                    ticket_id: resolved_ticket_id,
+                    ticket_title: ticket.map(|t| t.title.clone()),
+                    ticket_stage: ticket.map(|t| t.workflow.stage()),
+                    requested_by: Some(q.asked_by_agent_id.clone()),
+                    requested_by_name: Some(q.asked_by_agent_name.clone()),
+                    title: q.title.clone(),
+                    kind: OwnerDecisionCardKind::ClarificationQuestion,
+                    status: InboxCardStatus::Pending,
+                    why_you,
+                    recommendation,
+                    evidence,
+                    impact,
+                    after_your_answer:
+                        "Your answer is delivered directly back to the agent so it can continue."
+                            .to_string(),
+                    options,
+                    target_environment: None,
+                    repository: None,
+                    plan_sha256: None,
+                    execution_id: None,
+                    comms_room_id: q.comms_room_id.clone(),
+                    source_kind: Some(q.source_kind.as_str().to_string()),
+                    chat_session_id: projected_chat_session_id,
+                    question_id: Some(q.id.clone()),
+                    deep_link_url,
+                    is_unknown_outcome_hold: false,
+                    follow_up_questions: Vec::new(),
+                    resolution: None,
+                    created_at: q.created_at,
+                    resolved_at: None,
+                });
+            }
         }
 
         // Pending cards oldest-first for FIFO triage; resolved cards newest-first.
@@ -2714,6 +2929,7 @@ impl OwnerService {
             oldest_seq: None,
             context_usage: None,
             sub_agents: Vec::new(),
+            questions: Vec::new(),
         })
     }
 
@@ -2760,6 +2976,10 @@ impl OwnerService {
             fold_chat_session_telemetry(&telemetry_events)
         };
         let enrichment = self.load_chat_enrichment(&org_id).await?;
+        let questions = self
+            .backend
+            .list_agent_questions_for_chat(&org_id, session_id)
+            .await?;
         let messages: Vec<AgentChatMessageItem> =
             messages_raw.into_iter().map(format_chat_message).collect();
         let oldest_seq = messages.first().map(|m| m.seq);
@@ -2771,6 +2991,7 @@ impl OwnerService {
             oldest_seq,
             context_usage,
             sub_agents,
+            questions,
         })
     }
 
@@ -3725,6 +3946,7 @@ impl ChatEnrichmentContext {
             unread_count,
             needs_attention: rec.needs_attention,
             pending_approval_count: rec.pending_approval_count,
+            pending_question_count: rec.pending_question_count,
             repository: rec.repository.clone(),
             base_ref: rec.base_ref.clone(),
             worktree_active: rec.worktree_path.is_some(),
@@ -4166,6 +4388,10 @@ impl InboxEnrichmentContext {
             execution_id,
             comms_room_id: meta_string(meta, "comms_room_id")
                 .and_then(|raw| dispatch_core::RoomId::new(raw).ok()),
+            source_kind: None,
+            chat_session_id: None,
+            question_id: None,
+            deep_link_url: None,
             is_unknown_outcome_hold,
             follow_up_questions,
             resolution,

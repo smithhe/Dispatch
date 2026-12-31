@@ -298,6 +298,11 @@ impl fmt::Debug for AuthService {
     }
 }
 
+enum WorkerTokenScope {
+    Comms(RoomId, RoomTurnId),
+    Chat(dispatch_core::ChatSessionId, dispatch_core::ChatTurnId),
+}
+
 impl AuthService {
     /// Creates an [`AuthService`] backed by in-memory stores and the system UTC clock.
     pub fn in_memory(config: Arc<ServerConfig>) -> Self {
@@ -717,7 +722,28 @@ impl AuthService {
             agent_id,
             label,
             ttl_secs,
-            Some((room_id, turn_id)),
+            Some(WorkerTokenScope::Comms(room_id, turn_id)),
+        )
+        .await
+    }
+
+    /// Issues an ephemeral worker bearer token strictly bound to a single interactive `/chat`
+    /// `(session_id, turn_id)` turn.
+    pub async fn issue_chat_turn_worker_token(
+        &self,
+        org_id: OrgId,
+        agent_id: AgentId,
+        session_id: dispatch_core::ChatSessionId,
+        turn_id: dispatch_core::ChatTurnId,
+        label: Option<String>,
+        ttl_secs: Option<i64>,
+    ) -> Result<IssuedWorkerToken, AuthError> {
+        self.issue_worker_token_with_scope(
+            org_id,
+            agent_id,
+            label,
+            ttl_secs,
+            Some(WorkerTokenScope::Chat(session_id, turn_id)),
         )
         .await
     }
@@ -728,7 +754,7 @@ impl AuthService {
         agent_id: AgentId,
         label: Option<String>,
         ttl_secs: Option<i64>,
-        comms_scope: Option<(RoomId, RoomTurnId)>,
+        scope: Option<WorkerTokenScope>,
     ) -> Result<IssuedWorkerToken, AuthError> {
         let ttl = ttl_secs.unwrap_or(self.policy.default_worker_token_ttl_secs);
         if ttl <= 0 || ttl > self.policy.max_worker_token_ttl_secs {
@@ -764,8 +790,14 @@ impl AuthService {
             now,
             expires_at,
         );
-        if let Some((room_id, turn_id)) = comms_scope {
-            record = record.with_comms_scope(room_id, turn_id);
+        match scope {
+            Some(WorkerTokenScope::Comms(room_id, turn_id)) => {
+                record = record.with_comms_scope(room_id, turn_id);
+            }
+            Some(WorkerTokenScope::Chat(session_id, turn_id)) => {
+                record = record.with_chat_scope(session_id, turn_id);
+            }
+            None => {}
         }
 
         self.worker_tokens

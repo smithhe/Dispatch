@@ -978,7 +978,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       within(hubSidebar).getAllByText("Codex Builder").length,
     ).toBeGreaterThan(0);
     expect(
-      within(hubSidebar).getAllByText("Input needed").length,
+      within(hubSidebar).getAllByText(/^Needs (input|attention)$/).length,
     ).toBeGreaterThanOrEqual(2);
     // Settled idle threads stay clean without a noisy "Done" badge.
     expect(within(hubSidebar).queryByText("Done")).not.toBeInTheDocument();
@@ -2072,7 +2072,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     );
   });
 
-  it("keeps Input needed active on pending approvals until resolved, supports slash palette /compact & skills, context ring, sub-agents strip, and isolates out-of-window historical events", async () => {
+  it("keeps Needs input active on pending approvals until resolved, supports slash palette /compact & skills, context ring, sub-agents strip, and isolates out-of-window historical events", async () => {
     const user = userEvent.setup();
     const mock = createChatHubMockClient();
 
@@ -2206,7 +2206,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     });
     expect(pendingCard).toBeInTheDocument();
 
-    // 2. Clicking / viewing the thread marks messages read, yet Input needed persists while approval is pending!
+    // 2. Clicking / viewing the thread marks messages read, yet Needs input persists while approval is pending!
     const attnRowBtn = within(hubSidebar)
       .getByText("Live Build & Review")
       .closest("button")!;
@@ -2217,7 +2217,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
         expect.anything(),
       );
     });
-    expect(within(attnRowBtn).getByText("Input needed")).toBeInTheDocument();
+    expect(within(attnRowBtn).getByText("Needs input")).toBeInTheDocument();
 
     // 3. Context window ring meter shows initial 75% (150k / 200k).
     expect(
@@ -2313,7 +2313,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     );
 
     // 5. Approving the pending card + receiving turn_completed & org SSE approval_resolved
-    //    clears Input needed immediately and settles the turn to idle!
+    //    clears Needs input immediately and settles the turn to idle!
     pendingCount = 0;
     await user.click(within(pendingCard).getByRole("button", { name: "Approve" }));
     await waitFor(() => {
@@ -2362,7 +2362,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     });
     await waitFor(() => {
       expect(
-        within(attnRowBtn).queryByText("Input needed"),
+        within(attnRowBtn).queryByText("Needs input"),
       ).not.toBeInTheDocument();
     });
 

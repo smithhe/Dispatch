@@ -737,6 +737,24 @@ pub async fn resolve_inbox_card(
         .await
     {
         Ok(Some(resolved_record)) => {
+            if !resolved_record.card.is_pending() {
+                let operator_id = owner
+                    .email
+                    .as_deref()
+                    .unwrap_or(owner.subject.as_str())
+                    .trim();
+                super::questions::sync_question_on_decision_card_resolved(
+                    &state.owner,
+                    &state.comms_runtime,
+                    if operator_id.is_empty() {
+                        "owner"
+                    } else {
+                        operator_id
+                    },
+                    &resolved_record,
+                )
+                .await;
+            }
             state
                 .chat_runtime
                 .on_decision_card_resolved(&state.owner, &resolved_record)

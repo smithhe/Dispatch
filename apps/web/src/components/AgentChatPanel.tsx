@@ -19,6 +19,7 @@ import { ApiError, type ChatStreamState } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import {
   allowedAutonomyStepDownOptions,
+  buildChatTranscript,
   computeSnoozeUntilIso,
   defaultCustomSnoozeInputValue,
   deriveChatRuntimeState,
@@ -26,6 +27,7 @@ import {
   formatCompactTokens,
   formatTurnWorkDuration,
   getSessionUnreadCount,
+  isRoomBridgeMessage,
   isSessionSnoozed,
   isTerminalTurnStatus,
   mergeSessionSummary,
@@ -33,9 +35,14 @@ import {
   subAgentDetails,
   type ChatApprovalCardState,
   type ChatToolCallCardState,
+  type CommsRoomClosedCardState,
   type DerivedTurnStatus,
   type SnoozePreset,
 } from "../lib/chatRuntime";
+import {
+  questionElementId,
+  useAgentQuestionActions,
+} from "../lib/agentQuestions";
 import {
   formatActionName,
   formatAgentInitials,
@@ -67,6 +74,7 @@ import {
 } from "../lib/agentAuth";
 import { ActionIcon } from "./ActionIcon";
 import { ChatComposer, type SlashPaletteEntry } from "./ChatComposer";
+import { InlineQuestionCard } from "./InlineQuestionCard";
 import { ModalLayer } from "./ModalLayer";
 import { SafeMarkdown } from "./SafeMarkdown";
 
@@ -105,8 +113,10 @@ export interface AgentChatPanelProps {
   onNavigateAgentSettings?: (agentId: string) => void;
   /** Optional callback to navigate to `Settings → Hosts` (`/settings?tab=hosts`). */
   onNavigateHosts?: () => void;
-  /** Optional callback to open a linked Agent Comms room (`/comms?room=...`). */
+  /** Optional callback to open a linked Agent Comms room. */
   onOpenCommsRoom?: (roomId: string) => void;
+  /** Question to scroll to and highlight once the transcript loads (`/chat?question=...`). */
+  linkedQuestionId?: string | null;
   /** Optional organization scope override. */
   orgId?: string;
   /** Optional fixed scope kind; defaults to "workspace" when creating sessions. */
@@ -461,6 +471,52 @@ function InlineApprovalCard({
   );
 }
 
+/** How a room this thread opened turned out. */
+function RoomOutcomeCard({
+  room,
+  onOpenCommsRoom,
+}: {
+  room: CommsRoomClosedCardState;
+  onOpenCommsRoom?: (roomId: string) => void;
+}) {
+  return (
+    <section
+      className="room-outcome-card"
+      aria-label={`Room closed: ${room.title}`}
+    >
+      <div className="room-outcome-head">
+        <ActionIcon name="room" />
+        <strong className="room-outcome-title">{room.title}</strong>
+        <span className="room-outcome-meta">
+          {room.closedByAgentName
+            ? `closed by ${room.closedByAgentName}`
+            : "closed"}{" "}
+          {formatRelativeTime(room.createdAt)}
+        </span>
+        {onOpenCommsRoom ? (
+          <button
+            type="button"
+            className="room-outcome-jump"
+            onClick={() => onOpenCommsRoom(room.roomId)}
+          >
+            View room
+          </button>
+        ) : (
+          <a
+            className="room-outcome-jump"
+            href={`/comms?room=${encodeURIComponent(room.roomId)}`}
+          >
+            View room
+          </a>
+        )}
+      </div>
+      {room.summary ? (
+        <SafeMarkdown className="room-outcome-summary" content={room.summary} />
+      ) : null}
+    </section>
+  );
+}
+
 function UnifiedDiffViewer({ diff }: { diff: string }) {
   if (!diff.trim()) {
     return (
@@ -586,6 +642,7 @@ export function AgentChatPanel({
   onNavigateAgentSettings,
   onNavigateHosts,
   onOpenCommsRoom,
+  linkedQuestionId = null,
   orgId,
   scopeKind,
   productId,
@@ -606,6 +663,7 @@ export function AgentChatPanel({
   const queryClient = useQueryClient();
   const { runningSessionIds, clearSessionEvent, setSessionRunning } =
     useGlobalChatStream();
+  const questionActions = useAgentQuestionActions(orgId);
   const headingId = useId();
   const isControlled = controlledSessionId !== undefined;
 
@@ -1792,6 +1850,21 @@ export function AgentChatPanel({
           void queryClient.invalidateQueries({ queryKey: ["inbox"] });
           void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
           void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+        } else if (
+          kind === "question_requested" ||
+          kind === "question_answered" ||
+          kind === "comms_room_closed"
+        ) {
+          for (const queryKey of [
+            ["chat-session-detail", targetSessionId, orgId ?? null],
+            ["chat-turns", targetSessionId, orgId ?? null],
+            ["chat-sessions"],
+            ["comms-rooms"],
+            ["inbox"],
+            ["dashboard"],
+          ]) {
+            void queryClient.invalidateQueries({ queryKey });
+          }
         }
       },
     });
@@ -1837,6 +1910,42 @@ export function AgentChatPanel({
   const runtimeState = useMemo(
     () => deriveChatRuntimeState(turns, mergedEvents, initialTelemetry),
     [turns, mergedEvents, initialTelemetry],
+  );
+
+  // Room questions are answered in /comms, so only this chat's own are shown.
+  // The stream can report an answer before the refetched session shows it.
+  const questions = useMemo(
+    () =>
+      detailQuery.data?.session.id === activeSessionId
+        ? (detailQuery.data.questions ?? [])
+            .filter((question) => question.source_kind !== "comms")
+            .map((question) => {
+              const liveStatus = runtimeState.questionStatuses.get(question.id);
+              return question.status === "pending" &&
+                liveStatus &&
+                liveStatus !== "pending"
+                ? { ...question, status: liveStatus }
+                : question;
+            })
+        : [],
+    [activeSessionId, detailQuery.data, runtimeState.questionStatuses],
+  );
+  const transcript = useMemo(
+    () =>
+      buildChatTranscript({
+        messages,
+        questions,
+        closedRooms: runtimeState.commsRoomsClosed,
+        hasOlderMessages: hasMoreMessages,
+        linkedQuestionId,
+      }),
+    [
+      hasMoreMessages,
+      linkedQuestionId,
+      messages,
+      questions,
+      runtimeState.commsRoomsClosed,
+    ],
   );
 
   const inspectedAgent = runtimeState.subAgents.find((agent) => agent.id === inspectedId);
@@ -3567,11 +3676,47 @@ export function AgentChatPanel({
     activeStreamingText,
     detailSessionId,
     lastTranscriptMessageSeq,
-    messages.length,
+    transcript.length,
     pinElementToBottom,
     transcriptApprovalCount,
     transcriptReconciledCount,
     transcriptToolCount,
+  ]);
+
+  // Bring a linked question into view once per link, overriding the jump to the bottom above.
+  const scrolledQuestionRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!linkedQuestionId) {
+      scrolledQuestionRef.current = null;
+      return;
+    }
+    const linkKey = `${activeSessionId ?? ""}:${linkedQuestionId}`;
+    if (!isTranscriptReady || scrolledQuestionRef.current === linkKey) return;
+    const container = transcriptRef.current;
+    const card = document.getElementById(questionElementId(linkedQuestionId));
+    if (!container || !card) return;
+    scrolledQuestionRef.current = linkKey;
+    const cardRect = card.getBoundingClientRect();
+    const spareHeight = container.clientHeight - cardRect.height;
+    isPinnedToBottomRef.current = false;
+    isProgrammaticScrollRef.current = true;
+    // Center the card, or start at its top when it is taller than the transcript.
+    container.scrollTop +=
+      cardRect.top -
+      container.getBoundingClientRect().top -
+      Math.max(12, spareHeight / 2);
+    lastProgrammaticScrollTopRef.current = container.scrollTop;
+    setShowJumpToBottom(
+      container.scrollHeight - container.scrollTop - container.clientHeight >
+        80,
+    );
+    scheduleProgrammaticScrollReset();
+  }, [
+    activeSessionId,
+    isTranscriptReady,
+    linkedQuestionId,
+    scheduleProgrammaticScrollReset,
+    transcript,
   ]);
 
   // Keep pinned transcript anchored to bottom across viewport resizes (e.g. composer growth,
@@ -4692,7 +4837,7 @@ export function AgentChatPanel({
                       ? detailQuery.error.message
                       : "Unable to load chat transcript."}
                   </div>
-                ) : messages.length === 0 &&
+                ) : transcript.length === 0 &&
                   reconciledTerminalBubbles.length === 0 &&
                   runtimeState.commsRoomsOpened.length === 0 &&
                   !runtimeState.toolCalls.some((c) =>
@@ -4736,7 +4881,53 @@ export function AgentChatPanel({
                         ) : null}
                       </div>
                     ) : null}
-                    {messages.map((msg) => {
+                    {transcript.map((entry) => {
+                      if (entry.kind === "question") {
+                        const { question } = entry;
+                        return (
+                          <InlineQuestionCard
+                            key={`question-${question.id}`}
+                            question={question}
+                            highlighted={question.id === linkedQuestionId}
+                            onAnswer={(item, body) => {
+                              setHasInteractedWithSession(true);
+                              return questionActions.answer(item, body);
+                            }}
+                            onDismiss={(item) => {
+                              setHasInteractedWithSession(true);
+                              return questionActions.dismiss(item);
+                            }}
+                          />
+                        );
+                      }
+                      if (entry.kind === "room_closed") {
+                        return (
+                          <RoomOutcomeCard
+                            key={`room-closed-${entry.room.roomId}`}
+                            room={entry.room}
+                            onOpenCommsRoom={onOpenCommsRoom}
+                          />
+                        );
+                      }
+                      const msg = entry.message;
+                      if (isRoomBridgeMessage(msg)) {
+                        return (
+                          <div
+                            key={msg.id}
+                            className="agent-chat-turn-unit is-owner-turn"
+                          >
+                            <details className="chat-bridge-note">
+                              <summary>
+                                Room outcome sent to {activeSession.agent_name}
+                              </summary>
+                              <SafeMarkdown content={msg.content} />
+                            </details>
+                            {renderTurnActivityCards(
+                              turnCardAnchorByMsgId.afterOwner.get(msg.id),
+                            )}
+                          </div>
+                        );
+                      }
                       const statusLabel = formatMessageStatusLabel(msg.status);
                       const isOwner = msg.role === "owner";
                       const isHonestDegraded =

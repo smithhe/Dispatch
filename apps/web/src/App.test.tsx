@@ -986,6 +986,12 @@ function createMockClient() {
         total: filtered.length,
       };
     }),
+    answerQuestion: vi.fn(async () => {
+      throw new ApiError(404, "not_found", "question not found");
+    }),
+    dismissQuestion: vi.fn(async () => {
+      throw new ApiError(404, "not_found", "question not found");
+    }),
     resolveInboxCard: vi.fn<DispatchApiClient["resolveInboxCard"]>(
       async (cardId, body) => {
         const card = inboxCards.find((c) => c.id === cardId)!;

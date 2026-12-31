@@ -134,6 +134,7 @@ const chatRoute = createRoute({
     projectId: parseOptionalString(search.projectId),
     ticketId: parseOptionalString(search.ticketId),
     bucket: parseOptionalChatBucket(search.bucket),
+    question: parseOptionalString(search.question),
   }),
   component: function ChatRouteComponent() {
     const search = chatRoute.useSearch();
@@ -167,6 +168,7 @@ const commsRoute = createRoute({
   ): AgentCommsSearchParams => ({
     room: parseOptionalString(search.room),
     status: parseOptionalCommsStatus(search.status),
+    question: parseOptionalString(search.question),
   }),
   component: function CommsRouteComponent() {
     const search = commsRoute.useSearch();

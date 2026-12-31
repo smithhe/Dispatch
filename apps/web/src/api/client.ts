@@ -991,6 +991,15 @@ export interface DispatchApiClient {
       "post"
     >
   >;
+  answerQuestion(
+    questionId: string,
+    body: JsonRequestBody<"/api/v1/questions/{question_id}/answer", "post">,
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<JsonResponse<"/api/v1/questions/{question_id}/answer", "post">>;
+  dismissQuestion(
+    questionId: string,
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<JsonResponse<"/api/v1/questions/{question_id}/dismiss", "post">>;
   inviteCommsRoomParticipant(
     roomId: components["schemas"]["RoomId"],
     body: JsonRequestBody<
@@ -2644,6 +2653,33 @@ export function createApiClient(
           body,
           csrfToken: opts.csrfToken,
           signal: opts.signal,
+        },
+      );
+    },
+    async answerQuestion(questionId, body, opts) {
+      assertValidDomainId(questionId, "questionId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/questions/${encodeURIComponent(questionId)}/answer${qs}`,
+        {
+          method: "POST",
+          auth: "owner",
+          body,
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
+    },
+    async dismissQuestion(questionId, opts) {
+      assertValidDomainId(questionId, "questionId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/questions/${encodeURIComponent(questionId)}/dismiss${qs}`,
+        {
+          method: "POST",
+          auth: "owner",
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
         },
       );
     },

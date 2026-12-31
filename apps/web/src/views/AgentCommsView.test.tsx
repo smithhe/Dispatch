@@ -1,5 +1,10 @@
-import { QueryClient } from "@tanstack/react-query";
-import { createMemoryHistory } from "@tanstack/react-router";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
 import {
   act,
   fireEvent,
@@ -16,11 +21,15 @@ import {
   type CommsRoomListParams,
   type DispatchApiClient,
 } from "../api/client";
+import { WorkspaceApiProvider } from "../api/workspace";
 import { App } from "../App";
+import { createCommsStreamHub } from "../lib/globalCommsStream";
+import { makeQuestion } from "../test/agentQuestionFixture";
 import type {
   AgentChatEventItem,
   AgentChatMessageItem,
   AgentChatSessionSummary,
+  AgentQuestionItem,
   AgentsTeamsResponse,
   CommsMessageItem,
   CommsParticipantItem,
@@ -29,7 +38,9 @@ import type {
   CommsStreamEvent,
   DashboardResponse,
   InboxCardItem,
+  OrgChatStreamEvent,
 } from "../types";
+import { AgentCommsView } from "./AgentCommsView";
 
 interface CommsTestHarness {
   client: DispatchApiClient;
@@ -2422,7 +2433,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     ).toBeInTheDocument();
   });
 
-  it("navigates to /comms?room=... from personal /chat comms_room_opened chip and Decision Inbox Open Agent Room link", async () => {
+  it("navigates to /comms?room=... from personal /chat comms_room_opened chip and Decision Inbox Open in Comms link", async () => {
     const user = userEvent.setup();
     const { client } = createCommsMockHarness();
     const history = createMemoryHistory({
@@ -2444,14 +2455,13 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     ).toBeInTheDocument();
     expect(history.location.pathname).toBe("/comms");
 
-    // Navigate to Decision Inbox and verify "Open Agent Room →" link
+    // Navigate to Decision Inbox and verify "Open in Comms →" link
     const nav = screen.getByRole("navigation", { name: "Primary navigation" });
     await user.click(within(nav).getByRole("link", { name: /Inbox/ }));
 
-    const openRoomBtn = await screen.findByRole("button", {
-      name: /Open Agent Room/i,
-    });
-    await user.click(openRoomBtn);
+    await user.click(
+      await screen.findByRole("link", { name: "Open in Comms" }),
+    );
 
     expect(
       await screen.findByRole("heading", { name: "Release Readiness Sync" }),
@@ -4483,7 +4493,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     expect(within(card).getByRole("button", { name: "Accept" })).toBeVisible();
 
     await user.click(
-      await screen.findByRole("button", { name: "Open Agent Room" }),
+      await screen.findByRole("link", { name: "Open in Comms" }),
     );
     expect(history.location.pathname).toBe("/comms");
     expect(history.location.search).toContain("room_active_1");
@@ -4583,5 +4593,480 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       "header-action",
       "is-primary",
     );
+  });
+
+  describe("inline questions", () => {
+    const roomQuestion = (overrides: Partial<AgentQuestionItem> = {}) =>
+      makeQuestion({
+        source_kind: "comms",
+        chat_session_id: undefined,
+        comms_room_id: "room_active_1",
+        comms_room_title: "Release Readiness Sync",
+        // Between the room's two messages.
+        created_at: "2026-12-27T17:45:00Z",
+        ...overrides,
+      });
+
+    async function openRoom(
+      questions: AgentQuestionItem[],
+      room: Partial<CommsRoomSummary> = {},
+      url = "/comms?room=room_active_1",
+    ) {
+      const harness = createCommsMockHarness();
+      const base = harness.getRoomDetail("room_active_1")!;
+      const save = (items: AgentQuestionItem[]) =>
+        harness.setRoomDetail("room_active_1", {
+          ...base,
+          room: {
+            ...base.room,
+            ...room,
+            pending_question_count: items.filter((q) => q.status === "pending")
+              .length,
+          },
+          questions: items,
+        });
+      save(questions);
+      const answerQuestion = vi.fn<DispatchApiClient["answerQuestion"]>(
+        async (id, body) => {
+          const answered: AgentQuestionItem = {
+            ...questions.find((q) => q.id === id)!,
+            status: "answered",
+            answers: body.answers,
+            answered_at: "2026-12-27T18:05:00Z",
+          };
+          save(questions.map((q) => (q.id === id ? answered : q)));
+          return answered;
+        },
+      );
+      harness.client.answerQuestion = answerQuestion;
+      const history = createMemoryHistory({ initialEntries: [url] });
+      render(<App apiClient={harness.client} history={history} />);
+      await screen.findByRole("heading", { name: "Release Readiness Sync" });
+      return { harness, history, save, answerQuestion, user: userEvent.setup() };
+    }
+
+    const card = () =>
+      screen.findByRole("region", { name: "Pick a rollout plan" });
+
+    it("answers a question in its place in the room transcript", async () => {
+      const { user, answerQuestion } = await openRoom([roomQuestion()]);
+      const question = await card();
+      const before = screen.getByText(/Schema migration passed locally\. Can QA/);
+      const after = screen.getByText(/Smoke suite is green/);
+      expect(
+        question.compareDocumentPosition(before) &
+          Node.DOCUMENT_POSITION_PRECEDING,
+      ).toBeTruthy();
+      expect(
+        question.compareDocumentPosition(after) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+
+      await user.click(
+        within(question).getByRole("radio", { name: "Canary first" }),
+      );
+      await user.click(
+        within(question).getByRole("button", { name: "Submit answer" }),
+      );
+      expect(answerQuestion).toHaveBeenCalledExactlyOnceWith(
+        "q_1",
+        { answers: [{ question_id: "plan", selected_option_ids: ["canary"] }] },
+        expect.anything(),
+      );
+      expect(
+        await within(question).findByRole("list", { name: "Selected answers" }),
+      ).toHaveTextContent("Canary first");
+      expect(within(question).queryByRole("form")).toBeNull();
+    });
+
+    it("shows a question as soon as the event stream announces it", async () => {
+      const { harness, save } = await openRoom([]);
+      const asked = roomQuestion();
+      expect(screen.queryByText(asked.title)).toBeNull();
+      save([asked]);
+      act(() =>
+        harness.emitCommsEvent({
+          org_id: "org_demo",
+          room_id: "room_active_1",
+          seq: 30,
+          event_type: "question_requested",
+          payload_json: { question_id: asked.id, question: asked },
+          created_at: asked.created_at,
+        }),
+      );
+      expect(await card()).toBeInTheDocument();
+      expect(
+        await screen.findByRole("button", {
+          name: "Jump to unanswered question (1 pending)",
+        }),
+      ).toBeInTheDocument();
+    });
+
+    it("points the owner-input banner at the question, and at the Inbox once it is dismissed", async () => {
+      const room: Partial<CommsRoomSummary> = {
+        status: "needs_owner_input",
+        escalation_card_id: "card_comms_1",
+      };
+      const { user, harness, save } = await openRoom([roomQuestion()], room);
+      const banner = await screen.findByLabelText("Room attention banner");
+      await card();
+      await user.click(
+        within(banner).getByRole("button", { name: "Answer question" }),
+      );
+      expect(document.activeElement).toBe(await card());
+      expect(
+        within(banner).queryByRole("button", { name: "View Decision Card" }),
+      ).toBeNull();
+
+      // The decision card outlives a dismissed question, so it still needs a way in.
+      const dismissed = roomQuestion({ status: "dismissed" });
+      save([dismissed]);
+      act(() =>
+        harness.emitCommsEvent({
+          org_id: "org_demo",
+          room_id: "room_active_1",
+          seq: 31,
+          event_type: "question_answered",
+          payload_json: { question_id: dismissed.id, question: dismissed },
+          created_at: dismissed.created_at,
+        }),
+      );
+      expect(
+        await within(banner).findByRole("button", {
+          name: "View Decision Card",
+        }),
+      ).toBeInTheDocument();
+    });
+
+    it("focuses the question a link names", async () => {
+      await openRoom(
+        [roomQuestion(), roomQuestion({ id: "q_2", title: "Pick a date" })],
+        {},
+        "/comms?room=room_active_1&question=q_2",
+      );
+      await waitFor(() =>
+        expect(screen.getByRole("region", { name: "Pick a date" })).toHaveFocus(),
+      );
+    });
+
+    it("returns to the chat that opened the room, when there is one", async () => {
+      const { user, history } = await openRoom([], {
+        parent_chat_session_id: "chat_1",
+      });
+      await user.click(
+        await screen.findByRole("button", { name: "Back to Chat" }),
+      );
+      await waitFor(() => expect(history.location.pathname).toBe("/chat"));
+      expect(history.location.search).toContain("session=chat_1");
+    });
+
+    it("offers no way back for a room the owner opened directly", async () => {
+      await openRoom([]);
+      expect(screen.queryByRole("button", { name: "Back to Chat" })).toBeNull();
+    });
+  });
+});
+
+describe("Shared comms event stream", () => {
+  const ROOM_ID = "room_active_1";
+
+  function renderShell(path: string) {
+    const harness = createCommsMockHarness();
+    const { client } = harness;
+    const updateRoom = (room: Partial<CommsRoomSummary>) => {
+      const detail = harness.getRoomDetail(ROOM_ID)!;
+      harness.setRoomDetail(ROOM_ID, {
+        ...detail,
+        room: { ...detail.room, ...room },
+      });
+    };
+    // Keeps ROOM_ID the only room that can need attention.
+    const listRooms = vi.mocked(client.listCommsRooms).getMockImplementation()!;
+    vi.mocked(client.listCommsRooms).mockImplementation(async (params, signal) => {
+      const list = await listRooms(params, signal);
+      return { ...list, rooms: list.rooms.filter((r) => r.id === ROOM_ID) };
+    });
+    const loadDashboard = vi.mocked(client.getDashboard).getMockImplementation()!;
+    let inboxCount = 0;
+    vi.mocked(client.getDashboard).mockImplementation(async () => {
+      const dashboard = await loadDashboard();
+      return {
+        ...dashboard,
+        attention: { ...dashboard.attention, total_attention_count: inboxCount },
+      };
+    });
+    const history = createMemoryHistory({ initialEntries: [path] });
+    const view = render(<App apiClient={client} history={history} />);
+    return {
+      ...view,
+      client,
+      harness,
+      history,
+      updateRoom,
+      /** Changes what the server reports, without telling the page. */
+      setAttention(pending: number, room: Partial<CommsRoomSummary> = {}) {
+        inboxCount = pending;
+        updateRoom({ pending_question_count: pending, ...room });
+      },
+      emit(eventType: string, payload: Record<string, unknown> = {}) {
+        act(() =>
+          harness.emitCommsEvent({
+            org_id: "org_demo",
+            room_id: ROOM_ID,
+            event_type: eventType,
+            payload_json: { room_id: ROOM_ID, ...payload },
+            created_at: "2026-12-27T18:05:00Z",
+          }),
+        );
+      },
+      emitSnapshot() {
+        this.emit("room_snapshot", { room: harness.getRoomDetail(ROOM_ID)!.room });
+      },
+    };
+  }
+
+  function navLink(name: RegExp) {
+    return within(
+      screen.getByRole("navigation", { name: "Primary navigation" }),
+    ).getByRole("link", { name });
+  }
+
+  async function expectBadges(count: number) {
+    const suffix = count > 0 ? String(count) : "";
+    // Well under the 20s poll, so only the stream can explain the change.
+    await waitFor(
+      () => {
+        expect(navLink(/^Agent Comms/)).toHaveTextContent(
+          new RegExp(`^Agent Comms${suffix}$`),
+        );
+        expect(navLink(/^Inbox/)).toHaveTextContent(
+          new RegExp(`^Inbox${suffix}$`),
+        );
+      },
+      { timeout: 3_000 },
+    );
+  }
+
+  async function streamOpened(client: DispatchApiClient) {
+    await waitFor(() =>
+      expect(client.openCommsEventsStream).toHaveBeenCalledTimes(1),
+    );
+    await waitFor(() => expect(client.listCommsRooms).toHaveBeenCalled());
+  }
+
+  it.each([
+    ["question_requested", "question_answered", {}, {}],
+    [
+      "room_escalated",
+      "room_closed",
+      { status: "needs_owner_input" },
+      { status: "closed" },
+    ],
+  ] as const)(
+    "updates both sidebar badges on %s and clears them on %s while on /chat",
+    async (raised, cleared, raisedRoom, clearedRoom) => {
+      const shell = renderShell("/chat");
+      await streamOpened(shell.client);
+      await expectBadges(0);
+
+      shell.setAttention(1, raisedRoom);
+      shell.emit(raised);
+      await expectBadges(1);
+
+      shell.setAttention(0, clearedRoom);
+      shell.emit(cleared);
+      await expectBadges(0);
+
+      expect(shell.history.location.pathname).toBe("/chat");
+      expect(shell.client.openCommsEventsStream).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("refreshes both badges after a reconnect and after a repeat snapshot", async () => {
+    const shell = renderShell("/chat");
+    await streamOpened(shell.client);
+    shell.emitSnapshot();
+    await expectBadges(0);
+
+    shell.setAttention(1);
+    act(() => {
+      shell.harness.emitCommsState("reconnecting");
+      shell.harness.emitCommsState("open");
+    });
+    await expectBadges(1);
+
+    shell.emitSnapshot();
+    shell.setAttention(0);
+    shell.emitSnapshot();
+    await expectBadges(0);
+  });
+
+  it("refreshes the room badge when a chat turn opens a room", async () => {
+    const shell = renderShell("/chat");
+    await streamOpened(shell.client);
+    await waitFor(() =>
+      expect(shell.client.openGlobalChatStream).toHaveBeenCalled(),
+    );
+    const [session] = (await shell.client.listChatSessions()).sessions;
+    const before = vi.mocked(shell.client.listCommsRooms).mock.calls.length;
+    act(() =>
+      vi.mocked(shell.client.openGlobalChatStream).mock.lastCall![0].onEvent({
+        ...session!,
+        session_id: session!.id,
+        kind: "comms_room_opened",
+        timestamp: "2026-12-27T18:05:00Z",
+      } as unknown as OrgChatStreamEvent),
+    );
+    await waitFor(() =>
+      expect(
+        vi.mocked(shell.client.listCommsRooms).mock.calls.length,
+      ).toBeGreaterThan(before),
+    );
+  });
+
+  it("keeps one connection across /chat and /comms and still delivers live room events", async () => {
+    const shell = renderShell("/chat");
+    const user = userEvent.setup();
+    await streamOpened(shell.client);
+
+    const visitComms = async (reply: string) => {
+      await user.click(navLink(/^Agent Comms/));
+      await screen.findByRole("textbox", { name: /message/i });
+      const turnId = `rturn_${reply}`;
+      shell.emit("turn_started", {
+        turn_id: turnId,
+        target_agent_id: "agent_ceo",
+        target_agent_name: "Chief Executive",
+      });
+      shell.emit("delta_text", {
+        turn_id: turnId,
+        target_agent_id: "agent_ceo",
+        delta: reply,
+      });
+      expect(await screen.findByText(reply)).toBeInTheDocument();
+    };
+
+    await visitComms("first-visit-reply");
+    await user.click(navLink(/^Chat/));
+    await waitFor(() => expect(shell.history.location.pathname).toBe("/chat"));
+
+    // Changed while no comms view was listening; the cached room must not hide it.
+    shell.updateRoom({ title: "Renamed while away" });
+    shell.emit("message_posted");
+    await visitComms("second-visit-reply");
+    expect(
+      (await screen.findAllByText("Renamed while away")).length,
+    ).toBeGreaterThan(0);
+
+    expect(shell.client.openCommsEventsStream).toHaveBeenCalledTimes(1);
+    const { close } = vi.mocked(shell.client.openCommsEventsStream).mock
+      .results[0]!.value;
+    expect(close).not.toHaveBeenCalled();
+    shell.unmount();
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it("reopens a stream that gave up once /comms is opened", async () => {
+    const shell = renderShell("/chat");
+    await streamOpened(shell.client);
+    act(() => shell.harness.emitCommsState("error"));
+    await userEvent.setup().click(navLink(/^Agent Comms/));
+    await waitFor(() =>
+      expect(shell.client.openCommsEventsStream).toHaveBeenCalledTimes(2),
+    );
+    const { close } = vi.mocked(shell.client.openCommsEventsStream).mock
+      .results[0]!.value;
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("AgentCommsView outside ShellLayout", () => {
+  it("opens and closes its own stream", async () => {
+    const { client, emitCommsEvent } = createCommsMockHarness();
+    const router = createRouter({
+      routeTree: createRootRoute({
+        component: () => <AgentCommsView initialSearch={{ room: "room_active_1" }} />,
+      }),
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    const view = render(
+      <WorkspaceApiProvider client={client}>
+        <QueryClientProvider client={new QueryClient()}>
+          <RouterProvider router={router as never} />
+        </QueryClientProvider>
+      </WorkspaceApiProvider>,
+    );
+    await waitFor(() =>
+      expect(client.openCommsEventsStream).toHaveBeenLastCalledWith(
+        expect.objectContaining({ orgId: "org_demo" }),
+      ),
+    );
+    await screen.findByRole("textbox", { name: /message/i });
+    for (const [event_type, delta] of [
+      ["turn_started", undefined],
+      ["delta_text", "standalone-reply"],
+    ] as const) {
+      act(() =>
+        emitCommsEvent({
+          org_id: "org_demo",
+          room_id: "room_active_1",
+          turn_id: "rturn_own",
+          event_type,
+          payload_json: {
+            turn_id: "rturn_own",
+            target_agent_id: "agent_ceo",
+            target_agent_name: "Chief Executive",
+            delta,
+          },
+          created_at: "2026-12-27T18:05:00Z",
+        }),
+      );
+    }
+    expect(await screen.findByText("standalone-reply")).toBeInTheDocument();
+
+    view.unmount();
+    for (const { value } of vi.mocked(client.openCommsEventsStream).mock.results) {
+      expect(value.close).toHaveBeenCalledTimes(1);
+    }
+  });
+});
+
+describe("createCommsStreamHub", () => {
+  const event = (event_type: string, room_id = "room_1"): CommsStreamEvent => ({
+    org_id: "org_demo",
+    room_id,
+    event_type,
+    payload_json:
+      event_type === "room_snapshot"
+        ? {
+            room: { id: room_id, title: "Room", status: "active", participants: [] },
+          }
+        : {},
+    created_at: "2026-12-27T18:00:00Z",
+  });
+
+  it("replays state and current snapshots to late listeners until they are outdated", () => {
+    const hub = createCommsStreamHub();
+    hub.publishState("open");
+    hub.publishEvent(event("room_snapshot", "room_1"));
+    const latest = event("room_snapshot", "room_1");
+    hub.publishEvent(latest);
+    hub.publishEvent(event("room_snapshot", "room_2"));
+    hub.publishEvent(event("room_closed", "room_2"));
+
+    const late = { onEvent: vi.fn(), onStateChange: vi.fn() };
+    const unsubscribe = hub.subscribe(late);
+    expect(late.onStateChange.mock.calls).toEqual([["open"]]);
+    expect(late.onEvent.mock.calls).toEqual([[latest]]);
+
+    unsubscribe();
+    expect(hub.hasListeners()).toBe(false);
+    hub.publishState("reconnecting");
+    expect(late.onStateChange).toHaveBeenCalledTimes(1);
+
+    const afterDrop = { onEvent: vi.fn(), onStateChange: vi.fn() };
+    hub.subscribe(afterDrop);
+    expect(afterDrop.onStateChange.mock.calls).toEqual([["reconnecting"]]);
+    expect(afterDrop.onEvent).not.toHaveBeenCalled();
   });
 });

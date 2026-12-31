@@ -13,6 +13,7 @@ pub mod handlers;
 pub mod memory;
 pub mod postgres;
 pub mod providers;
+pub mod questions;
 pub mod service;
 pub mod skills;
 pub mod types;

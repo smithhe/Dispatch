@@ -8,7 +8,7 @@ use std::str::FromStr;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use dispatch_core::{AgentId, CredentialId, OrgId, RoomId, RoomTurnId};
+use dispatch_core::{AgentId, ChatSessionId, ChatTurnId, CredentialId, OrgId, RoomId, RoomTurnId};
 use sqlx::{PgPool, Row};
 
 use crate::auth::crypto::constant_time_eq_digest;
@@ -287,6 +287,18 @@ fn map_worker_token_row(row: &sqlx::postgres::PgRow) -> Result<WorkerTokenRecord
         .map(RoomTurnId::new)
         .transpose()
         .map_err(|err| AuthStoreError::Storage(err.to_string()))?;
+    let chat_session_id = row
+        .try_get::<Option<String>, _>("chat_session_id")
+        .map_err(storage_err)?
+        .map(ChatSessionId::new)
+        .transpose()
+        .map_err(|err| AuthStoreError::Storage(err.to_string()))?;
+    let chat_turn_id = row
+        .try_get::<Option<String>, _>("chat_turn_id")
+        .map_err(storage_err)?
+        .map(ChatTurnId::new)
+        .transpose()
+        .map_err(|err| AuthStoreError::Storage(err.to_string()))?;
     let created_at: DateTime<Utc> = row.try_get("created_at").map_err(storage_err)?;
     let expires_at: DateTime<Utc> = row.try_get("expires_at").map_err(storage_err)?;
     let revoked_at: Option<DateTime<Utc>> = row.try_get("revoked_at").map_err(storage_err)?;
@@ -299,6 +311,8 @@ fn map_worker_token_row(row: &sqlx::postgres::PgRow) -> Result<WorkerTokenRecord
         label,
         comms_room_id,
         comms_turn_id,
+        chat_session_id,
+        chat_turn_id,
         created_at,
         expires_at,
         revoked_at,
@@ -318,11 +332,13 @@ impl WorkerTokenStore for PostgresWorkerTokenStore {
                 label,
                 comms_room_id,
                 comms_turn_id,
+                chat_session_id,
+                chat_turn_id,
                 created_at,
                 expires_at,
                 revoked_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
             "#,
         )
         .bind(record.token_id.as_str())
@@ -332,6 +348,8 @@ impl WorkerTokenStore for PostgresWorkerTokenStore {
         .bind(&record.label)
         .bind(record.comms_room_id.as_ref().map(RoomId::as_str))
         .bind(record.comms_turn_id.as_ref().map(RoomTurnId::as_str))
+        .bind(record.chat_session_id.as_ref().map(ChatSessionId::as_str))
+        .bind(record.chat_turn_id.as_ref().map(ChatTurnId::as_str))
         .bind(record.created_at)
         .bind(record.expires_at)
         .bind(record.revoked_at)
@@ -369,6 +387,8 @@ impl WorkerTokenStore for PostgresWorkerTokenStore {
                 label,
                 comms_room_id,
                 comms_turn_id,
+                chat_session_id,
+                chat_turn_id,
                 created_at,
                 expires_at,
                 revoked_at
@@ -407,6 +427,8 @@ impl WorkerTokenStore for PostgresWorkerTokenStore {
                 label,
                 comms_room_id,
                 comms_turn_id,
+                chat_session_id,
+                chat_turn_id,
                 created_at,
                 expires_at,
                 revoked_at
@@ -524,11 +546,13 @@ impl WorkerTokenStore for PostgresWorkerTokenStore {
                 label,
                 comms_room_id,
                 comms_turn_id,
+                chat_session_id,
+                chat_turn_id,
                 created_at,
                 expires_at,
                 revoked_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
             "#,
         )
         .bind(replacement.token_id.as_str())
@@ -538,6 +562,13 @@ impl WorkerTokenStore for PostgresWorkerTokenStore {
         .bind(&replacement.label)
         .bind(replacement.comms_room_id.as_ref().map(RoomId::as_str))
         .bind(replacement.comms_turn_id.as_ref().map(RoomTurnId::as_str))
+        .bind(
+            replacement
+                .chat_session_id
+                .as_ref()
+                .map(ChatSessionId::as_str),
+        )
+        .bind(replacement.chat_turn_id.as_ref().map(ChatTurnId::as_str))
         .bind(replacement.created_at)
         .bind(replacement.expires_at)
         .bind(replacement.revoked_at)
@@ -572,6 +603,8 @@ impl WorkerTokenStore for PostgresWorkerTokenStore {
                 label,
                 comms_room_id,
                 comms_turn_id,
+                chat_session_id,
+                chat_turn_id,
                 created_at,
                 expires_at,
                 revoked_at

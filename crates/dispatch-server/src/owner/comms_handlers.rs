@@ -572,7 +572,12 @@ pub async fn close_comms_room(
     let query = parse_query(query)?;
     let response = state
         .comms_runtime
-        .close_room_as_owner(&state.owner, query.org_id.as_deref(), &room_id)
+        .close_room_as_owner(
+            &state.owner,
+            &state.chat_runtime,
+            query.org_id.as_deref(),
+            &room_id,
+        )
         .await?;
     Ok(no_store_json(StatusCode::OK, response))
 }
@@ -893,7 +898,16 @@ pub async fn worker_close_comms_room(
     let body: WorkerCloseCommsRoomRequest = parse_optional_json(body)?;
     let response = state
         .comms_runtime
-        .close_room_as_worker(&state.owner, &state.ai_chat, &worker, &room_id, body)
+        .close_room_as_worker(
+            &state.owner,
+            &state.auth,
+            &state.ai_chat,
+            &state.chat_runtime,
+            &state.hosts,
+            &worker,
+            &room_id,
+            body,
+        )
         .await?;
     Ok(no_store_json(StatusCode::OK, response))
 }

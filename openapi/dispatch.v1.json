@@ -201,6 +201,13 @@
             "format": "int64",
             "type": "integer"
           },
+          "questions": {
+            "description": "Inline agent questions asked in this session (or bridged from child comms rooms).",
+            "items": {
+              "$ref": "#/components/schemas/AgentQuestionItem"
+            },
+            "type": "array"
+          },
           "session": {
             "$ref": "#/components/schemas/AgentChatSessionSummary"
           },
@@ -286,6 +293,12 @@
           },
           "pending_approval_count": {
             "description": "Number of unresolved pending approval/decision cards linked to this chat session.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pending_question_count": {
+            "description": "Number of unresolved pending inline questions linked to this chat session.",
             "format": "int32",
             "minimum": 0,
             "type": "integer"
@@ -728,6 +741,182 @@
         ],
         "type": "object"
       },
+      "AgentQuestionAnswer": {
+        "additionalProperties": false,
+        "description": "Owner answer corresponding to a single [`AgentQuestionPrompt`].",
+        "properties": {
+          "custom_text": {
+            "type": "string"
+          },
+          "question_id": {
+            "type": "string"
+          },
+          "selected_option_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "question_id"
+        ],
+        "type": "object"
+      },
+      "AgentQuestionItem": {
+        "description": "Persisted inline agent question surfaced in `/chat`, `/comms`, and `/inbox` triage.",
+        "properties": {
+          "answer_note": {
+            "type": "string"
+          },
+          "answered_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "answers": {
+            "items": {
+              "$ref": "#/components/schemas/AgentQuestionAnswer"
+            },
+            "type": "array"
+          },
+          "asked_by_agent_id": {
+            "$ref": "#/components/schemas/AgentId"
+          },
+          "asked_by_agent_name": {
+            "type": "string"
+          },
+          "chat_session_id": {
+            "$ref": "#/components/schemas/ChatSessionId"
+          },
+          "comms_room_id": {
+            "$ref": "#/components/schemas/RoomId"
+          },
+          "comms_room_title": {
+            "type": "string"
+          },
+          "context": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "escalation_card_id": {
+            "$ref": "#/components/schemas/DecisionCardId"
+          },
+          "id": {
+            "type": "string"
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "questions": {
+            "items": {
+              "$ref": "#/components/schemas/AgentQuestionPrompt"
+            },
+            "type": "array"
+          },
+          "source_kind": {
+            "$ref": "#/components/schemas/AgentQuestionSourceKind"
+          },
+          "status": {
+            "$ref": "#/components/schemas/AgentQuestionStatus"
+          },
+          "title": {
+            "type": "string"
+          },
+          "turn_id": {
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "org_id",
+          "source_kind",
+          "asked_by_agent_id",
+          "asked_by_agent_name",
+          "title",
+          "questions",
+          "status",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "AgentQuestionOption": {
+        "description": "Selectable choice presented inside an inline [`AgentQuestionPrompt`].",
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "recommended": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "label"
+        ],
+        "type": "object"
+      },
+      "AgentQuestionPrompt": {
+        "description": "Single structured prompt inside an inline [`AgentQuestionItem`].",
+        "properties": {
+          "allow_custom": {
+            "type": "boolean"
+          },
+          "header": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "multi_select": {
+            "type": "boolean"
+          },
+          "options": {
+            "items": {
+              "$ref": "#/components/schemas/AgentQuestionOption"
+            },
+            "type": "array"
+          },
+          "prompt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "prompt"
+        ],
+        "type": "object"
+      },
+      "AgentQuestionSourceKind": {
+        "description": "Origin surface of an inline [`AgentQuestionItem`].",
+        "enum": [
+          "chat",
+          "comms"
+        ],
+        "type": "string"
+      },
+      "AgentQuestionStatus": {
+        "description": "Lifecycle state of an inline [`AgentQuestionItem`].",
+        "enum": [
+          "pending",
+          "answered",
+          "dismissed"
+        ],
+        "type": "string"
+      },
       "AgentWorkerTokenMetadata": {
         "description": "Non-secret metadata for an agent's worker bearer token.",
         "properties": {
@@ -793,6 +982,28 @@
           "assistant"
         ],
         "type": "string"
+      },
+      "AnswerAgentQuestionRequest": {
+        "additionalProperties": false,
+        "description": "Request payload for `POST /api/v1/questions/{question_id}/answer`.",
+        "properties": {
+          "answers": {
+            "items": {
+              "$ref": "#/components/schemas/AgentQuestionAnswer"
+            },
+            "type": "array"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "answers"
+        ],
+        "type": "object"
       },
       "AttentionItem": {
         "description": "Individual attention item surfaced in `GET /api/v1/dashboard`.",
@@ -1221,6 +1432,9 @@
           "context_compacted",
           "sub_agent_updated",
           "comms_room_opened",
+          "comms_room_closed",
+          "question_requested",
+          "question_answered",
           "turn_completed",
           "turn_interrupted",
           "turn_failed"
@@ -1510,6 +1724,12 @@
             },
             "type": "array"
           },
+          "questions": {
+            "items": {
+              "$ref": "#/components/schemas/AgentQuestionItem"
+            },
+            "type": "array"
+          },
           "room": {
             "$ref": "#/components/schemas/CommsRoomSummary"
           },
@@ -1625,6 +1845,11 @@
           },
           "pause_reason": {
             "type": "string"
+          },
+          "pending_question_count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
           },
           "product_id": {
             "$ref": "#/components/schemas/ProductId"
@@ -3234,11 +3459,17 @@
           "after_your_answer": {
             "type": "string"
           },
+          "chat_session_id": {
+            "$ref": "#/components/schemas/ChatSessionId"
+          },
           "comms_room_id": {
             "$ref": "#/components/schemas/RoomId"
           },
           "created_at": {
             "format": "date-time",
+            "type": "string"
+          },
+          "deep_link_url": {
             "type": "string"
           },
           "evidence": {
@@ -3292,6 +3523,9 @@
           "project_title": {
             "type": "string"
           },
+          "question_id": {
+            "type": "string"
+          },
           "recommendation": {
             "type": "string"
           },
@@ -3309,6 +3543,9 @@
           },
           "resolved_at": {
             "format": "date-time",
+            "type": "string"
+          },
+          "source_kind": {
             "type": "string"
           },
           "status": {
@@ -3881,6 +4118,12 @@
           },
           "pending_approval_count": {
             "description": "Number of unresolved pending approval/decision cards linked to this chat session.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pending_question_count": {
+            "description": "Number of unresolved pending inline questions linked to this chat session.",
             "format": "int32",
             "minimum": 0,
             "type": "integer"
@@ -7111,6 +7354,71 @@
         },
         "type": "object"
       },
+      "WorkerAgentQuestionOptionInput": {
+        "additionalProperties": false,
+        "description": "Option input supplied by a worker calling `POST /api/v1/worker/questions`.",
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "recommended": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "label"
+        ],
+        "type": "object"
+      },
+      "WorkerAgentQuestionPromptInput": {
+        "additionalProperties": false,
+        "description": "Prompt input supplied by a worker calling `POST /api/v1/worker/questions`.",
+        "properties": {
+          "allow_custom": {
+            "type": "boolean"
+          },
+          "header": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "multi_select": {
+            "type": "boolean"
+          },
+          "options": {
+            "items": {
+              "$ref": "#/components/schemas/WorkerAgentQuestionOptionInput"
+            },
+            "type": "array"
+          },
+          "prompt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "prompt"
+        ],
+        "type": "object"
+      },
       "WorkerArtifactCategory": {
         "description": "Artifact retention category accepted from workers.",
         "enum": [
@@ -7296,6 +7604,82 @@
         ],
         "type": "object"
       },
+      "WorkerCreateAgentQuestionRequest": {
+        "additionalProperties": false,
+        "description": "Request payload for `POST /api/v1/worker/questions`.",
+        "properties": {
+          "chat_session_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ChatSessionId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "context": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "questions": {
+            "items": {
+              "$ref": "#/components/schemas/WorkerAgentQuestionPromptInput"
+            },
+            "type": "array"
+          },
+          "room_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RoomId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "questions"
+        ],
+        "type": "object"
+      },
+      "WorkerCreateAgentQuestionResponse": {
+        "description": "Immediate non-blocking yield response returned by `POST /api/v1/worker/questions`.",
+        "properties": {
+          "chat_session_id": {
+            "$ref": "#/components/schemas/ChatSessionId"
+          },
+          "comms_room_id": {
+            "$ref": "#/components/schemas/RoomId"
+          },
+          "instruction": {
+            "type": "string"
+          },
+          "question_id": {
+            "type": "string"
+          },
+          "source_kind": {
+            "$ref": "#/components/schemas/AgentQuestionSourceKind"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "question_id",
+          "status",
+          "source_kind",
+          "instruction"
+        ],
+        "type": "object"
+      },
       "WorkerCreateChildTicketRequest": {
         "additionalProperties": false,
         "description": "Request payload for `POST /api/v1/worker/tasks/{ticket_id}/child-tickets`.",
@@ -7410,6 +7794,12 @@
           },
           "reason": {
             "type": "string"
+          },
+          "recommended_option": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -15481,6 +15871,214 @@
         ]
       }
     },
+    "/api/v1/questions/{question_id}/answer": {
+      "post": {
+        "operationId": "answer_agent_question",
+        "parameters": [
+          {
+            "description": "Inline agent question identifier",
+            "in": "path",
+            "name": "question_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnswerAgentQuestionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentQuestionItem"
+                }
+              }
+            },
+            "description": "Question answered and delivered back to the agent"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid answer payload"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Question or organization not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Question has already been answered or dismissed"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/questions/{question_id}/answer` — validates and records the owner's answers\natomically (`409 Conflict` if already answered or dismissed), delivers them to the originating\n`/chat` session or `/comms` room, and resumes agent execution.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/questions/{question_id}/dismiss": {
+      "post": {
+        "operationId": "dismiss_agent_question",
+        "parameters": [
+          {
+            "description": "Inline agent question identifier",
+            "in": "path",
+            "name": "question_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentQuestionItem"
+                }
+              }
+            },
+            "description": "Question dismissed"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid question_id or query parameters"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Question or organization not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Question has already been answered or dismissed"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/questions/{question_id}/dismiss` — atomically dismisses a pending inline agent\nquestion (`409 Conflict` if already answered or dismissed) and emits `question_answered`.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
     "/api/v1/routines": {
       "get": {
         "operationId": "list_routines",
@@ -17758,6 +18356,92 @@
           }
         ],
         "summary": "`GET /api/v1/worker/me` — worker-only endpoint confirming `WorkerPrincipal` authentication.",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/api/v1/worker/questions": {
+      "post": {
+        "operationId": "worker_create_agent_question",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkerCreateAgentQuestionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerCreateAgentQuestionResponse"
+                }
+              }
+            },
+            "description": "Question created and delivered to owner; worker should yield and wait"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid question payload"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Worker bearer authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Token scope mismatch or worker not authorized for target chat/room"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Chat session or comms room not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Target chat session is archived or comms room is not active"
+          }
+        },
+        "security": [
+          {
+            "worker_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/worker/questions` — creates an inline structured question scoped strictly to the\ncaller's cryptographically bound `/chat` turn or `/comms` room turn and returns immediately.",
         "tags": [
           "worker"
         ]
