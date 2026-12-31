@@ -1522,7 +1522,9 @@ export function AgentsTeamsView({
                               ? " roster-card-hold"
                               : agent.presence === "busy"
                                 ? " roster-card-busy"
-                                : ""
+                                : agent.presence === "idle"
+                                  ? " roster-card-idle"
+                                  : ""
                           }`}
                           aria-label={`Agent ${agent.name}`}
                         >

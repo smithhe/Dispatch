@@ -4983,6 +4983,10 @@ a {
   border-top: 2px solid var(--status-running);
 }
 
+.roster-card-idle {
+  border-top: 2px solid var(--status-done);
+}
+
 .roster-card-hold {
   border-top: 2px solid var(--status-stopped);
 }

@@ -290,6 +290,18 @@ describe("Agents & Teams activity row", () => {
     );
   });
 
+  it.each([
+    ["busy", "roster-card-busy"],
+    ["idle", "roster-card-idle"],
+    ["offline", null],
+  ] as const)("accents the card of an agent that is %s", async (presence, accent) => {
+    renderApp("/agents", { agents: [makeAgent({ presence })] });
+    const card = await screen.findByRole("article", {
+      name: "Agent Ada Builder",
+    });
+    expect(card.className).toBe(accent ? `roster-card ${accent}` : "roster-card");
+  });
+
   it("shows no activity row on an idle agent", async () => {
     renderApp("/agents", { agents: [makeAgent({ presence: "idle" })] });
     const card = await screen.findByRole("article", {
