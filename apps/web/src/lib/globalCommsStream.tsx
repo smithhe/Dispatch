@@ -63,6 +63,15 @@ export function approvalAffectsInbox(event: CommsStreamEvent): boolean {
   }
 }
 
+/** Whether a posted message queued turns: one per mentioned agent, with no event of its own. */
+export function messageQueuesTurns(event: CommsStreamEvent): boolean {
+  if (event.event_type !== "message_posted") return false;
+  const mentions = (event.payload_json as {
+    message?: { mentioned_agent_ids?: unknown } | null;
+  } | null)?.message?.mentioned_agent_ids;
+  return Array.isArray(mentions) && mentions.length > 0;
+}
+
 export interface CommsStreamHub {
   getState: () => ChatStreamState;
   hasListeners: () => boolean;

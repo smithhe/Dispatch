@@ -162,6 +162,8 @@ export function AgentsTeamsView({
     queryKey: ["agents-teams"],
     queryFn: ({ signal }) => api.listAgentsAndTeams(undefined, signal),
     staleTime: 15_000,
+    refetchInterval: 20_000,
+    refetchIntervalInBackground: false,
     retry: false,
   });
 

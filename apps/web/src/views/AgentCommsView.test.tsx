@@ -5288,13 +5288,16 @@ describe("Shared comms event stream", () => {
       decision_card_id: "card_2",
       backed_by_inbox: true,
     });
-    for (const key of ["inbox", "decision-cards", "dashboard"]) {
+    for (const key of ["inbox", "decision-cards"]) {
       expect(refreshesOf(key)).toBe(1);
     }
     shell.emit("approval_resolved", { decision_card_id: "card_2" });
-    for (const key of ["inbox", "decision-cards", "dashboard"]) {
+    for (const key of ["inbox", "decision-cards"]) {
       expect(refreshesOf(key)).toBe(2);
     }
+    // The Dashboard is refreshed once for the burst.
+    expect(refreshesOf("dashboard")).toBe(0);
+    await waitFor(() => expect(refreshesOf("dashboard")).toBe(1));
   });
 
   it("refetches the open room on lag even when its first snapshot was outdated before /comms opened", async () => {

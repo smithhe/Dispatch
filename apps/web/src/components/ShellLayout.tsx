@@ -16,12 +16,14 @@ import {
   approvalAffectsInbox,
   createCommsStreamHub,
   GlobalCommsStreamContext,
+  messageQueuesTurns,
   snapshotRoom,
   type CommsStreamListener,
 } from "../lib/globalCommsStream";
 import { roomNeedsAttention } from "../lib/commsRooms";
 import { initialAiDrawerOpen } from "../lib/layout";
 import { isServerMeta } from "../lib/meta";
+import { createQueryRefresher } from "../lib/queryRefresher";
 import { createStreamGreeting } from "../lib/streamGreeting";
 import type { NavSection, OrgChatStreamEvent } from "../types";
 import { AiDrawer } from "./AiDrawer";
@@ -188,10 +190,37 @@ export function ShellLayout() {
     );
   }, [chatSessionsBadgeQuery.data?.sessions]);
 
+  const queryRefresher = useMemo(
+    () => createQueryRefresher(queryClient),
+    [queryClient],
+  );
+
+  // The Dashboard shows both Inbox counts and who is busy. One timer serves both, so that
+  // refreshing them together fetches it once.
+  const dashboardRefreshTimerRef = useRef<number | null>(null);
+  const agentsRefreshDueRef = useRef(false);
+  const scheduleDashboardRefresh = useCallback(() => {
+    if (dashboardRefreshTimerRef.current !== null) return;
+    dashboardRefreshTimerRef.current = window.setTimeout(() => {
+      dashboardRefreshTimerRef.current = null;
+      queryRefresher.refresh(["dashboard"]);
+      if (agentsRefreshDueRef.current) {
+        agentsRefreshDueRef.current = false;
+        queryRefresher.refresh(["agents-teams"]);
+      }
+    }, 300);
+  }, [queryRefresher]);
+
+  // Turns starting and ending change who is busy, on the Dashboard and in Agents & Teams.
+  const schedulePresenceRefresh = useCallback(() => {
+    agentsRefreshDueRef.current = true;
+    scheduleDashboardRefresh();
+  }, [scheduleDashboardRefresh]);
+
   const refreshInboxCounts = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: ["inbox"] });
-    void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
-  }, [queryClient]);
+    scheduleDashboardRefresh();
+  }, [queryClient, scheduleDashboardRefresh]);
 
   const commsRefreshTimerRef = useRef<number | null>(null);
   const inboxRefreshDueRef = useRef(false);
@@ -202,31 +231,22 @@ export function ShellLayout() {
       void queryClient.invalidateQueries({ queryKey: ["comms-rooms"] });
       if (inboxRefreshDueRef.current) {
         inboxRefreshDueRef.current = false;
-        refreshInboxCounts();
+        void queryClient.invalidateQueries({ queryKey: ["inbox"] });
       }
     }, 250);
-  }, [queryClient, refreshInboxCounts]);
-
-  // Turns starting and ending change who is busy, on the Dashboard and in Agents & Teams.
-  const presenceRefreshTimerRef = useRef<number | null>(null);
-  const schedulePresenceRefresh = useCallback(() => {
-    if (presenceRefreshTimerRef.current !== null) return;
-    presenceRefreshTimerRef.current = window.setTimeout(() => {
-      presenceRefreshTimerRef.current = null;
-      void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
-      void queryClient.invalidateQueries({ queryKey: ["agents-teams"] });
-    }, 300);
   }, [queryClient]);
 
   const cancelScheduledRefreshes = useCallback(() => {
-    for (const timerRef of [commsRefreshTimerRef, presenceRefreshTimerRef]) {
+    for (const timerRef of [commsRefreshTimerRef, dashboardRefreshTimerRef]) {
       if (timerRef.current !== null) {
         window.clearTimeout(timerRef.current);
         timerRef.current = null;
       }
     }
     inboxRefreshDueRef.current = false;
-  }, []);
+    agentsRefreshDueRef.current = false;
+    queryRefresher.cancel();
+  }, [queryRefresher]);
   useEffect(() => cancelScheduledRefreshes, [cancelScheduledRefreshes]);
 
   // Clear live SSE overlays, scheduled refreshes & active turn running state only on genuine
@@ -407,8 +427,7 @@ export function ShellLayout() {
           event.kind === "question_answered" ||
           event.kind === "comms_room_closed"
         ) {
-          void queryClient.invalidateQueries({ queryKey: ["inbox"] });
-          void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+          refreshInboxCounts();
           void queryClient.invalidateQueries({ queryKey: ["comms-rooms"] });
         }
         if (event.kind === "comms_room_opened") {
@@ -427,6 +446,7 @@ export function ShellLayout() {
     api,
     isGlobalStreamReady,
     queryClient,
+    refreshInboxCounts,
     resolvedOrgId,
     scheduleCommsRoomsRefresh,
     schedulePresenceRefresh,
@@ -502,6 +522,11 @@ export function ShellLayout() {
             void queryClient.invalidateQueries({
               queryKey: ["decision-cards"],
             });
+            // Closing a room cancels its queued turns without an event for each.
+            if (event.event_type === "room_closed") schedulePresenceRefresh();
+            break;
+          case "message_posted":
+            if (messageQueuesTurns(event)) schedulePresenceRefresh();
             break;
           case "approval_requested":
           case "approval_resolved":

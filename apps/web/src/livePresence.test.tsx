@@ -89,11 +89,14 @@ function renderApp(
     pulse = {},
     agents = [],
     dashboardGate,
+    agentsGate,
   }: {
     pulse?: Partial<AgentPulseSummary>;
     agents?: OwnerAgentDetail[];
     /** Holds back every answer that names the org, apart from the room lists. */
     dashboardGate?: Promise<void>;
+    /** Holds back the agent roster. */
+    agentsGate?: Promise<void>;
   } = {},
 ) {
   const dashboard: DashboardResponse = {
@@ -146,7 +149,10 @@ function renderApp(
       await dashboardGate;
       return { org_id: "org_demo", sessions: [] };
     }),
-    listAgentsAndTeams: vi.fn(async () => roster),
+    listAgentsAndTeams: vi.fn(async () => {
+      await agentsGate;
+      return roster;
+    }),
     listCommsRooms: vi.fn(async () => ({ org_id: "org_demo", rooms: [] })),
     openGlobalChatStream: vi.fn(() => ({ close: vi.fn() })),
     openCommsEventsStream: vi.fn(() => ({ close: vi.fn() })),
@@ -219,9 +225,11 @@ describe("Dashboard Running Now", () => {
         within(pulse).getByText("1 running · 1 queued · 1 held"),
       ).toBeInTheDocument();
 
-      const card = within(pulse)
-        .getAllByRole("listitem")
-        .find((el) => el.textContent?.includes(activity.title))!;
+      expect(within(pulse).getAllByRole("listitem")).toHaveLength(3);
+      const card = within(pulse).getByRole("button", {
+        name: new RegExp(activity.title),
+      });
+      expect(card.parentElement).toHaveAttribute("role", "listitem");
       expect(within(card).getByText(source)).toBeInTheDocument();
       expect(within(card).getByText(new RegExp(`^${status}`))).toBeInTheDocument();
       expect(within(card).getByText("Ada Builder")).toBeInTheDocument();
@@ -294,6 +302,10 @@ describe("Agents & Teams activity row", () => {
 });
 
 describe("Live presence over SSE", () => {
+  /** Outlasts every debounced refresh, including one that another refresh would start. */
+  const settleRefreshes = () =>
+    act(() => new Promise((resolve) => setTimeout(resolve, 700)));
+
   async function openShell() {
     const shell = renderApp("/agents", { agents: [makeAgent({})] });
     const { client } = shell;
@@ -341,6 +353,92 @@ describe("Live presence over SSE", () => {
         agents: before.agents + 1,
       }),
     );
+  });
+
+  it.each([
+    [
+      "a message that queues turns",
+      "message_posted",
+      { message: { mentioned_agent_ids: ["agent_1"] } },
+    ],
+    ["a closed room", "room_closed", { cancelled_queued_turns: 1 }],
+  ])("refreshes both presence views once for %s", async (_, kind, payload) => {
+    const shell = await openShell();
+    const before = shell.calls();
+    shell.emitComms(kind, "room_1", payload);
+    await settleRefreshes();
+    expect(shell.calls()).toMatchObject({
+      dashboard: before.dashboard + 1,
+      agents: before.agents + 1,
+    });
+  });
+
+  it("does not refresh for a message without mentions", async () => {
+    const shell = await openShell();
+    const before = shell.calls();
+    shell.emitComms("message_posted", "room_1", {
+      message: { mentioned_agent_ids: [] },
+    });
+    shell.emitComms("message_posted", "room_1", { message: {} });
+    await settleRefreshes();
+    expect(shell.calls()).toEqual(before);
+  });
+
+  it("fetches the dashboard once when both streams reconnect", async () => {
+    const shell = await openShell();
+    const { openGlobalChatStream, openCommsEventsStream } = shell.client;
+    const before = shell.calls();
+    act(() => {
+      for (const open of [openGlobalChatStream, openCommsEventsStream]) {
+        const { onStateChange } = vi.mocked(open).mock.lastCall![0];
+        onStateChange?.("reconnecting");
+        onStateChange?.("open");
+      }
+    });
+    await settleRefreshes();
+    expect(shell.calls()).toMatchObject({
+      dashboard: before.dashboard + 1,
+      agents: before.agents + 1,
+    });
+  });
+
+  it("fetches the dashboard once when comms recovers from lag", async () => {
+    const shell = await openShell();
+    emitRoomSnapshot(shell, "room_1");
+    emitRoomSnapshot(shell, "room_2");
+    const before = shell.calls();
+    emitRoomSnapshot(shell, "room_1");
+    emitRoomSnapshot(shell, "room_2");
+    await settleRefreshes();
+    expect(shell.calls()).toMatchObject({
+      dashboard: before.dashboard + 1,
+      agents: before.agents + 1,
+    });
+  });
+
+  it("fetches again after a first load that a turn event overtook", async () => {
+    let openGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      openGate = resolve;
+    });
+    const shell = renderApp("/agents", {
+      agents: [makeAgent({})],
+      dashboardGate: gate,
+      agentsGate: gate,
+    });
+    const { getDashboard, listAgentsAndTeams, openCommsEventsStream } =
+      shell.client;
+    await waitFor(() => expect(openCommsEventsStream).toHaveBeenCalled());
+    shell.emitComms("turn_started");
+    await settleRefreshes();
+    expect(getDashboard).toHaveBeenCalledTimes(1);
+    expect(listAgentsAndTeams).toHaveBeenCalledTimes(1);
+
+    await act(async () => openGate());
+    await screen.findByRole("article", { name: "Agent Ada Builder" });
+    await settleRefreshes();
+    expect(getDashboard).toHaveBeenCalledTimes(2);
+    expect(listAgentsAndTeams).toHaveBeenCalledTimes(2);
   });
 
   it("refreshes after comms lag that first reports a room created meanwhile", async () => {
