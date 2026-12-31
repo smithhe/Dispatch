@@ -3662,7 +3662,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             INNER JOIN agent_chat_sessions s
                 ON s.org_id = t.org_id AND s.id = t.session_id
             WHERE t.org_id = $1
-              AND t.status IN ('queued', 'running')
+              AND (t.status = 'running' OR (t.status = 'queued' AND s.status = 'active'))
             ORDER BY t.session_id ASC, t.turn_seq ASC
             "#,
         )
@@ -6608,14 +6608,14 @@ impl OwnerBackend for PostgresOwnerBackend {
             SELECT
                 t.id, t.org_id, t.room_id, t.target_agent_id, t.triggered_by_message_id,
                 t.status, t.error_message, t.created_at, t.started_at, t.completed_at, t.leased_until,
-                COALESCE(r.title, '') AS room_title,
+                r.title AS room_title,
                 r.project_id AS room_project_id,
                 r.ticket_id AS room_ticket_id
             FROM agent_comms_turns t
-            LEFT JOIN agent_comms_rooms r
+            INNER JOIN agent_comms_rooms r
                 ON r.org_id = t.org_id AND r.id = t.room_id
             WHERE t.org_id = $1
-              AND t.status IN ('queued', 'running')
+              AND (t.status = 'running' OR (t.status = 'queued' AND r.status = 'active'))
             ORDER BY t.created_at ASC, t.id ASC
             "#,
         )

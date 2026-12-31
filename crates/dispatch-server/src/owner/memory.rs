@@ -2600,8 +2600,11 @@ impl OwnerBackend for InMemoryOwnerBackend {
             else {
                 continue;
             };
+            let session_is_active = session.status == ChatSessionStatus::Active;
             for turn in turns {
-                if turn.org_id != *org_id || !turn.status.is_active() {
+                let is_live = turn.status == ChatTurnStatus::Running
+                    || (turn.status == ChatTurnStatus::Queued && session_is_active);
+                if turn.org_id != *org_id || !is_live {
                     continue;
                 }
                 active.push(ActiveChatTurnContext {
@@ -4239,19 +4242,21 @@ impl OwnerBackend for InMemoryOwnerBackend {
             if key_org_id != org_id {
                 continue;
             }
-            let room = guard.comms_rooms.get(&(org_id.clone(), room_id.clone()));
-            let room_title = room.map(|r| r.title.clone()).unwrap_or_default();
-            let project_id = room.and_then(|r| r.project_id.clone());
-            let ticket_id = room.and_then(|r| r.ticket_id.clone());
+            let Some(room) = guard.comms_rooms.get(&(org_id.clone(), room_id.clone())) else {
+                continue;
+            };
+            let room_is_active = room.status == CommsRoomStatus::Active;
             for turn in list {
-                if turn.org_id != *org_id || !turn.status.is_active() {
+                let is_live = turn.status == CommsTurnStatus::Running
+                    || (turn.status == CommsTurnStatus::Queued && room_is_active);
+                if turn.org_id != *org_id || !is_live {
                     continue;
                 }
                 out.push(ActiveCommsTurnContext {
                     turn: turn.clone(),
-                    room_title: room_title.clone(),
-                    project_id: project_id.clone(),
-                    ticket_id: ticket_id.clone(),
+                    room_title: room.title.clone(),
+                    project_id: room.project_id.clone(),
+                    ticket_id: room.ticket_id.clone(),
                 });
             }
         }

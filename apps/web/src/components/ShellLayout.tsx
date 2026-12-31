@@ -522,8 +522,11 @@ export function ShellLayout() {
             void queryClient.invalidateQueries({
               queryKey: ["decision-cards"],
             });
-            // Closing a room cancels its queued turns without an event for each.
-            if (event.event_type === "room_closed") schedulePresenceRefresh();
+            // Asking a question, escalating, or closing a room pauses or cancels queued turns
+            // without per-turn events, changing who is busy.
+            if (event.event_type !== "question_answered") {
+              schedulePresenceRefresh();
+            }
             break;
           case "message_posted":
             if (messageQueuesTurns(event)) schedulePresenceRefresh();
@@ -546,10 +549,13 @@ export function ShellLayout() {
             schedulePresenceRefresh();
             break;
           case "room_created":
+            scheduleCommsRoomsRefresh();
+            break;
           case "room_paused":
           case "room_resumed":
           case "room_continued":
             scheduleCommsRoomsRefresh();
+            schedulePresenceRefresh();
             break;
           case "room_snapshot": {
             const room = snapshotRoom(event);

@@ -10869,3 +10869,314 @@ async fn org_scoped_active_turn_context_queries_preserve_scope_and_isolate_orgs(
     assert_eq!(comms_act["project_id"], h.project_a.as_str());
     assert_eq!(comms_act["ticket_id"], h.ticket_code.as_str());
 }
+
+#[tokio::test]
+async fn unified_live_presence_excludes_queued_turns_in_paused_rooms_and_archived_sessions() {
+    use dispatch_core::{
+        ChatMessageId, ChatScopeKind, ChatSessionId, ChatSessionStatus, ChatTurnId, ChatTurnMode,
+        ChatTurnStatus, CommsMessageSenderKind, CommsRoomKind, CommsRoomStatus, CommsTurnStatus,
+        RoomId, RoomMessageId, RoomTurnId,
+    };
+    use dispatch_server::owner::OwnerBackend;
+    use dispatch_server::owner::backend::{
+        AppendCommsMessageInput, ChatSessionMutation, CommsParticipantRecord, CommsRoomRecord,
+        CompleteCommsTurnInput, EnqueueChatTurnInput, EnqueueCommsTurnInput, NewChatSessionInput,
+        NewCommsRoomInput,
+    };
+
+    let h = setup_harness().await;
+    let now = Utc::now();
+    let team_b = TeamId::new("team_beta").unwrap();
+    let agent_b = AgentId::new("agent_beta_pause_check").unwrap();
+    h.backend
+        .seed_agent(
+            Agent::new(
+                agent_b.clone(),
+                h.org_b.clone(),
+                team_b,
+                "Beta Presence Agent",
+                "engineer",
+                RuntimeKind::Codex,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // 1. Paused comms room excludes queued turns, while keeping an in-flight running turn visible.
+    let room_id = RoomId::new("room_pause_presence").unwrap();
+    h.backend
+        .create_comms_room(&NewCommsRoomInput {
+            room: CommsRoomRecord {
+                id: room_id.clone(),
+                org_id: h.org_b.clone(),
+                title: "Paused Presence Room".into(),
+                topic: "Verify queued vs running turns on pause".into(),
+                kind: CommsRoomKind::IntraTeam,
+                status: CommsRoomStatus::Active,
+                pause_reason: None,
+                created_by_agent_id: None,
+                created_by_owner: true,
+                parent_chat_session_id: None,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                turn_count: 0,
+                turn_limit: 20,
+                escalation_card_id: None,
+                created_at: now,
+                updated_at: now,
+                closed_at: None,
+            },
+            participants: vec![CommsParticipantRecord {
+                room_id: room_id.clone(),
+                agent_id: agent_b.clone(),
+                org_id: h.org_b.clone(),
+                invited_by_agent_id: None,
+                invited_by_owner: true,
+                joined_at: now,
+            }],
+        })
+        .await
+        .unwrap();
+
+    let msg_id = RoomMessageId::new("rmsg_pause_presence").unwrap();
+    h.backend
+        .append_comms_message(&AppendCommsMessageInput {
+            id: msg_id.clone(),
+            org_id: h.org_b.clone(),
+            room_id: room_id.clone(),
+            sender_kind: CommsMessageSenderKind::Owner,
+            sender_agent_id: None,
+            turn_id: None,
+            content: "@Beta Presence Agent check status".into(),
+            mentioned_agent_ids: vec![agent_b.clone()],
+            model: None,
+            tool_summary_json: None,
+            resume_from_owner_input: false,
+            expected_escalation_card_id: None,
+            require_no_escalation_card: false,
+            allow_non_active_for_close: false,
+            delivery_events: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let comms_turn_id = RoomTurnId::new("rturn_pause_presence").unwrap();
+    h.backend
+        .enqueue_comms_turns(&[EnqueueCommsTurnInput {
+            id: comms_turn_id.clone(),
+            org_id: h.org_b.clone(),
+            room_id: room_id.clone(),
+            target_agent_id: agent_b.clone(),
+            triggered_by_message_id: msg_id,
+        }])
+        .await
+        .unwrap();
+
+    // Pause the room while the turn is queued -> agent must NOT be busy or listed as active.
+    h.backend
+        .pause_comms_room(
+            &h.org_b,
+            &room_id,
+            CommsRoomStatus::Paused,
+            "Paused by owner",
+            None,
+        )
+        .await
+        .unwrap();
+
+    let (dash_paused_st, dash_paused) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/dashboard?org_id={}", h.org_b),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(dash_paused_st, StatusCode::OK);
+    assert_eq!(dash_paused["agent_pulse"]["busy"], 0);
+    assert!(
+        dash_paused["agent_pulse"]["active_activities"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let (agents_paused_st, agents_paused) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/agents?org_id={}", h.org_b),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(agents_paused_st, StatusCode::OK);
+    assert_eq!(agents_paused["agents"][0]["presence"], "idle");
+    assert!(agents_paused["agents"][0].get("active_activity").is_none());
+
+    // Resume, claim the turn into `running`, then pause again -> in-flight running turn stays visible.
+    h.backend
+        .continue_comms_room(&h.org_b, &room_id, 5)
+        .await
+        .unwrap();
+    let claim = h
+        .backend
+        .claim_next_queued_comms_turn(&h.org_b, &room_id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        claim,
+        dispatch_server::owner::backend::ClaimNextCommsTurnResult::Claimed { .. }
+    ));
+    h.backend
+        .pause_comms_room(
+            &h.org_b,
+            &room_id,
+            CommsRoomStatus::Paused,
+            "Paused during in-flight turn",
+            None,
+        )
+        .await
+        .unwrap();
+
+    let (dash_running_st, dash_running) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/dashboard?org_id={}", h.org_b),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(dash_running_st, StatusCode::OK);
+    assert_eq!(dash_running["agent_pulse"]["busy"], 1);
+    let running_acts = dash_running["agent_pulse"]["active_activities"]
+        .as_array()
+        .unwrap();
+    assert_eq!(running_acts.len(), 1);
+    assert_eq!(running_acts[0]["id"], comms_turn_id.as_str());
+    assert_eq!(running_acts[0]["status"], "running");
+
+    // Complete comms turn so the agent is clean for the archived chat session check.
+    h.backend
+        .complete_comms_turn(&CompleteCommsTurnInput {
+            org_id: h.org_b.clone(),
+            room_id: room_id.clone(),
+            turn_id: comms_turn_id,
+            status: CommsTurnStatus::Completed,
+            error_message: None,
+        })
+        .await
+        .unwrap();
+
+    // 2. Archived chat session excludes queued turns, while keeping an in-flight running turn visible.
+    let session_id = ChatSessionId::new("chat_archive_presence").unwrap();
+    h.backend
+        .create_chat_session(&NewChatSessionInput {
+            id: session_id.clone(),
+            org_id: h.org_b.clone(),
+            agent_id: agent_b.clone(),
+            scope_kind: ChatScopeKind::Workspace,
+            product_id: None,
+            project_id: None,
+            ticket_id: None,
+            title: "Archived Presence Chat".into(),
+            pinned: false,
+            repository: None,
+            base_ref: None,
+            autonomy_override: None,
+        })
+        .await
+        .unwrap();
+
+    let chat_turn_id = ChatTurnId::new("cturn_archive_presence").unwrap();
+    h.backend
+        .enqueue_chat_turn(&EnqueueChatTurnInput {
+            turn_id: chat_turn_id.clone(),
+            owner_message_id: ChatMessageId::new("cmsg_archive_presence").unwrap(),
+            org_id: h.org_b.clone(),
+            session_id: session_id.clone(),
+            mode: ChatTurnMode::Send,
+            initial_status: ChatTurnStatus::Queued,
+            content: "Run queued check".into(),
+        })
+        .await
+        .unwrap();
+
+    h.backend
+        .mutate_chat_session(
+            &h.org_b,
+            &session_id,
+            &ChatSessionMutation {
+                status: Some(ChatSessionStatus::Archived),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let (dash_arch_st, dash_arch) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/dashboard?org_id={}", h.org_b),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(dash_arch_st, StatusCode::OK);
+    assert_eq!(dash_arch["agent_pulse"]["busy"], 0);
+    assert!(
+        dash_arch["agent_pulse"]["active_activities"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Unarchive, claim into `running`, then re-archive -> in-flight running turn stays visible.
+    h.backend
+        .mutate_chat_session(
+            &h.org_b,
+            &session_id,
+            &ChatSessionMutation {
+                status: Some(ChatSessionStatus::Active),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        h.backend
+            .claim_next_queued_chat_turn(&h.org_b, &session_id)
+            .await
+            .unwrap()
+            .claimed
+            .is_some()
+    );
+    h.backend
+        .mutate_chat_session(
+            &h.org_b,
+            &session_id,
+            &ChatSessionMutation {
+                status: Some(ChatSessionStatus::Archived),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let (dash_chat_run_st, dash_chat_run) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/dashboard?org_id={}", h.org_b),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(dash_chat_run_st, StatusCode::OK);
+    assert_eq!(dash_chat_run["agent_pulse"]["busy"], 1);
+    let chat_run_acts = dash_chat_run["agent_pulse"]["active_activities"]
+        .as_array()
+        .unwrap();
+    assert_eq!(chat_run_acts.len(), 1);
+    assert_eq!(chat_run_acts[0]["id"], chat_turn_id.as_str());
+    assert_eq!(chat_run_acts[0]["status"], "running");
+}

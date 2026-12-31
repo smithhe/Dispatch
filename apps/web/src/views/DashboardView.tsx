@@ -358,13 +358,16 @@ export function DashboardView() {
   const countActivities = (tone: LiveActivityTone) =>
     activities.filter((a) => describeLiveActivityStatus(a.status).tone === tone)
       .length;
+  const runningCount = countActivities("running");
+  const stoppingCount = countActivities("warning");
+  const queuedCount = countActivities("queued");
   const holdRunCount = countActivities("danger");
-  const liveRunCount = activities.length - holdRunCount;
+  const activeRunCount = runningCount + stoppingCount;
   const runningSummaryText =
     [
-      [countActivities("running"), "running"] as const,
-      [countActivities("warning"), "stopping"] as const,
-      [countActivities("queued"), "queued"] as const,
+      [runningCount, "running"] as const,
+      [stoppingCount, "stopping"] as const,
+      [queuedCount, "queued"] as const,
       [holdRunCount, "held"] as const,
     ]
       .filter(([count]) => count > 0)
@@ -860,12 +863,12 @@ export function DashboardView() {
                   className={`dash-live-pill${
                     holdRunCount > 0
                       ? " tone-danger"
-                      : liveRunCount > 0
+                      : activeRunCount > 0
                         ? " tone-running"
                         : ""
                   }`}
                 >
-                  {liveRunCount > 0 ? (
+                  {activeRunCount > 0 ? (
                     <span className="dash-live-pill-dot" aria-hidden="true" />
                   ) : null}
                   {runningSummaryText}

@@ -258,6 +258,30 @@ describe("Dashboard Running Now", () => {
     expect(within(pulse).getByText("All agents are idle")).toBeInTheDocument();
     expect(within(pulse).getByText("All idle")).toBeInTheDocument();
   });
+
+  it("omits running tone and live dot when activities are only queued", async () => {
+    renderApp("/dashboard", { pulse: { active_activities: [COMMS] } });
+    const pulse = await pulseRegion();
+    const pill = within(pulse).getByText("1 queued");
+    expect(pill).toHaveClass("dash-live-pill");
+    expect(pill).not.toHaveClass("tone-running");
+    expect(pill.querySelector(".dash-live-pill-dot")).toBeNull();
+  });
+
+  it("uses running tone and live dot for running or stopping activities", async () => {
+    renderApp("/dashboard", {
+      pulse: {
+        active_activities: [
+          makeActivity({ kind: "ticket", status: "stopping" }),
+          COMMS,
+        ],
+      },
+    });
+    const pulse = await pulseRegion();
+    const pill = within(pulse).getByText("1 stopping · 1 queued");
+    expect(pill).toHaveClass("dash-live-pill", "tone-running");
+    expect(pill.querySelector(".dash-live-pill-dot")).not.toBeNull();
+  });
 });
 
 describe("Agents & Teams activity row", () => {
@@ -374,6 +398,11 @@ describe("Live presence over SSE", () => {
       { message: { mentioned_agent_ids: ["agent_1"] } },
     ],
     ["a closed room", "room_closed", { cancelled_queued_turns: 1 }],
+    ["a paused room", "room_paused", {}],
+    ["a resumed room", "room_resumed", {}],
+    ["a continued room", "room_continued", {}],
+    ["an escalated room", "room_escalated", {}],
+    ["a requested question", "question_requested", {}],
   ])("refreshes both presence views once for %s", async (_, kind, payload) => {
     const shell = await openShell();
     const before = shell.calls();

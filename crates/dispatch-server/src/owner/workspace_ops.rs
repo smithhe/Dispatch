@@ -603,8 +603,8 @@ impl OwnerService {
             let meta = meta_map.get(agent.id());
             let last_heartbeat_at = active_run
                 .map(|r| r.updated_at)
-                .or_else(|| meta.and_then(|m| m.updated_at))
-                .or_else(|| active_activity.as_ref().map(|a| a.started_at));
+                .or_else(|| active_activity.as_ref().map(|a| a.started_at))
+                .or_else(|| meta.and_then(|m| m.updated_at));
 
             let token_records = auth
                 .list_worker_tokens_for_agent(&org_id, agent.id())
