@@ -368,6 +368,22 @@ function collectFailedToolCalls(
   );
 }
 
+/** The failed calls that the turn's messages do not already list. */
+function withoutReportedTools(
+  failed: readonly FailedToolCall[],
+  reported: readonly { toolName: string; summary?: string }[],
+): FailedToolCall[] {
+  const unmatched = [...reported];
+  return failed.filter((call) => {
+    const index = unmatched.findIndex(
+      (tool) => tool.toolName === call.toolName && tool.summary === call.summary,
+    );
+    if (index === -1) return true;
+    unmatched.splice(index, 1);
+    return false;
+  });
+}
+
 /** The turn that posted each message, which only the posting event records. */
 function mapMessageTurns(events: readonly CommsEventItem[]): Map<string, string> {
   return new Map(
@@ -2381,24 +2397,20 @@ export function AgentCommsView({
       const loaded = detail?.room.id === effectiveRoomId ? detail : null;
       const failedToolsByTurnId = collectFailedToolCalls(loaded?.events ?? []);
       const turnIdByMessageId = mapMessageTurns(loaded?.events ?? []);
-      // A message that lists its own failed tools already shows them.
-      const reportedTurnIds = new Set(
-        (loaded?.messages ?? []).flatMap((message) =>
-          parsePersistedTools(message.tool_summary_json).some(
-            (tool) => !tool.succeeded,
-          )
-            ? (turnIdByMessageId.get(message.id) ?? [])
-            : [],
-        ),
-      );
       const recoveredFailures = (loaded?.turns ?? []).flatMap(
         (turn): RecoveredToolFailures[] => {
-          const tools = failedToolsByTurnId.get(turn.id);
-          return turn.status === "completed" &&
-            tools &&
-            !reportedTurnIds.has(turn.id)
-            ? [{ turn, tools, failedAt: tools[tools.length - 1]!.failedAt }]
-            : [];
+          if (turn.status !== "completed") return [];
+          // A message shows the failed tools it lists, but its list is capped.
+          const reported = (loaded?.messages ?? [])
+            .filter((message) => turnIdByMessageId.get(message.id) === turn.id)
+            .flatMap((message) => parsePersistedTools(message.tool_summary_json))
+            .filter((tool) => !tool.succeeded);
+          const tools = withoutReportedTools(
+            failedToolsByTurnId.get(turn.id) ?? [],
+            reported,
+          );
+          const last = tools[tools.length - 1];
+          return last ? [{ turn, tools, failedAt: last.failedAt }] : [];
         },
       );
       return { failedToolsByTurnId, turnIdByMessageId, recoveredFailures };

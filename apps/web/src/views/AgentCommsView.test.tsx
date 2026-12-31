@@ -3144,7 +3144,11 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       ...byAgent,
       tool_summary_json: {
         tools: [
-          { tool_name: "MCP Tool ask_question", succeeded: false, summary: "No owner" },
+          {
+            tool_name: "MCP Tool ask_question",
+            succeeded: false,
+            summary: "MCP Tool ask_question was refused",
+          },
         ],
       },
     });
@@ -3167,6 +3171,9 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
         failure(2, 5, "rturn_recovered", "post_room_message"),
         failure(3, 7, "rturn_listed", "MCP Tool ask_question"),
         event(4, 8, "rturn_listed", "message_posted", { message: listed }),
+        // The same turn's failures that its message does not list.
+        failure(5, 9, "rturn_listed", "post_room_message"),
+        failure(6, 9, "rturn_listed", "open_agent_room"),
       ],
     });
     render(
@@ -3235,6 +3242,15 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       within(card).getByRole("button", { name: "Copy error details" }),
     );
     expect(await navigator.clipboard.readText()).toContain("Turn: rturn_listed");
+    const unlisted = screen.getByRole("group", {
+      name: "2 tool calls failed before Chief Executive finished",
+    });
+    expect(
+      within(unlisted).getByText("post_room_message was refused"),
+    ).toBeInTheDocument();
+    expect(
+      within(unlisted).getByText("open_agent_room was refused"),
+    ).toBeInTheDocument();
   });
 
   it("keeps a room action error until it is retried or dismissed", async () => {

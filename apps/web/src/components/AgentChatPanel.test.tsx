@@ -126,20 +126,20 @@ function renderPanel({
       org_id: "org_demo",
       sessions: [session],
     })),
-    getChatSession: vi.fn(async () => ({
-      session,
+    getChatSession: vi.fn(async (id: string) => ({
+      session: { ...session, id },
       messages,
       questions: current,
       has_more: hasMore,
       oldest_seq: messages[0]?.seq,
     })),
-    listChatTurns: vi.fn(async () => ({
-      session_id: "chat_1",
+    listChatTurns: vi.fn(async (id: string) => ({
+      session_id: id,
       turns,
       has_more: false,
     })),
-    listChatEvents: vi.fn(async () => ({
-      session_id: "chat_1",
+    listChatEvents: vi.fn(async (id: string) => ({
+      session_id: id,
       events,
       latest_seq: events.at(-1)?.seq ?? 1,
     })),
@@ -163,16 +163,19 @@ function renderPanel({
       settle(id, { status: "dismissed" }),
     ),
   };
-  render(
+  const queryClient = new QueryClient();
+  const panel = (sessionId: string) => (
     <WorkspaceApiProvider client={client as unknown as DispatchApiClient}>
-      <QueryClientProvider client={new QueryClient()}>
-        <AgentChatPanel controlledSessionId="chat_1" {...props} />
+      <QueryClientProvider client={queryClient}>
+        <AgentChatPanel controlledSessionId={sessionId} {...props} />
       </QueryClientProvider>
-    </WorkspaceApiProvider>,
+    </WorkspaceApiProvider>
   );
+  const { rerender } = render(panel("chat_1"));
   return {
     user: userEvent.setup(),
     client,
+    showSession: (sessionId: string) => rerender(panel(sessionId)),
     emit: (item: AgentChatEventItem) => act(() => stream!.onEvent(item)),
     emitStreamState: (state: "open" | "error") =>
       act(() => stream!.onStateChange?.(state)),
@@ -471,6 +474,49 @@ describe("AgentChatPanel error banners", () => {
     expect(screen.queryByText("Agent is offline")).toBeNull();
   });
 
+  it("retries a failed send with the edited draft", async () => {
+    const { user, client } = renderPanel();
+    client.createChatTurn.mockRejectedValueOnce(
+      new ApiError(503, "unavailable", "Agent is offline"),
+    );
+    await screen.findByText("I will wait for you.");
+    const composer = screen.getByRole("textbox");
+    await user.type(composer, "Ship it{Enter}");
+    await screen.findByText("Agent is offline");
+    client.createChatTurn.mockResolvedValueOnce({
+      session,
+      owner_message: message(3, 5, "Ship it today", "owner"),
+      turn: turn(1, 5, "completed"),
+    });
+    await user.type(composer, " today");
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(composer).toHaveValue(""));
+    expect(client.createChatTurn.mock.lastCall?.[1]).toMatchObject({
+      content: "Ship it today",
+    });
+    expect(screen.queryByText("Agent is offline")).toBeNull();
+  });
+
+  it("keeps a send error dismissed after another session's is dismissed", async () => {
+    const { user, client, showSession } = renderPanel();
+    client.createChatTurn.mockRejectedValue(
+      new ApiError(503, "unavailable", "Agent is offline"),
+    );
+    const failAndDismiss = async () => {
+      await screen.findByText("I will wait for you.");
+      await user.type(screen.getByRole("textbox"), "Ship it{Enter}");
+      await screen.findByText("Agent is offline");
+      await user.click(screen.getByRole("button", { name: "Dismiss error" }));
+      expect(screen.queryByText("Agent is offline")).toBeNull();
+    };
+    await failAndDismiss();
+    showSession("chat_2");
+    await failAndDismiss();
+    showSession("chat_1");
+    await screen.findByText("I will wait for you.");
+    expect(screen.queryByText("Agent is offline")).toBeNull();
+  });
+
   it("reports a lost live stream until it is back or dismissed", async () => {
     const { user, client, emitStreamState } = renderPanel();
     await screen.findByText("Live");
@@ -483,5 +529,29 @@ describe("AgentChatPanel error banners", () => {
     // Reconnecting stays possible once the banner is gone.
     await user.click(screen.getByRole("button", { name: "Reconnect" }));
     expect(client.openChatSessionStream).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not carry a lost live stream over to a cached session", async () => {
+    const { client, emitStreamState, showSession } = renderPanel();
+    await screen.findByText("Live");
+    showSession("chat_2");
+    await screen.findByText("Live");
+    emitStreamState("error");
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+    // The next stream has yet to report any state.
+    client.openChatSessionStream.mockReturnValueOnce({ close: vi.fn() });
+    showSession("chat_1");
+    expect(client.openChatSessionStream).toHaveBeenCalledTimes(3);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("stays live when the open session is selected again", async () => {
+    const { user, client } = renderPanel();
+    await screen.findByText("Live");
+    await user.click(
+      await screen.findByRole("button", { name: /^Release planning/ }),
+    );
+    expect(screen.getByText("Live")).toBeInTheDocument();
+    expect(client.openChatSessionStream).toHaveBeenCalledOnce();
   });
 });

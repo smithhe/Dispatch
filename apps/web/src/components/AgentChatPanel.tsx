@@ -925,9 +925,9 @@ export function AgentChatPanel({
     null,
   );
   const [actionError, setActionError] = useState<ChatActionError | null>(null);
-  const [dismissedSendErrorId, setDismissedSendErrorId] = useState<
-    number | null
-  >(null);
+  const [dismissedSendErrorIds, setDismissedSendErrorIds] = useState<
+    ReadonlySet<number>
+  >(() => new Set());
   // When the live stream gave up; null once it recovers or the owner dismisses it.
   const [streamErrorAt, setStreamErrorAt] = useState<string | null>(null);
   const snoozeWrapRef = useRef<HTMLDivElement | null>(null);
@@ -1146,9 +1146,15 @@ export function AgentChatPanel({
     setActionError((prev) => (prev?.kind === kind ? null : prev));
   }
 
-  function resetSessionTransientState() {
+  // `keepStream` is for resets that leave the open stream subscribed, which would
+  // not report its state again.
+  function resetSessionTransientState({ keepStream = false } = {}) {
     flushPendingMarkRead();
     clearTerminalRetryTimers();
+    if (!keepStream) {
+      setStreamState("closed");
+      setStreamErrorAt(null);
+    }
     setRenaming(false);
     setRenameDraft("");
     setSnoozeMenuOpen(false);
@@ -1201,7 +1207,8 @@ export function AgentChatPanel({
     setNewBaseRef("");
     setNewAutonomyOverride("");
     setNewAgentId(defaultAgentId ?? "");
-    resetSessionTransientState();
+    // If the session changes too, the effect below resets the stream.
+    resetSessionTransientState({ keepStream: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     isControlled,
@@ -2236,7 +2243,7 @@ export function AgentChatPanel({
   function selectSession(sessionId: string) {
     interactionEpochRef.current += 1;
     setCreatingNew(false);
-    resetSessionTransientState();
+    resetSessionTransientState({ keepStream: sessionId === activeSessionId });
     setActiveSessionId(sessionId);
   }
 
@@ -3171,7 +3178,7 @@ export function AgentChatPanel({
     detailSessionId === activeSession.id &&
     latestActiveSendMutation?.status === "error" &&
     !hasRecoveredLatestSend &&
-    latestActiveSendMutation.id !== dismissedSendErrorId
+    !dismissedSendErrorIds.has(latestActiveSendMutation.id)
       ? latestActiveSendMutation
       : null;
 
@@ -3427,8 +3434,8 @@ export function AgentChatPanel({
     composerTextareaRef.current?.focus();
   }
 
-  function handleSendSubmit(event: FormEvent) {
-    event.preventDefault();
+  function handleSendSubmit(event?: FormEvent) {
+    event?.preventDefault();
     if (
       !activeSession ||
       !isTranscriptReady ||
@@ -5935,8 +5942,17 @@ export function AgentChatPanel({
                           isSessionArchived ||
                           isAgentDisabled
                         }
-                        onRetry={() => sendMessage(failedSend.content)}
-                        onDismiss={() => setDismissedSendErrorId(failedSend.id)}
+                        onRetry={() =>
+                          // The draft may be an edit of the failed message.
+                          messageDraft.trim()
+                            ? handleSendSubmit()
+                            : sendMessage(failedSend.content)
+                        }
+                        onDismiss={() =>
+                          setDismissedSendErrorIds((prev) =>
+                            new Set(prev).add(failedSend.id),
+                          )
+                        }
                       />
                     ) : null}
                   </>
