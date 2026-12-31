@@ -36,6 +36,11 @@ import {
 } from "../lib/format";
 import { formatAgentRoleLabel } from "../lib/formatRole";
 import {
+  snapshotRoom,
+  useGlobalCommsStream,
+  type CommsStreamListener,
+} from "../lib/globalCommsStream";
+import {
   MAX_MENTIONS,
   completeMention,
   extractMentionedAgentIds,
@@ -221,16 +226,6 @@ function renderHighlightedText(text: string, query: string) {
     ) : (
       part
     ),
-  );
-}
-
-function isRoomSummaryObject(value: unknown): value is CommsRoomSummary {
-  const rec = asRecord(value);
-  return (
-    typeof rec.id === "string" &&
-    typeof rec.title === "string" &&
-    typeof rec.status === "string" &&
-    Array.isArray(rec.participants)
   );
 }
 
@@ -1419,12 +1414,22 @@ export function AgentCommsView({
     }
   }, [detailQuery.data, effectiveRoomId]);
 
-  // Live org-scoped SSE subscription for `/api/v1/comms/events/stream`
+  const sharedStream = useGlobalCommsStream();
+  const subscribeShared = sharedStream?.subscribe;
+  const scheduleSharedRoomsRefresh = sharedStream?.scheduleRoomsRefresh;
+  // The shell picks the org of the shared stream.
+  const ownStreamOrgId = sharedStream ? undefined : orgId;
+
+  // Live `/api/v1/comms/events/stream` updates, over the shell's connection when there is one
   useEffect(() => {
     let sawDisconnect = false;
     let invalidateRoomsTimer: number | null = null;
     const seenSnapshotRoomIds = new Set<string>();
     const scheduleRoomsRefresh = () => {
+      if (scheduleSharedRoomsRefresh) {
+        scheduleSharedRoomsRefresh();
+        return;
+      }
       if (invalidateRoomsTimer !== null) return;
       invalidateRoomsTimer = window.setTimeout(() => {
         invalidateRoomsTimer = null;
@@ -1504,6 +1509,14 @@ export function AgentCommsView({
       });
     };
 
+    // The shell already refreshes these for every event on its stream.
+    const refreshOwnerQueues = () => {
+      if (subscribeShared) return;
+      void queryClient.invalidateQueries({ queryKey: ["inbox"] });
+      void queryClient.invalidateQueries({ queryKey: ["decision-cards"] });
+      void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+    };
+
     const clearLiveTurn = (roomId: string, turnId: string) => {
       setLiveTurnEventsByRoom((prev) => {
         const roomTurns = prev[roomId];
@@ -1514,8 +1527,7 @@ export function AgentCommsView({
       });
     };
 
-    const subscription = api.openCommsEventsStream({
-      orgId,
+    const listener: Required<CommsStreamListener> = {
       onStateChange: (state) => {
         if (state === "reconnecting" || state === "error") {
           sawDisconnect = true;
@@ -1535,8 +1547,8 @@ export function AgentCommsView({
 
         switch (event.event_type) {
           case "room_snapshot": {
-            const roomSnap = payload.room;
-            if (isRoomSummaryObject(roomSnap)) {
+            const roomSnap = snapshotRoom(event);
+            if (roomSnap) {
               setLiveRoomSnapshots((prev) => ({
                 ...prev,
                 [roomSnap.id]: roomSnap,
@@ -1653,11 +1665,7 @@ export function AgentCommsView({
             void queryClient.invalidateQueries({
               queryKey: ["comms-room-detail", roomId],
             });
-            void queryClient.invalidateQueries({ queryKey: ["inbox"] });
-            void queryClient.invalidateQueries({
-              queryKey: ["decision-cards"],
-            });
-            void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+            refreshOwnerQueues();
             break;
           }
           case "question_requested":
@@ -1677,8 +1685,7 @@ export function AgentCommsView({
             void queryClient.invalidateQueries({
               queryKey: ["comms-room-detail", roomId],
             });
-            void queryClient.invalidateQueries({ queryKey: ["inbox"] });
-            void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+            refreshOwnerQueues();
             break;
           }
           case "room_created":
@@ -1698,16 +1705,28 @@ export function AgentCommsView({
             break;
         }
       },
-    });
+    };
+
+    const ownSubscription = subscribeShared
+      ? null
+      : api.openCommsEventsStream({ orgId: ownStreamOrgId, ...listener });
+    const unsubscribeShared = subscribeShared?.(listener);
 
     return () => {
       if (invalidateRoomsTimer !== null) {
         window.clearTimeout(invalidateRoomsTimer);
         invalidateRoomsTimer = null;
       }
-      subscription.close();
+      ownSubscription?.close();
+      unsubscribeShared?.();
     };
-  }, [api, orgId, queryClient]);
+  }, [
+    api,
+    ownStreamOrgId,
+    queryClient,
+    scheduleSharedRoomsRefresh,
+    subscribeShared,
+  ]);
 
   const newRoomParticipants = useMemo<MentionParticipant[]>(
     () =>

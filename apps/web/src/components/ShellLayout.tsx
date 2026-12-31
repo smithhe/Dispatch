@@ -12,6 +12,12 @@ import {
   GlobalChatStreamContext,
   type SessionEventClearWatermark,
 } from "../lib/globalChatStream";
+import {
+  createCommsStreamHub,
+  GlobalCommsStreamContext,
+  snapshotRoom,
+  type CommsStreamListener,
+} from "../lib/globalCommsStream";
 import { roomNeedsAttention } from "../lib/commsRooms";
 import { initialAiDrawerOpen } from "../lib/layout";
 import { isServerMeta } from "../lib/meta";
@@ -151,7 +157,10 @@ export function ShellLayout() {
           .filter(roomNeedsAttention)
           .map((room) => room.id),
       );
-      return { attentionCount: attentionIds.size };
+      return {
+        org_id: lists.find((list) => list.org_id)?.org_id,
+        attentionCount: attentionIds.size,
+      };
     },
     staleTime: 15_000,
     refetchInterval: 20_000,
@@ -196,6 +205,25 @@ export function ShellLayout() {
   }, [api, resolvedOrgId]);
 
   const isGlobalStreamReady = chatSessionsBadgeQuery.isSuccess;
+
+  const refreshInboxCounts = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey: ["inbox"] });
+    void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+  }, [queryClient]);
+
+  const commsRefreshTimerRef = useRef<number | null>(null);
+  const inboxRefreshDueRef = useRef(false);
+  const scheduleCommsRoomsRefresh = useCallback(() => {
+    if (commsRefreshTimerRef.current !== null) return;
+    commsRefreshTimerRef.current = window.setTimeout(() => {
+      commsRefreshTimerRef.current = null;
+      void queryClient.invalidateQueries({ queryKey: ["comms-rooms"] });
+      if (inboxRefreshDueRef.current) {
+        inboxRefreshDueRef.current = false;
+        refreshInboxCounts();
+      }
+    }, 250);
+  }, [queryClient, refreshInboxCounts]);
 
   // Single org-wide `/api/v1/chat/stream` connection shared by ShellLayout and ChatHubView.
   useEffect(() => {
@@ -337,6 +365,9 @@ export function ShellLayout() {
           void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
           void queryClient.invalidateQueries({ queryKey: ["comms-rooms"] });
         }
+        if (event.kind === "comms_room_opened") {
+          scheduleCommsRoomsRefresh();
+        }
       },
     });
     return () => {
@@ -346,7 +377,158 @@ export function ShellLayout() {
       }
       subscription.close();
     };
-  }, [api, isGlobalStreamReady, queryClient, resolvedOrgId]);
+  }, [
+    api,
+    isGlobalStreamReady,
+    queryClient,
+    resolvedOrgId,
+    scheduleCommsRoomsRefresh,
+  ]);
+
+  const [commsHub] = useState(createCommsStreamHub);
+  const [commsStreamState, setCommsStreamState] = useState(commsHub.getState);
+  // Bumped to reopen a stream that gave up retrying.
+  const [commsStreamAttempt, setCommsStreamAttempt] = useState(0);
+  const commsOrgId = resolvedOrgId ?? commsRoomsBadgeQuery.data?.org_id;
+  // Waits for the org so the stream is not opened twice at boot, unless no query can tell.
+  const isCommsStreamReady =
+    commsOrgId !== undefined ||
+    (dashboardQuery.isFetched &&
+      chatSessionsBadgeQuery.isFetched &&
+      commsRoomsBadgeQuery.isFetched);
+
+  // Single org-wide `/api/v1/comms/events/stream` connection shared by the sidebar badges
+  // and AgentCommsView.
+  useEffect(() => {
+    if (
+      !isCommsStreamReady ||
+      typeof api.openCommsEventsStream !== "function"
+    ) {
+      return;
+    }
+    let disposed = false;
+    let sawDisconnect = commsHub.getState() === "error";
+    const seenSnapshotRoomIds = new Set<string>();
+    commsHub.reset();
+    setCommsStreamState("connecting");
+
+    // With no view applying live events, cached rooms must refetch when next opened.
+    const markCachedRoomsStale = (roomId?: string) => {
+      if (commsHub.hasListeners()) return;
+      void queryClient.invalidateQueries({
+        queryKey: ["comms-rooms", "all-buckets"],
+        refetchType: "none",
+      });
+      void queryClient.invalidateQueries({
+        queryKey: roomId ? ["comms-room-detail", roomId] : ["comms-room-detail"],
+        refetchType: "none",
+      });
+    };
+
+    const subscription = api.openCommsEventsStream({
+      orgId: commsOrgId,
+      onStateChange: (state) => {
+        if (disposed) return;
+        setCommsStreamState(state);
+        commsHub.publishState(state);
+        if (state === "reconnecting" || state === "error") {
+          sawDisconnect = true;
+        } else if (state === "open" && sawDisconnect) {
+          sawDisconnect = false;
+          seenSnapshotRoomIds.clear();
+          markCachedRoomsStale();
+          scheduleCommsRoomsRefresh();
+          refreshInboxCounts();
+        }
+      },
+      onEvent: (event) => {
+        if (disposed) return;
+        commsHub.publishEvent(event);
+        markCachedRoomsStale(event.room_id);
+
+        switch (event.event_type) {
+          case "question_requested":
+          case "question_answered":
+          case "room_escalated":
+          case "room_closed":
+            scheduleCommsRoomsRefresh();
+            refreshInboxCounts();
+            void queryClient.invalidateQueries({
+              queryKey: ["decision-cards"],
+            });
+            break;
+          case "room_created":
+          case "room_paused":
+          case "room_resumed":
+          case "room_continued":
+            scheduleCommsRoomsRefresh();
+            break;
+          case "room_snapshot": {
+            const room = snapshotRoom(event);
+            if (!room) break;
+            // A repeat snapshot means the server dropped events, so attention may have been
+            // raised or cleared unseen. These come in bursts, one per room.
+            const missedEvents = seenSnapshotRoomIds.has(room.id);
+            seenSnapshotRoomIds.add(room.id);
+            if (missedEvents) {
+              inboxRefreshDueRef.current = true;
+            }
+            if (missedEvents || roomNeedsAttention(room)) {
+              scheduleCommsRoomsRefresh();
+            }
+            break;
+          }
+          default:
+            break;
+        }
+      },
+    });
+
+    return () => {
+      disposed = true;
+      subscription.close();
+    };
+  }, [
+    api,
+    commsHub,
+    commsOrgId,
+    commsStreamAttempt,
+    isCommsStreamReady,
+    queryClient,
+    refreshInboxCounts,
+    scheduleCommsRoomsRefresh,
+  ]);
+
+  useEffect(
+    () => () => {
+      if (commsRefreshTimerRef.current !== null) {
+        window.clearTimeout(commsRefreshTimerRef.current);
+        commsRefreshTimerRef.current = null;
+      }
+      inboxRefreshDueRef.current = false;
+    },
+    [api, queryClient, resolvedOrgId],
+  );
+
+  const subscribeToComms = useCallback(
+    (listener: CommsStreamListener) => {
+      const unsubscribe = commsHub.subscribe(listener);
+      if (commsHub.getState() === "error") {
+        setCommsStreamAttempt((attempt) => attempt + 1);
+      }
+      return unsubscribe;
+    },
+    [commsHub],
+  );
+
+  const globalCommsStreamValue = useMemo(
+    () => ({
+      streamState: commsStreamState,
+      subscribe: subscribeToComms,
+      scheduleRoomsRefresh: scheduleCommsRoomsRefresh,
+    }),
+    [commsStreamState, scheduleCommsRoomsRefresh, subscribeToComms],
+  );
 
   const clearSessionEvent = useCallback(
     (sessionId: string, watermark?: SessionEventClearWatermark) => {
@@ -593,7 +775,9 @@ export function ShellLayout() {
           }`}
         >
           <GlobalChatStreamContext.Provider value={globalChatStreamValue}>
-            <Outlet />
+            <GlobalCommsStreamContext.Provider value={globalCommsStreamValue}>
+              <Outlet />
+            </GlobalCommsStreamContext.Provider>
           </GlobalChatStreamContext.Provider>
         </main>
 

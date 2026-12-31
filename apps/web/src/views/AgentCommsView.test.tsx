@@ -1,5 +1,10 @@
-import { QueryClient } from "@tanstack/react-query";
-import { createMemoryHistory } from "@tanstack/react-router";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
 import {
   act,
   fireEvent,
@@ -16,7 +21,9 @@ import {
   type CommsRoomListParams,
   type DispatchApiClient,
 } from "../api/client";
+import { WorkspaceApiProvider } from "../api/workspace";
 import { App } from "../App";
+import { createCommsStreamHub } from "../lib/globalCommsStream";
 import { makeQuestion } from "../test/agentQuestionFixture";
 import type {
   AgentChatEventItem,
@@ -31,7 +38,9 @@ import type {
   CommsStreamEvent,
   DashboardResponse,
   InboxCardItem,
+  OrgChatStreamEvent,
 } from "../types";
+import { AgentCommsView } from "./AgentCommsView";
 
 interface CommsTestHarness {
   client: DispatchApiClient;
@@ -4755,5 +4764,309 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       await openRoom([]);
       expect(screen.queryByRole("button", { name: "Back to Chat" })).toBeNull();
     });
+  });
+});
+
+describe("Shared comms event stream", () => {
+  const ROOM_ID = "room_active_1";
+
+  function renderShell(path: string) {
+    const harness = createCommsMockHarness();
+    const { client } = harness;
+    const updateRoom = (room: Partial<CommsRoomSummary>) => {
+      const detail = harness.getRoomDetail(ROOM_ID)!;
+      harness.setRoomDetail(ROOM_ID, {
+        ...detail,
+        room: { ...detail.room, ...room },
+      });
+    };
+    // Keeps ROOM_ID the only room that can need attention.
+    const listRooms = vi.mocked(client.listCommsRooms).getMockImplementation()!;
+    vi.mocked(client.listCommsRooms).mockImplementation(async (params, signal) => {
+      const list = await listRooms(params, signal);
+      return { ...list, rooms: list.rooms.filter((r) => r.id === ROOM_ID) };
+    });
+    const loadDashboard = vi.mocked(client.getDashboard).getMockImplementation()!;
+    let inboxCount = 0;
+    vi.mocked(client.getDashboard).mockImplementation(async () => {
+      const dashboard = await loadDashboard();
+      return {
+        ...dashboard,
+        attention: { ...dashboard.attention, total_attention_count: inboxCount },
+      };
+    });
+    const history = createMemoryHistory({ initialEntries: [path] });
+    const view = render(<App apiClient={client} history={history} />);
+    return {
+      ...view,
+      client,
+      harness,
+      history,
+      updateRoom,
+      /** Changes what the server reports, without telling the page. */
+      setAttention(pending: number, room: Partial<CommsRoomSummary> = {}) {
+        inboxCount = pending;
+        updateRoom({ pending_question_count: pending, ...room });
+      },
+      emit(eventType: string, payload: Record<string, unknown> = {}) {
+        act(() =>
+          harness.emitCommsEvent({
+            org_id: "org_demo",
+            room_id: ROOM_ID,
+            event_type: eventType,
+            payload_json: { room_id: ROOM_ID, ...payload },
+            created_at: "2026-12-27T18:05:00Z",
+          }),
+        );
+      },
+      emitSnapshot() {
+        this.emit("room_snapshot", { room: harness.getRoomDetail(ROOM_ID)!.room });
+      },
+    };
+  }
+
+  function navLink(name: RegExp) {
+    return within(
+      screen.getByRole("navigation", { name: "Primary navigation" }),
+    ).getByRole("link", { name });
+  }
+
+  async function expectBadges(count: number) {
+    const suffix = count > 0 ? String(count) : "";
+    // Well under the 20s poll, so only the stream can explain the change.
+    await waitFor(
+      () => {
+        expect(navLink(/^Agent Comms/)).toHaveTextContent(
+          new RegExp(`^Agent Comms${suffix}$`),
+        );
+        expect(navLink(/^Inbox/)).toHaveTextContent(
+          new RegExp(`^Inbox${suffix}$`),
+        );
+      },
+      { timeout: 3_000 },
+    );
+  }
+
+  async function streamOpened(client: DispatchApiClient) {
+    await waitFor(() =>
+      expect(client.openCommsEventsStream).toHaveBeenCalledTimes(1),
+    );
+    await waitFor(() => expect(client.listCommsRooms).toHaveBeenCalled());
+  }
+
+  it.each([
+    ["question_requested", "question_answered", {}, {}],
+    [
+      "room_escalated",
+      "room_closed",
+      { status: "needs_owner_input" },
+      { status: "closed" },
+    ],
+  ] as const)(
+    "updates both sidebar badges on %s and clears them on %s while on /chat",
+    async (raised, cleared, raisedRoom, clearedRoom) => {
+      const shell = renderShell("/chat");
+      await streamOpened(shell.client);
+      await expectBadges(0);
+
+      shell.setAttention(1, raisedRoom);
+      shell.emit(raised);
+      await expectBadges(1);
+
+      shell.setAttention(0, clearedRoom);
+      shell.emit(cleared);
+      await expectBadges(0);
+
+      expect(shell.history.location.pathname).toBe("/chat");
+      expect(shell.client.openCommsEventsStream).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("refreshes both badges after a reconnect and after a repeat snapshot", async () => {
+    const shell = renderShell("/chat");
+    await streamOpened(shell.client);
+    shell.emitSnapshot();
+    await expectBadges(0);
+
+    shell.setAttention(1);
+    act(() => {
+      shell.harness.emitCommsState("reconnecting");
+      shell.harness.emitCommsState("open");
+    });
+    await expectBadges(1);
+
+    shell.emitSnapshot();
+    shell.setAttention(0);
+    shell.emitSnapshot();
+    await expectBadges(0);
+  });
+
+  it("refreshes the room badge when a chat turn opens a room", async () => {
+    const shell = renderShell("/chat");
+    await streamOpened(shell.client);
+    await waitFor(() =>
+      expect(shell.client.openGlobalChatStream).toHaveBeenCalled(),
+    );
+    const [session] = (await shell.client.listChatSessions()).sessions;
+    const before = vi.mocked(shell.client.listCommsRooms).mock.calls.length;
+    act(() =>
+      vi.mocked(shell.client.openGlobalChatStream).mock.lastCall![0].onEvent({
+        ...session!,
+        session_id: session!.id,
+        kind: "comms_room_opened",
+        timestamp: "2026-12-27T18:05:00Z",
+      } as unknown as OrgChatStreamEvent),
+    );
+    await waitFor(() =>
+      expect(
+        vi.mocked(shell.client.listCommsRooms).mock.calls.length,
+      ).toBeGreaterThan(before),
+    );
+  });
+
+  it("keeps one connection across /chat and /comms and still delivers live room events", async () => {
+    const shell = renderShell("/chat");
+    const user = userEvent.setup();
+    await streamOpened(shell.client);
+
+    const visitComms = async (reply: string) => {
+      await user.click(navLink(/^Agent Comms/));
+      await screen.findByRole("textbox", { name: /message/i });
+      const turnId = `rturn_${reply}`;
+      shell.emit("turn_started", {
+        turn_id: turnId,
+        target_agent_id: "agent_ceo",
+        target_agent_name: "Chief Executive",
+      });
+      shell.emit("delta_text", {
+        turn_id: turnId,
+        target_agent_id: "agent_ceo",
+        delta: reply,
+      });
+      expect(await screen.findByText(reply)).toBeInTheDocument();
+    };
+
+    await visitComms("first-visit-reply");
+    await user.click(navLink(/^Chat/));
+    await waitFor(() => expect(shell.history.location.pathname).toBe("/chat"));
+
+    // Changed while no comms view was listening; the cached room must not hide it.
+    shell.updateRoom({ title: "Renamed while away" });
+    shell.emit("message_posted");
+    await visitComms("second-visit-reply");
+    expect(
+      (await screen.findAllByText("Renamed while away")).length,
+    ).toBeGreaterThan(0);
+
+    expect(shell.client.openCommsEventsStream).toHaveBeenCalledTimes(1);
+    const { close } = vi.mocked(shell.client.openCommsEventsStream).mock
+      .results[0]!.value;
+    expect(close).not.toHaveBeenCalled();
+    shell.unmount();
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it("reopens a stream that gave up once /comms is opened", async () => {
+    const shell = renderShell("/chat");
+    await streamOpened(shell.client);
+    act(() => shell.harness.emitCommsState("error"));
+    await userEvent.setup().click(navLink(/^Agent Comms/));
+    await waitFor(() =>
+      expect(shell.client.openCommsEventsStream).toHaveBeenCalledTimes(2),
+    );
+    const { close } = vi.mocked(shell.client.openCommsEventsStream).mock
+      .results[0]!.value;
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("AgentCommsView outside ShellLayout", () => {
+  it("opens and closes its own stream", async () => {
+    const { client, emitCommsEvent } = createCommsMockHarness();
+    const router = createRouter({
+      routeTree: createRootRoute({
+        component: () => <AgentCommsView initialSearch={{ room: "room_active_1" }} />,
+      }),
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    const view = render(
+      <WorkspaceApiProvider client={client}>
+        <QueryClientProvider client={new QueryClient()}>
+          <RouterProvider router={router as never} />
+        </QueryClientProvider>
+      </WorkspaceApiProvider>,
+    );
+    await waitFor(() =>
+      expect(client.openCommsEventsStream).toHaveBeenLastCalledWith(
+        expect.objectContaining({ orgId: "org_demo" }),
+      ),
+    );
+    await screen.findByRole("textbox", { name: /message/i });
+    for (const [event_type, delta] of [
+      ["turn_started", undefined],
+      ["delta_text", "standalone-reply"],
+    ] as const) {
+      act(() =>
+        emitCommsEvent({
+          org_id: "org_demo",
+          room_id: "room_active_1",
+          turn_id: "rturn_own",
+          event_type,
+          payload_json: {
+            turn_id: "rturn_own",
+            target_agent_id: "agent_ceo",
+            target_agent_name: "Chief Executive",
+            delta,
+          },
+          created_at: "2026-12-27T18:05:00Z",
+        }),
+      );
+    }
+    expect(await screen.findByText("standalone-reply")).toBeInTheDocument();
+
+    view.unmount();
+    for (const { value } of vi.mocked(client.openCommsEventsStream).mock.results) {
+      expect(value.close).toHaveBeenCalledTimes(1);
+    }
+  });
+});
+
+describe("createCommsStreamHub", () => {
+  const event = (event_type: string, room_id = "room_1"): CommsStreamEvent => ({
+    org_id: "org_demo",
+    room_id,
+    event_type,
+    payload_json:
+      event_type === "room_snapshot"
+        ? {
+            room: { id: room_id, title: "Room", status: "active", participants: [] },
+          }
+        : {},
+    created_at: "2026-12-27T18:00:00Z",
+  });
+
+  it("replays state and current snapshots to late listeners until they are outdated", () => {
+    const hub = createCommsStreamHub();
+    hub.publishState("open");
+    hub.publishEvent(event("room_snapshot", "room_1"));
+    const latest = event("room_snapshot", "room_1");
+    hub.publishEvent(latest);
+    hub.publishEvent(event("room_snapshot", "room_2"));
+    hub.publishEvent(event("room_closed", "room_2"));
+
+    const late = { onEvent: vi.fn(), onStateChange: vi.fn() };
+    const unsubscribe = hub.subscribe(late);
+    expect(late.onStateChange.mock.calls).toEqual([["open"]]);
+    expect(late.onEvent.mock.calls).toEqual([[latest]]);
+
+    unsubscribe();
+    expect(hub.hasListeners()).toBe(false);
+    hub.publishState("reconnecting");
+    expect(late.onStateChange).toHaveBeenCalledTimes(1);
+
+    const afterDrop = { onEvent: vi.fn(), onStateChange: vi.fn() };
+    hub.subscribe(afterDrop);
+    expect(afterDrop.onStateChange.mock.calls).toEqual([["reconnecting"]]);
+    expect(afterDrop.onEvent).not.toHaveBeenCalled();
   });
 });
