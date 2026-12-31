@@ -18,6 +18,8 @@ import {
   type MentionPaletteEntry,
   type SlashPaletteEntry,
 } from "../components/ChatComposer";
+import { CopyErrorButton } from "../components/CopyErrorButton";
+import { ErrorBanner } from "../components/ErrorBanner";
 import { InlineQuestionCard } from "../components/InlineQuestionCard";
 import { ModalLayer } from "../components/ModalLayer";
 import { SafeMarkdown } from "../components/SafeMarkdown";
@@ -27,6 +29,15 @@ import {
   upsertAgentQuestion,
   useAgentQuestionActions,
 } from "../lib/agentQuestions";
+import {
+  classifyToolCall,
+  isHiddenToolMessageWrapper,
+} from "../lib/chatRuntime";
+import {
+  reportError,
+  type FailedToolDetail,
+  type ReportedError,
+} from "../lib/errorFormatting";
 import { roomNeedsAttention } from "../lib/commsRooms";
 import { assignSpeakerSlots } from "../lib/commsSpeakers";
 import {
@@ -73,7 +84,55 @@ const TRANSCRIPT_PIN_THRESHOLD_PX = 64;
 const NOTICE_JUMP_START_MS = 1000;
 const NOTICE_JUMP_IDLE_MS = 200;
 
-type NoticeJumpKind = "failed" | "cancelled" | "approval" | "question";
+/** Keys that scroll the transcript, and so end a notice jump. */
+const SCROLL_KEYS: ReadonlySet<string> = new Set([
+  "ArrowUp",
+  "ArrowDown",
+  "PageUp",
+  "PageDown",
+  "Home",
+  "End",
+  " ",
+]);
+
+type NoticeTurnStatus = "failed" | "interrupted" | "cancelled";
+type NoticeJumpKind = NoticeTurnStatus | "approval" | "question";
+
+const TURN_NOTICES: Record<
+  NoticeTurnStatus,
+  { label: string; pillClass: string; fallbackText: string }
+> = {
+  failed: {
+    label: "Failed",
+    pillClass: "pill pill-stopped",
+    fallbackText: "Agent turn failed before posting a response.",
+  },
+  interrupted: {
+    label: "Interrupted",
+    pillClass: "pill pill-blocked",
+    fallbackText: "Agent turn was interrupted before it finished.",
+  },
+  cancelled: {
+    label: "Cancelled",
+    pillClass: "pill",
+    fallbackText: "Agent turn was cancelled.",
+  },
+};
+
+type RoomActionKind = "send" | "pause" | "resume" | "close";
+
+/** Stays until it is dismissed or the same action is tried again. */
+interface RoomActionError extends ReportedError {
+  kind: RoomActionKind;
+  retry?: () => void;
+}
+
+const ROOM_ACTION_ERROR_TITLES: Record<RoomActionKind, string> = {
+  send: "Send message failed",
+  pause: "Pause room failed",
+  resume: "Resume room failed",
+  close: "Close room failed",
+};
 
 export type CommsRoomBucket = "all" | "needs_input" | "active" | "closed";
 
@@ -260,9 +319,122 @@ function parsePersistedTools(
   return parsed;
 }
 
+interface FailedToolCall {
+  callId: string;
+  toolName: string;
+  summary?: string;
+  failedAt: string;
+}
+
+/** Tool calls that failed in a turn which went on to complete. */
+interface RecoveredToolFailures {
+  turn: CommsTurnItem;
+  tools: FailedToolCall[];
+  failedAt: string;
+}
+
+/** Each turn's tool calls whose last reported outcome was a failure, oldest first. */
+function collectFailedToolCalls(
+  events: readonly CommsEventItem[],
+): Map<string, FailedToolCall[]> {
+  const callsByTurn = new Map<string, Map<string, FailedToolCall | null>>();
+  for (const event of [...events].sort((a, b) => a.seq - b.seq)) {
+    if (event.event_type !== "tool_call_completed") continue;
+    const turnId = resolveEventTurnId(event);
+    if (!turnId) continue;
+    const payload = asRecord(event.payload_json);
+    const toolName = asString(payload.tool_name) ?? "tool";
+    if (isHiddenToolMessageWrapper(toolName)) continue;
+    const callId = asString(payload.call_id) ?? `call_${event.seq}`;
+    const calls = callsByTurn.get(turnId) ?? new Map();
+    calls.set(
+      callId,
+      payload.succeeded === false
+        ? {
+            callId,
+            toolName,
+            summary: asString(payload.summary),
+            failedAt: event.created_at,
+          }
+        : null,
+    );
+    callsByTurn.set(turnId, calls);
+  }
+  return new Map(
+    [...callsByTurn].flatMap(([turnId, calls]) => {
+      const failed = [...calls.values()].filter((call) => call !== null);
+      return failed.length > 0 ? [[turnId, failed] as const] : [];
+    }),
+  );
+}
+
+/** The failed calls that the turn's messages do not already list. */
+function withoutReportedTools(
+  failed: readonly FailedToolCall[],
+  reported: readonly { toolName: string; summary?: string }[],
+): FailedToolCall[] {
+  const unmatched = [...reported];
+  return failed.filter((call) => {
+    const index = unmatched.findIndex(
+      (tool) => tool.toolName === call.toolName && tool.summary === call.summary,
+    );
+    if (index === -1) return true;
+    unmatched.splice(index, 1);
+    return false;
+  });
+}
+
+/** The turn that posted each message, which only the posting event records. */
+function mapMessageTurns(events: readonly CommsEventItem[]): Map<string, string> {
+  return new Map(
+    events.flatMap((event) => {
+      if (event.event_type !== "message_posted") return [];
+      const turnId = resolveEventTurnId(event);
+      const messageId = asString(
+        asRecord(asRecord(event.payload_json).message).id,
+      );
+      return turnId && messageId ? [[messageId, turnId] as const] : [];
+    }),
+  );
+}
+
+function toFailedToolDetails(
+  tools: readonly { toolName: string; summary?: string }[],
+): FailedToolDetail[] {
+  return tools.map((tool) => ({
+    toolName: classifyToolCall(tool.toolName).displayName,
+    reason: tool.summary,
+  }));
+}
+
+/** The concrete tool name, as in /chat; hover for exactly what the harness sent. */
+function ToolName({ toolName }: { toolName: string }) {
+  return (
+    <span className="comms-tool-name" title={toolName}>
+      {classifyToolCall(toolName).displayName}
+    </span>
+  );
+}
+
+function FailedToolList({ tools }: { tools: readonly FailedToolCall[] }) {
+  return (
+    <ul className="comms-failed-tools" aria-label="Failed tool calls">
+      {tools.map((tool) => (
+        <li key={tool.callId}>
+          <ToolName toolName={tool.toolName} />
+          <span className="tool-failure-reason">
+            {tool.summary ?? "No reason was given."}
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 type TranscriptEntry =
   | { kind: "message"; message: CommsMessageItem }
   | { kind: "notice"; turn: CommsTurnItem }
+  | { kind: "tool_failures"; failures: RecoveredToolFailures }
   | { kind: "approval"; card: CommsApprovalCardState }
   | { kind: "question"; question: AgentQuestionItem };
 
@@ -272,12 +444,14 @@ function parseTimestamp(value: string | null | undefined): number | null {
 }
 
 /**
- * Messages in `seq` order, with each failed/cancelled turn notice, approval card, and
- * question placed by time but never ahead of the message that triggered its turn.
+ * Messages in `seq` order, with each ended turn's notice, recovered tool failure,
+ * approval card, and question placed by time but never ahead of the message that
+ * triggered its turn.
  */
 function buildTranscriptTimeline(
   messages: CommsMessageItem[],
   noticeTurns: CommsTurnItem[],
+  recoveredFailures: RecoveredToolFailures[],
   approvalCards: CommsApprovalCardState[],
   questions: AgentQuestionItem[],
   turnsById: ReadonlyMap<string, CommsTurnItem>,
@@ -339,6 +513,14 @@ function buildTranscriptTimeline(
       id,
     });
   };
+  for (const failures of recoveredFailures) {
+    placeTurnCard(
+      { kind: "tool_failures", failures },
+      `tools-${failures.turn.id}`,
+      failures.turn.id,
+      failures.failedAt,
+    );
+  }
   for (const card of approvalCards) {
     placeTurnCard({ kind: "approval", card }, card.key, card.turnId, card.createdAt);
   }
@@ -411,8 +593,7 @@ interface CommsApprovalOutcome {
   reason?: string;
 }
 
-interface CommsApprovalError {
-  message: string;
+interface CommsApprovalError extends ReportedError {
   /** The server no longer accepts a decision (409/404), so only a refresh is offered. */
   isConflict: boolean;
 }
@@ -613,10 +794,9 @@ function unpersistedApprovalEvents(
       return maxResolvedSeq === undefined && !requestedCardIds.has(cardId);
     }
     // A newer resolution overrides the persisted one until a refetch catches up.
-    return !(
-      maxResolvedSeq !== undefined &&
-      typeof event.seq === "number" &&
-      event.seq <= maxResolvedSeq
+    return (
+      maxResolvedSeq === undefined ||
+      (typeof event.seq === "number" && event.seq > maxResolvedSeq)
     );
   });
 }
@@ -679,6 +859,7 @@ function approvalElementId(card: CommsApprovalCardState): string {
 /** Shares its look and controls with the approval card in personal /chat. */
 function CommsApprovalCard({
   card,
+  roomId,
   agentName,
   speakerClassName,
   resolving,
@@ -686,8 +867,10 @@ function CommsApprovalCard({
   onApprove,
   onReject,
   onRefresh,
+  onDismissError,
 }: {
   card: CommsApprovalCardState;
+  roomId: string;
   agentName: string;
   speakerClassName: string;
   resolving: boolean;
@@ -695,6 +878,7 @@ function CommsApprovalCard({
   onApprove: (cardId: string) => void;
   onReject: (cardId: string, note: string) => void;
   onRefresh: (cardId: string) => void;
+  onDismissError: (cardId: string) => void;
 }) {
   const [rejectNote, setRejectNote] = useState("");
   const { decisionCardId } = card;
@@ -741,9 +925,18 @@ function CommsApprovalCard({
       ) : null}
 
       {isPending && error ? (
-        <div className="form-error" role="alert">
-          {error.message}
-        </div>
+        <ErrorBanner
+          details={{
+            title: `Resolving approval for ${actionLabel} failed`,
+            message: error.message,
+            agentName,
+            roomId,
+            turnId: card.turnId,
+            timestamp: error.at,
+          }}
+          // Dismissing a conflict would unlock buttons the server no longer accepts.
+          onDismiss={isConflict ? undefined : () => onDismissError(card.key)}
+        />
       ) : null}
 
       {isPending && decisionCardId ? (
@@ -996,7 +1189,7 @@ export function AgentCommsView({
   // Per-room composer drafts and action errors (strictly keyed by roomId)
   const [draftsByRoom, setDraftsByRoom] = useState<Record<string, string>>({});
   const [actionErrorByRoom, setActionErrorByRoom] = useState<
-    Record<string, string | null>
+    Record<string, RoomActionError>
   >({});
   const [commandNoticeByRoom, setCommandNoticeByRoom] = useState<
     Record<string, string | null>
@@ -1788,7 +1981,44 @@ export function AgentCommsView({
     },
   });
 
+  function clearRoomActionError(roomId: string, kind?: RoomActionKind) {
+    setActionErrorByRoom((prev) =>
+      prev[roomId] && (!kind || prev[roomId].kind === kind)
+        ? omitKeys(prev, new Set([roomId]))
+        : prev,
+    );
+  }
+
+  function reportRoomActionError(
+    roomId: string,
+    kind: RoomActionKind,
+    err: unknown,
+    fallback: string,
+    retry?: () => void,
+  ) {
+    setActionErrorByRoom((prev) => ({
+      ...prev,
+      [roomId]: { ...reportError(err, fallback), kind, retry },
+    }));
+  }
+
+  function retryRoomAction(
+    kind: Exclude<RoomActionKind, "send">,
+    roomId: string,
+  ): void {
+    ({
+      pause: pauseMutation,
+      resume: continueMutation,
+      close: closeMutation,
+    })[kind].mutate(roomId);
+  }
+
   const postMessageMutation = useMutation({
+    onMutate: (vars: {
+      roomId: string;
+      content: string;
+      mentioned_agent_ids: string[];
+    }) => clearRoomActionError(vars.roomId, "send"),
     mutationFn: (payload: {
       roomId: string;
       content: string;
@@ -1804,12 +2034,6 @@ export function AgentCommsView({
       ),
     onSuccess: (res, vars) => {
       clearRoomDraft(vars.roomId);
-      setActionErrorByRoom((prev) => {
-        if (!prev[vars.roomId]) return prev;
-        const next = { ...prev };
-        delete next[vars.roomId];
-        return next;
-      });
       upsertRoomInListCache(res.room);
       queryClient.setQueryData<CommsRoomDetailResponse>(
         ["comms-room-detail", vars.roomId],
@@ -1838,23 +2062,15 @@ export function AgentCommsView({
       });
     },
     onError: (err, vars) => {
-      setActionErrorByRoom((prev) => ({
-        ...prev,
-        [vars.roomId]:
-          err instanceof ApiError ? err.message : "Unable to send message.",
-      }));
+      // The draft is still in the composer, so Send is the retry.
+      reportRoomActionError(vars.roomId, "send", err, "Unable to send message.");
     },
   });
 
   const pauseMutation = useMutation({
+    onMutate: (roomId: string) => clearRoomActionError(roomId, "pause"),
     mutationFn: (roomId: string) => api.pauseCommsRoom(roomId, { orgId }),
     onSuccess: (res) => {
-      setActionErrorByRoom((prev) => {
-        if (!prev[res.room.id]) return prev;
-        const next = { ...prev };
-        delete next[res.room.id];
-        return next;
-      });
       upsertRoomInListCache(res.room);
       void queryClient.invalidateQueries({ queryKey: ["comms-rooms"] });
       void queryClient.invalidateQueries({
@@ -1862,23 +2078,20 @@ export function AgentCommsView({
       });
     },
     onError: (err, roomId) => {
-      setActionErrorByRoom((prev) => ({
-        ...prev,
-        [roomId]:
-          err instanceof ApiError ? err.message : "Unable to pause room.",
-      }));
+      reportRoomActionError(
+        roomId,
+        "pause",
+        err,
+        "Unable to pause room.",
+        () => retryRoomAction("pause", roomId),
+      );
     },
   });
 
   const continueMutation = useMutation({
+    onMutate: (roomId: string) => clearRoomActionError(roomId, "resume"),
     mutationFn: (roomId: string) => api.continueCommsRoom(roomId, { orgId }),
     onSuccess: (res) => {
-      setActionErrorByRoom((prev) => {
-        if (!prev[res.room.id]) return prev;
-        const next = { ...prev };
-        delete next[res.room.id];
-        return next;
-      });
       upsertRoomInListCache(res.room);
       void queryClient.invalidateQueries({ queryKey: ["comms-rooms"] });
       void queryClient.invalidateQueries({
@@ -1886,23 +2099,20 @@ export function AgentCommsView({
       });
     },
     onError: (err, roomId) => {
-      setActionErrorByRoom((prev) => ({
-        ...prev,
-        [roomId]:
-          err instanceof ApiError ? err.message : "Unable to resume room.",
-      }));
+      reportRoomActionError(
+        roomId,
+        "resume",
+        err,
+        "Unable to resume room.",
+        () => retryRoomAction("resume", roomId),
+      );
     },
   });
 
   const closeMutation = useMutation({
+    onMutate: (roomId: string) => clearRoomActionError(roomId, "close"),
     mutationFn: (roomId: string) => api.closeCommsRoom(roomId, { orgId }),
     onSuccess: (res) => {
-      setActionErrorByRoom((prev) => {
-        if (!prev[res.room.id]) return prev;
-        const next = { ...prev };
-        delete next[res.room.id];
-        return next;
-      });
       upsertRoomInListCache(res.room);
       void queryClient.invalidateQueries({ queryKey: ["comms-rooms"] });
       void queryClient.invalidateQueries({
@@ -1910,11 +2120,13 @@ export function AgentCommsView({
       });
     },
     onError: (err, roomId) => {
-      setActionErrorByRoom((prev) => ({
-        ...prev,
-        [roomId]:
-          err instanceof ApiError ? err.message : "Unable to close room.",
-      }));
+      reportRoomActionError(
+        roomId,
+        "close",
+        err,
+        "Unable to close room.",
+        () => retryRoomAction("close", roomId),
+      );
     },
   });
 
@@ -1929,12 +2141,6 @@ export function AgentCommsView({
       setInviteOpen(false);
       setInviteAgentId("");
       setInviteError(null);
-      setActionErrorByRoom((prev) => {
-        if (!prev[vars.roomId]) return prev;
-        const next = { ...prev };
-        delete next[vars.roomId];
-        return next;
-      });
       void queryClient.invalidateQueries({ queryKey: ["comms-rooms"] });
       void queryClient.invalidateQueries({
         queryKey: ["comms-room-detail", vars.roomId],
@@ -1999,10 +2205,7 @@ export function AgentCommsView({
       setApprovalErrors((prev) => ({
         ...prev,
         [cardId]: {
-          message:
-            err instanceof ApiError
-              ? err.message
-              : "Unable to resolve this approval. Try again.",
+          ...reportError(err, "Unable to resolve this approval. Try again."),
           isConflict,
         },
       }));
@@ -2185,10 +2388,33 @@ export function AgentCommsView({
   const terminalNoticeTurns = useMemo(
     () =>
       (detail?.room.id === effectiveRoomId ? (detail.turns ?? []) : []).filter(
-        (t) => t.status === "failed" || t.status === "cancelled",
+        (t) => t.status in TURN_NOTICES,
       ),
     [detail, effectiveRoomId],
   );
+  const { failedToolsByTurnId, turnIdByMessageId, recoveredFailures } =
+    useMemo(() => {
+      const loaded = detail?.room.id === effectiveRoomId ? detail : null;
+      const failedToolsByTurnId = collectFailedToolCalls(loaded?.events ?? []);
+      const turnIdByMessageId = mapMessageTurns(loaded?.events ?? []);
+      const recoveredFailures = (loaded?.turns ?? []).flatMap(
+        (turn): RecoveredToolFailures[] => {
+          if (turn.status !== "completed") return [];
+          // A message shows the failed tools it lists, but its list is capped.
+          const reported = (loaded?.messages ?? [])
+            .filter((message) => turnIdByMessageId.get(message.id) === turn.id)
+            .flatMap((message) => parsePersistedTools(message.tool_summary_json))
+            .filter((tool) => !tool.succeeded);
+          const tools = withoutReportedTools(
+            failedToolsByTurnId.get(turn.id) ?? [],
+            reported,
+          );
+          const last = tools[tools.length - 1];
+          return last ? [{ turn, tools, failedAt: last.failedAt }] : [];
+        },
+      );
+      return { failedToolsByTurnId, turnIdByMessageId, recoveredFailures };
+    }, [detail, effectiveRoomId]);
 
   const questions = useMemo(
     () => (detail?.room.id === effectiveRoomId ? (detail.questions ?? []) : []),
@@ -2200,6 +2426,7 @@ export function AgentCommsView({
     return buildTranscriptTimeline(
       detail?.messages ?? [],
       terminalNoticeTurns,
+      recoveredFailures,
       approvalCards.filter(
         (card) => !card.turnId || !liveTurnIds.has(card.turnId),
       ),
@@ -2211,6 +2438,7 @@ export function AgentCommsView({
     approvalCards,
     detail,
     questions,
+    recoveredFailures,
     roomTurnsById,
     terminalNoticeTurns,
   ]);
@@ -2225,14 +2453,17 @@ export function AgentCommsView({
     effectiveRoomId === initialSearch.room ? initialSearch.question : undefined;
 
   // Taken from the timeline so the header pills step through notices in transcript order.
-  const { failedNoticeTurns, cancelledNoticeTurns } = useMemo(() => {
-    const sorted = transcriptTimeline.flatMap((entry) =>
-      entry.kind === "notice" ? [entry.turn] : [],
-    );
-    return {
-      failedNoticeTurns: sorted.filter((t) => t.status === "failed"),
-      cancelledNoticeTurns: sorted.filter((t) => t.status === "cancelled"),
+  const noticeTurnIds = useMemo(() => {
+    const ids: Record<NoticeTurnStatus, string[]> = {
+      failed: [],
+      interrupted: [],
+      cancelled: [],
     };
+    for (const entry of transcriptTimeline) {
+      if (entry.kind !== "notice") continue;
+      ids[entry.turn.status as NoticeTurnStatus].push(`turn-${entry.turn.id}`);
+    }
+    return ids;
   }, [transcriptTimeline]);
 
   const queuedTurns = useMemo(
@@ -2286,7 +2517,19 @@ export function AgentCommsView({
 
   /** The reader took over, so scroll events are theirs again. */
   function endNoticeJump() {
+    if (performance.now() < noticeJumpUntilRef.current && transcriptRef.current) {
+      // The jump recorded its destination; judge the reader from where it actually got.
+      lastScrollTopRef.current = transcriptRef.current.scrollTop;
+    }
     noticeJumpUntilRef.current = 0;
+  }
+
+  function handleTranscriptKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (!SCROLL_KEYS.has(event.key)) return;
+    const isTyping = (event.target as Element).closest(
+      'input, textarea, [contenteditable]:not([contenteditable="false"])',
+    );
+    if (!isTyping) endNoticeJump();
   }
 
   /** Jumps to the most recent card of a kind, then one older per click, wrapping around. */
@@ -2404,6 +2647,7 @@ export function AgentCommsView({
       <CommsApprovalCard
         key={`approval-${card.key}`}
         card={card}
+        roomId={effectiveRoomId!}
         agentName={agentName}
         speakerClassName={speakerClass(card.targetAgentId)}
         resolving={resolvingApprovalIds.has(card.key)}
@@ -2417,7 +2661,46 @@ export function AgentCommsView({
         onRefresh={(cardId) =>
           void handleRefreshApproval(effectiveRoomId!, cardId)
         }
+        onDismissError={(cardId) =>
+          setApprovalErrors(({ [cardId]: _dismissed, ...rest }) => rest)
+        }
       />
+    );
+  }
+
+  function renderRecoveredFailures({ turn, tools, failedAt }: RecoveredToolFailures) {
+    const agentName =
+      participantsById.get(turn.target_agent_id)?.agent_name ??
+      turn.target_agent_name;
+    const title = `${tools.length} tool ${tools.length === 1 ? "call" : "calls"} failed before ${agentName} finished`;
+    return (
+      <div
+        key={`tools-${turn.id}`}
+        className={`comms-recovered-failures${speakerClass(turn.target_agent_id)}`}
+        role="group"
+        aria-label={title}
+      >
+        <details>
+          <summary>
+            <span>{title}</span>
+            {tools.map((tool) => (
+              <ToolName key={tool.callId} toolName={tool.toolName} />
+            ))}
+          </summary>
+          <FailedToolList tools={tools} />
+        </details>
+        <CopyErrorButton
+          details={{
+            title: "Tool call failed",
+            message: "The turn went on to complete.",
+            failedTools: toFailedToolDetails(tools),
+            agentName,
+            roomId: turn.room_id,
+            turnId: turn.id,
+            timestamp: failedAt,
+          }}
+        />
+      </div>
     );
   }
 
@@ -3364,40 +3647,27 @@ export function AgentCommsView({
                           : `${pendingApprovalCards.length} Approvals Pending`}
                       </button>
                     ) : null}
-                    {failedNoticeTurns.length > 0 ? (
-                      <button
-                        type="button"
-                        className="pill pill-stopped comms-turn-notice-pill"
-                        title={`Jump to failed turn (${failedNoticeTurns.length} failed)`}
-                        aria-label={`Jump to failed turn (${failedNoticeTurns.length} failed)`}
-                        onClick={() =>
-                          jumpToNotice(
-                            "failed",
-                            failedNoticeTurns.map((t) => `turn-${t.id}`),
-                          )
-                        }
-                      >
-                        {failedNoticeTurns.length === 1
-                          ? "1 Error"
-                          : `${failedNoticeTurns.length} Errors`}
-                      </button>
-                    ) : null}
-                    {cancelledNoticeTurns.length > 0 ? (
-                      <button
-                        type="button"
-                        className="pill comms-turn-notice-pill is-cancelled"
-                        title={`Jump to cancelled turn (${cancelledNoticeTurns.length} cancelled)`}
-                        aria-label={`Jump to cancelled turn (${cancelledNoticeTurns.length} cancelled)`}
-                        onClick={() =>
-                          jumpToNotice(
-                            "cancelled",
-                            cancelledNoticeTurns.map((t) => `turn-${t.id}`),
-                          )
-                        }
-                      >
-                        {cancelledNoticeTurns.length} Cancelled
-                      </button>
-                    ) : null}
+                    {(Object.keys(TURN_NOTICES) as NoticeTurnStatus[]).map(
+                      (status) => {
+                        const ids = noticeTurnIds[status];
+                        if (ids.length === 0) return null;
+                        const jumpLabel = `Jump to ${status} turn (${ids.length} ${status})`;
+                        return (
+                          <button
+                            key={status}
+                            type="button"
+                            className={`${TURN_NOTICES[status].pillClass} comms-turn-notice-pill is-${status}`}
+                            title={jumpLabel}
+                            aria-label={jumpLabel}
+                            onClick={() => jumpToNotice(status, ids)}
+                          >
+                            {status === "failed"
+                              ? `${ids.length} ${ids.length === 1 ? "Error" : "Errors"}`
+                              : `${ids.length} ${TURN_NOTICES[status].label}`}
+                          </button>
+                        );
+                      },
+                    )}
                   </div>
                   {activeRoom.topic ? (
                     <p
@@ -3539,7 +3809,8 @@ export function AgentCommsView({
                   onScroll={handleTranscriptScroll}
                   onWheel={endNoticeJump}
                   onPointerDown={endNoticeJump}
-                  onKeyDown={endNoticeJump}
+                  onTouchStart={endNoticeJump}
+                  onKeyDown={handleTranscriptKeyDown}
                 >
                   <div
                     ref={transcriptContentRef}
@@ -3572,7 +3843,11 @@ export function AgentCommsView({
                         );
                       }
 
-                      // Persisted failed / cancelled turn
+                      if (entry.kind === "tool_failures") {
+                        return renderRecoveredFailures(entry.failures);
+                      }
+
+                      // Persisted failed / interrupted / cancelled turn
                       if (entry.kind === "notice") {
                         const { turn } = entry;
                         const participant = participantsById.get(
@@ -3580,15 +3855,21 @@ export function AgentCommsView({
                         );
                         const displayName =
                           participant?.agent_name ?? turn.target_agent_name;
-                        const isFailed = turn.status === "failed";
+                        const status = turn.status as NoticeTurnStatus;
+                        const notice = TURN_NOTICES[status];
+                        const failedTools =
+                          failedToolsByTurnId.get(turn.id) ?? [];
+                        const endedAt =
+                          turn.completed_at &&
+                          parseTimestamp(turn.completed_at) !== null
+                            ? turn.completed_at
+                            : turn.created_at;
                         return (
                           <article
                             key={`turn-${turn.id}`}
                             id={`turn-${turn.id}`}
-                            className={`comms-msg-card is-turn-notice ${
-                              isFailed ? "is-turn-failed" : "is-turn-cancelled"
-                            }${speakerClass(turn.target_agent_id)}`}
-                            aria-label={`${isFailed ? "Failed" : "Cancelled"} turn for ${displayName}`}
+                            className={`comms-msg-card is-turn-notice is-turn-${status}${speakerClass(turn.target_agent_id)}`}
+                            aria-label={`${notice.label} turn for ${displayName}`}
                           >
                             <div className="comms-msg-head">
                               <div className="comms-msg-sender">
@@ -3611,29 +3892,34 @@ export function AgentCommsView({
                                     </span>
                                   </>
                                 ) : null}
-                                <span
-                                  className={
-                                    isFailed ? "pill pill-stopped" : "pill"
-                                  }
-                                >
-                                  {isFailed ? "Turn Failed" : "Turn Cancelled"}
+                                <span className={notice.pillClass}>
+                                  Turn {notice.label}
                                 </span>
                               </div>
                               <span className="comms-msg-time">
-                                {formatRelativeTime(
-                                  turn.completed_at &&
-                                    parseTimestamp(turn.completed_at) !== null
-                                    ? turn.completed_at
-                                    : turn.created_at,
-                                )}
+                                {formatRelativeTime(endedAt)}
                               </span>
                             </div>
                             <p className="comms-turn-error-text">
-                              {turn.error_message ||
-                                (isFailed
-                                  ? "Agent turn failed before posting a response."
-                                  : "Agent turn was cancelled.")}
+                              {turn.error_message || notice.fallbackText}
                             </p>
+                            {failedTools.length > 0 ? (
+                              <FailedToolList tools={failedTools} />
+                            ) : null}
+                            {status !== "cancelled" || failedTools.length > 0 ? (
+                              <CopyErrorButton
+                                details={{
+                                  title: `Turn ${notice.label}`,
+                                  message:
+                                    turn.error_message || notice.fallbackText,
+                                  failedTools: toFailedToolDetails(failedTools),
+                                  agentName: displayName,
+                                  roomId: turn.room_id,
+                                  turnId: turn.id,
+                                  timestamp: endedAt,
+                                }}
+                              />
+                            ) : null}
                           </article>
                         );
                       }
@@ -3748,9 +4034,10 @@ export function AgentCommsView({
                                     tool.succeeded ? "is-succeeded" : "is-failed"
                                   }`}
                                 >
-                                  <span className="comms-tool-name">
-                                    {tool.toolName}
-                                  </span>
+                                  <ToolName toolName={tool.toolName} />
+                                  {tool.succeeded ? null : (
+                                    <span className="comms-tool-state">Failed</span>
+                                  )}
                                   {tool.summary ? (
                                     <span className="comms-tool-summary">
                                       {tool.summary}
@@ -3758,6 +4045,20 @@ export function AgentCommsView({
                                   ) : null}
                                 </div>
                               ))}
+                              {persistedTools.some((t) => !t.succeeded) ? (
+                                <CopyErrorButton
+                                  details={{
+                                    title: "Tool call failed",
+                                    failedTools: toFailedToolDetails(
+                                      persistedTools.filter((t) => !t.succeeded),
+                                    ),
+                                    agentName: senderName,
+                                    roomId: msg.room_id,
+                                    turnId: turnIdByMessageId.get(msg.id),
+                                    timestamp: msg.created_at,
+                                  }}
+                                />
+                              ) : null}
                             </div>
                           ) : null}
 
@@ -3851,9 +4152,7 @@ export function AgentCommsView({
                                 key={tool.callId}
                                 className={`comms-tool-card is-${tool.status}`}
                               >
-                                <span className="comms-tool-name">
-                                  {tool.toolName}
-                                </span>
+                                <ToolName toolName={tool.toolName} />
                                 <span className="comms-tool-state">
                                   {tool.status === "running"
                                     ? "Running"
@@ -3911,6 +4210,20 @@ export function AgentCommsView({
 
               {/* Pinned as one block, so the composer can never cover the banner's buttons */}
               <div className="comms-bottom-dock">
+                {activeActionError ? (
+                  <ErrorBanner
+                    className="comms-action-error"
+                    details={{
+                      title: ROOM_ACTION_ERROR_TITLES[activeActionError.kind],
+                      message: activeActionError.message,
+                      roomId: activeRoom.id,
+                      timestamp: activeActionError.at,
+                    }}
+                    retryDisabled={isBusyAction}
+                    onRetry={activeActionError.retry}
+                    onDismiss={() => clearRoomActionError(activeRoom.id)}
+                  />
+                ) : null}
                 {/* Pause / Escalation Banner — docked directly below transcript and above composer */}
                 {activeRoom.status === "paused" ||
                 activeRoom.status === "needs_owner_input" ? (
@@ -4082,11 +4395,6 @@ export function AgentCommsView({
                         sendDisabled={sendDisabled}
                         notices={
                           <>
-                            {activeActionError ? (
-                              <div className="form-error" role="alert">
-                                {activeActionError}
-                              </div>
-                            ) : null}
                             {activeCommandNotice ? (
                               <div
                                 className="agent-chat-notice comms-command-notice"

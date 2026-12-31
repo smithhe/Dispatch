@@ -9,6 +9,7 @@ import type {
 } from "../types";
 import {
   buildChatTranscript,
+  classifyToolCall,
   deriveChatRuntimeState,
   formatCompactTokens,
   formatTurnWorkDuration,
@@ -901,5 +902,30 @@ describe("inline questions and room outcomes", () => {
     expect(order(false)).toEqual(["old", "old_open", "m1", "room_1", "m2", "late"]);
     expect(order(true)).toEqual(["old_open", "m1", "room_1", "m2", "late"]);
     expect(order(true, "old")).toContain("old");
+  });
+});
+
+describe("classifyToolCall", () => {
+  it.each([
+    ["open_agent_room", "open_agent_room"],
+    ["MCP Tool open_agent_room", "open_agent_room"],
+    ["MCP Tool: post_room_message", "post_room_message"],
+    ["MCP: ask_question", "ask_question"],
+    ["mcp__dispatch__list_reachable_agents", "list_reachable_agents"],
+    ["dispatch-invite_to_room", "invite_to_room"],
+    ["dispatch:close_agent_room", "close_agent_room"],
+    ["dispatch_list_tickets", "dispatch_list_tickets"],
+    ["github:list_issues", "github:list_issues"],
+    ["MCP Tool github:list_issues", "github:list_issues"],
+    ["mcp__github__list_issues", "github:list_issues"],
+    ["dispatch-host:run", "dispatch-host:run"],
+    ["mcpToolCall", "MCP Tool"],
+  ])("shows %s as %s", (toolName, displayName) => {
+    expect(classifyToolCall(toolName)).toEqual({ kind: "tool", displayName });
+  });
+
+  it("still recognizes commands and file edits", () => {
+    expect(classifyToolCall("commandExecution").displayName).toBe("Command");
+    expect(classifyToolCall("fileChange").displayName).toBe("File Edit");
   });
 });

@@ -3509,10 +3509,393 @@ fn extract_acp_content_text(val: &Value) -> Option<String> {
     None
 }
 
+const MAX_TOOL_FAILURE_SUMMARY_CHARS: usize = 500;
+const MAX_TRACKED_ACP_TOOL_NAMES: usize = 256;
+
+fn is_failed_tool_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "failed" | "error" | "cancelled" | "canceled" | "declined" | "rejected" | "blocked"
+    )
+}
+
+fn is_acp_failed_tool_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "failed" | "error" | "cancelled" | "canceled" | "declined" | "rejected"
+    )
+}
+
+fn is_terminal_tool_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "completed" | "succeeded"
+    ) || is_acp_failed_tool_status(status)
+}
+
+fn is_generic_tool_label(label: &str) -> bool {
+    let lower = label.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "" | "tool"
+            | "mcp"
+            | "mcp tool"
+            | "mcp_tool"
+            | "mcptoolcall"
+            | "mcp_tool_call"
+            | "call_mcp_tool"
+            | "execute"
+            | "other"
+    )
+}
+
+fn format_mcp_tool_name(server: Option<&str>, tool: &str) -> String {
+    let tool = tool.trim();
+    let server = server.map(str::trim).filter(|s| !s.is_empty());
+    match server {
+        Some(srv)
+            if !srv.eq_ignore_ascii_case("dispatch")
+                && !tool
+                    .split_once(':')
+                    .is_some_and(|(prefix, _)| prefix.eq_ignore_ascii_case(srv)) =>
+        {
+            format!("{srv}:{tool}")
+        }
+        _ => tool.to_string(),
+    }
+}
+
+fn extract_mcp_title_tool_name(title: &str) -> Option<String> {
+    let trimmed = title.trim();
+    let prefix_len = "mcp tool".len();
+    if !trimmed
+        .get(..prefix_len)
+        .is_some_and(|p| p.eq_ignore_ascii_case("mcp tool"))
+    {
+        return None;
+    }
+    let after_prefix = &trimmed[prefix_len..];
+    if !after_prefix.starts_with([' ', ':', '-', '/']) {
+        return None;
+    }
+    let rest = after_prefix.trim_start_matches([' ', ':', '-', '/']).trim();
+    if rest.is_empty() || rest.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if let Some((srv, tool)) = rest.split_once(':') {
+        let tool = tool.trim();
+        if tool.is_empty() {
+            return None;
+        }
+        return Some(format_mcp_tool_name(Some(srv), tool));
+    }
+    Some(rest.to_string())
+}
+
+fn extract_tool_error_text(val: &Value) -> Option<String> {
+    extract_tool_error_text_bounded(val, 0)
+}
+
+fn extract_tool_error_text_bounded(val: &Value, depth: u8) -> Option<String> {
+    if depth >= 4 {
+        return None;
+    }
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Value::Object(map) => {
+            if let Some(err) = map.get("error")
+                && let Some(text) = extract_tool_error_text_bounded(err, depth + 1)
+            {
+                return Some(text);
+            }
+            for key in [
+                "message",
+                "detail",
+                "reason",
+                "errorMessage",
+                "error_message",
+                "stderr",
+                "text",
+                "summary",
+                "aggregatedOutput",
+                "aggregated_output",
+                "output",
+            ] {
+                if let Some(v) = map.get(key)
+                    && let Some(text) = extract_tool_error_text_bounded(v, depth + 1)
+                {
+                    return Some(text);
+                }
+            }
+            if let Some(content) = map.get("content")
+                && let Some(text) = extract_acp_content_text(content)
+            {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+            if let Some(data) = map.get("data")
+                && let Some(text) = extract_tool_error_text_bounded(data, depth + 1)
+            {
+                return Some(text);
+            }
+            if let Some(code) = map.get("code").and_then(Value::as_str) {
+                let trimmed = code.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+            None
+        }
+        Value::Array(items) => {
+            if let Some(text) = extract_acp_content_text(val) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+            let parts: Vec<String> = items
+                .iter()
+                .filter_map(|item| extract_tool_error_text_bounded(item, depth + 1))
+                .collect();
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join("\n"))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn sanitize_failure_summary_uncapped(raw: &str, secrets: &[&str]) -> Option<String> {
+    let sanitized = sanitize_provider_text(raw, secrets);
+    let trimmed = sanitized.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn sanitize_and_cap_failure_summary(raw: &str, secrets: &[&str]) -> Option<String> {
+    let trimmed = sanitize_failure_summary_uncapped(raw, secrets)?;
+    let mut chars = trimmed.chars();
+    let capped: String = chars
+        .by_ref()
+        .take(MAX_TOOL_FAILURE_SUMMARY_CHARS)
+        .collect();
+    if chars.next().is_some() {
+        let prefix: String = capped
+            .chars()
+            .take(MAX_TOOL_FAILURE_SUMMARY_CHARS.saturating_sub(3))
+            .collect();
+        Some(format!("{prefix}..."))
+    } else {
+        Some(capped)
+    }
+}
+
+fn extract_acp_mcp_tool_name(update: &Value) -> Option<String> {
+    let name_str = update.get("name").and_then(Value::as_str).map(str::trim);
+    let title_str = update.get("title").and_then(Value::as_str).map(str::trim);
+    let kind_str = update.get("kind").and_then(Value::as_str).map(str::trim);
+
+    let is_mcp_wrapper = name_str.is_some_and(|n| {
+        n.eq_ignore_ascii_case("call_mcp_tool")
+            || n.eq_ignore_ascii_case("mcpToolCall")
+            || n.eq_ignore_ascii_case("mcp_tool_call")
+    }) || kind_str.is_some_and(|k| {
+        k.eq_ignore_ascii_case("mcp")
+            || k.eq_ignore_ascii_case("mcp_tool")
+            || k.eq_ignore_ascii_case("mcpToolCall")
+            || k.eq_ignore_ascii_case("mcp_tool_call")
+    }) || title_str.is_some_and(|t| {
+        let prefix_len = "mcp tool".len();
+        (t.get(..prefix_len)
+            .is_some_and(|p| p.eq_ignore_ascii_case("mcp tool"))
+            && (t.len() == prefix_len || t[prefix_len..].starts_with([' ', ':', '-', '/'])))
+            || t.eq_ignore_ascii_case("call_mcp_tool")
+    });
+
+    let server_keys = [
+        "ServerName",
+        "serverName",
+        "server_name",
+        "server",
+        "mcpServer",
+        "mcp_server",
+    ];
+    let top_server = first_non_empty_str(update, &server_keys);
+
+    for key in ["rawInput", "raw_input", "args", "arguments", "input"] {
+        if let Some(obj) = update.get(key).filter(|v| v.is_object()) {
+            let tool = if is_mcp_wrapper {
+                first_non_empty_str(obj, &["ToolName", "toolName", "tool_name", "tool"])
+            } else {
+                first_non_empty_str(obj, &["ToolName"]).or_else(|| {
+                    first_non_empty_str(obj, &server_keys)
+                        .and_then(|_| first_non_empty_str(obj, &["toolName", "tool_name", "tool"]))
+                })
+            };
+            if let Some(tool) = tool {
+                let server = first_non_empty_str(obj, &server_keys).or_else(|| top_server.clone());
+                return Some(format_mcp_tool_name(server.as_deref(), &tool));
+            }
+        }
+    }
+
+    if is_mcp_wrapper
+        && let Some(tool) =
+            first_non_empty_str(update, &["ToolName", "toolName", "tool_name", "tool"])
+    {
+        return Some(format_mcp_tool_name(top_server.as_deref(), &tool));
+    }
+
+    if let Some(title) = title_str
+        && let Some(title_tool) = extract_mcp_title_tool_name(title)
+    {
+        return Some(format_mcp_tool_name(top_server.as_deref(), &title_tool));
+    }
+
+    None
+}
+
+fn extract_acp_tool_name(update: &Value, tracked_name: Option<&str>) -> String {
+    if let Some(mcp_tool) = extract_acp_mcp_tool_name(update) {
+        return mcp_tool;
+    }
+
+    if let Some(tracked) = tracked_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return tracked.to_string();
+    }
+
+    let title = update
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let name = update
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let kind = update
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(t) = title.filter(|s| !is_generic_tool_label(s)) {
+        return t.to_string();
+    }
+    if let Some(n) = name.filter(|s| !is_generic_tool_label(s)) {
+        return n.to_string();
+    }
+
+    title.or(name).or(kind).unwrap_or("tool").to_string()
+}
+
+fn extract_acp_tool_summary(
+    update: &Value,
+    succeeded: bool,
+    allow_content_on_success: bool,
+    secrets: &[&str],
+) -> Option<String> {
+    let non_generic_title = || {
+        update
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && !is_generic_tool_label(s)
+                    && extract_mcp_title_tool_name(s).is_none()
+            })
+            .map(str::to_string)
+    };
+
+    if !succeeded {
+        let raw = update
+            .get("error")
+            .and_then(extract_tool_error_text)
+            .or_else(|| first_non_empty_str(update, &["reason", "message"]))
+            .or_else(|| {
+                update
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !is_generic_tool_label(s))
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                ["rawOutput", "raw_output", "output", "result"]
+                    .into_iter()
+                    .find_map(|k| update.get(k).and_then(extract_tool_error_text))
+            })
+            .or_else(|| {
+                update
+                    .get("content")
+                    .and_then(extract_acp_content_text)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(non_generic_title)?;
+        return sanitize_failure_summary_uncapped(&raw, secrets);
+    }
+
+    update
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(non_generic_title)
+        .or_else(|| {
+            allow_content_on_success
+                .then(|| {
+                    update
+                        .get("content")
+                        .and_then(extract_acp_content_text)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .flatten()
+        })
+}
+
+fn acp_update_indicates_failure(update: &Value, status: Option<&str>) -> bool {
+    if status.is_some_and(is_acp_failed_tool_status) {
+        return true;
+    }
+    if update
+        .get("error")
+        .and_then(extract_tool_error_text)
+        .is_some()
+    {
+        return true;
+    }
+    ["rawOutput", "raw_output", "result"]
+        .into_iter()
+        .any(|key| {
+            update
+                .get(key)
+                .and_then(|v| v.get("isError").or_else(|| v.get("is_error")))
+                .and_then(Value::as_bool)
+                == Some(true)
+        })
+}
+
 /// Normalizes an ACP v1 `session/update` JSON-RPC notification into a [`ChatTurnEvent`].
 pub fn normalize_acp_notification(method: &str, params: &Value) -> Option<ChatTurnEvent> {
     let mut active_subagents = HashMap::new();
-    normalize_acp_notification_with_subagents(method, params, &mut active_subagents)
+    let mut active_tool_names = HashMap::new();
+    normalize_acp_notification_with_state(
+        method,
+        params,
+        &mut active_subagents,
+        &mut active_tool_names,
+    )
 }
 
 /// Stateful per-turn ACP `session/update` normalizer that tracks active sub-agent
@@ -3522,6 +3905,32 @@ pub fn normalize_acp_notification_with_subagents(
     method: &str,
     params: &Value,
     active_subagents: &mut HashMap<String, String>,
+) -> Option<ChatTurnEvent> {
+    let mut active_tool_names = HashMap::new();
+    normalize_acp_notification_with_state(method, params, active_subagents, &mut active_tool_names)
+}
+
+fn normalize_acp_notification_with_state(
+    method: &str,
+    params: &Value,
+    active_subagents: &mut HashMap<String, String>,
+    active_tool_names: &mut HashMap<String, String>,
+) -> Option<ChatTurnEvent> {
+    normalize_acp_notification_with_state_and_secrets(
+        method,
+        params,
+        active_subagents,
+        active_tool_names,
+        &[],
+    )
+}
+
+fn normalize_acp_notification_with_state_and_secrets(
+    method: &str,
+    params: &Value,
+    active_subagents: &mut HashMap<String, String>,
+    active_tool_names: &mut HashMap<String, String>,
+    secrets: &[&str],
 ) -> Option<ChatTurnEvent> {
     if method != "session/update" {
         return None;
@@ -3548,29 +3957,24 @@ pub fn normalize_acp_notification_with_subagents(
                 .and_then(Value::as_str)
                 .unwrap_or("tool_call")
                 .to_string();
-            let tool_name = update
-                .get("title")
-                .or_else(|| update.get("name"))
-                .or_else(|| update.get("kind"))
-                .and_then(Value::as_str)
-                .unwrap_or("tool")
-                .to_string();
-            let summary = update
-                .get("summary")
-                .or_else(|| update.get("title"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
+            let tool_name =
+                extract_acp_tool_name(update, active_tool_names.get(&call_id).map(String::as_str));
             let status = update.get("status").and_then(Value::as_str);
+            let is_terminal = status.is_some_and(is_terminal_tool_status);
+            let failed = is_terminal && acp_update_indicates_failure(update, status);
+            let summary = extract_acp_tool_summary(update, !failed, false, secrets);
             if is_subagent_descriptor(
                 update.get("kind").and_then(Value::as_str),
                 update.get("name").and_then(Value::as_str),
                 update.get("title").and_then(Value::as_str),
             ) {
                 let role = extract_subagent_role(update, &tool_name);
-                let sub_status = match status {
-                    Some("failed" | "error" | "cancelled") => "failed",
-                    Some("completed" | "succeeded") => "completed",
-                    _ => "running",
+                let sub_status = if failed {
+                    "failed"
+                } else if is_terminal {
+                    "completed"
+                } else {
+                    "running"
                 };
                 if sub_status == "running" {
                     active_subagents.insert(call_id.clone(), role.clone());
@@ -3584,17 +3988,21 @@ pub fn normalize_acp_notification_with_subagents(
                     summary,
                 });
             }
-            if matches!(
-                status,
-                Some("completed" | "succeeded" | "failed" | "error" | "cancelled")
-            ) {
+            if is_terminal {
+                active_tool_names.remove(&call_id);
                 Some(ChatTurnEvent::ToolCallCompleted {
                     call_id,
                     tool_name,
-                    succeeded: !matches!(status, Some("failed" | "error" | "cancelled")),
+                    succeeded: !failed,
                     summary,
                 })
             } else {
+                if !is_generic_tool_label(&tool_name)
+                    && (active_tool_names.contains_key(&call_id)
+                        || active_tool_names.len() < MAX_TRACKED_ACP_TOOL_NAMES)
+                {
+                    active_tool_names.insert(call_id.clone(), tool_name.clone());
+                }
                 Some(ChatTurnEvent::ToolCallStarted {
                     call_id,
                     tool_name,
@@ -3610,19 +4018,11 @@ pub fn normalize_acp_notification_with_subagents(
                 .and_then(Value::as_str)
                 .unwrap_or("tool_call")
                 .to_string();
-            let tool_name = update
-                .get("title")
-                .or_else(|| update.get("name"))
-                .or_else(|| update.get("kind"))
-                .and_then(Value::as_str)
-                .unwrap_or("tool")
-                .to_string();
-            let summary = update
-                .get("summary")
-                .or_else(|| update.get("title"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .or_else(|| update.get("content").and_then(extract_acp_content_text));
+            let tool_name =
+                extract_acp_tool_name(update, active_tool_names.get(&call_id).map(String::as_str));
+            let is_terminal = is_terminal_tool_status(status);
+            let failed = is_terminal && acp_update_indicates_failure(update, Some(status));
+            let summary = extract_acp_tool_summary(update, !failed, true, secrets);
             let tracked_role = active_subagents.get(&call_id).cloned();
             if tracked_role.is_some()
                 || is_subagent_descriptor(
@@ -3636,11 +4036,15 @@ pub fn normalize_acp_notification_with_subagents(
                 } else {
                     extract_subagent_role(update, &tool_name)
                 };
-                let sub_status = match status {
-                    "failed" | "error" | "cancelled" => "failed",
-                    "completed" | "succeeded" => "completed",
-                    "running" | "in_progress" | "queued" | "started" => "running",
-                    _ => return None,
+                let sub_status = if failed {
+                    "failed"
+                } else if is_terminal {
+                    "completed"
+                } else {
+                    match status.trim().to_ascii_lowercase().as_str() {
+                        "running" | "in_progress" | "queued" | "started" => "running",
+                        _ => return None,
+                    }
                 };
                 if sub_status == "running" {
                     active_subagents.insert(call_id.clone(), role.clone());
@@ -3654,16 +4058,20 @@ pub fn normalize_acp_notification_with_subagents(
                     summary,
                 });
             }
-            if !matches!(
-                status,
-                "completed" | "succeeded" | "failed" | "error" | "cancelled"
-            ) {
+            if !is_terminal {
+                if !is_generic_tool_label(&tool_name)
+                    && (active_tool_names.contains_key(&call_id)
+                        || active_tool_names.len() < MAX_TRACKED_ACP_TOOL_NAMES)
+                {
+                    active_tool_names.insert(call_id.clone(), tool_name);
+                }
                 return None;
             }
+            active_tool_names.remove(&call_id);
             Some(ChatTurnEvent::ToolCallCompleted {
                 call_id,
                 tool_name,
-                succeeded: !matches!(status, "failed" | "error" | "cancelled"),
+                succeeded: !failed,
                 summary,
             })
         }
@@ -3712,7 +4120,13 @@ pub fn sanitize_provider_event(ev: ChatTurnEvent, secrets: &[&str]) -> ChatTurnE
             call_id: sanitize_provider_text(&call_id, secrets),
             tool_name: sanitize_provider_text(&tool_name, secrets),
             succeeded,
-            summary: summary.map(|s| sanitize_provider_text(&s, secrets)),
+            summary: summary.and_then(|s| {
+                if succeeded {
+                    Some(sanitize_provider_text(&s, secrets))
+                } else {
+                    sanitize_and_cap_failure_summary(&s, secrets)
+                }
+            }),
         },
         ChatTurnEvent::ApprovalRequested {
             decision_card_id,
@@ -3770,12 +4184,22 @@ pub fn sanitize_provider_event(ev: ChatTurnEvent, secrets: &[&str]) -> ChatTurnE
             role,
             status,
             summary,
-        } => ChatTurnEvent::SubAgentUpdated {
-            sub_agent_id: sanitize_provider_text(&sub_agent_id, secrets),
-            role: sanitize_provider_text(&role, secrets),
-            status: sanitize_provider_text(&status, secrets),
-            summary: summary.map(|s| sanitize_provider_text(&s, secrets)),
-        },
+        } => {
+            let safe_status = sanitize_provider_text(&status, secrets);
+            let is_failed = is_failed_tool_status(&safe_status);
+            ChatTurnEvent::SubAgentUpdated {
+                sub_agent_id: sanitize_provider_text(&sub_agent_id, secrets),
+                role: sanitize_provider_text(&role, secrets),
+                status: safe_status,
+                summary: summary.and_then(|s| {
+                    if is_failed {
+                        sanitize_and_cap_failure_summary(&s, secrets)
+                    } else {
+                        Some(sanitize_provider_text(&s, secrets))
+                    }
+                }),
+            }
+        }
         ChatTurnEvent::CommsRoomOpened {
             room_id,
             title,
@@ -12916,6 +13340,7 @@ impl HarnessProvider for AcpChatProvider {
         let mut accumulated = String::new();
         let mut needs_paragraph_break = false;
         let mut active_subagents: HashMap<String, String> = HashMap::new();
+        let mut active_tool_names: HashMap<String, String> = HashMap::new();
         let mut tracked_cursor_tool_calls = CursorTrackedToolCalls::default();
         let mut buffered_acp_frames: VecDeque<(Value, usize)> = VecDeque::new();
         let mut buffered_acp_bytes: usize = 0;
@@ -13914,10 +14339,12 @@ impl HarnessProvider for AcpChatProvider {
                             Some(sanitize_provider_text(&updated_mode, &secret_refs));
                     }
                 }
-                if let Some(raw_ev) = normalize_acp_notification_with_subagents(
+                if let Some(raw_ev) = normalize_acp_notification_with_state_and_secrets(
                     method,
                     &params,
                     &mut active_subagents,
+                    &mut active_tool_names,
+                    &secret_refs,
                 ) {
                     match sanitize_provider_event(raw_ev, &secret_refs) {
                         ChatTurnEvent::DeltaText { mut delta } => {
@@ -15811,7 +16238,7 @@ impl HarnessProvider for CodexChatProvider {
                     }
                     last_agent_message_item_id = Some(id.to_string());
                 }
-                match normalize_codex_notification(method, &params) {
+                match normalize_codex_notification_with_secrets(method, &params, &secret_refs) {
                     Some(ChatTurnEvent::DeltaText { delta }) => {
                         let mut safe_delta = sanitize_provider_text(&delta, &secret_refs);
                         if !safe_delta.is_empty() {
@@ -16096,8 +16523,69 @@ fn extract_subagent_role(obj: &Value, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
+fn extract_codex_tool_name(item: &Value) -> String {
+    let item_type = item.get("type").and_then(Value::as_str).map(str::trim);
+    if item_type.is_some_and(|t| {
+        t.eq_ignore_ascii_case("mcpToolCall") || t.eq_ignore_ascii_case("mcp_tool_call")
+    }) && let Some(tool) = first_non_empty_str(item, &["tool", "toolName", "tool_name", "name"])
+    {
+        let server = first_non_empty_str(
+            item,
+            &[
+                "server",
+                "serverName",
+                "server_name",
+                "mcpServer",
+                "mcp_server",
+            ],
+        );
+        return format_mcp_tool_name(server.as_deref(), &tool);
+    }
+    first_non_empty_str(item, &["name", "type"]).unwrap_or_else(|| "tool".to_string())
+}
+
+fn extract_codex_failure_summary(
+    item: &Value,
+    params: &Value,
+    explicit_error: Option<String>,
+    result_is_error: bool,
+    secrets: &[&str],
+) -> Option<String> {
+    let raw = explicit_error
+        .or_else(|| {
+            result_is_error
+                .then(|| item.get("result").and_then(extract_tool_error_text))
+                .flatten()
+        })
+        .or_else(|| {
+            first_non_empty_str(
+                item,
+                &[
+                    "reason",
+                    "message",
+                    "stderr",
+                    "aggregatedOutput",
+                    "aggregated_output",
+                    "summary",
+                    "output",
+                ],
+            )
+        })
+        .or_else(|| item.get("result").and_then(extract_tool_error_text))
+        .or_else(|| first_non_empty_str(params, &["reason", "message"]))?;
+    sanitize_failure_summary_uncapped(&raw, secrets)
+}
+
 /// Normalizes a Codex `app-server` v2 JSON-RPC notification into a [`ChatTurnEvent`].
 pub fn normalize_codex_notification(method: &str, params: &Value) -> Option<ChatTurnEvent> {
+    normalize_codex_notification_with_secrets(method, params, &[])
+}
+
+fn normalize_codex_notification_with_secrets(
+    method: &str,
+    params: &Value,
+    secrets: &[&str],
+) -> Option<ChatTurnEvent> {
     match method {
         "item/agentMessage/delta" | "turn/delta" => {
             let delta = params
@@ -16115,17 +16603,14 @@ pub fn normalize_codex_notification(method: &str, params: &Value) -> Option<Chat
                 .and_then(Value::as_str)
                 .unwrap_or("tool_call")
                 .to_string();
-            let tool_name = item
-                .get("name")
-                .or_else(|| item.get("type"))
-                .and_then(Value::as_str)
-                .unwrap_or("tool")
-                .to_string();
+            let tool_name = extract_codex_tool_name(item);
             let summary = item
                 .get("summary")
                 .or_else(|| item.get("command"))
                 .or_else(|| item.get("prompt"))
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(str::to_string);
             if is_subagent_descriptor(
                 item.get("type").and_then(Value::as_str),
@@ -16152,22 +16637,37 @@ pub fn normalize_codex_notification(method: &str, params: &Value) -> Option<Chat
                 .and_then(Value::as_str)
                 .unwrap_or("tool_call")
                 .to_string();
-            let tool_name = item
-                .get("name")
-                .or_else(|| item.get("type"))
-                .and_then(Value::as_str)
-                .unwrap_or("tool")
-                .to_string();
-            let succeeded = item
+            let tool_name = extract_codex_tool_name(item);
+            let status_failed = item
                 .get("status")
                 .and_then(Value::as_str)
-                .map(|s| !matches!(s, "failed" | "error" | "cancelled"))
-                .unwrap_or(true);
-            let summary = item
-                .get("summary")
-                .or_else(|| item.get("output"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
+                .is_some_and(is_failed_tool_status);
+            let explicit_error = item
+                .get("error")
+                .and_then(extract_tool_error_text)
+                .or_else(|| params.get("error").and_then(extract_tool_error_text));
+            let result_is_error = item
+                .get("result")
+                .and_then(|r| r.get("isError").or_else(|| r.get("is_error")))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let succeeded = !status_failed && explicit_error.is_none() && !result_is_error;
+            let summary = if succeeded {
+                item.get("summary")
+                    .or_else(|| item.get("output"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            } else {
+                extract_codex_failure_summary(
+                    item,
+                    params,
+                    explicit_error,
+                    result_is_error,
+                    secrets,
+                )
+            };
             if is_subagent_descriptor(
                 item.get("type").and_then(Value::as_str),
                 item.get("name").and_then(Value::as_str),
@@ -17942,6 +18442,558 @@ mod tests {
                 .unwrap()
                 .contains("dsp_wrk_ephemeral_secret_99"),
             "ephemeral secret must be redacted from SubAgentUpdated.summary"
+        );
+    }
+
+    #[test]
+    fn codex_mcp_tool_call_emits_exact_tool_name() {
+        let started = normalize_codex_notification(
+            "item/started",
+            &json!({
+                "item": {
+                    "id": "mcp_call_1",
+                    "type": "mcpToolCall",
+                    "server": "dispatch",
+                    "tool": "open_agent_room",
+                    "arguments": { "title": "Design review" }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(started.kind(), ChatTurnEventKind::ToolCallStarted);
+        assert_eq!(started.to_payload_json()["tool_name"], "open_agent_room");
+
+        let completed = normalize_codex_notification(
+            "item/completed",
+            &json!({
+                "item": {
+                    "id": "mcp_call_1",
+                    "type": "mcpToolCall",
+                    "server": "dispatch",
+                    "tool": "open_agent_room",
+                    "status": "completed",
+                    "error": null
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(completed.kind(), ChatTurnEventKind::ToolCallCompleted);
+        assert_eq!(completed.to_payload_json()["tool_name"], "open_agent_room");
+        assert_eq!(completed.to_payload_json()["succeeded"], true);
+
+        let external = normalize_codex_notification(
+            "item/started",
+            &json!({
+                "item": {
+                    "id": "mcp_call_2",
+                    "type": "mcp_tool_call",
+                    "server": "github",
+                    "toolName": "list_issues"
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(external.kind(), ChatTurnEventKind::ToolCallStarted);
+        assert_eq!(
+            external.to_payload_json()["tool_name"],
+            "github:list_issues"
+        );
+    }
+
+    #[test]
+    fn acp_call_mcp_tool_wrapper_emits_exact_tool_name() {
+        let mut active_subagents = HashMap::new();
+        let mut active_tool_names = HashMap::new();
+
+        let started = normalize_acp_notification_with_state(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "acp_mcp_1",
+                    "kind": "execute",
+                    "name": "call_mcp_tool",
+                    "title": "MCP Tool",
+                    "rawInput": {
+                        "ServerName": "dispatch",
+                        "ToolName": "ask_question",
+                        "Arguments": { "question": "Proceed with migration?" }
+                    }
+                }
+            }),
+            &mut active_subagents,
+            &mut active_tool_names,
+        )
+        .unwrap();
+        assert_eq!(started.kind(), ChatTurnEventKind::ToolCallStarted);
+        assert_eq!(started.to_payload_json()["tool_name"], "ask_question");
+
+        // Sparse completion frame with generic title must preserve the concrete MCP tool name.
+        let completed = normalize_acp_notification_with_state(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "acp_mcp_1",
+                    "title": "MCP Tool",
+                    "status": "completed"
+                }
+            }),
+            &mut active_subagents,
+            &mut active_tool_names,
+        )
+        .unwrap();
+        assert_eq!(completed.kind(), ChatTurnEventKind::ToolCallCompleted);
+        assert_eq!(completed.to_payload_json()["tool_name"], "ask_question");
+        assert_eq!(completed.to_payload_json()["succeeded"], true);
+
+        // Standalone `"MCP Tool <name>"` title without rawInput also extracts the concrete name.
+        let titled = normalize_acp_notification(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "acp_mcp_2",
+                    "name": "call_mcp_tool",
+                    "title": "MCP Tool open_agent_room",
+                    "status": "in_progress"
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(titled.to_payload_json()["tool_name"], "open_agent_room");
+    }
+
+    #[test]
+    fn failed_codex_and_acp_tool_calls_preserve_redacted_failure_summary() {
+        let leaked_token = format!("ghp_{}", "a".repeat(36));
+        let long_detail = "x".repeat(620);
+
+        let codex_failed = sanitize_provider_event(
+            normalize_codex_notification(
+                "item/completed",
+                &json!({
+                    "item": {
+                        "id": "codex_fail_1",
+                        "type": "mcpToolCall",
+                        "server": "dispatch",
+                        "tool": "open_agent_room",
+                        "status": "failed",
+                        "error": {
+                            "message": format!("Room creation denied for token={leaked_token}: {long_detail}")
+                        }
+                    }
+                }),
+            )
+            .unwrap(),
+            &[],
+        );
+        let codex_payload = codex_failed.to_payload_json();
+        assert_eq!(codex_payload["tool_name"], "open_agent_room");
+        assert_eq!(codex_payload["succeeded"], false);
+        let codex_summary = codex_payload["summary"]
+            .as_str()
+            .expect("failed Codex tool call must preserve failure summary");
+        assert!(codex_summary.contains("Room creation denied"));
+        assert!(!codex_summary.contains(&leaked_token));
+        assert!(codex_summary.chars().count() <= MAX_TOOL_FAILURE_SUMMARY_CHARS);
+        assert!(codex_summary.ends_with("..."));
+
+        let codex_mcp_err_result = normalize_codex_notification(
+            "item/completed",
+            &json!({
+                "item": {
+                    "id": "codex_fail_2",
+                    "type": "mcpToolCall",
+                    "server": "dispatch",
+                    "tool": "post_room_message",
+                    "status": "completed",
+                    "result": {
+                        "isError": true,
+                        "content": [{ "type": "text", "text": "Room is already closed" }]
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(codex_mcp_err_result.to_payload_json()["succeeded"], false);
+        assert_eq!(
+            codex_mcp_err_result.to_payload_json()["summary"],
+            "Room is already closed"
+        );
+
+        let acp_failed = normalize_acp_notification(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "acp_fail_1",
+                    "name": "call_mcp_tool",
+                    "title": "MCP Tool",
+                    "status": "failed",
+                    "rawInput": {
+                        "ServerName": "dispatch",
+                        "ToolName": "ask_question"
+                    },
+                    "rawOutput": {
+                        "error": format!("Authorization rejected Bearer {leaked_token}")
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        let acp_payload = acp_failed.to_payload_json();
+        assert_eq!(acp_payload["tool_name"], "ask_question");
+        assert_eq!(acp_payload["succeeded"], false);
+        let acp_summary = acp_payload["summary"]
+            .as_str()
+            .expect("failed ACP tool call must preserve failure summary");
+        assert!(acp_summary.contains("Authorization rejected"));
+        assert!(!acp_summary.contains(&leaked_token));
+
+        let acp_cancelled = normalize_acp_notification(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "acp_fail_2",
+                    "title": "MCP Tool open_agent_room",
+                    "status": "cancelled",
+                    "content": [{ "type": "text", "text": "Blocked by read-only policy" }]
+                }
+            }),
+        )
+        .unwrap();
+        let acp_cancelled_payload = acp_cancelled.to_payload_json();
+        assert_eq!(acp_cancelled_payload["tool_name"], "open_agent_room");
+        assert_eq!(acp_cancelled_payload["succeeded"], false);
+        assert_eq!(
+            acp_cancelled_payload["summary"],
+            "Blocked by read-only policy"
+        );
+    }
+
+    #[test]
+    fn failure_summary_redacts_explicit_secret_before_truncation() {
+        let explicit_secret = "opaque-custom-ephemeral-secret-9876543210";
+        // Place the secret starting at char 490 so it straddles the 497-char truncation boundary.
+        let message = format!(
+            "{}{explicit_secret} trailing failure detail",
+            "a".repeat(490)
+        );
+        let secrets = [explicit_secret];
+
+        let acp_raw = normalize_acp_notification(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "acp_secret_boundary_1",
+                    "title": "MCP Tool open_agent_room",
+                    "status": "failed",
+                    "rawOutput": { "error": message }
+                }
+            }),
+        )
+        .unwrap();
+        let acp_safe = sanitize_provider_event(acp_raw, &secrets);
+        let acp_summary = acp_safe.to_payload_json()["summary"]
+            .as_str()
+            .expect("ACP failure summary must be present")
+            .to_string();
+        assert!(acp_summary.chars().count() <= MAX_TOOL_FAILURE_SUMMARY_CHARS);
+        assert!(acp_summary.ends_with("..."));
+        assert!(!acp_summary.contains(explicit_secret));
+        assert!(
+            !acp_summary.contains("opaque"),
+            "no prefix of explicit secret may survive truncation: {acp_summary}"
+        );
+
+        let codex_raw = normalize_codex_notification_with_secrets(
+            "item/completed",
+            &json!({
+                "item": {
+                    "id": "codex_secret_boundary_1",
+                    "type": "mcpToolCall",
+                    "server": "dispatch",
+                    "tool": "ask_question",
+                    "status": "failed",
+                    "error": { "message": message }
+                }
+            }),
+            &secrets,
+        )
+        .unwrap();
+        let codex_safe = sanitize_provider_event(codex_raw, &secrets);
+        let codex_summary = codex_safe.to_payload_json()["summary"]
+            .as_str()
+            .expect("Codex failure summary must be present")
+            .to_string();
+        assert!(codex_summary.chars().count() <= MAX_TOOL_FAILURE_SUMMARY_CHARS);
+        assert!(codex_summary.ends_with("..."));
+        assert!(!codex_summary.contains(explicit_secret));
+        assert!(
+            !codex_summary.contains("opaque"),
+            "no prefix of explicit secret may survive truncation: {codex_summary}"
+        );
+    }
+
+    #[test]
+    fn acp_blocked_status_is_non_terminal_while_codex_item_completed_blocked_fails() {
+        let mut active_subagents = HashMap::new();
+        let mut active_tool_names = HashMap::new();
+
+        let started = normalize_acp_notification_with_state(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "acp_blocked_1",
+                    "kind": "execute",
+                    "name": "call_mcp_tool",
+                    "title": "MCP Tool",
+                    "rawInput": {
+                        "ServerName": "dispatch",
+                        "ToolName": "open_agent_room"
+                    }
+                }
+            }),
+            &mut active_subagents,
+            &mut active_tool_names,
+        )
+        .unwrap();
+        assert_eq!(started.kind(), ChatTurnEventKind::ToolCallStarted);
+        assert_eq!(
+            active_tool_names.get("acp_blocked_1").map(String::as_str),
+            Some("open_agent_room")
+        );
+
+        let blocked = normalize_acp_notification_with_state(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "acp_blocked_1",
+                    "title": "MCP Tool",
+                    "status": "blocked"
+                }
+            }),
+            &mut active_subagents,
+            &mut active_tool_names,
+        );
+        assert!(
+            blocked.is_none(),
+            "ACP status=blocked without terminal completion must not emit ToolCallCompleted"
+        );
+        assert_eq!(
+            active_tool_names.get("acp_blocked_1").map(String::as_str),
+            Some("open_agent_room"),
+            "ACP status=blocked must not evict call_id from active_tool_names"
+        );
+
+        let completed = normalize_acp_notification_with_state(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "acp_blocked_1",
+                    "title": "MCP Tool",
+                    "status": "completed"
+                }
+            }),
+            &mut active_subagents,
+            &mut active_tool_names,
+        )
+        .unwrap();
+        assert_eq!(completed.kind(), ChatTurnEventKind::ToolCallCompleted);
+        assert_eq!(completed.to_payload_json()["tool_name"], "open_agent_room");
+        assert_eq!(completed.to_payload_json()["succeeded"], true);
+        assert!(!active_tool_names.contains_key("acp_blocked_1"));
+
+        // On Codex item/completed, the RPC itself is terminal so status=blocked remains a failure.
+        let codex_blocked = normalize_codex_notification(
+            "item/completed",
+            &json!({
+                "item": {
+                    "id": "codex_blocked_1",
+                    "type": "mcpToolCall",
+                    "server": "dispatch",
+                    "tool": "open_agent_room",
+                    "status": "blocked",
+                    "reason": "Blocked by policy"
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(codex_blocked.kind(), ChatTurnEventKind::ToolCallCompleted);
+        assert_eq!(codex_blocked.to_payload_json()["succeeded"], false);
+        assert_eq!(
+            codex_blocked.to_payload_json()["summary"],
+            "Blocked by policy"
+        );
+    }
+
+    #[test]
+    fn acp_subagent_completed_with_error_payload_emits_failed_status() {
+        let mut active_subagents = HashMap::new();
+        let mut active_tool_names = HashMap::new();
+
+        // Direct terminal `tool_call` with status="completed" and rawOutput.isError=true.
+        let tool_call_err = normalize_acp_notification_with_state(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "acp_sa_err_1",
+                    "kind": "subagent",
+                    "role": "Verifier",
+                    "status": "completed",
+                    "rawOutput": { "isError": true, "message": "boom" }
+                }
+            }),
+            &mut active_subagents,
+            &mut active_tool_names,
+        )
+        .unwrap();
+        assert_eq!(tool_call_err.kind(), ChatTurnEventKind::SubAgentUpdated);
+        assert_eq!(tool_call_err.to_payload_json()["status"], "failed");
+        assert_eq!(tool_call_err.to_payload_json()["summary"], "boom");
+        assert!(!active_subagents.contains_key("acp_sa_err_1"));
+
+        // Tracked sub-agent receives non-terminal `blocked`, then `tool_call_update` with
+        // status="completed" and rawOutput.isError=true.
+        let started = normalize_acp_notification_with_state(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "acp_sa_err_2",
+                    "kind": "subagent",
+                    "role": "Debugger",
+                    "status": "in_progress"
+                }
+            }),
+            &mut active_subagents,
+            &mut active_tool_names,
+        )
+        .unwrap();
+        assert_eq!(started.to_payload_json()["status"], "running");
+        assert!(active_subagents.contains_key("acp_sa_err_2"));
+
+        let blocked = normalize_acp_notification_with_state(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "acp_sa_err_2",
+                    "status": "blocked"
+                }
+            }),
+            &mut active_subagents,
+            &mut active_tool_names,
+        );
+        assert!(blocked.is_none());
+        assert!(active_subagents.contains_key("acp_sa_err_2"));
+
+        let update_err = normalize_acp_notification_with_state(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "acp_sa_err_2",
+                    "status": "COMPLETED",
+                    "rawOutput": { "isError": true, "message": "boom" }
+                }
+            }),
+            &mut active_subagents,
+            &mut active_tool_names,
+        )
+        .unwrap();
+        assert_eq!(update_err.kind(), ChatTurnEventKind::SubAgentUpdated);
+        assert_eq!(update_err.to_payload_json()["role"], "Debugger");
+        assert_eq!(update_err.to_payload_json()["status"], "failed");
+        assert_eq!(update_err.to_payload_json()["summary"], "boom");
+        assert!(!active_subagents.contains_key("acp_sa_err_2"));
+    }
+
+    #[test]
+    fn acp_tracked_mcp_tool_name_survives_freeform_title_updates() {
+        let mut active_subagents = HashMap::new();
+        let mut active_tool_names = HashMap::new();
+
+        let started = normalize_acp_notification_with_state(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "acp_mcp_title_1",
+                    "rawInput": { "ToolName": "open_agent_room" }
+                }
+            }),
+            &mut active_subagents,
+            &mut active_tool_names,
+        )
+        .unwrap();
+        assert_eq!(started.to_payload_json()["tool_name"], "open_agent_room");
+
+        let progress = normalize_acp_notification_with_state(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "acp_mcp_title_1",
+                    "title": "Opening room...",
+                    "status": "in_progress"
+                }
+            }),
+            &mut active_subagents,
+            &mut active_tool_names,
+        );
+        assert!(progress.is_none());
+        assert_eq!(
+            active_tool_names.get("acp_mcp_title_1").map(String::as_str),
+            Some("open_agent_room")
+        );
+
+        let completed = normalize_acp_notification_with_state(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "acp_mcp_title_1",
+                    "title": "Opening room...",
+                    "status": "completed"
+                }
+            }),
+            &mut active_subagents,
+            &mut active_tool_names,
+        )
+        .unwrap();
+        assert_eq!(completed.to_payload_json()["tool_name"], "open_agent_room");
+    }
+
+    #[test]
+    fn mcp_tool_prefix_requires_delimiter() {
+        assert_eq!(extract_mcp_title_tool_name("MCP Tools"), None);
+        assert_eq!(extract_mcp_title_tool_name("MCP Tooling"), None);
+        assert_eq!(
+            extract_mcp_title_tool_name("MCP Tool: open_agent_room").as_deref(),
+            Some("open_agent_room")
+        );
+        assert_eq!(
+            extract_acp_mcp_tool_name(&json!({
+                "title": "MCP Tools",
+                "rawInput": { "tool": "should_not_treat_as_wrapper" }
+            })),
+            None
+        );
+        assert_eq!(
+            extract_acp_tool_name(&json!({ "title": "MCP Tools" }), None),
+            "MCP Tools"
+        );
+        assert_eq!(
+            extract_acp_tool_name(&json!({ "title": "MCP Tooling" }), None),
+            "MCP Tooling"
         );
     }
 

@@ -1664,6 +1664,60 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       }
     });
 
+    it("ends a notice jump on scroll keys, but not on typing in an approval note", async () => {
+      const { harness, log, layout, scrollTo, emit, postMessage } =
+        await openRoom();
+      harness.setRoomDetail("room_active_1", {
+        ...harness.getRoomDetail("room_active_1")!,
+        turns: [
+          {
+            id: "rturn_low",
+            room_id: "room_active_1",
+            triggered_by_message_id: "rmsg_1",
+            target_agent_id: "agent_ceo",
+            target_agent_name: "Chief Executive",
+            status: "interrupted",
+            created_at: "2026-12-27T18:00:00Z",
+          },
+        ],
+      });
+      emit("approval_requested", {
+        decision_card_id: "card_note",
+        action: "run_tests",
+        summary: "Run the suite",
+      });
+      const pill = await screen.findByRole("button", {
+        name: "Jump to interrupted turn (1 interrupted)",
+      });
+      const note = screen.getByLabelText("Approval note for run tests");
+      stubJumpLayout(log, () => 950);
+      const now = vi.spyOn(performance, "now").mockReturnValue(10_000);
+      onTestFinished(() => now.mockRestore());
+
+      // Still the jump's own scrolling, so reaching the bottom does not pin.
+      scrollTo(200);
+      fireEvent.click(pill);
+      for (const key of ["a", " ", "ArrowUp", "Home"]) {
+        fireEvent.keyDown(note, { key });
+      }
+      fireEvent.keyDown(log, { key: "Shift" });
+      scrollTo(600);
+      layout.scrollHeight = 1200;
+      postMessage("While typing");
+      await within(log).findByText("While typing");
+      expect(log.scrollTop).toBe(600);
+
+      // The jump aims at 800 but is stopped at 750; moving down from there pins.
+      fireEvent.click(pill);
+      log.scrollTop = 750;
+      fireEvent.keyDown(log, { key: "PageDown" });
+      scrollTo(760);
+      layout.scrollHeight = 1500;
+      postMessage("Reader took over");
+      await within(log).findByText("Reader took over");
+      expect(log.scrollTop).toBe(1100);
+    });
+
     it("starts at the bottom again after switching rooms", async () => {
       const { scrollTo } = await openRoom();
       const user = userEvent.setup();
@@ -1789,7 +1843,23 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
           await waitFor(() =>
             expect(getDetail.mock.calls.length).toBeGreaterThan(calls),
           );
-          await act(async () => {});
+          const queryClient = invalidate.mock.contexts.at(-1) as QueryClient;
+          const queryKey = ["comms-room-detail", "room_active_1"];
+          await act(async () => {
+            // Settle this fetch, and any that an earlier emit superseded.
+            await Promise.allSettled(
+              getDetail.mock.results.map(({ value }) => value),
+            );
+            await vi.waitFor(() => {
+              expect(queryClient.isFetching({ queryKey })).toBe(0);
+              expect(
+                queryClient.getQueryData<CommsRoomDetailResponse>(queryKey)
+                  ?.events,
+              ).toEqual(nextEvents);
+            });
+            // React Query notifies observers from a timer queued before this one.
+            await new Promise((resolve) => setTimeout(resolve, 0));
+          });
         },
         /** How often Inbox queries were invalidated; none are mounted on /comms. */
         inboxRefreshes: () =>
@@ -2172,6 +2242,21 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       // With seq 11 no longer buffered, the card follows the persisted events alone.
       await refetch([request, approved]);
       expect(await inCard().findByText("Approved")).toBeInTheDocument();
+    });
+
+    it("drops an unsequenced live resolution once one is persisted", async () => {
+      const { emit, refetch } = await openWith([]);
+      const request = { ...requested(), seq: 9 };
+      const outcome = (approved: boolean, resolution: string) =>
+        resolved(10, { decision_card_id: "card_ap", approved, resolution });
+      emit(request);
+      act(() => {
+        const { seq: _seq, ...unsequenced } = outcome(false, "cancelled");
+        emit(unsequenced as typeof request);
+      });
+      expect(inCard().getByText("Cancelled")).toBeInTheDocument();
+      await refetch([request, outcome(true, "approved")]);
+      expect(inCard().getByText("Approved")).toBeInTheDocument();
     });
 
     it("keeps every live request of the open room but bounds other rooms", async () => {
@@ -2989,6 +3074,222 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
         screen.queryByLabelText("Agent turn running"),
       ).not.toBeInTheDocument();
     });
+  });
+
+  it("keeps interrupted turns and failed tool calls in order, by exact name, and copyable", async () => {
+    const user = userEvent.setup();
+    const harness = createCommsMockHarness();
+    const base = harness.getRoomDetail("room_active_1")!;
+    const at = (minute: number) => `2026-12-27T18:0${minute}:00Z`;
+    const message = (
+      seq: number,
+      content: string,
+      changes: Partial<CommsMessageItem> = {},
+    ): CommsMessageItem => ({
+      id: `rmsg_${seq}`,
+      room_id: "room_active_1",
+      seq,
+      sender_kind: "owner",
+      content,
+      created_at: at(seq * 2),
+      ...changes,
+    });
+    const byAgent = {
+      sender_kind: "agent",
+      sender_agent_id: "agent_ceo",
+      sender_name: "Chief Executive",
+    } as const;
+    const turn = (
+      id: string,
+      minute: number,
+      status: "interrupted" | "completed",
+    ) => ({
+      id,
+      room_id: "room_active_1",
+      triggered_by_message_id: "rmsg_1",
+      target_agent_id: "agent_ceo",
+      target_agent_name: "Chief Executive",
+      status,
+      created_at: at(minute),
+      completed_at: at(minute),
+    });
+    const event = (
+      seq: number,
+      minute: number,
+      turn_id: string,
+      event_type: string,
+      payload_json: unknown,
+    ) => ({
+      org_id: "org_demo",
+      room_id: "room_active_1",
+      seq,
+      turn_id,
+      event_type,
+      payload_json,
+      created_at: at(minute),
+    });
+    const failure = (
+      seq: number,
+      minute: number,
+      turnId: string,
+      tool_name: string,
+    ) =>
+      event(seq, minute, turnId, "tool_call_completed", {
+        call_id: `call_${seq}`,
+        tool_name,
+        succeeded: false,
+        summary: `${tool_name} was refused`,
+      });
+    const listed = message(4, "Listed its own failure", {
+      ...byAgent,
+      tool_summary_json: {
+        tools: [
+          {
+            tool_name: "MCP Tool ask_question",
+            succeeded: false,
+            summary: "MCP Tool ask_question was refused",
+          },
+        ],
+      },
+    });
+    harness.setRoomDetail("room_active_1", {
+      ...base,
+      room: { ...base.room, active_turn_count: 0 },
+      messages: [
+        message(1, "Please coordinate."),
+        message(2, "Any progress?"),
+        message(3, "Recovered and posted", byAgent),
+        listed,
+      ],
+      turns: [
+        turn("rturn_stopped", 3, "interrupted"),
+        turn("rturn_recovered", 6, "completed"),
+        turn("rturn_listed", 8, "completed"),
+      ],
+      events: [
+        failure(1, 3, "rturn_stopped", "MCP Tool open_agent_room"),
+        failure(2, 5, "rturn_recovered", "post_room_message"),
+        failure(3, 7, "rturn_listed", "MCP Tool ask_question"),
+        event(4, 8, "rturn_listed", "message_posted", { message: listed }),
+        // The same turn's failures that its message does not list.
+        failure(5, 9, "rturn_listed", "post_room_message"),
+        failure(6, 9, "rturn_listed", "open_agent_room"),
+      ],
+    });
+    render(
+      <App
+        apiClient={harness.client}
+        history={createMemoryHistory({
+          initialEntries: ["/comms?room=room_active_1"],
+        })}
+      />,
+    );
+    const interrupted = await screen.findByRole("article", {
+      name: "Interrupted turn for Chief Executive",
+    });
+    const recovered = screen.getByRole("group", {
+      name: "1 tool call failed before Chief Executive finished",
+    });
+    const inOrder = [
+      screen.getByText("Please coordinate."),
+      interrupted,
+      screen.getByText("Any progress?"),
+      recovered,
+      screen.getByText("Recovered and posted"),
+      screen.getByText("Listed its own failure"),
+    ];
+    inOrder.slice(1).forEach((element, index) =>
+      expect(
+        inOrder[index]!.compareDocumentPosition(element) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy(),
+    );
+
+    expect(within(interrupted).getByText("Turn Interrupted")).toBeInTheDocument();
+    expect(within(interrupted).getByText("open_agent_room")).toHaveAttribute(
+      "title",
+      "MCP Tool open_agent_room",
+    );
+    await user.click(
+      within(interrupted).getByRole("button", { name: "Copy error details" }),
+    );
+    expect(await navigator.clipboard.readText()).toBe(
+      [
+        "Turn Interrupted: Agent turn was interrupted before it finished.",
+        "Failed tool: open_agent_room - MCP Tool open_agent_room was refused",
+        "Agent: Chief Executive",
+        "Room: room_active_1",
+        "Turn: rturn_stopped",
+        `Time: ${at(3)}`,
+      ].join("\n"),
+    );
+
+    expect(
+      within(recovered).getByText("post_room_message was refused"),
+    ).toBeInTheDocument();
+    await user.click(
+      within(recovered).getByRole("button", { name: "Copy error details" }),
+    );
+    expect(await navigator.clipboard.readText()).toContain(
+      "Failed tool: post_room_message - post_room_message was refused",
+    );
+    // Shown once, on the message that already lists it.
+    const card = screen.getByText("Listed its own failure").closest("article")!;
+    expect(screen.getAllByText("ask_question")).toEqual([
+      within(card).getByText("ask_question"),
+    ]);
+    await user.click(
+      within(card).getByRole("button", { name: "Copy error details" }),
+    );
+    expect(await navigator.clipboard.readText()).toContain("Turn: rturn_listed");
+    const unlisted = screen.getByRole("group", {
+      name: "2 tool calls failed before Chief Executive finished",
+    });
+    expect(
+      within(unlisted).getByText("post_room_message was refused"),
+    ).toBeInTheDocument();
+    expect(
+      within(unlisted).getByText("open_agent_room was refused"),
+    ).toBeInTheDocument();
+  });
+
+  it("keeps a room action error until it is retried or dismissed", async () => {
+    const user = userEvent.setup();
+    const harness = createCommsMockHarness();
+    const pause = vi.mocked(harness.client.pauseCommsRoom);
+    pause.mockRejectedValueOnce(new ApiError(500, "internal", "Pause refused"));
+    render(
+      <App
+        apiClient={harness.client}
+        history={createMemoryHistory({
+          initialEntries: ["/comms?room=room_active_1"],
+        })}
+      />,
+    );
+    await user.click(await screen.findByRole("button", { name: "Pause" }));
+    const banner = await screen.findByRole("alert");
+    expect(banner).toHaveTextContent("Pause refused");
+
+    // Another action succeeding does not hide it.
+    await user.type(screen.getByLabelText("Room message"), "Hello all{Enter}");
+    await waitFor(() =>
+      expect(screen.getByLabelText("Room message")).toHaveValue(""),
+    );
+    await user.click(
+      within(screen.getByRole("alert")).getByRole("button", {
+        name: "Copy error details",
+      }),
+    );
+    expect(await navigator.clipboard.readText()).toMatch(
+      /^Pause room failed: Pause refused\nRoom: room_active_1\nTime: /,
+    );
+
+    pause.mockRejectedValueOnce(new ApiError(500, "internal", "Refused again"));
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Refused again")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Dismiss error" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(pause).toHaveBeenCalledTimes(2);
   });
 
   it("interleaves failed and cancelled turn notices with messages in chronological order", async () => {

@@ -330,6 +330,7 @@ export function InboxView({
   useEffect(() => {
     pendingFetchedForRef.current = null;
     setSettledDeepLink(null);
+    setSuccessorIds([]);
     if (initialCardId) {
       setSelectedCardId(initialCardId);
       setStatusFilter("pending");
@@ -516,6 +517,7 @@ export function InboxView({
     // Submitting selects the card, so any other selection is the owner's own.
     if (statusFilter === "pending" && selectedCardId === resolved.id) {
       setSelectedCardId(firstSuccessorId ?? null);
+      setSuccessorIds([]);
       focusAfterCardRef.current = resolved.id;
     }
     for (const [queryKey, data] of queryClient.getQueriesData<InboxListResponse>(
@@ -731,6 +733,7 @@ export function InboxView({
                   // The owner's own choice of filter outranks the link's.
                   setSettledDeepLink(initialCardId ?? null);
                   setStatusFilter(tab.id);
+                  setSuccessorIds([]);
                   setActionError(null);
                   setActionSuccess(null);
                 }}
@@ -747,6 +750,7 @@ export function InboxView({
             onChange={(event) => {
               setSettledDeepLink(initialCardId ?? null);
               setKindFilter(event.target.value as OwnerDecisionCardKind | "");
+              setSuccessorIds([]);
             }}
           >
             <option value="">All decision types</option>
@@ -898,6 +902,7 @@ export function InboxView({
                   className={`inbox-queue-item${isSelected ? " active" : ""}`}
                   onClick={() => {
                     setSelectedCardId(card.id);
+                    setSuccessorIds([]);
                     setActionError(null);
                     setActionSuccess(null);
                   }}
