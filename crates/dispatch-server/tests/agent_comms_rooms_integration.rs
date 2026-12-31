@@ -11979,3 +11979,222 @@ async fn clear_chat_session_attention_if_idle_preserves_unread_turn_failed() {
         .unwrap();
     assert!(!after_read.needs_attention);
 }
+
+#[tokio::test]
+async fn create_agent_question_rejects_already_resolved_escalation_card() {
+    use dispatch_core::{DecisionCard, DecisionCardId, DecisionCardKind, ProductId};
+    use dispatch_server::owner::OwnerError;
+    use dispatch_server::owner::backend::{CreateAgentQuestionRecord, ResolveDecisionCardInput};
+    use dispatch_server::owner::types::{
+        AgentQuestionOption, AgentQuestionPrompt, AgentQuestionSourceKind, InboxResolutionAction,
+    };
+
+    let h = setup_comms_harness().await;
+    let backend = h.state.owner.backend();
+
+    let (st, opened) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/worker/comms/rooms",
+        &h.tokens[&h.lead_a_id],
+        Some(json!({
+            "title": "Resolved Card Guard Room",
+            "participant_agent_ids": [h.ic_a1_id],
+            "initial_message": "Starting."
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_id = RoomId::new(opened["room"]["id"].as_str().unwrap()).unwrap();
+
+    // Seed a pending clarification card with NO linked agent_questions row, then resolve it.
+    let card_id = DecisionCardId::new("card_already_resolved_guard").unwrap();
+    let card = DecisionCard::new(
+        card_id.clone(),
+        h.org_id.clone(),
+        ProductId::new("prod_core").unwrap(),
+        "Need owner direction",
+        DecisionCardKind::ClarificationQuestion {
+            question: "Which option?".to_string(),
+            options: vec!["A".to_string(), "B".to_string()],
+        },
+    )
+    .unwrap();
+    backend
+        .create_decision_card_with_metadata(&card, &json!({ "comms_room_id": room_id.as_str() }))
+        .await
+        .unwrap();
+    backend
+        .resolve_decision_card_atomic(
+            &h.org_id,
+            &card_id,
+            &ResolveDecisionCardInput {
+                action: InboxResolutionAction::Accept,
+                selected_option: None,
+                note: Some("Resolved before backfill".to_string()),
+                terminal_outcome: None,
+                operator_id: "owner".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Attempting to insert a pending question pointing at the already-resolved card MUST fail
+    // with Conflict (409) and leave no pending question persisted.
+    let err = backend
+        .create_agent_question(CreateAgentQuestionRecord {
+            id: "q_resolved_card_guard".to_string(),
+            org_id: h.org_id.clone(),
+            source_kind: AgentQuestionSourceKind::Comms,
+            chat_session_id: None,
+            comms_room_id: Some(room_id),
+            comms_room_title: Some("Resolved Card Guard Room".to_string()),
+            turn_id: None,
+            escalation_card_id: Some(card_id.clone()),
+            asked_by_agent_id: h.ic_a1_id.clone(),
+            asked_by_agent_name: "IC A1".to_string(),
+            title: "Need owner direction".to_string(),
+            context: None,
+            questions: vec![AgentQuestionPrompt {
+                id: "q1".to_string(),
+                header: None,
+                prompt: "Which option?".to_string(),
+                multi_select: false,
+                allow_custom: true,
+                options: vec![AgentQuestionOption {
+                    id: "opt1".to_string(),
+                    label: "A".to_string(),
+                    description: None,
+                    recommended: false,
+                }],
+            }],
+        })
+        .await
+        .expect_err("resolved escalation card must reject pending question creation");
+    assert!(matches!(
+        err,
+        OwnerError::Conflict("linked escalation decision card is already resolved")
+    ));
+    assert!(
+        backend
+            .find_agent_question_by_escalation_card(&h.org_id, &card_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn answer_card_backed_question_returns_error_when_room_delivery_fails() {
+    use dispatch_core::{
+        CommsRoomKind, CommsRoomStatus, DecisionCardId, MAX_COMMS_ROOM_TURN_LIMIT,
+    };
+    use dispatch_server::owner::backend::{
+        CommsParticipantRecord, CommsRoomRecord, NewCommsRoomInput,
+    };
+
+    let h = setup_comms_harness().await;
+    let backend = h.state.owner.backend();
+    let now = Utc::now();
+
+    // Seed a room already at MAX_COMMS_ROOM_TURN_LIMIT so resuming from paused fails delivery.
+    let room_id = RoomId::new("room_card_delivery_fail").unwrap();
+    backend
+        .create_comms_room(&NewCommsRoomInput {
+            room: CommsRoomRecord {
+                id: room_id.clone(),
+                org_id: h.org_id.clone(),
+                title: "Card Delivery Failure Room".to_string(),
+                topic: "Verify delivery failure never returns 200 OK".to_string(),
+                kind: CommsRoomKind::IntraTeam,
+                status: CommsRoomStatus::Active,
+                pause_reason: None,
+                created_by_agent_id: None,
+                created_by_owner: true,
+                parent_chat_session_id: None,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                turn_count: MAX_COMMS_ROOM_TURN_LIMIT,
+                turn_limit: MAX_COMMS_ROOM_TURN_LIMIT,
+                escalation_card_id: None,
+                created_at: now,
+                updated_at: now,
+                closed_at: None,
+            },
+            participants: vec![
+                CommsParticipantRecord {
+                    room_id: room_id.clone(),
+                    agent_id: h.lead_a_id.clone(),
+                    org_id: h.org_id.clone(),
+                    invited_by_agent_id: None,
+                    invited_by_owner: true,
+                    joined_at: now,
+                },
+                CommsParticipantRecord {
+                    room_id: room_id.clone(),
+                    agent_id: h.ic_a1_id.clone(),
+                    org_id: h.org_id.clone(),
+                    invited_by_agent_id: None,
+                    invited_by_owner: true,
+                    joined_at: now,
+                },
+            ],
+        })
+        .await
+        .expect("seed max-limit room");
+
+    // Escalate to create a paired DecisionCard + AgentQuestion, then pause (keeping card_id).
+    let (st, esc) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{room_id}/escalate"),
+        &h.tokens[&h.lead_a_id],
+        Some(json!({
+            "reason": "Escalated at max turn limit",
+            "question": "Approve wrap-up?",
+            "options": ["Approve", "Hold"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "esc={esc}");
+    let card_id = DecisionCardId::new(esc["escalation_card_id"].as_str().unwrap()).unwrap();
+    let question = backend
+        .find_agent_question_by_escalation_card(&h.org_id, &card_id)
+        .await
+        .unwrap()
+        .expect("linked agent question must exist");
+
+    let (st, paused) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_id}/pause"),
+        &h.owner_bearer,
+        Some(json!({ "reason": "Turn limit reached" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "paused={paused}");
+
+    // Answering the card-backed question fails room delivery at MAX_COMMS_ROOM_TURN_LIMIT and
+    // MUST return 409 Conflict instead of falsely emitting `answered` and returning 200 OK.
+    let (st, ans) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/questions/{}/answer", question.id),
+        &h.owner_bearer,
+        Some(json!({
+            "answers": [{ "question_id": "q1", "selected_option_ids": ["opt1"] }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "ans={ans}");
+
+    let events = backend
+        .list_comms_events(&h.org_id, &room_id, 0)
+        .await
+        .unwrap();
+    assert!(
+        !events.iter().any(|ev| ev.event_type == "question_answered"),
+        "failed delivery must not emit a false question_answered event: {events:?}"
+    );
+}

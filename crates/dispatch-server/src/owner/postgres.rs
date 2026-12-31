@@ -40,12 +40,13 @@ use super::backend::{
     CompleteCommsTurnInput, ConsumeHostPairingInput, CreateAgentQuestionRecord,
     DECISION_CARD_ALREADY_RESOLVED_ERR, DecisionCardRecord, DecisionCardResolutionPlan,
     EnqueueChatTurnInput, EnqueueCommsTurnInput, EscalateCommsRoomInput, EscalateCommsRoomResult,
-    HostPairingTokenRecord, LinkedHostRecord, NewChatSessionInput, NewCommsRoomInput,
-    OWNER_ERR_TRANSIENT_DB_CONFLICT, OrgRuntimeModelPolicyRecord, OwnerBackend, ProductMutation,
-    ProductPolicyMutation, ResolveDecisionCardInput, ResolveDecisionCardOutcome, RoutineMutation,
-    RuntimeProviderConfigRecord, TeamMutation, TicketMutation, UpdateLinkedHostInput,
-    UpdateLinkedHostPresenceInput, extend_turn_limit_if_exhausted, format_chat_message_preview,
-    merge_locked_product_policy, resolve_locked_decision_card, resolve_locked_workflow,
+    HostPairingTokenRecord, LinkedEscalationCardResolution, LinkedHostRecord, NewChatSessionInput,
+    NewCommsRoomInput, OWNER_ERR_TRANSIENT_DB_CONFLICT, OrgRuntimeModelPolicyRecord, OwnerBackend,
+    ProductMutation, ProductPolicyMutation, ResolveDecisionCardInput, ResolveDecisionCardOutcome,
+    RoutineMutation, RuntimeProviderConfigRecord, TeamMutation, TicketMutation,
+    UpdateLinkedHostInput, UpdateLinkedHostPresenceInput, extend_turn_limit_if_exhausted,
+    format_chat_message_preview, merge_locked_product_policy, resolve_locked_decision_card,
+    resolve_locked_workflow,
 };
 use super::memory::map_roster_err_to_owner;
 use super::types::{
@@ -1655,353 +1656,9 @@ impl OwnerBackend for PostgresOwnerBackend {
             .await
             .map_err(|e| map_db_err(e.into()))?;
 
-        let existing_row = sqlx::query(
-            r#"
-            SELECT
-                id, org_id, product_id, project_id, ticket_id, requested_by,
-                title, payload, resolution, inbox_metadata, created_at, resolved_at
-            FROM decision_cards
-            WHERE org_id = $1 AND id = $2
-            FOR UPDATE
-            "#,
-        )
-        .bind(org_id.as_str())
-        .bind(card_id.as_str())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| map_db_err(e.into()))?;
-
-        let Some(existing_row) = existing_row else {
-            return Err(OwnerError::NotFound("decision card not found"));
-        };
-        let existing = map_decision_card_record_row(&existing_row).map_err(map_db_err)?;
-
-        let now = Utc::now();
-        let plan =
-            resolve_locked_decision_card(&existing.card, &existing.inbox_metadata, input, now)?;
-
-        let (updated_card, updated_meta, answer_text, should_unblock, hold_reconciliation) =
-            match plan {
-                DecisionCardResolutionPlan::FollowUpPending {
-                    card,
-                    inbox_metadata,
-                } => {
-                    let update_res = sqlx::query(
-                        r#"
-                        UPDATE decision_cards
-                        SET
-                            inbox_metadata = $3,
-                            updated_at = NOW()
-                        WHERE org_id = $1
-                          AND id = $2
-                          AND resolution IS NULL
-                        "#,
-                    )
-                    .bind(org_id.as_str())
-                    .bind(card_id.as_str())
-                    .bind(sqlx::types::Json(&inbox_metadata))
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| map_db_err(map_write_error(e)))?;
-
-                    if update_res.rows_affected() == 0 {
-                        return Err(OwnerError::Conflict(DECISION_CARD_ALREADY_RESOLVED_ERR));
-                    }
-
-                    tx.commit().await.map_err(|e| map_db_err(e.into()))?;
-                    return Ok(ResolveDecisionCardOutcome {
-                        record: DecisionCardRecord {
-                            card,
-                            inbox_metadata,
-                            created_at: existing.created_at,
-                            resolved_at: None,
-                        },
-                        answered_questions: 0,
-                        ticket_unblocked: false,
-                    });
-                }
-                DecisionCardResolutionPlan::Resolved {
-                    card,
-                    inbox_metadata,
-                    answer_text,
-                    should_unblock,
-                    hold_reconciliation,
-                } => (
-                    card,
-                    inbox_metadata,
-                    answer_text,
-                    should_unblock,
-                    hold_reconciliation,
-                ),
-            };
-
-        // Preserve global top-down lock order (`tickets` -> `execution_runs`) before locking or
-        // updating `execution_runs` so concurrent `set_ticket_stop` transactions cannot deadlock
-        // (40P01). Use `FOR NO KEY UPDATE` to allow concurrent foreign-key checks.
-        let locked_ticket_row = if let Some(ticket_id) = updated_card.ticket_id() {
-            sqlx::query(
-                r#"
-                SELECT
-                    id, org_id, product_id, project_id, parent_ticket_id, assigned_agent_id,
-                    linear_issue_id, title, description, kind, stage,
-                    blocker_reason, blocker_owner, blocker_next_action, blocker_prior_stage,
-                    decision_rejection_hold, created_at, updated_at
-                FROM tickets
-                WHERE org_id = $1 AND id = $2
-                FOR NO KEY UPDATE
-                "#,
-            )
-            .bind(org_id.as_str())
-            .bind(ticket_id.as_str())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| map_db_err(e.into()))?
-        } else {
-            None
-        };
-
-        // Reconcile linked unknown-outcome hold execution run atomically inside this transaction
-        // so `idx_execution_runs_active_agent` and `idx_execution_runs_active_ticket` are released
-        // before the card leaves the pending inbox.
-        if let Some(ref target) = hold_reconciliation {
-            let target_outcome_str = super::backend::terminal_outcome_str(target.terminal_outcome);
-            if let Some(ref exec_id) = target.execution_id {
-                let run_row = sqlx::query(
-                    r#"
-                    SELECT outcome
-                    FROM execution_runs
-                    WHERE org_id = $1 AND id = $2
-                    FOR UPDATE
-                    "#,
-                )
-                .bind(org_id.as_str())
-                .bind(exec_id.as_str())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| map_db_err(e.into()))?;
-
-                let Some(run_row) = run_row else {
-                    return Err(OwnerError::Conflict(
-                        "linked unknown-outcome hold execution not found",
-                    ));
-                };
-                let current_outcome: String = run_row
-                    .try_get("outcome")
-                    .map_err(|e| map_db_err(e.into()))?;
-                if current_outcome == "unknown_hold" {
-                    sqlx::query(
-                        r#"
-                        UPDATE execution_runs
-                        SET
-                            outcome = $3,
-                            reconciliation_note = $4,
-                            finished_at = $5,
-                            updated_at = $5
-                        WHERE org_id = $1
-                          AND id = $2
-                          AND outcome = 'unknown_hold'
-                        "#,
-                    )
-                    .bind(org_id.as_str())
-                    .bind(exec_id.as_str())
-                    .bind(target_outcome_str)
-                    .bind(&target.note)
-                    .bind(now)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| map_db_err(map_write_error(e)))?;
-                } else if current_outcome != target_outcome_str {
-                    return Err(OwnerError::Conflict(
-                        "linked execution is not in unknown_hold and cannot be reconciled",
-                    ));
-                }
-            } else if let Some(ticket_id) = updated_card.ticket_id() {
-                sqlx::query(
-                    r#"
-                    UPDATE execution_runs
-                    SET
-                        outcome = $3,
-                        reconciliation_note = $4,
-                        finished_at = $5,
-                        updated_at = $5
-                    WHERE org_id = $1
-                      AND ticket_id = $2
-                      AND outcome = 'unknown_hold'
-                    "#,
-                )
-                .bind(org_id.as_str())
-                .bind(ticket_id.as_str())
-                .bind(target_outcome_str)
-                .bind(&target.note)
-                .bind(now)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| map_db_err(map_write_error(e)))?;
-            }
-        }
-
-        let resolution_json =
-            serde_json::to_value(updated_card.resolution().ok_or(OwnerError::Internal)?)
-                .map_err(|_| OwnerError::Internal)?;
-
-        let update_res = sqlx::query(
-            r#"
-            UPDATE decision_cards
-            SET
-                resolution = $3,
-                resolved_at = $4,
-                inbox_metadata = $5,
-                updated_at = NOW()
-            WHERE org_id = $1
-              AND id = $2
-              AND resolution IS NULL
-            "#,
-        )
-        .bind(org_id.as_str())
-        .bind(card_id.as_str())
-        .bind(sqlx::types::Json(resolution_json))
-        .bind(now)
-        .bind(sqlx::types::Json(&updated_meta))
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| map_db_err(map_write_error(e)))?;
-
-        if update_res.rows_affected() == 0 {
-            return Err(OwnerError::Conflict(DECISION_CARD_ALREADY_RESOLVED_ERR));
-        }
-
-        // Atomically answer any linked pending clarification questions.
-        let q_res = sqlx::query(
-            r#"
-            UPDATE pending_questions
-            SET
-                status = 'answered',
-                answer = $3,
-                answered_by = $4,
-                answered_at = $5,
-                updated_at = NOW()
-            WHERE org_id = $1
-              AND decision_card_id = $2
-              AND status = 'pending'
-              AND (asked_by IS NULL OR lower(asked_by) <> lower($4))
-            "#,
-        )
-        .bind(org_id.as_str())
-        .bind(card_id.as_str())
-        .bind(&answer_text)
-        .bind(&input.operator_id)
-        .bind(now)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| map_db_err(map_write_error(e)))?;
-        let answered_questions = q_res.rows_affected();
-
-        // Atomically unblock linked ticket if it is in `blocked` stage and owner approved /
-        // selected an alternative with no remaining pending questions or unresolved decision cards.
-        let mut ticket_unblocked = false;
-        if let Some(ticket_id) = updated_card.ticket_id()
-            && let Some(ticket_row) = locked_ticket_row
-        {
-            let mut ticket = map_ticket_row(&ticket_row).map_err(map_db_err)?;
-            let decision_rejection_hold: bool = ticket_row
-                .try_get("decision_rejection_hold")
-                .map_err(|e| map_db_err(e.into()))?;
-            let remaining_pending = sqlx::query(
-                r#"
-                SELECT 1
-                FROM pending_questions
-                WHERE org_id = $1 AND ticket_id = $2 AND status = 'pending'
-                LIMIT 1
-                "#,
-            )
-            .bind(org_id.as_str())
-            .bind(ticket_id.as_str())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| map_db_err(e.into()))?
-            .is_some();
-
-            let remaining_pending_cards = sqlx::query(
-                r#"
-                SELECT 1
-                FROM decision_cards
-                WHERE org_id = $1 AND ticket_id = $2 AND resolution IS NULL
-                LIMIT 1
-                "#,
-            )
-            .bind(org_id.as_str())
-            .bind(ticket_id.as_str())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| map_db_err(e.into()))?
-            .is_some();
-
-            if should_unblock
-                && !remaining_pending
-                && !remaining_pending_cards
-                && !decision_rejection_hold
-                && ticket.workflow.stage() == TicketStage::Blocked
-                && ticket.workflow.unblock().is_ok()
-            {
-                let (b_reason, b_owner, b_next, b_prior) = split_blocker(ticket.workflow.blocker());
-                sqlx::query(
-                    r#"
-                    UPDATE tickets
-                    SET
-                        stage = $3,
-                        blocker_reason = $4,
-                        blocker_owner = $5,
-                        blocker_next_action = $6,
-                        blocker_prior_stage = $7,
-                        decision_rejection_hold = FALSE,
-                        updated_at = NOW()
-                    WHERE org_id = $1 AND id = $2
-                    "#,
-                )
-                .bind(org_id.as_str())
-                .bind(ticket_id.as_str())
-                .bind(ticket.workflow.stage().as_str())
-                .bind(b_reason)
-                .bind(b_owner)
-                .bind(b_next)
-                .bind(b_prior)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| map_db_err(map_write_error(e)))?;
-                ticket_unblocked = true;
-            } else {
-                let next_rejection_hold = ticket.workflow.stage() == TicketStage::Blocked
-                    && (decision_rejection_hold || !should_unblock);
-                sqlx::query(
-                    r#"
-                    UPDATE tickets
-                    SET
-                        decision_rejection_hold = $3,
-                        updated_at = NOW()
-                    WHERE org_id = $1 AND id = $2
-                    "#,
-                )
-                .bind(org_id.as_str())
-                .bind(ticket_id.as_str())
-                .bind(next_rejection_hold)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| map_db_err(map_write_error(e)))?;
-            }
-        }
-
+        let outcome = resolve_decision_card_in_tx(&mut tx, org_id, card_id, input).await?;
         tx.commit().await.map_err(|e| map_db_err(e.into()))?;
-
-        Ok(ResolveDecisionCardOutcome {
-            record: DecisionCardRecord {
-                card: updated_card,
-                inbox_metadata: updated_meta,
-                created_at: existing.created_at,
-                resolved_at: Some(now),
-            },
-            answered_questions,
-            ticket_unblocked,
-        })
+        Ok(outcome)
     }
 
     async fn list_artifacts_for_org(
@@ -8028,6 +7685,30 @@ impl OwnerBackend for PostgresOwnerBackend {
             }
         }
 
+        if let Some(ref card_id) = req.escalation_card_id {
+            let card_row = sqlx::query(
+                "SELECT resolution IS NULL AS is_pending FROM decision_cards WHERE org_id = $1 AND id = $2 FOR SHARE",
+            )
+            .bind(req.org_id.as_str())
+            .bind(card_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+            let Some(card_row) = card_row else {
+                return Err(OwnerError::NotFound(
+                    "linked escalation decision card not found",
+                ));
+            };
+            let is_pending: bool = card_row
+                .try_get("is_pending")
+                .map_err(|e| map_db_err(e.into()))?;
+            if !is_pending {
+                return Err(OwnerError::Conflict(
+                    "linked escalation decision card is already resolved",
+                ));
+            }
+        }
+
         let questions_json =
             serde_json::to_value(&req.questions).map_err(|_| OwnerError::Internal)?;
         let row = sqlx::query(
@@ -8227,8 +7908,16 @@ impl OwnerBackend for PostgresOwnerBackend {
         answers: Vec<AgentQuestionAnswer>,
         note: Option<String>,
         answered_by_user_id: &str,
+        linked_card: Option<&LinkedEscalationCardResolution>,
     ) -> Result<Option<AgentQuestionItem>, OwnerError> {
         let answers_json = serde_json::to_value(&answers).map_err(|_| OwnerError::Internal)?;
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
         let row = sqlx::query(
             r#"
             UPDATE agent_questions
@@ -8254,14 +7943,20 @@ impl OwnerBackend for PostgresOwnerBackend {
         .bind(answers_json)
         .bind(note.as_deref())
         .bind(answered_by_user_id)
-        .fetch_optional(self.repos.pool())
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| map_db_err(map_write_error(e)))?;
 
-        row.as_ref()
-            .map(map_agent_question_row)
-            .transpose()
-            .map_err(map_db_err)
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        if let Some(linked) = linked_card {
+            resolve_decision_card_in_tx(&mut tx, org_id, &linked.card_id, &linked.input).await?;
+        }
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        map_agent_question_row(&row).map(Some).map_err(map_db_err)
     }
 
     async fn dismiss_agent_question_atomic(
@@ -8269,7 +7964,15 @@ impl OwnerBackend for PostgresOwnerBackend {
         org_id: &OrgId,
         question_id: &str,
         dismissed_by_user_id: &str,
+        linked_card: Option<&LinkedEscalationCardResolution>,
     ) -> Result<Option<AgentQuestionItem>, OwnerError> {
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
         let row = sqlx::query(
             r#"
             UPDATE agent_questions
@@ -8291,14 +7994,20 @@ impl OwnerBackend for PostgresOwnerBackend {
         .bind(org_id.as_str())
         .bind(question_id)
         .bind(dismissed_by_user_id)
-        .fetch_optional(self.repos.pool())
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| map_db_err(map_write_error(e)))?;
 
-        row.as_ref()
-            .map(map_agent_question_row)
-            .transpose()
-            .map_err(map_db_err)
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        if let Some(linked) = linked_card {
+            resolve_decision_card_in_tx(&mut tx, org_id, &linked.card_id, &linked.input).await?;
+        }
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        map_agent_question_row(&row).map(Some).map_err(map_db_err)
     }
 
     async fn reopen_agent_question_after_delivery_error(
@@ -8317,7 +8026,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         // updating `agent_questions` (matching `close_comms_room` / `create_agent_question` lock
         // order and preventing deadlocks).
         let meta_row = sqlx::query(
-            "SELECT source_kind, comms_room_id FROM agent_questions WHERE org_id = $1 AND id = $2",
+            "SELECT source_kind, comms_room_id, escalation_card_id FROM agent_questions WHERE org_id = $1 AND id = $2",
         )
         .bind(org_id.as_str())
         .bind(question_id)
@@ -8332,6 +8041,9 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(|e| map_db_err(e.into()))?;
         let comms_room_id: Option<String> = meta_row
             .try_get("comms_room_id")
+            .map_err(|e| map_db_err(e.into()))?;
+        let escalation_card_id: Option<String> = meta_row
+            .try_get("escalation_card_id")
             .map_err(|e| map_db_err(e.into()))?;
 
         let room_closed_or_missing = if source_kind == "comms" {
@@ -8358,6 +8070,10 @@ impl OwnerBackend for PostgresOwnerBackend {
         } else {
             false
         };
+
+        if !room_closed_or_missing && escalation_card_id.is_some() {
+            return Ok(None);
+        }
 
         let row = if room_closed_or_missing {
             sqlx::query(
@@ -8419,6 +8135,357 @@ impl OwnerBackend for PostgresOwnerBackend {
             .transpose()
             .map_err(map_db_err)
     }
+}
+
+async fn resolve_decision_card_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: &OrgId,
+    card_id: &DecisionCardId,
+    input: &ResolveDecisionCardInput,
+) -> Result<ResolveDecisionCardOutcome, OwnerError> {
+    let existing_row = sqlx::query(
+        r#"
+        SELECT
+            id, org_id, product_id, project_id, ticket_id, requested_by,
+            title, payload, resolution, inbox_metadata, created_at, resolved_at
+        FROM decision_cards
+        WHERE org_id = $1 AND id = $2
+        FOR UPDATE
+        "#,
+    )
+    .bind(org_id.as_str())
+    .bind(card_id.as_str())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| map_db_err(e.into()))?;
+
+    let Some(existing_row) = existing_row else {
+        return Err(OwnerError::NotFound("decision card not found"));
+    };
+    let existing = map_decision_card_record_row(&existing_row).map_err(map_db_err)?;
+
+    let now = Utc::now();
+    let plan = resolve_locked_decision_card(&existing.card, &existing.inbox_metadata, input, now)?;
+
+    let (updated_card, updated_meta, answer_text, should_unblock, hold_reconciliation) = match plan
+    {
+        DecisionCardResolutionPlan::FollowUpPending {
+            card,
+            inbox_metadata,
+        } => {
+            let update_res = sqlx::query(
+                r#"
+                UPDATE decision_cards
+                SET
+                    inbox_metadata = $3,
+                    updated_at = NOW()
+                WHERE org_id = $1
+                  AND id = $2
+                  AND resolution IS NULL
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(card_id.as_str())
+            .bind(sqlx::types::Json(&inbox_metadata))
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| map_db_err(map_write_error(e)))?;
+
+            if update_res.rows_affected() == 0 {
+                return Err(OwnerError::Conflict(DECISION_CARD_ALREADY_RESOLVED_ERR));
+            }
+
+            return Ok(ResolveDecisionCardOutcome {
+                record: DecisionCardRecord {
+                    card,
+                    inbox_metadata,
+                    created_at: existing.created_at,
+                    resolved_at: None,
+                },
+                answered_questions: 0,
+                ticket_unblocked: false,
+            });
+        }
+        DecisionCardResolutionPlan::Resolved {
+            card,
+            inbox_metadata,
+            answer_text,
+            should_unblock,
+            hold_reconciliation,
+        } => (
+            card,
+            inbox_metadata,
+            answer_text,
+            should_unblock,
+            hold_reconciliation,
+        ),
+    };
+
+    // Preserve global top-down lock order (`tickets` -> `execution_runs`) before locking or
+    // updating `execution_runs` so concurrent `set_ticket_stop` transactions cannot deadlock
+    // (40P01). Use `FOR NO KEY UPDATE` to allow concurrent foreign-key checks.
+    let locked_ticket_row = if let Some(ticket_id) = updated_card.ticket_id() {
+        sqlx::query(
+            r#"
+            SELECT
+                id, org_id, product_id, project_id, parent_ticket_id, assigned_agent_id,
+                linear_issue_id, title, description, kind, stage,
+                blocker_reason, blocker_owner, blocker_next_action, blocker_prior_stage,
+                decision_rejection_hold, created_at, updated_at
+            FROM tickets
+            WHERE org_id = $1 AND id = $2
+            FOR NO KEY UPDATE
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(ticket_id.as_str())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?
+    } else {
+        None
+    };
+
+    // Reconcile linked unknown-outcome hold execution run atomically inside this transaction
+    // so `idx_execution_runs_active_agent` and `idx_execution_runs_active_ticket` are released
+    // before the card leaves the pending inbox.
+    if let Some(ref target) = hold_reconciliation {
+        let target_outcome_str = super::backend::terminal_outcome_str(target.terminal_outcome);
+        if let Some(ref exec_id) = target.execution_id {
+            let run_row = sqlx::query(
+                r#"
+                SELECT outcome
+                FROM execution_runs
+                WHERE org_id = $1 AND id = $2
+                FOR UPDATE
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(exec_id.as_str())
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+            let Some(run_row) = run_row else {
+                return Err(OwnerError::Conflict(
+                    "linked unknown-outcome hold execution not found",
+                ));
+            };
+            let current_outcome: String = run_row
+                .try_get("outcome")
+                .map_err(|e| map_db_err(e.into()))?;
+            if current_outcome == "unknown_hold" {
+                sqlx::query(
+                    r#"
+                    UPDATE execution_runs
+                    SET
+                        outcome = $3,
+                        reconciliation_note = $4,
+                        finished_at = $5,
+                        updated_at = $5
+                    WHERE org_id = $1
+                      AND id = $2
+                      AND outcome = 'unknown_hold'
+                    "#,
+                )
+                .bind(org_id.as_str())
+                .bind(exec_id.as_str())
+                .bind(target_outcome_str)
+                .bind(&target.note)
+                .bind(now)
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| map_db_err(map_write_error(e)))?;
+            } else if current_outcome != target_outcome_str {
+                return Err(OwnerError::Conflict(
+                    "linked execution is not in unknown_hold and cannot be reconciled",
+                ));
+            }
+        } else if let Some(ticket_id) = updated_card.ticket_id() {
+            sqlx::query(
+                r#"
+                UPDATE execution_runs
+                SET
+                    outcome = $3,
+                    reconciliation_note = $4,
+                    finished_at = $5,
+                    updated_at = $5
+                WHERE org_id = $1
+                  AND ticket_id = $2
+                  AND outcome = 'unknown_hold'
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(ticket_id.as_str())
+            .bind(target_outcome_str)
+            .bind(&target.note)
+            .bind(now)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| map_db_err(map_write_error(e)))?;
+        }
+    }
+
+    let resolution_json =
+        serde_json::to_value(updated_card.resolution().ok_or(OwnerError::Internal)?)
+            .map_err(|_| OwnerError::Internal)?;
+
+    let update_res = sqlx::query(
+        r#"
+        UPDATE decision_cards
+        SET
+            resolution = $3,
+            resolved_at = $4,
+            inbox_metadata = $5,
+            updated_at = NOW()
+        WHERE org_id = $1
+          AND id = $2
+          AND resolution IS NULL
+        "#,
+    )
+    .bind(org_id.as_str())
+    .bind(card_id.as_str())
+    .bind(sqlx::types::Json(resolution_json))
+    .bind(now)
+    .bind(sqlx::types::Json(&updated_meta))
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| map_db_err(map_write_error(e)))?;
+
+    if update_res.rows_affected() == 0 {
+        return Err(OwnerError::Conflict(DECISION_CARD_ALREADY_RESOLVED_ERR));
+    }
+
+    // Atomically answer any linked pending clarification questions.
+    let q_res = sqlx::query(
+        r#"
+        UPDATE pending_questions
+        SET
+            status = 'answered',
+            answer = $3,
+            answered_by = $4,
+            answered_at = $5,
+            updated_at = NOW()
+        WHERE org_id = $1
+          AND decision_card_id = $2
+          AND status = 'pending'
+          AND (asked_by IS NULL OR lower(asked_by) <> lower($4))
+        "#,
+    )
+    .bind(org_id.as_str())
+    .bind(card_id.as_str())
+    .bind(&answer_text)
+    .bind(&input.operator_id)
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| map_db_err(map_write_error(e)))?;
+    let answered_questions = q_res.rows_affected();
+
+    // Atomically unblock linked ticket if it is in `blocked` stage and owner approved /
+    // selected an alternative with no remaining pending questions or unresolved decision cards.
+    let mut ticket_unblocked = false;
+    if let Some(ticket_id) = updated_card.ticket_id()
+        && let Some(ticket_row) = locked_ticket_row
+    {
+        let mut ticket = map_ticket_row(&ticket_row).map_err(map_db_err)?;
+        let decision_rejection_hold: bool = ticket_row
+            .try_get("decision_rejection_hold")
+            .map_err(|e| map_db_err(e.into()))?;
+        let remaining_pending = sqlx::query(
+            r#"
+            SELECT 1
+            FROM pending_questions
+            WHERE org_id = $1 AND ticket_id = $2 AND status = 'pending'
+            LIMIT 1
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(ticket_id.as_str())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?
+        .is_some();
+
+        let remaining_pending_cards = sqlx::query(
+            r#"
+            SELECT 1
+            FROM decision_cards
+            WHERE org_id = $1 AND ticket_id = $2 AND resolution IS NULL
+            LIMIT 1
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(ticket_id.as_str())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?
+        .is_some();
+
+        if should_unblock
+            && !remaining_pending
+            && !remaining_pending_cards
+            && !decision_rejection_hold
+            && ticket.workflow.stage() == TicketStage::Blocked
+            && ticket.workflow.unblock().is_ok()
+        {
+            let (b_reason, b_owner, b_next, b_prior) = split_blocker(ticket.workflow.blocker());
+            sqlx::query(
+                r#"
+                UPDATE tickets
+                SET
+                    stage = $3,
+                    blocker_reason = $4,
+                    blocker_owner = $5,
+                    blocker_next_action = $6,
+                    blocker_prior_stage = $7,
+                    decision_rejection_hold = FALSE,
+                    updated_at = NOW()
+                WHERE org_id = $1 AND id = $2
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(ticket_id.as_str())
+            .bind(ticket.workflow.stage().as_str())
+            .bind(b_reason)
+            .bind(b_owner)
+            .bind(b_next)
+            .bind(b_prior)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| map_db_err(map_write_error(e)))?;
+            ticket_unblocked = true;
+        } else {
+            let next_rejection_hold = ticket.workflow.stage() == TicketStage::Blocked
+                && (decision_rejection_hold || !should_unblock);
+            sqlx::query(
+                r#"
+                UPDATE tickets
+                SET
+                    decision_rejection_hold = $3,
+                    updated_at = NOW()
+                WHERE org_id = $1 AND id = $2
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(ticket_id.as_str())
+            .bind(next_rejection_hold)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| map_db_err(map_write_error(e)))?;
+        }
+    }
+
+    Ok(ResolveDecisionCardOutcome {
+        record: DecisionCardRecord {
+            card: updated_card,
+            inbox_metadata: updated_meta,
+            created_at: existing.created_at,
+            resolved_at: Some(now),
+        },
+        answered_questions,
+        ticket_unblocked,
+    })
 }
 
 async fn load_pg_org_roster_in_tx(

@@ -1180,6 +1180,7 @@ pub trait OwnerBackend: Send + Sync {
         answers: Vec<super::types::AgentQuestionAnswer>,
         note: Option<String>,
         answered_by_user_id: &str,
+        linked_card: Option<&LinkedEscalationCardResolution>,
     ) -> Result<Option<super::types::AgentQuestionItem>, OwnerError>;
 
     async fn dismiss_agent_question_atomic(
@@ -1187,6 +1188,7 @@ pub trait OwnerBackend: Send + Sync {
         org_id: &OrgId,
         question_id: &str,
         dismissed_by_user_id: &str,
+        linked_card: Option<&LinkedEscalationCardResolution>,
     ) -> Result<Option<super::types::AgentQuestionItem>, OwnerError>;
 
     /// Compensating helper: resets a freshly `answered` question back to `pending` when
@@ -1198,6 +1200,14 @@ pub trait OwnerBackend: Send + Sync {
         org_id: &OrgId,
         question_id: &str,
     ) -> Result<Option<super::types::AgentQuestionItem>, OwnerError>;
+}
+
+/// Optional linked escalation `DecisionCard` resolution settled atomically in the same
+/// transaction as answering or dismissing an inline `agent_questions` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedEscalationCardResolution {
+    pub card_id: DecisionCardId,
+    pub input: ResolveDecisionCardInput,
 }
 
 /// Validated input for creating a new inline `agent_questions` row.

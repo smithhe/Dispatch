@@ -2623,7 +2623,7 @@ impl CommsRuntimeEngine {
                     _ => (question_text.to_string(), cleaned_options.to_vec()),
                 }
             }
-            _ => (question_text.to_string(), cleaned_options.to_vec()),
+            Ok(None) | Err(_) => return,
         };
         self.create_and_emit_escalation_question(
             owner,

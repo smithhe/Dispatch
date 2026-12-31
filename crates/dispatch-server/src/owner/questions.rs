@@ -27,7 +27,7 @@ use super::ai::WorkspaceAiService;
 use super::backend::{
     AppendChatEventInput, COMMS_ERR_ESCALATION_CARD_MISMATCH, COMMS_ERR_ROOM_CLOSED,
     CreateAgentQuestionRecord, DecisionCardRecord, EscalateCommsRoomInput,
-    ResolveDecisionCardInput,
+    LinkedEscalationCardResolution, ResolveDecisionCardInput,
 };
 use super::chat_engine::{ChatRuntimeEngine, format_chat_event};
 use super::comms_engine::CommsRuntimeEngine;
@@ -631,7 +631,7 @@ pub(crate) async fn sync_question_on_decision_card_resolved(
 
     let Ok(Some(updated)) = owner
         .backend()
-        .answer_agent_question_atomic(org_id, &question.id, answers, note, operator_id)
+        .answer_agent_question_atomic(org_id, &question.id, answers, note, operator_id, None)
         .await
     else {
         return;
@@ -1053,24 +1053,24 @@ pub async fn answer_agent_question(
     }
 
     let operator_id = derive_owner_operator_id(&owner);
-    // Settle any linked escalation `DecisionCard` BEFORE settling `agent_questions` so a
-    // concurrent `POST /api/v1/inbox/{card_id}/resolve` serializes cleanly on the card lock and
-    // returns `409 Conflict` here without diverging state or double-delivering to the room.
-    let resolved_escalation_card = if let Some(ref card_id) = existing.escalation_card_id {
-        let resolve_input = build_escalation_card_resolution_input(
-            &existing,
-            &validated_answers,
-            clean_note.as_deref(),
-            &formatted_answers,
-            &operator_id,
-        );
-        backend
-            .resolve_decision_card_atomic(&org_id, card_id, &resolve_input)
-            .await?;
-        true
-    } else {
-        false
-    };
+    // Settle any linked escalation `DecisionCard` and `agent_questions` atomically in one
+    // transaction so a concurrent `POST /api/v1/inbox/{card_id}/resolve` serializes cleanly on the
+    // card lock without diverging state or stranding a pending question on crash/error.
+    let linked_card =
+        existing
+            .escalation_card_id
+            .as_ref()
+            .map(|card_id| LinkedEscalationCardResolution {
+                card_id: card_id.clone(),
+                input: build_escalation_card_resolution_input(
+                    &existing,
+                    &validated_answers,
+                    clean_note.as_deref(),
+                    &formatted_answers,
+                    &operator_id,
+                ),
+            });
+    let resolved_escalation_card = linked_card.is_some();
 
     let Some(updated) = backend
         .answer_agent_question_atomic(
@@ -1079,6 +1079,7 @@ pub async fn answer_agent_question(
             validated_answers.clone(),
             clean_note.clone(),
             &operator_id,
+            linked_card.as_ref(),
         )
         .await?
     else {
@@ -1161,7 +1162,11 @@ pub async fn answer_agent_question(
                         error = ?err,
                         "failed to post owner question answer back into comms room"
                     );
-                    if !resolved_escalation_card {
+                    let room_closed_or_missing = matches!(
+                        err,
+                        OwnerError::Conflict(COMMS_ERR_ROOM_CLOSED) | OwnerError::NotFound(_)
+                    );
+                    if !resolved_escalation_card || room_closed_or_missing {
                         let reverted = backend
                             .reopen_agent_question_after_delivery_error(&org_id, &updated.id)
                             .await
@@ -1196,8 +1201,8 @@ pub async fn answer_agent_question(
                                 .await;
                             }
                         }
-                        return Err(err);
                     }
+                    return Err(err);
                 }
 
                 let _ = state
@@ -1280,23 +1285,25 @@ pub async fn dismiss_agent_question(
     }
 
     let operator_id = derive_owner_operator_id(&owner);
-    // Settle any linked escalation `DecisionCard` BEFORE dismissing `agent_questions` so a
-    // concurrent `/inbox/{card_id}/resolve` serializes cleanly on the card lock.
-    if let Some(ref card_id) = existing.escalation_card_id {
-        let resolve_input = ResolveDecisionCardInput {
-            action: InboxResolutionAction::RequestChanges,
-            selected_option: None,
-            note: Some("Owner dismissed inline question.".to_string()),
-            terminal_outcome: None,
-            operator_id: operator_id.clone(),
-        };
-        backend
-            .resolve_decision_card_atomic(&org_id, card_id, &resolve_input)
-            .await?;
-    }
+    // Settle any linked escalation `DecisionCard` and `agent_questions` atomically in one
+    // transaction so a concurrent `/inbox/{card_id}/resolve` serializes cleanly on the card lock.
+    let linked_card =
+        existing
+            .escalation_card_id
+            .as_ref()
+            .map(|card_id| LinkedEscalationCardResolution {
+                card_id: card_id.clone(),
+                input: ResolveDecisionCardInput {
+                    action: InboxResolutionAction::RequestChanges,
+                    selected_option: None,
+                    note: Some("Owner dismissed inline question.".to_string()),
+                    terminal_outcome: None,
+                    operator_id: operator_id.clone(),
+                },
+            });
 
     let Some(updated) = backend
-        .dismiss_agent_question_atomic(&org_id, &question_id, &operator_id)
+        .dismiss_agent_question_atomic(&org_id, &question_id, &operator_id, linked_card.as_ref())
         .await?
     else {
         return Err(OwnerError::Conflict(
