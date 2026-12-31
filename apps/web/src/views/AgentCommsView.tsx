@@ -47,6 +47,8 @@ import {
 } from "../lib/format";
 import { formatAgentRoleLabel } from "../lib/formatRole";
 import {
+  approvalAffectsInbox,
+  createCommsStreamHub,
   snapshotRoom,
   useGlobalCommsStream,
   type CommsStreamListener,
@@ -1617,7 +1619,6 @@ export function AgentCommsView({
   useEffect(() => {
     let sawDisconnect = false;
     let invalidateRoomsTimer: number | null = null;
-    const seenSnapshotRoomIds = new Set<string>();
     const scheduleRoomsRefresh = () => {
       if (scheduleSharedRoomsRefresh) {
         scheduleSharedRoomsRefresh();
@@ -1702,7 +1703,7 @@ export function AgentCommsView({
       });
     };
 
-    // The shell already refreshes these for every event on its stream.
+    // The shell already refreshes these for the events on its stream.
     const refreshOwnerQueues = () => {
       if (subscribeShared) return;
       void queryClient.invalidateQueries({ queryKey: ["inbox"] });
@@ -1733,7 +1734,7 @@ export function AgentCommsView({
           });
         }
       },
-      onEvent: (event: CommsStreamEvent) => {
+      onEvent: (event: CommsStreamEvent, isLagRecovery = false) => {
         const payload = asRecord(event.payload_json);
         const roomId = event.room_id;
         const turnId = resolveEventTurnId(event);
@@ -1746,10 +1747,6 @@ export function AgentCommsView({
                 ...prev,
                 [roomSnap.id]: roomSnap,
               }));
-              // The first snapshot per room is the stream's greeting; later ones mean
-              // events were dropped, whichever room is open at the time.
-              const hasSeenSnapshot = seenSnapshotRoomIds.has(roomSnap.id);
-              seenSnapshotRoomIds.add(roomSnap.id);
               const cachedRoom =
                 queryClient.getQueryData<CommsRoomDetailResponse>([
                   "comms-room-detail",
@@ -1764,7 +1761,7 @@ export function AgentCommsView({
                   cachedRoom.message_count !== roomSnap.message_count ||
                   (cachedRoom.pending_question_count ?? 0) !==
                     (roomSnap.pending_question_count ?? 0));
-              if (hasSeenSnapshot || snapshotDiffersFromDetail) {
+              if (isLagRecovery || snapshotDiffersFromDetail) {
                 // Rooms that are not open are only marked stale, and refetch when opened.
                 void queryClient.invalidateQueries({
                   queryKey: ["comms-room-detail", roomSnap.id],
@@ -1802,15 +1799,7 @@ export function AgentCommsView({
             void queryClient.invalidateQueries({
               queryKey: ["comms-room-detail", roomId],
             });
-            // A resolution does not say whether an Inbox card backed it.
-            const mayAffectInbox =
-              event.event_type === "approval_requested"
-                ? payload.backed_by_inbox === true
-                : Boolean(asString(payload.decision_card_id));
-            if (mayAffectInbox) {
-              void queryClient.invalidateQueries({ queryKey: ["inbox"] });
-              void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
-            }
+            if (approvalAffectsInbox(event)) refreshOwnerQueues();
             break;
           }
           case "message_posted": {
@@ -1900,18 +1889,23 @@ export function AgentCommsView({
       },
     };
 
-    const ownSubscription = subscribeShared
-      ? null
-      : api.openCommsEventsStream({ orgId: ownStreamOrgId, ...listener });
-    const unsubscribeShared = subscribeShared?.(listener);
+    const ownHub = subscribeShared ? null : createCommsStreamHub();
+    const unsubscribe = (subscribeShared ?? ownHub!.subscribe)(listener);
+    const ownSubscription =
+      ownHub &&
+      api.openCommsEventsStream({
+        orgId: ownStreamOrgId,
+        onStateChange: ownHub.publishState,
+        onEvent: ownHub.publishEvent,
+      });
 
     return () => {
       if (invalidateRoomsTimer !== null) {
         window.clearTimeout(invalidateRoomsTimer);
         invalidateRoomsTimer = null;
       }
+      unsubscribe();
       ownSubscription?.close();
-      unsubscribeShared?.();
     };
   }, [
     api,

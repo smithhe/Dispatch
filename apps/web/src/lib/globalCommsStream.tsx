@@ -1,9 +1,11 @@
 import { createContext, useContext } from "react";
 import type { ChatStreamState } from "../api/client";
 import type { CommsRoomSummary, CommsStreamEvent } from "../types";
+import { createStreamGreeting } from "./streamGreeting";
 
 export interface CommsStreamListener {
-  onEvent?: (event: CommsStreamEvent) => void;
+  /** `isLagRecovery` marks a snapshot sent because the server dropped events. */
+  onEvent?: (event: CommsStreamEvent, isLagRecovery?: boolean) => void;
   onStateChange?: (state: ChatStreamState) => void;
 }
 
@@ -39,13 +41,36 @@ export function snapshotRoom(event: CommsStreamEvent): CommsRoomSummary | null {
     : null;
 }
 
+/**
+ * Whether an approval event adds or settles an Inbox card. A resolution does not say
+ * whether a card backed it, so any resolution naming one counts.
+ */
+export function approvalAffectsInbox(event: CommsStreamEvent): boolean {
+  const payload = event.payload_json as {
+    backed_by_inbox?: unknown;
+    decision_card_id?: unknown;
+  } | null;
+  switch (event.event_type) {
+    case "approval_requested":
+      return payload?.backed_by_inbox === true;
+    case "approval_resolved":
+      return (
+        typeof payload?.decision_card_id === "string" &&
+        payload.decision_card_id.length > 0
+      );
+    default:
+      return false;
+  }
+}
+
 export interface CommsStreamHub {
   getState: () => ChatStreamState;
   hasListeners: () => boolean;
   /** Starts over for a new connection, keeping the listeners. */
   reset: () => void;
   publishState: (state: ChatStreamState) => void;
-  publishEvent: (event: CommsStreamEvent) => void;
+  /** Returns whether the event is a lag-recovery snapshot. */
+  publishEvent: (event: CommsStreamEvent) => boolean;
   subscribe: (listener: CommsStreamListener) => () => void;
 }
 
@@ -54,19 +79,25 @@ export function createCommsStreamHub(): CommsStreamHub {
   const listeners = new Set<CommsStreamListener>();
   const snapshots = new Map<string, CommsStreamEvent>();
   let state: ChatStreamState = "connecting";
+  const greeting = createStreamGreeting();
+
+  const startOver = () => {
+    snapshots.clear();
+    greeting.reset();
+  };
 
   return {
     getState: () => state,
     hasListeners: () => listeners.size > 0,
     reset() {
       state = "connecting";
-      snapshots.clear();
+      startOver();
     },
     publishState(next) {
       state = next;
       if (next === "reconnecting" || next === "error") {
         // Rooms may change unseen while disconnected.
-        snapshots.clear();
+        startOver();
       }
       for (const listener of [...listeners]) {
         listener.onStateChange?.(next);
@@ -74,6 +105,9 @@ export function createCommsStreamHub(): CommsStreamHub {
     },
     publishEvent(event) {
       const room = snapshotRoom(event);
+      const isLagRecovery = greeting.observe(
+        event.event_type === "room_snapshot" ? event.room_id : null,
+      );
       if (room) {
         snapshots.set(room.id, event);
       } else {
@@ -81,8 +115,9 @@ export function createCommsStreamHub(): CommsStreamHub {
         snapshots.delete(event.room_id);
       }
       for (const listener of [...listeners]) {
-        listener.onEvent?.(event);
+        listener.onEvent?.(event, isLagRecovery);
       }
+      return isLagRecovery;
     },
     subscribe(listener) {
       listeners.add(listener);

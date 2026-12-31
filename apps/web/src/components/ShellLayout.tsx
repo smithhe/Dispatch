@@ -13,6 +13,7 @@ import {
   type SessionEventClearWatermark,
 } from "../lib/globalChatStream";
 import {
+  approvalAffectsInbox,
   createCommsStreamHub,
   GlobalCommsStreamContext,
   snapshotRoom,
@@ -21,6 +22,7 @@ import {
 import { roomNeedsAttention } from "../lib/commsRooms";
 import { initialAiDrawerOpen } from "../lib/layout";
 import { isServerMeta } from "../lib/meta";
+import { createStreamGreeting } from "../lib/streamGreeting";
 import type { NavSection, OrgChatStreamEvent } from "../types";
 import { AiDrawer } from "./AiDrawer";
 import { GlobalSearch } from "./GlobalSearch";
@@ -186,26 +188,6 @@ export function ShellLayout() {
     );
   }, [chatSessionsBadgeQuery.data?.sessions]);
 
-  // Clear live SSE overlays & active turn running state only on genuine API/org switches
-  // (NOT on the initial boot transition `undefined -> orgId`).
-  useEffect(() => {
-    const prev = prevScopeRef.current;
-    const apiChanged = prev.api !== api;
-    const orgSwitched =
-      prev.orgId !== undefined &&
-      resolvedOrgId !== undefined &&
-      prev.orgId !== resolvedOrgId;
-    prevScopeRef.current = { api, orgId: resolvedOrgId };
-    if (apiChanged || orgSwitched) {
-      latestRunningSeqRef.current = {};
-      activeTurnIdsBySessionRef.current = {};
-      setLiveChatBadgeEvents({});
-      setRunningSessionIds({});
-    }
-  }, [api, resolvedOrgId]);
-
-  const isGlobalStreamReady = chatSessionsBadgeQuery.isSuccess;
-
   const refreshInboxCounts = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: ["inbox"] });
     void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
@@ -225,6 +207,49 @@ export function ShellLayout() {
     }, 250);
   }, [queryClient, refreshInboxCounts]);
 
+  // Turns starting and ending change who is busy, on the Dashboard and in Agents & Teams.
+  const presenceRefreshTimerRef = useRef<number | null>(null);
+  const schedulePresenceRefresh = useCallback(() => {
+    if (presenceRefreshTimerRef.current !== null) return;
+    presenceRefreshTimerRef.current = window.setTimeout(() => {
+      presenceRefreshTimerRef.current = null;
+      void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      void queryClient.invalidateQueries({ queryKey: ["agents-teams"] });
+    }, 300);
+  }, [queryClient]);
+
+  const cancelScheduledRefreshes = useCallback(() => {
+    for (const timerRef of [commsRefreshTimerRef, presenceRefreshTimerRef]) {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    }
+    inboxRefreshDueRef.current = false;
+  }, []);
+  useEffect(() => cancelScheduledRefreshes, [cancelScheduledRefreshes]);
+
+  // Clear live SSE overlays, scheduled refreshes & active turn running state only on genuine
+  // API/org switches (NOT on the initial boot transition `undefined -> orgId`).
+  useEffect(() => {
+    const prev = prevScopeRef.current;
+    const apiChanged = prev.api !== api;
+    const orgSwitched =
+      prev.orgId !== undefined &&
+      resolvedOrgId !== undefined &&
+      prev.orgId !== resolvedOrgId;
+    prevScopeRef.current = { api, orgId: resolvedOrgId };
+    if (apiChanged || orgSwitched) {
+      cancelScheduledRefreshes();
+      latestRunningSeqRef.current = {};
+      activeTurnIdsBySessionRef.current = {};
+      setLiveChatBadgeEvents({});
+      setRunningSessionIds({});
+    }
+  }, [api, cancelScheduledRefreshes, resolvedOrgId]);
+
+  const isGlobalStreamReady = chatSessionsBadgeQuery.isSuccess;
+
   // Single org-wide `/api/v1/chat/stream` connection shared by ShellLayout and ChatHubView.
   useEffect(() => {
     if (!isGlobalStreamReady) {
@@ -232,6 +257,7 @@ export function ShellLayout() {
     }
     let invalidateTimer: number | null = null;
     let sawDisconnect = false;
+    const greeting = createStreamGreeting();
     const scheduleSessionsRefresh = () => {
       if (invalidateTimer !== null) return;
       invalidateTimer = window.setTimeout(() => {
@@ -245,6 +271,7 @@ export function ShellLayout() {
       onStateChange: (state) => {
         if (state === "reconnecting" || state === "error") {
           sawDisconnect = true;
+          greeting.reset();
         } else if (state === "open" && sawDisconnect) {
           sawDisconnect = false;
           // Let authoritative `session_snapshot` events immediately hydrate running state
@@ -252,6 +279,7 @@ export function ShellLayout() {
           latestRunningSeqRef.current = {};
           scheduleSessionsRefresh();
           void queryClient.invalidateQueries({ queryKey: ["chat-turns"] });
+          schedulePresenceRefresh();
         }
       },
       onEvent: (event) => {
@@ -355,6 +383,24 @@ export function ShellLayout() {
         ) {
           scheduleSessionsRefresh();
         }
+        const isLagRecovery = greeting.observe(
+          event.kind === "session_snapshot" ? event.session_id : null,
+        );
+        switch (event.kind) {
+          case "session_snapshot":
+            if (isLagRecovery) schedulePresenceRefresh();
+            break;
+          case "turn_queued":
+          case "turn_started":
+          case "turn_running":
+          case "turn_completed":
+          case "turn_failed":
+          case "turn_interrupted":
+            schedulePresenceRefresh();
+            break;
+          default:
+            break;
+        }
         // Keep the Inbox and Agent Comms badges in step with the Chat one.
         if (
           event.kind === "question_requested" ||
@@ -383,6 +429,7 @@ export function ShellLayout() {
     queryClient,
     resolvedOrgId,
     scheduleCommsRoomsRefresh,
+    schedulePresenceRefresh,
   ]);
 
   const [commsHub] = useState(createCommsStreamHub);
@@ -408,7 +455,6 @@ export function ShellLayout() {
     }
     let disposed = false;
     let sawDisconnect = commsHub.getState() === "error";
-    const seenSnapshotRoomIds = new Set<string>();
     commsHub.reset();
     setCommsStreamState("connecting");
 
@@ -435,15 +481,15 @@ export function ShellLayout() {
           sawDisconnect = true;
         } else if (state === "open" && sawDisconnect) {
           sawDisconnect = false;
-          seenSnapshotRoomIds.clear();
           markCachedRoomsStale();
           scheduleCommsRoomsRefresh();
           refreshInboxCounts();
+          schedulePresenceRefresh();
         }
       },
       onEvent: (event) => {
         if (disposed) return;
-        commsHub.publishEvent(event);
+        const isLagRecovery = commsHub.publishEvent(event);
         markCachedRoomsStale(event.room_id);
 
         switch (event.event_type) {
@@ -457,6 +503,23 @@ export function ShellLayout() {
               queryKey: ["decision-cards"],
             });
             break;
+          case "approval_requested":
+          case "approval_resolved":
+            if (approvalAffectsInbox(event)) {
+              refreshInboxCounts();
+              void queryClient.invalidateQueries({
+                queryKey: ["decision-cards"],
+              });
+            }
+            break;
+          case "turn_queued":
+          case "turn_started":
+          case "turn_completed":
+          case "turn_failed":
+          case "turn_interrupted":
+          case "turn_cancelled":
+            schedulePresenceRefresh();
+            break;
           case "room_created":
           case "room_paused":
           case "room_resumed":
@@ -466,14 +529,12 @@ export function ShellLayout() {
           case "room_snapshot": {
             const room = snapshotRoom(event);
             if (!room) break;
-            // A repeat snapshot means the server dropped events, so attention may have been
-            // raised or cleared unseen. These come in bursts, one per room.
-            const missedEvents = seenSnapshotRoomIds.has(room.id);
-            seenSnapshotRoomIds.add(room.id);
-            if (missedEvents) {
+            // Attention and turns may have changed unseen. These come in bursts, one per room.
+            if (isLagRecovery) {
               inboxRefreshDueRef.current = true;
+              schedulePresenceRefresh();
             }
-            if (missedEvents || roomNeedsAttention(room)) {
+            if (isLagRecovery || roomNeedsAttention(room)) {
               scheduleCommsRoomsRefresh();
             }
             break;
@@ -497,18 +558,8 @@ export function ShellLayout() {
     queryClient,
     refreshInboxCounts,
     scheduleCommsRoomsRefresh,
+    schedulePresenceRefresh,
   ]);
-
-  useEffect(
-    () => () => {
-      if (commsRefreshTimerRef.current !== null) {
-        window.clearTimeout(commsRefreshTimerRef.current);
-        commsRefreshTimerRef.current = null;
-      }
-      inboxRefreshDueRef.current = false;
-    },
-    [api, queryClient, resolvedOrgId],
-  );
 
   const subscribeToComms = useCallback(
     (listener: CommsStreamListener) => {
