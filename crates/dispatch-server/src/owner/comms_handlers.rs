@@ -862,14 +862,7 @@ pub async fn worker_escalate_comms_room(
     let body = parse_json(payload)?;
     let response = state
         .comms_runtime
-        .escalate_room_as_worker(
-            &state.owner,
-            &state.ai_chat,
-            &state.chat_runtime,
-            &worker,
-            &room_id,
-            body,
-        )
+        .escalate_room_as_worker(&state.owner, &state.ai_chat, &worker, &room_id, body)
         .await?;
     Ok(no_store_json(StatusCode::OK, response))
 }

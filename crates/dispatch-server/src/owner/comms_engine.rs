@@ -66,10 +66,7 @@ use super::comms_types::{
     WorkerEscalateCommsRoomRequest, WorkerEscalateCommsRoomResponse, WorkerOpenCommsRoomRequest,
     WorkerOpenCommsRoomResponse, WorkerReachableAgentItem, WorkerReachableAgentsResponse,
 };
-use super::questions::{
-    build_escalation_question_prompt, emit_chat_question_answered, emit_chat_question_requested,
-    generate_question_id,
-};
+use super::questions::{build_escalation_question_prompt, generate_question_id};
 use super::service::OwnerService;
 use super::types::{AgentQuestionSourceKind, AgentQuestionStatus};
 use super::types::{InboxResolutionAction, ResolveInboxCardRequest};
@@ -2264,7 +2261,6 @@ impl CommsRuntimeEngine {
         &self,
         owner: &OwnerService,
         ai_service: &WorkspaceAiService,
-        chat_runtime: &ChatRuntimeEngine,
         worker: &WorkerPrincipal,
         room_id: &RoomId,
         req: WorkerEscalateCommsRoomRequest,
@@ -2384,7 +2380,6 @@ impl CommsRuntimeEngine {
                 if let Some(ref card_id) = room.escalation_card_id {
                     self.backfill_missing_escalation_question(
                         owner,
-                        chat_runtime,
                         worker,
                         &room,
                         agent.name(),
@@ -2545,11 +2540,9 @@ impl CommsRuntimeEngine {
                 .await;
 
             // Create a structured `agent_question` paired with this escalation so it surfaces
-            // inline in `/comms`, bridges into the originating `/chat` session, and projects
-            // cleanly in `/inbox`.
+            // inline in `/comms` and projects cleanly in `/inbox`.
             self.create_and_emit_escalation_question(
                 owner,
-                chat_runtime,
                 worker,
                 &escalated.room,
                 agent.name(),
@@ -2563,7 +2556,6 @@ impl CommsRuntimeEngine {
         } else if let Some(ref card_id) = escalated.escalation_card_id {
             self.backfill_missing_escalation_question(
                 owner,
-                chat_runtime,
                 worker,
                 &escalated.room,
                 agent.name(),
@@ -2589,7 +2581,6 @@ impl CommsRuntimeEngine {
     async fn backfill_missing_escalation_question(
         &self,
         owner: &OwnerService,
-        chat_runtime: &ChatRuntimeEngine,
         worker: &WorkerPrincipal,
         room: &CommsRoomRecord,
         asked_by_agent_name: &str,
@@ -2627,7 +2618,6 @@ impl CommsRuntimeEngine {
         };
         self.create_and_emit_escalation_question(
             owner,
-            chat_runtime,
             worker,
             room,
             asked_by_agent_name,
@@ -2644,7 +2634,6 @@ impl CommsRuntimeEngine {
     async fn create_and_emit_escalation_question(
         &self,
         owner: &OwnerService,
-        chat_runtime: &ChatRuntimeEngine,
         worker: &WorkerPrincipal,
         room: &CommsRoomRecord,
         asked_by_agent_name: &str,
@@ -2665,7 +2654,7 @@ impl CommsRuntimeEngine {
                 id: question_id,
                 org_id: worker.org_id.clone(),
                 source_kind: AgentQuestionSourceKind::Comms,
-                chat_session_id: room.parent_chat_session_id.clone(),
+                chat_session_id: None,
                 comms_room_id: Some(room.id.clone()),
                 comms_room_title: Some(room.title.clone()),
                 turn_id: worker
@@ -2698,17 +2687,6 @@ impl CommsRuntimeEngine {
                         }),
                     )
                     .await;
-
-                if let Some(ref origin_sid) = room.parent_chat_session_id {
-                    emit_chat_question_requested(
-                        owner,
-                        chat_runtime,
-                        &worker.org_id,
-                        origin_sid,
-                        &created_q,
-                    )
-                    .await;
-                }
             }
             Err(err) => {
                 tracing::warn!(
@@ -4536,14 +4514,6 @@ impl CommsRuntimeEngine {
                     }),
                 )
                 .await;
-            if let Some(origin_sid) = dismissed_q
-                .chat_session_id
-                .as_ref()
-                .or(close_res.room.parent_chat_session_id.as_ref())
-            {
-                emit_chat_question_answered(owner, chat_runtime, org_id, origin_sid, dismissed_q)
-                    .await;
-            }
         }
 
         if close_res.transitioned_to_closed {

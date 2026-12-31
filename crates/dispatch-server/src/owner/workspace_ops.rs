@@ -151,18 +151,14 @@ impl OwnerService {
             let mut item = ctx.format_card(rec);
             if let Some(ref rid) = item.comms_room_id {
                 item.source_kind = Some("comms".to_string());
+                item.chat_session_id = None;
                 if let Some(linked_q) = question_by_card_id.get(rec.card.id()) {
                     item.question_id = Some(linked_q.id.clone());
-                    item.chat_session_id = linked_q.chat_session_id.clone();
-                    item.deep_link_url = if let Some(ref origin_sid) = linked_q.chat_session_id {
-                        Some(format!(
-                            "/chat?session={}&question={}",
-                            origin_sid.as_str(),
-                            linked_q.id
-                        ))
-                    } else {
-                        Some(format!("/comms?room={}", rid.as_str()))
-                    };
+                    item.deep_link_url = Some(format!(
+                        "/comms?room={}&question={}",
+                        rid.as_str(),
+                        linked_q.id
+                    ));
                 } else {
                     item.deep_link_url = Some(format!("/comms?room={}", rid.as_str()));
                 }
@@ -264,12 +260,19 @@ impl OwnerService {
                     .as_ref()
                     .and_then(|tid| ctx.ticket_by_id.get(tid));
 
-                let deep_link_url = if let Some(ref sid) = q.chat_session_id {
-                    Some(format!("/chat?session={}&question={}", sid.as_str(), q.id))
-                } else {
-                    q.comms_room_id
-                        .as_ref()
-                        .map(|rid| format!("/comms?room={}", rid.as_str()))
+                let (projected_chat_session_id, deep_link_url) = match q.source_kind {
+                    super::types::AgentQuestionSourceKind::Chat => (
+                        q.chat_session_id.clone(),
+                        q.chat_session_id
+                            .as_ref()
+                            .map(|sid| format!("/chat?session={}&question={}", sid.as_str(), q.id)),
+                    ),
+                    super::types::AgentQuestionSourceKind::Comms => (
+                        None,
+                        q.comms_room_id
+                            .as_ref()
+                            .map(|rid| format!("/comms?room={}&question={}", rid.as_str(), q.id)),
+                    ),
                 };
 
                 let why_you = q
@@ -339,7 +342,7 @@ impl OwnerService {
                     execution_id: None,
                     comms_room_id: q.comms_room_id.clone(),
                     source_kind: Some(q.source_kind.as_str().to_string()),
-                    chat_session_id: q.chat_session_id.clone(),
+                    chat_session_id: projected_chat_session_id,
                     question_id: Some(q.id.clone()),
                     deep_link_url,
                     is_unknown_outcome_hold: false,

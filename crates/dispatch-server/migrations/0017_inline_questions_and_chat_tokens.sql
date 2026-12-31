@@ -36,7 +36,7 @@ CREATE TABLE agent_questions (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT chk_agent_questions_source_target CHECK (
         (source_kind = 'chat' AND chat_session_id IS NOT NULL AND comms_room_id IS NULL)
-        OR (source_kind = 'comms' AND comms_room_id IS NOT NULL)
+        OR (source_kind = 'comms' AND comms_room_id IS NOT NULL AND chat_session_id IS NULL)
     )
 );
 

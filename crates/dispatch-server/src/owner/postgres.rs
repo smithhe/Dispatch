@@ -7245,7 +7245,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         .bind(room_id.as_str())
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|e| map_db_err(e.into()))?;
+        .map_err(|e| map_db_err(map_write_error(e)))?;
 
         let Some(existing) = existing else {
             return Ok(None);
@@ -7673,7 +7673,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             .bind(room_id.as_str())
             .fetch_optional(&mut *tx)
             .await
-            .map_err(|e| map_db_err(e.into()))?;
+            .map_err(|e| map_db_err(map_write_error(e)))?;
             let Some(room_row) = room_row else {
                 return Err(OwnerError::NotFound("comms room not found"));
             };
@@ -7685,30 +7685,11 @@ impl OwnerBackend for PostgresOwnerBackend {
             }
         }
 
-        if let Some(ref card_id) = req.escalation_card_id {
-            let card_row = sqlx::query(
-                "SELECT resolution IS NULL AS is_pending FROM decision_cards WHERE org_id = $1 AND id = $2 FOR SHARE",
-            )
-            .bind(req.org_id.as_str())
-            .bind(card_id.as_str())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| map_db_err(e.into()))?;
-            let Some(card_row) = card_row else {
-                return Err(OwnerError::NotFound(
-                    "linked escalation decision card not found",
-                ));
-            };
-            let is_pending: bool = card_row
-                .try_get("is_pending")
-                .map_err(|e| map_db_err(e.into()))?;
-            if !is_pending {
-                return Err(OwnerError::Conflict(
-                    "linked escalation decision card is already resolved",
-                ));
-            }
-        }
-
+        // Insert into `agent_questions` BEFORE locking `decision_cards` so every transaction
+        // preserves the global lock order (`agent_comms_rooms -> agent_questions ->
+        // decision_cards -> tickets -> execution_runs -> pending_questions`). Because
+        // `escalation_card_id` has no FK to `decision_cards`, returning `NotFound` or `Conflict`
+        // below rolls back the transaction and cleanly undoes the insert.
         let questions_json =
             serde_json::to_value(&req.questions).map_err(|_| OwnerError::Internal)?;
         let row = sqlx::query(
@@ -7754,7 +7735,33 @@ impl OwnerBackend for PostgresOwnerBackend {
         .await
         .map_err(|e| map_db_err(map_write_error(e)))?;
 
-        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        if let Some(ref card_id) = req.escalation_card_id {
+            let card_row = sqlx::query(
+                "SELECT resolution IS NULL AS is_pending FROM decision_cards WHERE org_id = $1 AND id = $2 FOR SHARE",
+            )
+            .bind(req.org_id.as_str())
+            .bind(card_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(map_write_error(e)))?;
+            let Some(card_row) = card_row else {
+                return Err(OwnerError::NotFound(
+                    "linked escalation decision card not found",
+                ));
+            };
+            let is_pending: bool = card_row
+                .try_get("is_pending")
+                .map_err(|e| map_db_err(e.into()))?;
+            if !is_pending {
+                return Err(OwnerError::Conflict(
+                    "linked escalation decision card is already resolved",
+                ));
+            }
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| map_db_err(map_write_error(e)))?;
         map_agent_question_row(&row).map_err(map_db_err)
     }
 
@@ -7918,6 +7925,83 @@ impl OwnerBackend for PostgresOwnerBackend {
             .await
             .map_err(|e| map_db_err(e.into()))?;
 
+        // Read immutable target columns (no row lock) so we lock `agent_comms_rooms` FIRST
+        // before modifying `agent_questions` or `decision_cards` (preserving global lock order:
+        // `agent_comms_rooms -> agent_questions -> decision_cards`).
+        let meta_row = sqlx::query(
+            "SELECT source_kind, comms_room_id, escalation_card_id FROM agent_questions WHERE org_id = $1 AND id = $2",
+        )
+        .bind(org_id.as_str())
+        .bind(question_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+        let Some(meta_row) = meta_row else {
+            return Ok(None);
+        };
+        let source_kind: String = meta_row
+            .try_get("source_kind")
+            .map_err(|e| map_db_err(e.into()))?;
+        let comms_room_id: Option<String> = meta_row
+            .try_get("comms_room_id")
+            .map_err(|e| map_db_err(e.into()))?;
+        let escalation_card_id: Option<String> = meta_row
+            .try_get("escalation_card_id")
+            .map_err(|e| map_db_err(e.into()))?;
+
+        if source_kind == "comms" {
+            let Some(ref room_id) = comms_room_id else {
+                return Err(OwnerError::Conflict(COMMS_ERR_ROOM_CLOSED));
+            };
+            let room_row = sqlx::query(
+                "SELECT status, turn_count, turn_limit, escalation_card_id FROM agent_comms_rooms WHERE org_id = $1 AND id = $2 FOR UPDATE",
+            )
+            .bind(org_id.as_str())
+            .bind(room_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(map_write_error(e)))?;
+            let Some(room_row) = room_row else {
+                return Err(OwnerError::Conflict(COMMS_ERR_ROOM_CLOSED));
+            };
+            let room_status: String = room_row
+                .try_get("status")
+                .map_err(|e| map_db_err(e.into()))?;
+            if room_status == "closed" {
+                return Err(OwnerError::Conflict(COMMS_ERR_ROOM_CLOSED));
+            }
+            let room_turn_count: i32 = room_row
+                .try_get("turn_count")
+                .map_err(|e| map_db_err(e.into()))?;
+            let room_turn_limit: i32 = room_row
+                .try_get("turn_limit")
+                .map_err(|e| map_db_err(e.into()))?;
+            let room_escalation_card_id: Option<String> = room_row
+                .try_get("escalation_card_id")
+                .map_err(|e| map_db_err(e.into()))?;
+
+            // Skip turn-limit rejection only when synchronizing an `agent_question` after its
+            // linked `DecisionCard` was already resolved via `/api/v1/inbox/{card_id}/resolve`
+            // (`escalation_card_id.is_some() && linked_card.is_none()`).
+            let enforce_resume_turn_limit = linked_card.is_some() || escalation_card_id.is_none();
+            if enforce_resume_turn_limit {
+                let will_resume = match escalation_card_id.as_deref() {
+                    Some(cid) => {
+                        matches!(room_status.as_str(), "needs_owner_input" | "paused")
+                            && room_escalation_card_id.as_deref() == Some(cid)
+                    }
+                    None => room_status == "needs_owner_input" && room_escalation_card_id.is_none(),
+                };
+                if will_resume {
+                    extend_turn_limit_if_exhausted(
+                        room_turn_count,
+                        room_turn_limit,
+                        COMMS_ROOM_CONTINUE_TURN_INCREMENT,
+                    )?;
+                }
+            }
+        }
+
         let row = sqlx::query(
             r#"
             UPDATE agent_questions
@@ -7955,7 +8039,9 @@ impl OwnerBackend for PostgresOwnerBackend {
             resolve_decision_card_in_tx(&mut tx, org_id, &linked.card_id, &linked.input).await?;
         }
 
-        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        tx.commit()
+            .await
+            .map_err(|e| map_db_err(map_write_error(e)))?;
         map_agent_question_row(&row).map(Some).map_err(map_db_err)
     }
 
@@ -8006,7 +8092,9 @@ impl OwnerBackend for PostgresOwnerBackend {
             resolve_decision_card_in_tx(&mut tx, org_id, &linked.card_id, &linked.input).await?;
         }
 
-        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        tx.commit()
+            .await
+            .map_err(|e| map_db_err(map_write_error(e)))?;
         map_agent_question_row(&row).map(Some).map_err(map_db_err)
     }
 
@@ -8046,6 +8134,12 @@ impl OwnerBackend for PostgresOwnerBackend {
             .try_get("escalation_card_id")
             .map_err(|e| map_db_err(e.into()))?;
 
+        // Never mutate a card-backed question after commit so `answers_json` is never wiped while
+        // the linked `DecisionCard` remains resolved.
+        if escalation_card_id.is_some() {
+            return Ok(None);
+        }
+
         let room_closed_or_missing = if source_kind == "comms" {
             if let Some(ref room_id) = comms_room_id {
                 let room_row = sqlx::query(
@@ -8055,7 +8149,7 @@ impl OwnerBackend for PostgresOwnerBackend {
                 .bind(room_id)
                 .fetch_optional(&mut *tx)
                 .await
-                .map_err(|e| map_db_err(e.into()))?;
+                .map_err(|e| map_db_err(map_write_error(e)))?;
                 match room_row {
                     Some(row) => {
                         let status: String =
@@ -8070,10 +8164,6 @@ impl OwnerBackend for PostgresOwnerBackend {
         } else {
             false
         };
-
-        if !room_closed_or_missing && escalation_card_id.is_some() {
-            return Ok(None);
-        }
 
         let row = if room_closed_or_missing {
             sqlx::query(
@@ -8129,7 +8219,9 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(|e| map_db_err(map_write_error(e)))?
         };
 
-        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        tx.commit()
+            .await
+            .map_err(|e| map_db_err(map_write_error(e)))?;
         row.as_ref()
             .map(map_agent_question_row)
             .transpose()
@@ -8157,7 +8249,7 @@ async fn resolve_decision_card_in_tx(
     .bind(card_id.as_str())
     .fetch_optional(&mut **tx)
     .await
-    .map_err(|e| map_db_err(e.into()))?;
+    .map_err(|e| map_db_err(map_write_error(e)))?;
 
     let Some(existing_row) = existing_row else {
         return Err(OwnerError::NotFound("decision card not found"));
@@ -8241,7 +8333,7 @@ async fn resolve_decision_card_in_tx(
         .bind(ticket_id.as_str())
         .fetch_optional(&mut **tx)
         .await
-        .map_err(|e| map_db_err(e.into()))?
+        .map_err(|e| map_db_err(map_write_error(e)))?
     } else {
         None
     };
@@ -8264,7 +8356,7 @@ async fn resolve_decision_card_in_tx(
             .bind(exec_id.as_str())
             .fetch_optional(&mut **tx)
             .await
-            .map_err(|e| map_db_err(e.into()))?;
+            .map_err(|e| map_db_err(map_write_error(e)))?;
 
             let Some(run_row) = run_row else {
                 return Err(OwnerError::Conflict(

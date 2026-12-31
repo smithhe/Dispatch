@@ -745,7 +745,6 @@ pub async fn resolve_inbox_card(
                     .trim();
                 super::questions::sync_question_on_decision_card_resolved(
                     &state.owner,
-                    &state.chat_runtime,
                     &state.comms_runtime,
                     if operator_id.is_empty() {
                         "owner"

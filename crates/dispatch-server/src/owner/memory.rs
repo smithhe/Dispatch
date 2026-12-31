@@ -4814,6 +4814,24 @@ impl OwnerBackend for InMemoryOwnerBackend {
         &self,
         req: CreateAgentQuestionRecord,
     ) -> Result<AgentQuestionItem, OwnerError> {
+        // Mirror Postgres `chk_agent_questions_source_target` invariant strictly.
+        match req.source_kind {
+            AgentQuestionSourceKind::Chat => {
+                if req.chat_session_id.is_none() || req.comms_room_id.is_some() {
+                    return Err(OwnerError::Conflict(
+                        "chat agent question must specify chat_session_id and no comms_room_id",
+                    ));
+                }
+            }
+            AgentQuestionSourceKind::Comms => {
+                if req.comms_room_id.is_none() || req.chat_session_id.is_some() {
+                    return Err(OwnerError::Conflict(
+                        "comms agent question must specify comms_room_id and no chat_session_id",
+                    ));
+                }
+            }
+        }
+
         let mut guard = self.inner.write().await;
         if req.source_kind == AgentQuestionSourceKind::Comms
             && let Some(ref room_id) = req.comms_room_id
@@ -4979,11 +4997,54 @@ impl OwnerBackend for InMemoryOwnerBackend {
     ) -> Result<Option<AgentQuestionItem>, OwnerError> {
         let mut guard = self.inner.write().await;
         let q_key = (org_id.clone(), question_id.to_string());
-        if guard
-            .agent_questions
-            .get(&q_key)
-            .is_none_or(|q| q.status != AgentQuestionStatus::Pending)
-        {
+        let Some((source_kind, comms_room_id, escalation_card_id, status)) =
+            guard.agent_questions.get(&q_key).map(|q| {
+                (
+                    q.source_kind,
+                    q.comms_room_id.clone(),
+                    q.escalation_card_id.clone(),
+                    q.status,
+                )
+            })
+        else {
+            return Ok(None);
+        };
+
+        if source_kind == AgentQuestionSourceKind::Comms {
+            let Some(ref room_id) = comms_room_id else {
+                return Err(OwnerError::Conflict(COMMS_ERR_ROOM_CLOSED));
+            };
+            let Some(room) = guard.comms_rooms.get(&(org_id.clone(), room_id.clone())) else {
+                return Err(OwnerError::Conflict(COMMS_ERR_ROOM_CLOSED));
+            };
+            if room.status.is_closed() {
+                return Err(OwnerError::Conflict(COMMS_ERR_ROOM_CLOSED));
+            }
+            let enforce_resume_turn_limit = linked_card.is_some() || escalation_card_id.is_none();
+            if enforce_resume_turn_limit {
+                let will_resume = match escalation_card_id.as_ref() {
+                    Some(cid) => {
+                        matches!(
+                            room.status,
+                            CommsRoomStatus::NeedsOwnerInput | CommsRoomStatus::Paused
+                        ) && room.escalation_card_id.as_ref() == Some(cid)
+                    }
+                    None => {
+                        room.status == CommsRoomStatus::NeedsOwnerInput
+                            && room.escalation_card_id.is_none()
+                    }
+                };
+                if will_resume {
+                    extend_turn_limit_if_exhausted(
+                        room.turn_count,
+                        room.turn_limit,
+                        COMMS_ROOM_CONTINUE_TURN_INCREMENT,
+                    )?;
+                }
+            }
+        }
+
+        if status != AgentQuestionStatus::Pending {
             return Ok(None);
         }
         if let Some(linked) = linked_card {
@@ -5049,7 +5110,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
         else {
             return Ok(None);
         };
-        if status != AgentQuestionStatus::Answered {
+        if status != AgentQuestionStatus::Answered || has_escalation_card {
             return Ok(None);
         }
         let room_closed_or_missing = if source_kind == AgentQuestionSourceKind::Comms {
@@ -5062,9 +5123,6 @@ impl OwnerBackend for InMemoryOwnerBackend {
         } else {
             false
         };
-        if !room_closed_or_missing && has_escalation_card {
-            return Ok(None);
-        }
         let Some(existing) = guard.agent_questions.get_mut(&q_key) else {
             return Ok(None);
         };

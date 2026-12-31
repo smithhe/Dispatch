@@ -1,5 +1,5 @@
-//! Inline structured agent questions (`ask_question`), owner answer/dismiss endpoints,
-//! and originating `/chat` <-> `/comms` question bridge helpers.
+//! Inline structured agent questions (`ask_question`) and owner answer/dismiss endpoints
+//! scoped strictly to their originating `/chat` session or `/comms` room.
 
 use std::collections::{HashMap, HashSet};
 
@@ -566,7 +566,6 @@ pub(crate) async fn emit_chat_question_answered(
 /// `DecisionCard` via `POST /api/v1/inbox/{card_id}/resolve`.
 pub(crate) async fn sync_question_on_decision_card_resolved(
     owner: &OwnerService,
-    chat_runtime: &ChatRuntimeEngine,
     comms_runtime: &CommsRuntimeEngine,
     operator_id: &str,
     record: &DecisionCardRecord,
@@ -652,9 +651,6 @@ pub(crate) async fn sync_question_on_decision_card_resolved(
                 }),
             )
             .await;
-    }
-    if let Some(ref origin_sid) = updated.chat_session_id {
-        emit_chat_question_answered(owner, chat_runtime, org_id, origin_sid, &updated).await;
     }
 }
 
@@ -766,7 +762,7 @@ pub async fn worker_create_agent_question(
                 id: question_id,
                 org_id: worker.org_id.clone(),
                 source_kind: AgentQuestionSourceKind::Comms,
-                chat_session_id: room.parent_chat_session_id.clone(),
+                chat_session_id: None,
                 comms_room_id: Some(bound_room_id.clone()),
                 comms_room_title: Some(room.title.clone()),
                 turn_id: worker
@@ -836,24 +832,13 @@ pub async fn worker_create_agent_question(
             )
             .await;
 
-        if let Some(ref origin_sid) = room.parent_chat_session_id {
-            emit_chat_question_requested(
-                &state.owner,
-                &state.chat_runtime,
-                &worker.org_id,
-                origin_sid,
-                &created,
-            )
-            .await;
-        }
-
         return Ok(no_store_json(
             StatusCode::CREATED,
             WorkerCreateAgentQuestionResponse {
                 question_id: created.id,
                 status: "awaiting_owner_answer".to_string(),
                 source_kind: AgentQuestionSourceKind::Comms,
-                chat_session_id: created.chat_session_id,
+                chat_session_id: None,
                 comms_room_id: created.comms_room_id,
                 instruction: AWAITING_OWNER_ANSWER_INSTRUCTION.to_string(),
             },
@@ -1162,11 +1147,7 @@ pub async fn answer_agent_question(
                         error = ?err,
                         "failed to post owner question answer back into comms room"
                     );
-                    let room_closed_or_missing = matches!(
-                        err,
-                        OwnerError::Conflict(COMMS_ERR_ROOM_CLOSED) | OwnerError::NotFound(_)
-                    );
-                    if !resolved_escalation_card || room_closed_or_missing {
+                    if !resolved_escalation_card {
                         let reverted = backend
                             .reopen_agent_question_after_delivery_error(&org_id, &updated.id)
                             .await
@@ -1190,16 +1171,6 @@ pub async fn answer_agent_question(
                                     }),
                                 )
                                 .await;
-                            if let Some(ref origin_sid) = dismissed.chat_session_id {
-                                emit_chat_question_answered(
-                                    &state.owner,
-                                    &state.chat_runtime,
-                                    &org_id,
-                                    origin_sid,
-                                    dismissed,
-                                )
-                                .await;
-                            }
                         }
                     }
                     return Err(err);
@@ -1220,17 +1191,6 @@ pub async fn answer_agent_question(
                         }),
                     )
                     .await;
-            }
-
-            if let Some(ref origin_sid) = updated.chat_session_id {
-                emit_chat_question_answered(
-                    &state.owner,
-                    &state.chat_runtime,
-                    &org_id,
-                    origin_sid,
-                    &updated,
-                )
-                .await;
             }
         }
     }
@@ -1351,7 +1311,9 @@ pub async fn dismiss_agent_question(
         }
     }
 
-    if let Some(ref session_id) = updated.chat_session_id {
+    if updated.source_kind == AgentQuestionSourceKind::Chat
+        && let Some(ref session_id) = updated.chat_session_id
+    {
         emit_chat_question_answered(
             &state.owner,
             &state.chat_runtime,

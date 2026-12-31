@@ -9547,7 +9547,8 @@ async fn chat_originated_comms_room_ask_question_and_escalate_bridge_into_chat_a
         .await
         .unwrap();
 
-    // Part A: `ask_question` from `/comms` room bridges to origin `/chat` + `/inbox` and pauses room.
+    // Part A: `ask_question` from `/comms` room stays strictly in `/comms` + `/inbox` (NEVER
+    // bridged into originating `/chat`) and pauses the room.
     let (st, ask_resp) = json_request(
         &h.app,
         Method::POST,
@@ -9570,7 +9571,10 @@ async fn chat_originated_comms_room_ask_question_and_escalate_bridge_into_chat_a
     let qid_a = ask_resp["question_id"].as_str().unwrap().to_string();
     assert_eq!(ask_resp["source_kind"], "comms");
     assert_eq!(ask_resp["comms_room_id"], room_id.as_str());
-    assert_eq!(ask_resp["chat_session_id"], origin_sid.as_str());
+    assert!(
+        ask_resp["chat_session_id"].is_null(),
+        "comms room question must never bind chat_session_id: {ask_resp}"
+    );
 
     // Verify room transitioned to `needs_owner_input`, exposes `questions` & `pending_question_count == 1`.
     let (st, room_detail) = json_request(
@@ -9593,7 +9597,8 @@ async fn chat_originated_comms_room_ask_question_and_escalate_bridge_into_chat_a
             .any(|e| e["event_type"] == "question_requested")
     );
 
-    // Verify originating `/chat` received `QuestionRequested` and lists the bridged question.
+    // Verify originating `/chat` did NOT receive `question_requested`, has 0 pending questions,
+    // `needs_attention == false`, and an empty `questions` list.
     let (st, chat_detail) = json_request(
         &h.app,
         Method::GET,
@@ -9603,14 +9608,34 @@ async fn chat_originated_comms_room_ask_question_and_escalate_bridge_into_chat_a
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(chat_detail["session"]["pending_question_count"], 1);
-    assert_eq!(chat_detail["questions"][0]["id"], qid_a);
-    assert_eq!(
-        chat_detail["questions"][0]["comms_room_id"],
-        room_id.as_str()
+    assert_eq!(chat_detail["session"]["pending_question_count"], 0);
+    assert_eq!(chat_detail["session"]["needs_attention"], false);
+    assert!(
+        chat_detail["questions"].as_array().unwrap().is_empty(),
+        "origin /chat must not include /comms room questions: {chat_detail}"
+    );
+    let (st, chat_events_a) = json_request(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/chat/sessions/{}/events", origin_sid.as_str()),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        !chat_events_a["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(
+                e["event_type"].as_str(),
+                Some("question_requested" | "question_answered")
+            )),
+        "origin /chat must not emit question events for /comms room questions: {chat_events_a}"
     );
 
-    // Verify `/inbox` links straight to `/chat?session=<origin>&question=<qid_a>`.
+    // Verify `/inbox` links straight to `/comms?room=<room_id>&question=<qid_a>` (NOT `/chat`).
     let (st, inbox_a) = json_request(
         &h.app,
         Method::GET,
@@ -9622,9 +9647,10 @@ async fn chat_originated_comms_room_ask_question_and_escalate_bridge_into_chat_a
     assert_eq!(st, StatusCode::OK);
     assert_eq!(inbox_a["pending_count"], 1);
     assert_eq!(inbox_a["cards"][0]["source_kind"], "comms");
+    assert!(inbox_a["cards"][0]["chat_session_id"].is_null());
     assert_eq!(
         inbox_a["cards"][0]["deep_link_url"],
-        format!("/chat?session={}&question={qid_a}", origin_sid.as_str())
+        format!("/comms?room={}&question={qid_a}", room_id.as_str())
     );
 
     // Answer the comms question -> room resumes to `active` and posts the owner's answer!
@@ -9654,7 +9680,8 @@ async fn chat_originated_comms_room_ask_question_and_escalate_bridge_into_chat_a
     );
 
     // Part B: `escalate_to_owner` from `/comms` room creates BOTH DecisionCard AND structured
-    // `agent_question` with `recommended_option`, surfaces in origin `/chat`, and is DEDUPED in `/inbox`!
+    // `agent_question` with `recommended_option`, stays in `/comms` + `/inbox` (NOT origin
+    // `/chat`), and is DEDUPED in `/inbox`!
     let (st, esc_resp) = json_request(
         &h.app,
         Method::POST,
@@ -9686,11 +9713,11 @@ async fn chat_originated_comms_room_ask_question_and_escalate_bridge_into_chat_a
     let esc_inbox_card = &inbox_b["cards"][0];
     assert_eq!(esc_inbox_card["id"], esc_card_id);
     assert_eq!(esc_inbox_card["source_kind"], "comms");
-    assert_eq!(esc_inbox_card["chat_session_id"], origin_sid.as_str());
+    assert!(esc_inbox_card["chat_session_id"].is_null());
     let qid_b = esc_inbox_card["question_id"].as_str().unwrap().to_string();
     assert_eq!(
         esc_inbox_card["deep_link_url"],
-        format!("/chat?session={}&question={qid_b}", origin_sid.as_str())
+        format!("/comms?room={}&question={qid_b}", room_id.as_str())
     );
 
     // Dashboard attention also has zero double-counting (1 pending decision, 0 extra pending_questions).
@@ -9707,7 +9734,27 @@ async fn chat_originated_comms_room_ask_question_and_escalate_bridge_into_chat_a
     assert_eq!(dash_b["attention"]["pending_questions"], 0);
     assert_eq!(dash_b["attention"]["total_attention_count"], 1);
 
-    // Verify recommended option flag persisted on the escalation's `agent_question`.
+    // Verify recommended option flag persisted on the escalation's `agent_question` in `/comms`,
+    // and origin `/chat` remains completely untouched.
+    let (st, room_b) = json_request(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/comms/rooms/{}", room_id.as_str()),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let q_b = room_b["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|q| q["id"] == qid_b)
+        .expect("escalation question surfaced in /comms room");
+    assert!(q_b["chat_session_id"].is_null());
+    assert_eq!(q_b["questions"][0]["options"][0]["recommended"], false);
+    assert_eq!(q_b["questions"][0]["options"][1]["recommended"], true);
+
     let (st, chat_b) = json_request(
         &h.app,
         Method::GET,
@@ -9717,14 +9764,9 @@ async fn chat_originated_comms_room_ask_question_and_escalate_bridge_into_chat_a
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let q_b = chat_b["questions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|q| q["id"] == qid_b)
-        .expect("escalation question surfaced in origin /chat");
-    assert_eq!(q_b["questions"][0]["options"][0]["recommended"], false);
-    assert_eq!(q_b["questions"][0]["options"][1]["recommended"], true);
+    assert_eq!(chat_b["session"]["pending_question_count"], 0);
+    assert_eq!(chat_b["session"]["needs_attention"], false);
+    assert!(chat_b["questions"].as_array().unwrap().is_empty());
 
     // Answer the escalation via `POST /api/v1/questions/{qid_b}/answer`: resolves BOTH the
     // `agent_question` and the linked `DecisionCard`, resumes the room cleanly, with NO double-posting.
@@ -9768,7 +9810,8 @@ async fn chat_originated_comms_room_ask_question_and_escalate_bridge_into_chat_a
     assert_eq!(inbox_after["pending_count"], 0);
 
     // Part C: Reverse sync — escalate again and resolve via legacy `POST /api/v1/inbox/{card_id}/resolve`
-    // and verify the linked `agent_question` is also marked `answered`.
+    // and verify the linked `agent_question` is also marked `answered` in `/comms` while origin
+    // `/chat` still has zero room question events or entries.
     let (st, esc_resp2) = json_request(
         &h.app,
         Method::POST,
@@ -9800,6 +9843,25 @@ async fn chat_originated_comms_room_ask_question_and_escalate_bridge_into_chat_a
     .await;
     assert_eq!(st, StatusCode::OK, "resolved_legacy={resolved_legacy}");
 
+    let (st, room_after_legacy) = json_request(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/comms/rooms/{}", room_id.as_str()),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(room_after_legacy["room"]["pending_question_count"], 0);
+    assert!(
+        room_after_legacy["questions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|q| q["status"] == "answered"),
+        "legacy inbox resolution must sync linked agent_question status to answered"
+    );
+
     let (st, chat_after_legacy) = json_request(
         &h.app,
         Method::GET,
@@ -9810,13 +9872,33 @@ async fn chat_originated_comms_room_ask_question_and_escalate_bridge_into_chat_a
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(chat_after_legacy["session"]["pending_question_count"], 0);
+    assert_eq!(chat_after_legacy["session"]["needs_attention"], false);
     assert!(
         chat_after_legacy["questions"]
             .as_array()
             .unwrap()
+            .is_empty()
+    );
+
+    let (st, chat_events_final) = json_request(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/chat/sessions/{}/events", origin_sid.as_str()),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        !chat_events_final["events"]
+            .as_array()
+            .unwrap()
             .iter()
-            .all(|q| q["status"] == "answered"),
-        "legacy inbox resolution must sync linked agent_question status to answered"
+            .any(|e| matches!(
+                e["event_type"].as_str(),
+                Some("question_requested" | "question_answered")
+            )),
+        "origin /chat must never receive question events for /comms room questions: {chat_events_final}"
     );
 }
 
@@ -11278,6 +11360,17 @@ async fn closing_room_dismisses_pending_questions_emits_closed_clears_attention_
             .any(|e| e["event_type"] == "comms_room_closed"),
         "owner close must emit comms_room_closed to origin chat"
     );
+    assert!(
+        !owner_events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(
+                e["event_type"].as_str(),
+                Some("question_requested" | "question_answered")
+            )),
+        "owner close must not emit question events onto origin chat: {owner_events}"
+    );
     let (st, owner_turns) = json_request(
         &h.app,
         Method::GET,
@@ -11420,6 +11513,17 @@ async fn closing_room_dismisses_pending_questions_emits_closed_clears_attention_
     assert_eq!(
         closed_count, 1,
         "double-close must emit comms_room_closed once"
+    );
+    assert!(
+        !worker_events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(
+                e["event_type"].as_str(),
+                Some("question_requested" | "question_answered")
+            )),
+        "worker close must not emit question events onto origin chat: {worker_events}"
     );
 
     let (st, worker_turns) = json_request(
@@ -12175,8 +12279,9 @@ async fn answer_card_backed_question_returns_error_when_room_delivery_fails() {
     .await;
     assert_eq!(st, StatusCode::OK, "paused={paused}");
 
-    // Answering the card-backed question fails room delivery at MAX_COMMS_ROOM_TURN_LIMIT and
-    // MUST return 409 Conflict instead of falsely emitting `answered` and returning 200 OK.
+    // Answering the card-backed question fails BEFORE committing under the room lock when
+    // MAX_COMMS_ROOM_TURN_LIMIT is reached: returns 409 Conflict AND keeps BOTH the question
+    // and the linked decision card cleanly `pending` (not wedged).
     let (st, ans) = json_request(
         &h.app,
         Method::POST,
@@ -12188,6 +12293,31 @@ async fn answer_card_backed_question_returns_error_when_room_delivery_fails() {
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "ans={ans}");
+
+    let question_after = backend
+        .get_agent_question(&h.org_id, &question.id)
+        .await
+        .unwrap()
+        .expect("question must still exist");
+    assert_eq!(
+        question_after.status,
+        dispatch_server::owner::types::AgentQuestionStatus::Pending,
+        "card-backed question must remain pending when max turn limit prevents room resume"
+    );
+    assert!(
+        question_after.answers.is_none(),
+        "question answers must not be committed when room resume is rejected"
+    );
+
+    let card_after = backend
+        .get_decision_card_record(&h.org_id, &card_id)
+        .await
+        .unwrap()
+        .expect("decision card must still exist");
+    assert!(
+        card_after.card.is_pending(),
+        "linked decision card must remain pending when room resume is rejected"
+    );
 
     let events = backend
         .list_comms_events(&h.org_id, &room_id, 0)
