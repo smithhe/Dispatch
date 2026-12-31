@@ -2228,6 +2228,7 @@ export interface components {
         AgentPresenceState: "busy" | "idle" | "offline";
         /** @description Agent presence summary across the organization. */
         AgentPulseSummary: {
+            active_activities?: components["schemas"]["LiveActivitySummary"][];
             active_executions: components["schemas"]["ActiveExecutionSummary"][];
             /** Format: int64 */
             busy: number;
@@ -3204,6 +3205,28 @@ export interface components {
             name: string;
             org_id: components["schemas"]["OrgId"];
         };
+        /**
+         * @description Category of live agent activity across Tickets, `/chat`, and `/comms` rooms.
+         * @enum {string}
+         */
+        LiveActivityKind: "ticket" | "chat" | "comms";
+        /** @description Unified live activity entry surfaced across Tickets, `/chat` turns, and `/comms` room turns. */
+        LiveActivitySummary: {
+            agent_id: components["schemas"]["AgentId"];
+            agent_name: string;
+            chat_session_id?: components["schemas"]["ChatSessionId"];
+            comms_room_id?: components["schemas"]["RoomId"];
+            hold_reason?: string;
+            id: string;
+            kind: components["schemas"]["LiveActivityKind"];
+            project_id?: components["schemas"]["ProjectId"];
+            runtime: components["schemas"]["RuntimeKind"];
+            /** Format: date-time */
+            started_at: string;
+            status: string;
+            ticket_id?: components["schemas"]["TicketId"];
+            title: string;
+        };
         /** @description Confirmation returned when revoking the active owner session. */
         LogoutResponse: {
             revoked: boolean;
@@ -3295,6 +3318,7 @@ export interface components {
         };
         /** @description Detailed persistent agent roster entry returned by `GET /api/v1/agents` and `PATCH /api/v1/agents/{agent_id}`. */
         OwnerAgentDetail: {
+            active_activity?: components["schemas"]["LiveActivitySummary"];
             active_execution?: components["schemas"]["ActiveExecutionSummary"];
             chat_autonomy_mode?: components["schemas"]["ChatAutonomyMode"];
             credential_grants: components["schemas"]["CredentialId"][];
@@ -3329,6 +3353,7 @@ export interface components {
         OwnerAgentStatus: "active" | "paused" | "disabled";
         /** @description Agent summary exposed for Agent Pulse and board filter selectors. */
         OwnerAgentSummary: {
+            active_activity_kind?: components["schemas"]["LiveActivityKind"];
             active_ticket_id?: components["schemas"]["TicketId"];
             chat_autonomy_mode?: components["schemas"]["ChatAutonomyMode"];
             id: components["schemas"]["AgentId"];

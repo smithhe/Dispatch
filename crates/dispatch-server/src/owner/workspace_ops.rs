@@ -569,11 +569,16 @@ impl OwnerService {
             }
         }
 
+        let live_activities = self
+            .collect_live_activities(&org_id, &agents_raw, &executions, &tickets)
+            .await?;
+
         let now = Utc::now();
         let mut agents = Vec::with_capacity(agents_raw.len());
         for agent in &agents_raw {
             let active_run = active_run_by_agent.get(agent.id()).copied();
-            let presence = match (agent.status(), active_run) {
+            let active_activity = live_activities.primary_by_agent.get(agent.id()).cloned();
+            let presence = match (agent.status(), active_activity.as_ref()) {
                 (_, Some(_)) => AgentPresenceState::Busy,
                 (AgentStatus::Active, None) => AgentPresenceState::Idle,
                 (AgentStatus::Paused | AgentStatus::Disabled, None) => AgentPresenceState::Offline,
@@ -598,7 +603,8 @@ impl OwnerService {
             let meta = meta_map.get(agent.id());
             let last_heartbeat_at = active_run
                 .map(|r| r.updated_at)
-                .or_else(|| meta.and_then(|m| m.updated_at));
+                .or_else(|| meta.and_then(|m| m.updated_at))
+                .or_else(|| active_activity.as_ref().map(|a| a.started_at));
 
             let token_records = auth
                 .list_worker_tokens_for_agent(&org_id, agent.id())
@@ -653,6 +659,7 @@ impl OwnerService {
                 model: meta.and_then(|m| m.model.clone()),
                 profile: meta.and_then(|m| m.profile.clone()),
                 active_execution,
+                active_activity,
                 last_heartbeat_at,
                 credential_grants: agent.credential_grants().iter().cloned().collect(),
                 execution_permissions: agent.execution_permissions().iter().copied().collect(),

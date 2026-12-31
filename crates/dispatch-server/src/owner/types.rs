@@ -6,9 +6,9 @@ use dispatch_core::{
     ChatMessageRole, ChatMessageStatus, ChatScopeKind, ChatSessionId, ChatSessionStatus,
     ChatTurnId, ChatTurnMode, ChatTurnStatus, CredentialId, DecisionCardId, ExecutionGuardrails,
     ExecutionId, ExecutionOutcome, GitCommitSha, HostId, ObjectStoreBackend, OrgId, ProductId,
-    ProductStatus, ProjectGuardrailStatus, ProjectGuardrails, ProjectId, ProjectUsage, RuntimeKind,
-    Sha256Digest, StopScope, TargetEnvironment, TeamId, TerminalOutcome, TicketId, TicketKind,
-    TicketStage,
+    ProductStatus, ProjectGuardrailStatus, ProjectGuardrails, ProjectId, ProjectUsage, RoomId,
+    RuntimeKind, Sha256Digest, StopScope, TargetEnvironment, TeamId, TerminalOutcome, TicketId,
+    TicketKind, TicketStage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -261,6 +261,43 @@ pub struct ActiveExecutionSummary {
     pub started_at: DateTime<Utc>,
 }
 
+/// Category of live agent activity across Tickets, `/chat`, and `/comms` rooms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveActivityKind {
+    Ticket,
+    Chat,
+    Comms,
+}
+
+/// Unified live activity entry surfaced across Tickets, `/chat` turns, and `/comms` room turns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct LiveActivitySummary {
+    pub id: String,
+    pub kind: LiveActivityKind,
+    pub title: String,
+    pub agent_id: AgentId,
+    pub agent_name: String,
+    pub runtime: RuntimeKind,
+    pub status: String,
+    pub started_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub ticket_id: Option<TicketId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub project_id: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub chat_session_id: Option<ChatSessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub comms_room_id: Option<RoomId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub hold_reason: Option<String>,
+}
+
 /// Agent presence summary across the organization.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct AgentPulseSummary {
@@ -271,6 +308,8 @@ pub struct AgentPulseSummary {
     pub offline: u64,
     pub by_runtime: Vec<RuntimePulseSummary>,
     pub active_executions: Vec<ActiveExecutionSummary>,
+    #[serde(default)]
+    pub active_activities: Vec<LiveActivitySummary>,
 }
 
 /// Active project summary paired with guardrail ceilings and ticket completion progress.
@@ -324,6 +363,9 @@ pub struct OwnerAgentSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub active_ticket_id: Option<TicketId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub active_activity_kind: Option<LiveActivityKind>,
 }
 
 /// Response returned by `GET /api/v1/dashboard`.
@@ -975,6 +1017,9 @@ pub struct OwnerAgentDetail {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub active_execution: Option<ActiveExecutionSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub active_activity: Option<LiveActivitySummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub last_heartbeat_at: Option<DateTime<Utc>>,
