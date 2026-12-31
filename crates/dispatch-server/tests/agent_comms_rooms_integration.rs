@@ -11705,8 +11705,8 @@ async fn concurrent_inbox_resolve_prevents_double_delivery_from_question_answer(
         .unwrap()
         .len();
 
-    // Answering the inline question now detects the Conflict on `resolve_decision_card_atomic`
-    // and skips `deliver_comms_question_outcome`, preventing double-delivery to the room.
+    // Answering the inline question settles the linked DecisionCard first, so it returns
+    // `409 Conflict` immediately without settling/overwriting the question or double-delivering.
     let (st, ans) = json_request(
         &h.app,
         Method::POST,
@@ -11717,8 +11717,21 @@ async fn concurrent_inbox_resolve_prevents_double_delivery_from_question_answer(
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "ans={ans}");
-    assert_eq!(ans["status"], "answered");
+    assert_eq!(st, StatusCode::CONFLICT, "ans={ans}");
+
+    let stored_q = h
+        .state
+        .owner
+        .backend()
+        .get_agent_question(&h.org_id, &question.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored_q.status,
+        dispatch_server::owner::types::AgentQuestionStatus::Pending,
+        "question must not be settled or overwritten when linked card was already resolved"
+    );
 
     let msgs_after = h
         .state
@@ -11732,4 +11745,237 @@ async fn concurrent_inbox_resolve_prevents_double_delivery_from_question_answer(
         msgs_after, msgs_before,
         "must not post duplicate room message when inbox resolution already won the card lock"
     );
+}
+
+#[tokio::test]
+async fn answer_chat_question_with_paused_agent_returns_conflict_and_stays_pending() {
+    let h = setup_comms_harness().await;
+    let (st, created) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        &h.owner_bearer,
+        Some(json!({
+            "org_id": h.org_id,
+            "agent_id": h.lead_a_id,
+            "scope_kind": "workspace",
+            "title": "Paused Agent Question Session"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sid = ChatSessionId::new(created["session"]["id"].as_str().unwrap()).unwrap();
+
+    let chat_tok = h
+        .state
+        .auth
+        .issue_chat_turn_worker_token(
+            h.org_id.clone(),
+            h.lead_a_id.clone(),
+            sid.clone(),
+            dispatch_core::ChatTurnId::new("cturn_paused_agent_q").unwrap(),
+            None,
+            Some(600),
+        )
+        .await
+        .unwrap();
+    let (st, ask) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/worker/questions",
+        chat_tok.bearer_token.expose(),
+        Some(json!({
+            "title": "Paused agent question",
+            "chat_session_id": sid,
+            "questions": [{ "prompt": "Continue?", "options": [{ "label": "Yes" }] }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let qid = ask["question_id"].as_str().unwrap().to_string();
+
+    let (st, _) = json_request(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/agents/{}", h.lead_a_id),
+        &h.owner_bearer,
+        Some(json!({ "availability": "paused" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, resp) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/questions/{qid}/answer"),
+        &h.owner_bearer,
+        Some(json!({
+            "answers": [{ "question_id": "q1", "selected_option_ids": ["opt1"] }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "resp={resp}");
+    assert_eq!(
+        h.state
+            .owner
+            .backend()
+            .get_agent_question(&h.org_id, &qid)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        dispatch_server::owner::types::AgentQuestionStatus::Pending
+    );
+}
+
+#[tokio::test]
+async fn closing_escalated_room_resolves_linked_escalation_card() {
+    use dispatch_core::DecisionCardId;
+
+    let h = setup_comms_harness().await;
+    let (st, opened) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/worker/comms/rooms",
+        &h.tokens[&h.lead_a_id],
+        Some(json!({
+            "title": "Close Escalated Room Test",
+            "participant_agent_ids": [h.ic_a1_id],
+            "initial_message": "Starting."
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_id = RoomId::new(opened["room"]["id"].as_str().unwrap()).unwrap();
+
+    let room_tok = h
+        .state
+        .auth
+        .issue_comms_turn_worker_token(
+            h.org_id.clone(),
+            h.ic_a1_id.clone(),
+            room_id.clone(),
+            RoomTurnId::new("rturn_close_esc").unwrap(),
+            None,
+            Some(600),
+        )
+        .await
+        .unwrap();
+
+    let (st, esc) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{}/escalate", room_id.as_str()),
+        room_tok.bearer_token.expose(),
+        Some(json!({
+            "reason": "Need owner sign-off",
+            "question": "Proceed?",
+            "options": ["Yes", "No"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "esc={esc}");
+    let card_id = DecisionCardId::new(esc["escalation_card_id"].as_str().unwrap()).unwrap();
+
+    let (st, closed) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{}/close", room_id.as_str()),
+        &h.owner_bearer,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "closed={closed}");
+    assert!(closed["room"]["escalation_card_id"].is_null());
+
+    let card_rec = h
+        .state
+        .owner
+        .backend()
+        .get_decision_card_record(&h.org_id, &card_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!card_rec.card.is_pending());
+
+    let (st, inbox) =
+        json_request(&h.app, Method::GET, "/api/v1/inbox", &h.owner_bearer, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let pending_cards = inbox["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["status"] == "pending")
+        .count();
+    assert_eq!(pending_cards, 0, "inbox={inbox}");
+}
+
+#[tokio::test]
+async fn clear_chat_session_attention_if_idle_preserves_unread_turn_failed() {
+    use dispatch_server::owner::backend::AppendChatEventInput;
+
+    let h = setup_comms_harness().await;
+    let (st, created) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        &h.owner_bearer,
+        Some(json!({
+            "org_id": h.org_id,
+            "agent_id": h.lead_a_id,
+            "scope_kind": "workspace",
+            "title": "Unread Turn Failed Attention Test"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sid = ChatSessionId::new(created["session"]["id"].as_str().unwrap()).unwrap();
+    let backend = h.state.owner.backend();
+
+    let failed_ev = backend
+        .append_chat_event(&AppendChatEventInput {
+            org_id: h.org_id.clone(),
+            session_id: sid.clone(),
+            turn_id: None,
+            event_type: "turn_failed".to_string(),
+            payload_json: json!({ "error": "boom" }),
+            mark_needs_attention: true,
+        })
+        .await
+        .unwrap();
+
+    let answered_ev = backend
+        .append_chat_event(&AppendChatEventInput {
+            org_id: h.org_id.clone(),
+            session_id: sid.clone(),
+            turn_id: None,
+            event_type: "question_answered".to_string(),
+            payload_json: json!({ "question_id": "q_test", "status": "answered" }),
+            mark_needs_attention: false,
+        })
+        .await
+        .unwrap();
+
+    let after_idle = backend
+        .clear_chat_session_attention_if_idle(&h.org_id, &sid, answered_ev.seq)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        after_idle.needs_attention,
+        "unread turn_failed (seq {} > last_read_seq {}) must keep needs_attention = true",
+        failed_ev.seq, after_idle.last_read_seq
+    );
+
+    // Once the owner reads past `turn_failed`, clearing attention when idle succeeds.
+    backend
+        .mark_chat_session_read(&h.org_id, &sid, Some(answered_ev.seq))
+        .await
+        .unwrap();
+    let after_read = backend
+        .clear_chat_session_attention_if_idle(&h.org_id, &sid, answered_ev.seq)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!after_read.needs_attention);
 }

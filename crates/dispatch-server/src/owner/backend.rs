@@ -1191,11 +1191,13 @@ pub trait OwnerBackend: Send + Sync {
 
     /// Compensating helper: resets a freshly `answered` question back to `pending` when
     /// post-answer delivery fails so the owner can retry cleanly instead of stranding the answer.
+    /// For `Comms` questions whose room was concurrently closed (or removed), transitions the
+    /// question to `dismissed` (clearing recorded answers) instead of reopening onto a closed room.
     async fn reopen_agent_question_after_delivery_error(
         &self,
         org_id: &OrgId,
         question_id: &str,
-    ) -> Result<bool, OwnerError>;
+    ) -> Result<Option<super::types::AgentQuestionItem>, OwnerError>;
 }
 
 /// Validated input for creating a new inline `agent_questions` row.

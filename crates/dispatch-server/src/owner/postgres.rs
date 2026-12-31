@@ -1,6 +1,6 @@
 //! PostgreSQL/SQLx [`OwnerBackend`] implementation backed by [`crate::db::Repositories`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -8,13 +8,13 @@ use dispatch_core::{
     Agent, AgentId, AgentStatus, COMMS_ROOM_CONTINUE_TURN_INCREMENT, ChatAutonomyMode,
     ChatMessageId, ChatMessageRole, ChatMessageStatus, ChatScopeKind, ChatSessionId,
     ChatSessionStatus, ChatTurnId, ChatTurnMode, ChatTurnStatus, CommsMessageSenderKind,
-    CommsRoomKind, CommsRoomStatus, CommsTurnStatus, DecisionCard, DecisionCardId,
-    DecisionCardKind, HostId, MAX_ACTIVE_COMMS_ROOMS_PER_AGENT, OrgId, OrgRoster, Organization,
-    Product, ProductId, ProductPolicy, ProductStatus, ProjectGuardrails, ProjectId, ProjectScope,
-    RepoIdentifier, ReviewGate, RoomId, RoomMessageId, RoomTurnId, RuntimeKind, StopControl, Team,
-    TeamId, TicketId, TicketStage, WorkflowError, validate_chat_base_ref,
-    validate_chat_message_content, validate_chat_scope_binding, validate_chat_session_title,
-    validate_session_autonomy_override,
+    CommsRoomKind, CommsRoomStatus, CommsTurnStatus, DecisionActor, DecisionCard, DecisionCardId,
+    DecisionCardKind, DecisionResolution, DecisionResolutionRecord, HostId,
+    MAX_ACTIVE_COMMS_ROOMS_PER_AGENT, OrgId, OrgRoster, Organization, Product, ProductId,
+    ProductPolicy, ProductStatus, ProjectGuardrails, ProjectId, ProjectScope, RepoIdentifier,
+    ReviewGate, RoomId, RoomMessageId, RoomTurnId, RuntimeKind, StopControl, Team, TeamId,
+    TicketId, TicketStage, WorkflowError, validate_chat_base_ref, validate_chat_message_content,
+    validate_chat_scope_binding, validate_chat_session_title, validate_session_autonomy_override,
 };
 use serde_json::{Value, json};
 
@@ -5030,16 +5030,19 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(|e| map_db_err(e.into()))?;
 
         let existing = sqlx::query(
-            "SELECT 1 FROM agent_chat_sessions WHERE org_id = $1 AND id = $2 FOR UPDATE",
+            "SELECT last_read_seq FROM agent_chat_sessions WHERE org_id = $1 AND id = $2 FOR UPDATE",
         )
         .bind(org_id.as_str())
         .bind(session_id.as_str())
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| map_db_err(e.into()))?;
-        if existing.is_none() {
+        let Some(existing) = existing else {
             return Ok(None);
-        }
+        };
+        let last_read_seq: i64 = existing
+            .try_get("last_read_seq")
+            .map_err(|e| map_db_err(e.into()))?;
 
         let pending_approvals: i64 = sqlx::query_scalar(
             r#"
@@ -5083,13 +5086,16 @@ impl OwnerBackend for PostgresOwnerBackend {
                       event_type IN (
                           'approval_requested',
                           'question_requested',
-                          'comms_room_closed',
                           'turn_failed',
                           'turn_interrupted'
                       )
                       OR (
                           event_type = 'approval_resolved'
                           AND COALESCE(payload_json ->> 'approved', '') = 'false'
+                      )
+                      OR (
+                          event_type = 'comms_room_closed'
+                          AND NULLIF(BTRIM(COALESCE(payload_json ->> 'closed_by_agent_name', '')), '') IS NOT NULL
                       )
                   )
             )
@@ -5102,9 +5108,41 @@ impl OwnerBackend for PostgresOwnerBackend {
         .await
         .map_err(|e| map_db_err(e.into()))?;
 
-        let clear_attention =
-            pending_approvals == 0 && pending_questions == 0 && !has_newer_attention;
-        let force_attention = pending_approvals > 0 || pending_questions > 0;
+        let has_unread_non_counter_attention: bool = sqlx::query_scalar(
+            r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM agent_chat_events
+                WHERE org_id = $1
+                  AND session_id = $2
+                  AND seq > $3
+                  AND (
+                      event_type IN ('turn_failed', 'turn_interrupted')
+                      OR (
+                          event_type = 'approval_resolved'
+                          AND COALESCE(payload_json ->> 'approved', '') = 'false'
+                      )
+                      OR (
+                          event_type = 'comms_room_closed'
+                          AND NULLIF(BTRIM(COALESCE(payload_json ->> 'closed_by_agent_name', '')), '') IS NOT NULL
+                      )
+                  )
+            )
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(session_id.as_str())
+        .bind(last_read_seq)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let clear_attention = pending_approvals == 0
+            && pending_questions == 0
+            && !has_newer_attention
+            && !has_unread_non_counter_attention;
+        let force_attention =
+            pending_approvals > 0 || pending_questions > 0 || has_unread_non_counter_attention;
         let now = Utc::now();
 
         sqlx::query(
@@ -7544,7 +7582,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(|e| map_db_err(e.into()))?;
 
         let existing = sqlx::query(
-            "SELECT status FROM agent_comms_rooms WHERE org_id = $1 AND id = $2 FOR UPDATE",
+            "SELECT status, escalation_card_id FROM agent_comms_rooms WHERE org_id = $1 AND id = $2 FOR UPDATE",
         )
         .bind(org_id.as_str())
         .bind(room_id.as_str())
@@ -7558,6 +7596,9 @@ impl OwnerBackend for PostgresOwnerBackend {
         let prev_status: String = existing
             .try_get("status")
             .map_err(|e| map_db_err(e.into()))?;
+        let prev_escalation_card_id: Option<String> = existing
+            .try_get("escalation_card_id")
+            .map_err(|e| map_db_err(e.into()))?;
         let transitioned_to_closed = prev_status != "closed";
 
         let now = Utc::now();
@@ -7567,6 +7608,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             SET
                 status = 'closed',
                 pause_reason = NULL,
+                escalation_card_id = NULL,
                 closed_at = COALESCE(closed_at, $3),
                 updated_at = GREATEST(updated_at + interval '1 microsecond', $3)
             WHERE org_id = $1 AND id = $2
@@ -7632,6 +7674,52 @@ impl OwnerBackend for PostgresOwnerBackend {
                 .cmp(&b.created_at)
                 .then_with(|| a.id.cmp(&b.id))
         });
+
+        let mut linked_card_ids: BTreeSet<String> = BTreeSet::new();
+        if let Some(card_id) = prev_escalation_card_id {
+            linked_card_ids.insert(card_id);
+        }
+        for q in &dismissed_questions {
+            if let Some(ref card_id) = q.escalation_card_id {
+                linked_card_ids.insert(card_id.as_str().to_string());
+            }
+        }
+        if !linked_card_ids.is_empty() {
+            let room_closed_resolution = DecisionResolutionRecord {
+                resolution: DecisionResolution::Superseded {
+                    reason: "Room closed".to_string(),
+                },
+                resolved_by: Some(
+                    DecisionActor::operator("system").map_err(|_| OwnerError::Internal)?,
+                ),
+            };
+            let resolution_json =
+                serde_json::to_value(&room_closed_resolution).map_err(|_| OwnerError::Internal)?;
+            for card_id in linked_card_ids {
+                sqlx::query(
+                    r#"
+                    UPDATE decision_cards
+                    SET
+                        resolution = $3,
+                        resolved_at = $4,
+                        inbox_metadata = COALESCE(inbox_metadata, '{}'::jsonb)
+                            || jsonb_build_object('resolution_note', 'Room closed'),
+                        updated_at = $4
+                    WHERE org_id = $1
+                      AND id = $2
+                      AND resolution IS NULL
+                      AND COALESCE((payload ->> 'is_unknown_outcome_hold')::BOOLEAN, FALSE) = FALSE
+                    "#,
+                )
+                .bind(org_id.as_str())
+                .bind(&card_id)
+                .bind(sqlx::types::Json(&resolution_json))
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_db_err(map_write_error(e)))?;
+            }
+        }
 
         tx.commit().await.map_err(|e| map_db_err(e.into()))?;
         Ok(Some(CloseCommsRoomResult {
@@ -7911,6 +7999,35 @@ impl OwnerBackend for PostgresOwnerBackend {
         &self,
         req: CreateAgentQuestionRecord,
     ) -> Result<AgentQuestionItem, OwnerError> {
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+        if req.source_kind == AgentQuestionSourceKind::Comms
+            && let Some(ref room_id) = req.comms_room_id
+        {
+            let room_row = sqlx::query(
+                "SELECT status FROM agent_comms_rooms WHERE org_id = $1 AND id = $2 FOR UPDATE",
+            )
+            .bind(req.org_id.as_str())
+            .bind(room_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+            let Some(room_row) = room_row else {
+                return Err(OwnerError::NotFound("comms room not found"));
+            };
+            let status_raw: String = room_row
+                .try_get("status")
+                .map_err(|e| map_db_err(e.into()))?;
+            if status_raw == "closed" {
+                return Err(OwnerError::Conflict(COMMS_ERR_ROOM_CLOSED));
+            }
+        }
+
         let questions_json =
             serde_json::to_value(&req.questions).map_err(|_| OwnerError::Internal)?;
         let row = sqlx::query(
@@ -7952,10 +8069,11 @@ impl OwnerBackend for PostgresOwnerBackend {
         .bind(&req.title)
         .bind(req.context.as_deref())
         .bind(questions_json)
-        .fetch_one(self.repos.pool())
+        .fetch_one(&mut *tx)
         .await
         .map_err(|e| map_db_err(map_write_error(e)))?;
 
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
         map_agent_question_row(&row).map_err(map_db_err)
     }
 
@@ -8187,28 +8305,119 @@ impl OwnerBackend for PostgresOwnerBackend {
         &self,
         org_id: &OrgId,
         question_id: &str,
-    ) -> Result<bool, OwnerError> {
-        let res = sqlx::query(
-            r#"
-            UPDATE agent_questions
-            SET
-                status = 'pending',
-                answers_json = NULL,
-                answer_note = NULL,
-                answered_by_user_id = NULL,
-                answered_at = NULL,
-                updated_at = NOW()
-            WHERE org_id = $1
-              AND id = $2
-              AND status = 'answered'
-            "#,
+    ) -> Result<Option<AgentQuestionItem>, OwnerError> {
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+        // Read `source_kind` + `comms_room_id` first so we can lock `agent_comms_rooms` BEFORE
+        // updating `agent_questions` (matching `close_comms_room` / `create_agent_question` lock
+        // order and preventing deadlocks).
+        let meta_row = sqlx::query(
+            "SELECT source_kind, comms_room_id FROM agent_questions WHERE org_id = $1 AND id = $2",
         )
         .bind(org_id.as_str())
         .bind(question_id)
-        .execute(self.repos.pool())
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(|e| map_db_err(map_write_error(e)))?;
-        Ok(res.rows_affected() > 0)
+        .map_err(|e| map_db_err(e.into()))?;
+        let Some(meta_row) = meta_row else {
+            return Ok(None);
+        };
+        let source_kind: String = meta_row
+            .try_get("source_kind")
+            .map_err(|e| map_db_err(e.into()))?;
+        let comms_room_id: Option<String> = meta_row
+            .try_get("comms_room_id")
+            .map_err(|e| map_db_err(e.into()))?;
+
+        let room_closed_or_missing = if source_kind == "comms" {
+            if let Some(ref room_id) = comms_room_id {
+                let room_row = sqlx::query(
+                    "SELECT status FROM agent_comms_rooms WHERE org_id = $1 AND id = $2 FOR SHARE",
+                )
+                .bind(org_id.as_str())
+                .bind(room_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_db_err(e.into()))?;
+                match room_row {
+                    Some(row) => {
+                        let status: String =
+                            row.try_get("status").map_err(|e| map_db_err(e.into()))?;
+                        status == "closed"
+                    }
+                    None => true,
+                }
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+
+        let row = if room_closed_or_missing {
+            sqlx::query(
+                r#"
+                UPDATE agent_questions
+                SET
+                    status = 'dismissed',
+                    answers_json = NULL,
+                    answer_note = NULL,
+                    answered_by_user_id = NULL,
+                    answered_at = COALESCE(answered_at, NOW()),
+                    updated_at = GREATEST(updated_at + interval '1 microsecond', NOW())
+                WHERE org_id = $1
+                  AND id = $2
+                  AND status = 'answered'
+                RETURNING
+                    id, org_id, source_kind, chat_session_id, comms_room_id, comms_room_title,
+                    turn_id, escalation_card_id, asked_by_agent_id, asked_by_agent_name,
+                    title, context, questions_json, status, answers_json, answer_note,
+                    answered_at, created_at, updated_at
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(question_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(map_write_error(e)))?
+        } else {
+            sqlx::query(
+                r#"
+                UPDATE agent_questions
+                SET
+                    status = 'pending',
+                    answers_json = NULL,
+                    answer_note = NULL,
+                    answered_by_user_id = NULL,
+                    answered_at = NULL,
+                    updated_at = GREATEST(updated_at + interval '1 microsecond', NOW())
+                WHERE org_id = $1
+                  AND id = $2
+                  AND status = 'answered'
+                RETURNING
+                    id, org_id, source_kind, chat_session_id, comms_room_id, comms_room_title,
+                    turn_id, escalation_card_id, asked_by_agent_id, asked_by_agent_name,
+                    title, context, questions_json, status, answers_json, answer_note,
+                    answered_at, created_at, updated_at
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(question_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(map_write_error(e)))?
+        };
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        row.as_ref()
+            .map(map_agent_question_row)
+            .transpose()
+            .map_err(map_db_err)
     }
 }
 

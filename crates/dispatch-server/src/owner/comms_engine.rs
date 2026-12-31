@@ -2381,6 +2381,21 @@ impl CommsRuntimeEngine {
                     room_id,
                     worker.comms_turn_id.as_ref(),
                 );
+                if let Some(ref card_id) = room.escalation_card_id {
+                    self.backfill_missing_escalation_question(
+                        owner,
+                        chat_runtime,
+                        worker,
+                        &room,
+                        agent.name(),
+                        card_id,
+                        &reason_bounded,
+                        &question_text,
+                        &cleaned_options,
+                        req.recommended_option.as_deref(),
+                    )
+                    .await;
+                }
                 let summary = self
                     .build_single_room_summary(backend.as_ref(), &worker.org_id, &room)
                     .await?;
@@ -2486,7 +2501,6 @@ impl CommsRuntimeEngine {
             (None, json!({}))
         };
 
-        let question_id = generate_question_id()?;
         let escalated = backend
             .escalate_comms_room(&EscalateCommsRoomInput {
                 org_id: worker.org_id.clone(),
@@ -2533,71 +2547,33 @@ impl CommsRuntimeEngine {
             // Create a structured `agent_question` paired with this escalation so it surfaces
             // inline in `/comms`, bridges into the originating `/chat` session, and projects
             // cleanly in `/inbox`.
-            let prompts = build_escalation_question_prompt(
+            self.create_and_emit_escalation_question(
+                owner,
+                chat_runtime,
+                worker,
+                &escalated.room,
+                agent.name(),
+                escalated.escalation_card_id.clone(),
+                &reason_bounded,
                 &question_text,
                 &cleaned_options,
                 req.recommended_option.as_deref(),
-            );
-            match backend
-                .create_agent_question(CreateAgentQuestionRecord {
-                    id: question_id,
-                    org_id: worker.org_id.clone(),
-                    source_kind: AgentQuestionSourceKind::Comms,
-                    chat_session_id: room.parent_chat_session_id.clone(),
-                    comms_room_id: Some(room_id.clone()),
-                    comms_room_title: Some(room.title.clone()),
-                    turn_id: worker
-                        .comms_turn_id
-                        .as_ref()
-                        .map(|id| id.as_str().to_string()),
-                    escalation_card_id: escalated.escalation_card_id.clone(),
-                    asked_by_agent_id: worker.agent_id.clone(),
-                    asked_by_agent_name: agent.name().to_string(),
-                    title: room.title.clone(),
-                    context: Some(reason_bounded),
-                    questions: prompts,
-                })
-                .await
-            {
-                Ok(created_q) => {
-                    let _ = self
-                        .record_and_publish_event(
-                            backend.as_ref(),
-                            &worker.org_id,
-                            room_id,
-                            worker.comms_turn_id.clone(),
-                            "question_requested",
-                            json!({
-                                "question_id": created_q.id,
-                                "room_id": room_id,
-                                "status": escalated.room.status,
-                                "escalation_card_id": created_q.escalation_card_id,
-                                "question": created_q,
-                            }),
-                        )
-                        .await;
-
-                    if let Some(ref origin_sid) = room.parent_chat_session_id {
-                        emit_chat_question_requested(
-                            owner,
-                            chat_runtime,
-                            &worker.org_id,
-                            origin_sid,
-                            &created_q,
-                        )
-                        .await;
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        org_id = %worker.org_id,
-                        room_id = %room_id,
-                        card_id = ?escalated.escalation_card_id,
-                        error = ?err,
-                        "failed to create inline agent_question for comms room escalation"
-                    );
-                }
-            }
+            )
+            .await;
+        } else if let Some(ref card_id) = escalated.escalation_card_id {
+            self.backfill_missing_escalation_question(
+                owner,
+                chat_runtime,
+                worker,
+                &escalated.room,
+                agent.name(),
+                card_id,
+                &reason_bounded,
+                &question_text,
+                &cleaned_options,
+                req.recommended_option.as_deref(),
+            )
+            .await;
         }
 
         let summary = self
@@ -2607,6 +2583,143 @@ impl CommsRuntimeEngine {
             room: summary,
             escalation_card_id: escalated.escalation_card_id,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn backfill_missing_escalation_question(
+        &self,
+        owner: &OwnerService,
+        chat_runtime: &ChatRuntimeEngine,
+        worker: &WorkerPrincipal,
+        room: &CommsRoomRecord,
+        asked_by_agent_name: &str,
+        card_id: &DecisionCardId,
+        reason_bounded: &str,
+        question_text: &str,
+        cleaned_options: &[String],
+        recommended_option: Option<&str>,
+    ) {
+        let backend = owner.backend();
+        if !matches!(
+            backend
+                .find_agent_question_by_escalation_card(&worker.org_id, card_id)
+                .await,
+            Ok(None)
+        ) {
+            return;
+        }
+        let (card_question, card_options) = match backend
+            .get_decision_card_record(&worker.org_id, card_id)
+            .await
+        {
+            Ok(Some(rec)) => {
+                if !rec.card.is_pending() {
+                    return;
+                }
+                match rec.card.kind() {
+                    DecisionCardKind::ClarificationQuestion { question, options } => {
+                        (question.clone(), options.clone())
+                    }
+                    _ => (question_text.to_string(), cleaned_options.to_vec()),
+                }
+            }
+            _ => (question_text.to_string(), cleaned_options.to_vec()),
+        };
+        self.create_and_emit_escalation_question(
+            owner,
+            chat_runtime,
+            worker,
+            room,
+            asked_by_agent_name,
+            Some(card_id.clone()),
+            room.pause_reason.as_deref().unwrap_or(reason_bounded),
+            &card_question,
+            &card_options,
+            recommended_option,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_and_emit_escalation_question(
+        &self,
+        owner: &OwnerService,
+        chat_runtime: &ChatRuntimeEngine,
+        worker: &WorkerPrincipal,
+        room: &CommsRoomRecord,
+        asked_by_agent_name: &str,
+        escalation_card_id: Option<DecisionCardId>,
+        reason_bounded: &str,
+        question_text: &str,
+        cleaned_options: &[String],
+        recommended_option: Option<&str>,
+    ) {
+        let Ok(question_id) = generate_question_id() else {
+            return;
+        };
+        let backend = owner.backend();
+        let prompts =
+            build_escalation_question_prompt(question_text, cleaned_options, recommended_option);
+        match backend
+            .create_agent_question(CreateAgentQuestionRecord {
+                id: question_id,
+                org_id: worker.org_id.clone(),
+                source_kind: AgentQuestionSourceKind::Comms,
+                chat_session_id: room.parent_chat_session_id.clone(),
+                comms_room_id: Some(room.id.clone()),
+                comms_room_title: Some(room.title.clone()),
+                turn_id: worker
+                    .comms_turn_id
+                    .as_ref()
+                    .map(|id| id.as_str().to_string()),
+                escalation_card_id: escalation_card_id.clone(),
+                asked_by_agent_id: worker.agent_id.clone(),
+                asked_by_agent_name: asked_by_agent_name.to_string(),
+                title: room.title.clone(),
+                context: Some(reason_bounded.to_string()),
+                questions: prompts,
+            })
+            .await
+        {
+            Ok(created_q) => {
+                let _ = self
+                    .record_and_publish_event(
+                        backend.as_ref(),
+                        &worker.org_id,
+                        &room.id,
+                        worker.comms_turn_id.clone(),
+                        "question_requested",
+                        json!({
+                            "question_id": created_q.id,
+                            "room_id": room.id,
+                            "status": room.status,
+                            "escalation_card_id": created_q.escalation_card_id,
+                            "question": created_q,
+                        }),
+                    )
+                    .await;
+
+                if let Some(ref origin_sid) = room.parent_chat_session_id {
+                    emit_chat_question_requested(
+                        owner,
+                        chat_runtime,
+                        &worker.org_id,
+                        origin_sid,
+                        &created_q,
+                    )
+                    .await;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    org_id = %worker.org_id,
+                    room_id = %room.id,
+                    card_id = ?escalation_card_id,
+                    error = ?err,
+                    "failed to create inline agent_question for comms room escalation"
+                );
+            }
+        }
     }
 
     fn mark_active_turn_room_action(
