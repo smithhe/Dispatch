@@ -692,6 +692,12 @@
       "AgentPulseSummary": {
         "description": "Agent presence summary across the organization.",
         "properties": {
+          "active_activities": {
+            "items": {
+              "$ref": "#/components/schemas/LiveActivitySummary"
+            },
+            "type": "array"
+          },
           "active_executions": {
             "items": {
               "$ref": "#/components/schemas/ActiveExecutionSummary"
@@ -3942,6 +3948,71 @@
         ],
         "type": "object"
       },
+      "LiveActivityKind": {
+        "description": "Category of live agent activity across Tickets, `/chat`, and `/comms` rooms.",
+        "enum": [
+          "ticket",
+          "chat",
+          "comms"
+        ],
+        "type": "string"
+      },
+      "LiveActivitySummary": {
+        "description": "Unified live activity entry surfaced across Tickets, `/chat` turns, and `/comms` room turns.",
+        "properties": {
+          "agent_id": {
+            "$ref": "#/components/schemas/AgentId"
+          },
+          "agent_name": {
+            "type": "string"
+          },
+          "chat_session_id": {
+            "$ref": "#/components/schemas/ChatSessionId"
+          },
+          "comms_room_id": {
+            "$ref": "#/components/schemas/RoomId"
+          },
+          "hold_reason": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/LiveActivityKind"
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId"
+          },
+          "runtime": {
+            "$ref": "#/components/schemas/RuntimeKind"
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "ticket_id": {
+            "$ref": "#/components/schemas/TicketId"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "title",
+          "agent_id",
+          "agent_name",
+          "runtime",
+          "status",
+          "started_at"
+        ],
+        "type": "object"
+      },
       "LogoutResponse": {
         "description": "Confirmation returned when revoking the active owner session.",
         "properties": {
@@ -4195,6 +4266,9 @@
       "OwnerAgentDetail": {
         "description": "Detailed persistent agent roster entry returned by `GET /api/v1/agents` and `PATCH /api/v1/agents/{agent_id}`.",
         "properties": {
+          "active_activity": {
+            "$ref": "#/components/schemas/LiveActivitySummary"
+          },
           "active_execution": {
             "$ref": "#/components/schemas/ActiveExecutionSummary"
           },
@@ -4313,6 +4387,9 @@
       "OwnerAgentSummary": {
         "description": "Agent summary exposed for Agent Pulse and board filter selectors.",
         "properties": {
+          "active_activity_kind": {
+            "$ref": "#/components/schemas/LiveActivityKind"
+          },
           "active_ticket_id": {
             "$ref": "#/components/schemas/TicketId"
           },

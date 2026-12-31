@@ -5,6 +5,7 @@ import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import { ModalLayer } from "../components/ModalLayer";
 import { SensitiveText } from "../components/SensitiveText";
+import { ActivityKindIcon } from "../components/ActivityKindIcon";
 import { AgentChatPanel } from "../components/AgentChatPanel";
 import { AgentHarnessAuthCard } from "../components/AgentHarnessAuthCard";
 import {
@@ -23,11 +24,16 @@ import {
 } from "../lib/chatRuntime";
 import {
   formatAgentInitials,
-  formatOutcomeLabel,
   formatRelativeTime,
   formatRuntimeLabel,
 } from "../lib/format";
 import { formatAgentRoleLabel } from "../lib/formatRole";
+import {
+  agentActivity,
+  describeLiveActivityStatus,
+  LIVE_ACTIVITY_KIND_LABELS,
+  liveActivityTarget,
+} from "../lib/liveActivity";
 import {
   formatModelDisplayLabel,
   parseModelCatalog,
@@ -156,6 +162,8 @@ export function AgentsTeamsView({
     queryKey: ["agents-teams"],
     queryFn: ({ signal }) => api.listAgentsAndTeams(undefined, signal),
     staleTime: 15_000,
+    refetchInterval: 20_000,
+    refetchIntervalInBackground: false,
     retry: false,
   });
 
@@ -503,7 +511,7 @@ export function AgentsTeamsView({
     chatAgentId !== null ? (agentsById.get(chatAgentId) ?? null) : null;
   const busyCount = agents.filter((a) => a.presence === "busy").length;
   const holdCount = agents.filter(
-    (a) => a.active_execution?.outcome === "unknown_hold",
+    (a) => agentActivity(a)?.status === "held",
   ).length;
 
   function renderAgentSettings(agent: OwnerAgentDetail) {
@@ -1496,10 +1504,14 @@ export function AgentsTeamsView({
                         ? agentsById.get(agent.reports_to)
                         : undefined;
                       const activeTokens = agent.tokens.filter((t) => t.active);
-                      const isHold =
-                        agent.active_execution?.outcome === "unknown_hold";
+                      const activity = agentActivity(agent);
+                      const activityStatus =
+                        activity && describeLiveActivityStatus(activity.status);
+                      const activityTarget =
+                        activity && liveActivityTarget(activity);
+                      const isHold = activityStatus?.tone === "danger";
                       const elapsed = formatElapsedCompact(
-                        agent.active_execution?.started_at,
+                        activity?.started_at,
                       );
 
                       return (
@@ -1510,7 +1522,9 @@ export function AgentsTeamsView({
                               ? " roster-card-hold"
                               : agent.presence === "busy"
                                 ? " roster-card-busy"
-                                : ""
+                                : agent.presence === "idle"
+                                  ? " roster-card-idle"
+                                  : ""
                           }`}
                           aria-label={`Agent ${agent.name}`}
                         >
@@ -1569,30 +1583,24 @@ export function AgentsTeamsView({
                             </div>
                           </div>
 
-                          {agent.active_execution ? (
+                          {activity && activityStatus ? (
                             <button
                               type="button"
-                              className={`roster-exec-card${isHold ? " is-hold" : ""}`}
-                              onClick={() =>
-                                void navigate({
-                                  to: "/board",
-                                  search: {
-                                    ticket: agent.active_execution!.ticket_id,
-                                  },
-                                })
-                              }
+                              className={`roster-exec-card tone-${activityStatus.tone}`}
+                              disabled={!activityTarget}
+                              onClick={() => {
+                                if (activityTarget) {
+                                  void navigate(activityTarget);
+                                }
+                              }}
                             >
                               <div className="roster-exec-top">
-                                <span
-                                  className={`roster-exec-status${isHold ? " is-hold" : ""}`}
-                                >
+                                <span className="roster-exec-status">
                                   <span
                                     className="roster-exec-dot"
                                     aria-hidden="true"
                                   />
-                                  {formatOutcomeLabel(
-                                    agent.active_execution.outcome,
-                                  )}
+                                  {activityStatus.label}
                                 </span>
                                 <span className="roster-exec-right">
                                   {elapsed ? (
@@ -1609,11 +1617,16 @@ export function AgentsTeamsView({
                                 </span>
                               </div>
                               <div className="roster-exec-title">
-                                {agent.active_execution.ticket_title}
+                                <span className="roster-exec-source">
+                                  <ActivityKindIcon kind={activity.kind} />
+                                  {LIVE_ACTIVITY_KIND_LABELS[activity.kind]}
+                                  {" · "}
+                                </span>
+                                <span>{activity.title}</span>
                               </div>
-                              {agent.active_execution.hold_reason ? (
+                              {activity.hold_reason ? (
                                 <div className="roster-exec-hold-reason">
-                                  {agent.active_execution.hold_reason}
+                                  {activity.hold_reason}
                                 </div>
                               ) : null}
                             </button>

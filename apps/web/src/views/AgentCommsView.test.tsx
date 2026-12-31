@@ -5267,6 +5267,54 @@ describe("Shared comms event stream", () => {
     expect(close).toHaveBeenCalledTimes(1);
   });
 
+  it("refreshes the Inbox once per approval that has a card, also while on /comms", async () => {
+    const shell = renderShell(`/comms?room=${ROOM_ID}`);
+    await streamOpened(shell.client);
+    await screen.findByRole("textbox", { name: /message/i });
+
+    const invalidate = vi.spyOn(QueryClient.prototype, "invalidateQueries");
+    onTestFinished(() => invalidate.mockRestore());
+    const refreshesOf = (key: string) =>
+      invalidate.mock.calls.filter(([f]) => f?.queryKey?.[0] === key).length;
+
+    shell.emit("approval_requested", {
+      decision_card_id: "card_1",
+      backed_by_inbox: false,
+    });
+    shell.emit("approval_resolved", {});
+    expect(refreshesOf("inbox")).toBe(0);
+
+    shell.emit("approval_requested", {
+      decision_card_id: "card_2",
+      backed_by_inbox: true,
+    });
+    for (const key of ["inbox", "decision-cards"]) {
+      expect(refreshesOf(key)).toBe(1);
+    }
+    shell.emit("approval_resolved", { decision_card_id: "card_2" });
+    for (const key of ["inbox", "decision-cards"]) {
+      expect(refreshesOf(key)).toBe(2);
+    }
+    // The Dashboard is refreshed once for the burst.
+    expect(refreshesOf("dashboard")).toBe(0);
+    await waitFor(() => expect(refreshesOf("dashboard")).toBe(1));
+  });
+
+  it("refetches the open room on lag even when its first snapshot was outdated before /comms opened", async () => {
+    const shell = renderShell("/chat");
+    await streamOpened(shell.client);
+    shell.emitSnapshot();
+    shell.emit("message_posted");
+
+    await userEvent.setup().click(navLink(/^Agent Comms/));
+    await screen.findByRole("textbox", { name: /message/i });
+    const { mock } = vi.mocked(shell.client.getCommsRoomDetail);
+    const before = mock.calls.length;
+    // Identical to the cached room, so only lag recovery explains a refetch.
+    shell.emitSnapshot();
+    await waitFor(() => expect(mock.calls.length).toBeGreaterThan(before));
+  });
+
   it("reopens a stream that gave up once /comms is opened", async () => {
     const shell = renderShell("/chat");
     await streamOpened(shell.client);
@@ -5344,6 +5392,33 @@ describe("createCommsStreamHub", () => {
           }
         : {},
     created_at: "2026-12-27T18:00:00Z",
+  });
+
+  it("tells lag-recovery snapshots from the greeting of each connection", () => {
+    const hub = createCommsStreamHub();
+    const onEvent = vi.fn();
+    hub.subscribe({ onEvent });
+    const snapshotIsRecovery = (room_id: string) => {
+      const returned = hub.publishEvent(event("room_snapshot", room_id));
+      expect(onEvent.mock.lastCall![1]).toBe(returned);
+      return returned;
+    };
+
+    expect(snapshotIsRecovery("room_1")).toBe(false);
+    expect(snapshotIsRecovery("room_2")).toBe(false);
+    // A repeat ends the greeting, and so does any live event.
+    expect(snapshotIsRecovery("room_1")).toBe(true);
+    expect(snapshotIsRecovery("room_new")).toBe(true);
+    for (const startOver of [
+      () => hub.reset(),
+      () => hub.publishState("reconnecting"),
+      () => hub.publishState("error"),
+    ]) {
+      startOver();
+      expect(snapshotIsRecovery("room_1")).toBe(false);
+      expect(hub.publishEvent(event("turn_started", "room_1"))).toBe(false);
+      expect(snapshotIsRecovery("room_new")).toBe(true);
+    }
   });
 
   it("replays state and current snapshots to late listeners until they are outdated", () => {

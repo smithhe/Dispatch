@@ -9443,3 +9443,560 @@ async fn migration_0015_agent_comms_rooms_and_team_leads_postgres_parity() {
 
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn postgres_owner_backend_active_turn_context_queries_match_presence_semantics() {
+    use dispatch_core::{
+        ChatMessageId, ChatScopeKind, ChatSessionId, ChatSessionStatus, ChatTurnId, ChatTurnMode,
+        ChatTurnStatus, CommsMessageSenderKind, CommsRoomKind, CommsRoomStatus, CommsTurnStatus,
+        RoomId, RoomMessageId, RoomTurnId,
+    };
+    use dispatch_server::owner::OwnerBackend as _;
+    use dispatch_server::owner::backend::{
+        AppendCommsMessageInput, ChatSessionMutation, CommsParticipantRecord, CommsRoomRecord,
+        CompleteChatTurnInput, CompleteCommsTurnInput, EnqueueChatTurnInput, EnqueueCommsTurnInput,
+        NewChatSessionInput, NewCommsRoomInput,
+    };
+
+    let Some(db) = TestDb::setup().await else {
+        return;
+    };
+    let repos = db.repos();
+    let backend = dispatch_server::owner::PostgresOwnerBackend::new(repos.clone());
+    let now = Utc::now();
+
+    let org_a = OrgId::new("org_pg_presence_a").unwrap();
+    let org_b = OrgId::new("org_pg_presence_b").unwrap();
+    let team_a = TeamId::new("team_pg_pres_a").unwrap();
+    let team_b = TeamId::new("team_pg_pres_b").unwrap();
+    let agent_a = AgentId::new("agent_pg_pres_a").unwrap();
+    let agent_b = AgentId::new("agent_pg_pres_b").unwrap();
+    let product_a = ProductId::new("prod_pg_pres_a").unwrap();
+    let project_a = ProjectId::new("proj_pg_pres_a").unwrap();
+    let ticket_a = TicketId::new("tkt_pg_pres_a").unwrap();
+
+    repos
+        .roster()
+        .create_organization(&Organization::new(org_a.clone(), "Pres A", "pres-a").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_organization(&Organization::new(org_b.clone(), "Pres B", "pres-b").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_team(&Team::new(team_a.clone(), org_a.clone(), "Alpha", "ALP").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_team(&Team::new(team_b.clone(), org_b.clone(), "Beta", "BET").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_agent(
+            &Agent::new(
+                agent_a.clone(),
+                org_a.clone(),
+                team_a,
+                "Agent A",
+                "engineer",
+                RuntimeKind::Codex,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_agent(
+            &Agent::new(
+                agent_b.clone(),
+                org_b.clone(),
+                team_b,
+                "Agent B",
+                "engineer",
+                RuntimeKind::Codex,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    repos
+        .policy()
+        .create_product_with_policy(
+            &sample_product(&org_a, &product_a),
+            &sample_product_policy(&org_a, &product_a),
+            &[],
+        )
+        .await
+        .unwrap();
+    repos
+        .work()
+        .create_project(&ProjectRecord {
+            id: project_a.clone(),
+            org_id: org_a.clone(),
+            product_id: product_a.clone(),
+            title: "Presence Project".into(),
+            description: "Presence parity".into(),
+            status: ProjectStatus::Active,
+            usage: ProjectUsage::default(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    repos
+        .work()
+        .create_ticket(&TicketRecord {
+            id: ticket_a.clone(),
+            org_id: org_a.clone(),
+            product_id: product_a.clone(),
+            project_id: project_a.clone(),
+            parent_ticket_id: None,
+            assigned_agent_id: None,
+            linear_issue_id: None,
+            title: "Presence Ticket".into(),
+            description: String::new(),
+            workflow: TicketWorkflow::new(TicketStage::Ready).unwrap(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    // --- Chat sessions & turns ---
+    let chat_s1 = ChatSessionId::new("chat_pg_pres_1").unwrap();
+    let chat_s2 = ChatSessionId::new("chat_pg_pres_2").unwrap();
+    let chat_b = ChatSessionId::new("chat_pg_pres_b").unwrap();
+
+    backend
+        .create_chat_session(&NewChatSessionInput {
+            id: chat_s1.clone(),
+            org_id: org_a.clone(),
+            agent_id: agent_a.clone(),
+            scope_kind: ChatScopeKind::Ticket,
+            product_id: Some(product_a.clone()),
+            project_id: Some(project_a.clone()),
+            ticket_id: Some(ticket_a.clone()),
+            title: "Scoped Active Chat".into(),
+            pinned: false,
+            repository: None,
+            base_ref: None,
+            autonomy_override: None,
+        })
+        .await
+        .unwrap();
+    backend
+        .create_chat_session(&NewChatSessionInput {
+            id: chat_s2.clone(),
+            org_id: org_a.clone(),
+            agent_id: agent_a.clone(),
+            scope_kind: ChatScopeKind::Workspace,
+            product_id: None,
+            project_id: None,
+            ticket_id: None,
+            title: "Archived Chat".into(),
+            pinned: false,
+            repository: None,
+            base_ref: None,
+            autonomy_override: None,
+        })
+        .await
+        .unwrap();
+    backend
+        .create_chat_session(&NewChatSessionInput {
+            id: chat_b.clone(),
+            org_id: org_b.clone(),
+            agent_id: agent_b.clone(),
+            scope_kind: ChatScopeKind::Workspace,
+            product_id: None,
+            project_id: None,
+            ticket_id: None,
+            title: "Other Org Chat".into(),
+            pinned: false,
+            repository: None,
+            base_ref: None,
+            autonomy_override: None,
+        })
+        .await
+        .unwrap();
+
+    // s1: turn1 completed, turn2 running, turn3 queued (ordered by session_id ASC, turn_seq ASC).
+    let ct_done = ChatTurnId::new("cturn_pg_done").unwrap();
+    let ct_run = ChatTurnId::new("cturn_pg_run").unwrap();
+    let ct_queued = ChatTurnId::new("cturn_pg_queued").unwrap();
+    for (tid, mid, text) in [
+        (&ct_done, "cmsg_pg_done", "first"),
+        (&ct_run, "cmsg_pg_run", "second"),
+        (&ct_queued, "cmsg_pg_queued", "third"),
+    ] {
+        backend
+            .enqueue_chat_turn(&EnqueueChatTurnInput {
+                turn_id: tid.clone(),
+                owner_message_id: ChatMessageId::new(mid).unwrap(),
+                org_id: org_a.clone(),
+                session_id: chat_s1.clone(),
+                mode: ChatTurnMode::Send,
+                initial_status: ChatTurnStatus::Queued,
+                content: text.into(),
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        backend
+            .claim_next_queued_chat_turn(&org_a, &chat_s1)
+            .await
+            .unwrap()
+            .claimed
+            .unwrap()
+            .id,
+        ct_done
+    );
+    backend
+        .complete_chat_turn(&CompleteChatTurnInput {
+            org_id: org_a.clone(),
+            session_id: chat_s1.clone(),
+            turn_id: ct_done.clone(),
+            status: ChatTurnStatus::Completed,
+            agent_message: None,
+            checkpoint_ref: None,
+            error_summary: None,
+            mark_needs_attention: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        backend
+            .claim_next_queued_chat_turn(&org_a, &chat_s1)
+            .await
+            .unwrap()
+            .claimed
+            .unwrap()
+            .id,
+        ct_run
+    );
+
+    // s2: one running turn + one queued turn, then archive s2 -> running stays, queued excluded.
+    let ct_arch_run = ChatTurnId::new("cturn_pg_arch_run").unwrap();
+    let ct_arch_queued = ChatTurnId::new("cturn_pg_arch_queued").unwrap();
+    backend
+        .enqueue_chat_turn(&EnqueueChatTurnInput {
+            turn_id: ct_arch_run.clone(),
+            owner_message_id: ChatMessageId::new("cmsg_pg_arch_1").unwrap(),
+            org_id: org_a.clone(),
+            session_id: chat_s2.clone(),
+            mode: ChatTurnMode::Send,
+            initial_status: ChatTurnStatus::Queued,
+            content: "in-flight".into(),
+        })
+        .await
+        .unwrap();
+    backend
+        .enqueue_chat_turn(&EnqueueChatTurnInput {
+            turn_id: ct_arch_queued.clone(),
+            owner_message_id: ChatMessageId::new("cmsg_pg_arch_2").unwrap(),
+            org_id: org_a.clone(),
+            session_id: chat_s2.clone(),
+            mode: ChatTurnMode::Send,
+            initial_status: ChatTurnStatus::Queued,
+            content: "queued-behind".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        backend
+            .claim_next_queued_chat_turn(&org_a, &chat_s2)
+            .await
+            .unwrap()
+            .claimed
+            .unwrap()
+            .id,
+        ct_arch_run
+    );
+    backend
+        .mutate_chat_session(
+            &org_a,
+            &chat_s2,
+            &ChatSessionMutation {
+                status: Some(ChatSessionStatus::Archived),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // org_b: one queued turn to assert strict org isolation.
+    let ct_org_b = ChatTurnId::new("cturn_pg_org_b").unwrap();
+    backend
+        .enqueue_chat_turn(&EnqueueChatTurnInput {
+            turn_id: ct_org_b.clone(),
+            owner_message_id: ChatMessageId::new("cmsg_pg_org_b").unwrap(),
+            org_id: org_b.clone(),
+            session_id: chat_b.clone(),
+            mode: ChatTurnMode::Send,
+            initial_status: ChatTurnStatus::Queued,
+            content: "org b turn".into(),
+        })
+        .await
+        .unwrap();
+
+    let chat_ctx_a = backend
+        .list_active_chat_turns_with_context_for_org(&org_a)
+        .await
+        .unwrap();
+    let chat_ids_a: Vec<&str> = chat_ctx_a.iter().map(|c| c.turn.id.as_str()).collect();
+    assert_eq!(
+        chat_ids_a,
+        vec![ct_run.as_str(), ct_queued.as_str(), ct_arch_run.as_str()]
+    );
+    assert_eq!(chat_ctx_a[0].agent_id, agent_a);
+    assert_eq!(chat_ctx_a[0].session_title, "Scoped Active Chat");
+    assert_eq!(chat_ctx_a[0].project_id.as_ref(), Some(&project_a));
+    assert_eq!(chat_ctx_a[0].ticket_id.as_ref(), Some(&ticket_a));
+    assert_eq!(chat_ctx_a[2].session_title, "Archived Chat");
+    assert!(chat_ctx_a[2].project_id.is_none());
+
+    let chat_ctx_b = backend
+        .list_active_chat_turns_with_context_for_org(&org_b)
+        .await
+        .unwrap();
+    assert_eq!(chat_ctx_b.len(), 1);
+    assert_eq!(chat_ctx_b[0].turn.id, ct_org_b);
+
+    // --- Comms rooms & turns ---
+    let room_active = RoomId::new("room_pg_pres_active").unwrap();
+    let room_paused = RoomId::new("room_pg_pres_paused").unwrap();
+    let room_b = RoomId::new("room_pg_pres_b").unwrap();
+
+    for (rid, oid, aid, title, prod, proj, tkt) in [
+        (
+            &room_active,
+            &org_a,
+            &agent_a,
+            "Scoped Active Room",
+            Some(product_a.clone()),
+            Some(project_a.clone()),
+            Some(ticket_a.clone()),
+        ),
+        (
+            &room_paused,
+            &org_a,
+            &agent_a,
+            "Paused Room",
+            None,
+            None,
+            None,
+        ),
+        (
+            &room_b,
+            &org_b,
+            &agent_b,
+            "Other Org Room",
+            None,
+            None,
+            None,
+        ),
+    ] {
+        backend
+            .create_comms_room(&NewCommsRoomInput {
+                room: CommsRoomRecord {
+                    id: rid.clone(),
+                    org_id: oid.clone(),
+                    title: title.into(),
+                    topic: "Presence parity".into(),
+                    kind: CommsRoomKind::IntraTeam,
+                    status: CommsRoomStatus::Active,
+                    pause_reason: None,
+                    created_by_agent_id: None,
+                    created_by_owner: true,
+                    parent_chat_session_id: None,
+                    product_id: prod,
+                    project_id: proj,
+                    ticket_id: tkt,
+                    turn_count: 0,
+                    turn_limit: 20,
+                    escalation_card_id: None,
+                    created_at: now,
+                    updated_at: now,
+                    closed_at: None,
+                },
+                participants: vec![CommsParticipantRecord {
+                    room_id: rid.clone(),
+                    agent_id: aid.clone(),
+                    org_id: oid.clone(),
+                    invited_by_agent_id: None,
+                    invited_by_owner: true,
+                    joined_at: now,
+                }],
+            })
+            .await
+            .unwrap();
+    }
+
+    let msg_a1 = RoomMessageId::new("rmsg_pg_pres_a1").unwrap();
+    let msg_a2 = RoomMessageId::new("rmsg_pg_pres_a2").unwrap();
+    let msg_b1 = RoomMessageId::new("rmsg_pg_pres_b1").unwrap();
+    for (mid, oid, rid, aid) in [
+        (&msg_a1, &org_a, &room_active, &agent_a),
+        (&msg_a2, &org_a, &room_paused, &agent_a),
+        (&msg_b1, &org_b, &room_b, &agent_b),
+    ] {
+        backend
+            .append_comms_message(&AppendCommsMessageInput {
+                id: mid.clone(),
+                org_id: oid.clone(),
+                room_id: rid.clone(),
+                sender_kind: CommsMessageSenderKind::Owner,
+                sender_agent_id: None,
+                turn_id: None,
+                content: "check".into(),
+                mentioned_agent_ids: vec![aid.clone()],
+                model: None,
+                tool_summary_json: None,
+                resume_from_owner_input: false,
+                expected_escalation_card_id: None,
+                require_no_escalation_card: false,
+                allow_non_active_for_close: false,
+                delivery_events: Vec::new(),
+            })
+            .await
+            .unwrap();
+    }
+
+    // Active room: completed + running + queued.
+    let rt_done = RoomTurnId::new("rturn_pg_01_done").unwrap();
+    let rt_run = RoomTurnId::new("rturn_pg_02_run").unwrap();
+    let rt_queued = RoomTurnId::new("rturn_pg_03_queued").unwrap();
+    backend
+        .enqueue_comms_turns(&[
+            EnqueueCommsTurnInput {
+                id: rt_done.clone(),
+                org_id: org_a.clone(),
+                room_id: room_active.clone(),
+                target_agent_id: agent_a.clone(),
+                triggered_by_message_id: msg_a1.clone(),
+            },
+            EnqueueCommsTurnInput {
+                id: rt_run.clone(),
+                org_id: org_a.clone(),
+                room_id: room_active.clone(),
+                target_agent_id: agent_a.clone(),
+                triggered_by_message_id: msg_a1.clone(),
+            },
+            EnqueueCommsTurnInput {
+                id: rt_queued.clone(),
+                org_id: org_a.clone(),
+                room_id: room_active.clone(),
+                target_agent_id: agent_a.clone(),
+                triggered_by_message_id: msg_a1,
+            },
+        ])
+        .await
+        .unwrap();
+    assert!(matches!(
+        backend
+            .claim_next_queued_comms_turn(&org_a, &room_active)
+            .await
+            .unwrap(),
+        dispatch_server::owner::backend::ClaimNextCommsTurnResult::Claimed { .. }
+    ));
+    backend
+        .complete_comms_turn(&CompleteCommsTurnInput {
+            org_id: org_a.clone(),
+            room_id: room_active.clone(),
+            turn_id: rt_done.clone(),
+            status: CommsTurnStatus::Completed,
+            error_message: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        backend
+            .claim_next_queued_comms_turn(&org_a, &room_active)
+            .await
+            .unwrap(),
+        dispatch_server::owner::backend::ClaimNextCommsTurnResult::Claimed { .. }
+    ));
+
+    // Paused room: one running + one queued, then pause -> running stays, queued excluded.
+    let rt_paused_run = RoomTurnId::new("rturn_pg_04_paused_run").unwrap();
+    let rt_paused_queued = RoomTurnId::new("rturn_pg_05_paused_queued").unwrap();
+    backend
+        .enqueue_comms_turns(&[
+            EnqueueCommsTurnInput {
+                id: rt_paused_run.clone(),
+                org_id: org_a.clone(),
+                room_id: room_paused.clone(),
+                target_agent_id: agent_a.clone(),
+                triggered_by_message_id: msg_a2.clone(),
+            },
+            EnqueueCommsTurnInput {
+                id: rt_paused_queued.clone(),
+                org_id: org_a.clone(),
+                room_id: room_paused.clone(),
+                target_agent_id: agent_a.clone(),
+                triggered_by_message_id: msg_a2,
+            },
+        ])
+        .await
+        .unwrap();
+    assert!(matches!(
+        backend
+            .claim_next_queued_comms_turn(&org_a, &room_paused)
+            .await
+            .unwrap(),
+        dispatch_server::owner::backend::ClaimNextCommsTurnResult::Claimed { .. }
+    ));
+    backend
+        .pause_comms_room(
+            &org_a,
+            &room_paused,
+            CommsRoomStatus::Paused,
+            "Paused by owner",
+            None,
+        )
+        .await
+        .unwrap();
+
+    // org_b room: one queued turn for org isolation.
+    let rt_org_b = RoomTurnId::new("rturn_pg_06_org_b").unwrap();
+    backend
+        .enqueue_comms_turns(&[EnqueueCommsTurnInput {
+            id: rt_org_b.clone(),
+            org_id: org_b.clone(),
+            room_id: room_b.clone(),
+            target_agent_id: agent_b.clone(),
+            triggered_by_message_id: msg_b1,
+        }])
+        .await
+        .unwrap();
+
+    let comms_ctx_a = backend
+        .list_active_comms_turns_with_context_for_org(&org_a)
+        .await
+        .unwrap();
+    let comms_ids_a: Vec<&str> = comms_ctx_a.iter().map(|c| c.turn.id.as_str()).collect();
+    assert_eq!(
+        comms_ids_a,
+        vec![rt_run.as_str(), rt_queued.as_str(), rt_paused_run.as_str()]
+    );
+    assert_eq!(comms_ctx_a[0].room_title, "Scoped Active Room");
+    assert_eq!(comms_ctx_a[0].project_id.as_ref(), Some(&project_a));
+    assert_eq!(comms_ctx_a[0].ticket_id.as_ref(), Some(&ticket_a));
+    assert_eq!(comms_ctx_a[2].room_title, "Paused Room");
+    assert!(comms_ctx_a[2].project_id.is_none());
+
+    let comms_ctx_b = backend
+        .list_active_comms_turns_with_context_for_org(&org_b)
+        .await
+        .unwrap();
+    assert_eq!(comms_ctx_b.len(), 1);
+    assert_eq!(comms_ctx_b[0].turn.id, rt_org_b);
+
+    db.cleanup().await;
+}

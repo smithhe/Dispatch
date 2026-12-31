@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
+import { ActivityKindIcon } from "../components/ActivityKindIcon";
 import {
   formatProductStatusLabel,
   formatRelativeTime,
@@ -11,11 +12,14 @@ import {
   productStatusPillClass,
   resolveProductName,
 } from "../lib/format";
-import type {
-  ActiveExecutionSummary,
-  AttentionItem,
-  TicketStage,
-} from "../types";
+import {
+  describeLiveActivityStatus,
+  LIVE_ACTIVITY_KIND_LABELS,
+  liveActivityTarget,
+  pulseActivities,
+  type LiveActivityTone,
+} from "../lib/liveActivity";
+import type { AttentionItem, TicketStage } from "../types";
 
 const MAX_VISIBLE_ATTENTION = 5;
 
@@ -235,19 +239,6 @@ function agentInitials(name: string): string {
   return `${first.charAt(0)}${second.charAt(0)}`.toUpperCase();
 }
 
-function classifyExecution(exec: ActiveExecutionSummary): {
-  label: string;
-  tone: "running" | "danger" | "warning";
-} {
-  if (exec.outcome === "unknown_hold") {
-    return { label: "Hold", tone: "danger" };
-  }
-  if (exec.stop_requested || exec.outcome === "cancelling") {
-    return { label: "Stopping", tone: "warning" };
-  }
-  return { label: "Running", tone: "running" };
-}
-
 function stageSegmentClass(stage: TicketStage): string {
   switch (stage) {
     case "backlog":
@@ -363,22 +354,25 @@ export function DashboardView() {
       ? configuredRuntimes
       : data.agent_pulse.by_runtime;
 
-  const holdRunCount = data.agent_pulse.active_executions.filter(
-    (exec) => exec.outcome === "unknown_hold",
-  ).length;
-  const liveRunCount = data.agent_pulse.active_executions.length - holdRunCount;
-
-  const runningSummaryParts: string[] = [];
-  if (liveRunCount > 0) {
-    runningSummaryParts.push(`${liveRunCount} running`);
-  }
-  if (holdRunCount > 0) {
-    runningSummaryParts.push(
-      `${holdRunCount} ${holdRunCount === 1 ? "hold" : "holds"}`,
-    );
-  }
+  const activities = pulseActivities(data.agent_pulse);
+  const countActivities = (tone: LiveActivityTone) =>
+    activities.filter((a) => describeLiveActivityStatus(a.status).tone === tone)
+      .length;
+  const runningCount = countActivities("running");
+  const stoppingCount = countActivities("warning");
+  const queuedCount = countActivities("queued");
+  const holdRunCount = countActivities("danger");
+  const activeRunCount = runningCount + stoppingCount;
   const runningSummaryText =
-    runningSummaryParts.length > 0 ? runningSummaryParts.join(" · ") : "All idle";
+    [
+      [runningCount, "running"] as const,
+      [stoppingCount, "stopping"] as const,
+      [queuedCount, "queued"] as const,
+      [holdRunCount, "held"] as const,
+    ]
+      .filter(([count]) => count > 0)
+      .map(([count, label]) => `${count} ${label}`)
+      .join(" · ") || "All idle";
 
   const hasInboxItems =
     data.attention.pending_decisions +
@@ -869,12 +863,12 @@ export function DashboardView() {
                   className={`dash-live-pill${
                     holdRunCount > 0
                       ? " tone-danger"
-                      : liveRunCount > 0
+                      : activeRunCount > 0
                         ? " tone-running"
                         : ""
                   }`}
                 >
-                  {liveRunCount > 0 ? (
+                  {activeRunCount > 0 ? (
                     <span className="dash-live-pill-dot" aria-hidden="true" />
                   ) : null}
                   {runningSummaryText}
@@ -890,7 +884,7 @@ export function DashboardView() {
             </div>
 
             <div className="dash-run-body">
-              {data.agent_pulse.active_executions.length === 0 ? (
+              {activities.length === 0 ? (
                 <div className="dash-run-empty">
                   <span className="dash-run-empty-icon" aria-hidden="true">
                     <svg
@@ -928,98 +922,106 @@ export function DashboardView() {
                 </div>
               ) : (
                 <div className="dash-run-list" role="list">
-                  {data.agent_pulse.active_executions.map((exec) => {
-                    const status = classifyExecution(exec);
-                    const elapsed = formatElapsedShort(exec.started_at);
+                  {activities.map((item) => {
+                    const status = describeLiveActivityStatus(item.status);
+                    const elapsed = formatElapsedShort(item.started_at);
+                    const since = `${
+                      status.tone === "queued" ? "Queued" : "Started"
+                    } ${formatRelativeTime(item.started_at)}`;
+                    const target = liveActivityTarget(item);
                     return (
-                      <button
-                        key={exec.execution_id}
-                        type="button"
-                        role="listitem"
-                        className={`dash-run-card tone-${status.tone}`}
-                        onClick={() =>
-                          void navigate({
-                            to: "/board",
-                            search: { ticket: exec.ticket_id },
-                          })
-                        }
-                      >
-                        <div className="dash-run-card-top">
-                          <div className="dash-run-title-wrap">
-                            <span
-                              className={`dash-run-beacon tone-${status.tone}`}
-                              aria-hidden="true"
-                            />
-                            <span className="dash-run-title">
-                              {exec.ticket_title}
-                            </span>
-                          </div>
-                          <div className="dash-run-status-wrap">
-                            {status.tone === "running" ? (
+                      <div key={`${item.kind}:${item.id}`} role="listitem">
+                        <button
+                          type="button"
+                          className={`dash-run-card tone-${status.tone}`}
+                          disabled={!target}
+                          onClick={() => {
+                            if (target) void navigate(target);
+                          }}
+                        >
+                          <div className="dash-run-card-top">
+                            <div className="dash-run-title-wrap">
                               <span
-                                className="dash-run-elapsed"
-                                title={`Started ${formatRelativeTime(exec.started_at)}`}
-                              >
-                                {elapsed || formatRelativeTime(exec.started_at)}
+                                className={`dash-run-beacon tone-${status.tone}`}
+                                aria-hidden="true"
+                              />
+                              <span className="dash-run-title">
+                                {item.title}
                               </span>
-                            ) : (
+                            </div>
+                            <div className="dash-run-status-wrap">
+                              {status.tone === "running" ? (
+                                <span
+                                  className="dash-run-elapsed"
+                                  title={since}
+                                >
+                                  {elapsed || formatRelativeTime(item.started_at)}
+                                </span>
+                              ) : (
+                                <span
+                                  className={`dash-tag tone-${status.tone}`}
+                                  title={since}
+                                >
+                                  {status.label}
+                                  {elapsed ? ` · ${elapsed}` : ""}
+                                </span>
+                              )}
+                              <span className="dash-chevron" aria-hidden="true">
+                                ›
+                              </span>
+                            </div>
+                          </div>
+
+                          {item.hold_reason ? (
+                            <div className="dash-run-hold-reason">
+                              <svg
+                                width="12"
+                                height="12"
+                                viewBox="0 0 16 16"
+                                fill="none"
+                                aria-hidden="true"
+                              >
+                                <path
+                                  d="M8 2.25 14 13H2L8 2.25Z"
+                                  stroke="currentColor"
+                                  strokeWidth="1.4"
+                                  strokeLinejoin="round"
+                                />
+                                <path
+                                  d="M8 6.25v3M8 11.25h.01"
+                                  stroke="currentColor"
+                                  strokeWidth="1.4"
+                                  strokeLinecap="round"
+                                />
+                              </svg>
+                              <span>{item.hold_reason}</span>
+                            </div>
+                          ) : null}
+
+                          <div className="dash-run-card-foot">
+                            <span className="dash-run-agent">
                               <span
-                                className={`dash-tag tone-${status.tone}`}
-                                title={`Started ${formatRelativeTime(exec.started_at)}`}
+                                className="dash-agent-monogram"
+                                aria-hidden="true"
                               >
-                                {status.label}
-                                {elapsed ? ` · ${elapsed}` : ""}
+                                {agentInitials(item.agent_name)}
                               </span>
-                            )}
-                            <span className="dash-chevron" aria-hidden="true">
-                              ›
+                              <span className="dash-run-agent-name">
+                                {item.agent_name}
+                              </span>
+                            </span>
+                            <span className="dash-run-origin">
+                              <span className="dash-run-runtime">
+                                {formatRuntimeLabel(item.runtime)}
+                              </span>
+                              <span className="dash-run-source">
+                                <ActivityKindIcon kind={item.kind} />
+                                {LIVE_ACTIVITY_KIND_LABELS[item.kind]}
+                              </span>
                             </span>
                           </div>
-                        </div>
-
-                        {exec.hold_reason ? (
-                          <div className="dash-run-hold-reason">
-                            <svg
-                              width="12"
-                              height="12"
-                              viewBox="0 0 16 16"
-                              fill="none"
-                              aria-hidden="true"
-                            >
-                              <path
-                                d="M8 2.25 14 13H2L8 2.25Z"
-                                stroke="currentColor"
-                                strokeWidth="1.4"
-                                strokeLinejoin="round"
-                              />
-                              <path
-                                d="M8 6.25v3M8 11.25h.01"
-                                stroke="currentColor"
-                                strokeWidth="1.4"
-                                strokeLinecap="round"
-                              />
-                            </svg>
-                            <span>{exec.hold_reason}</span>
-                          </div>
-                        ) : null}
-
-                        <div className="dash-run-card-foot">
-                          <span className="dash-run-agent">
-                            <span
-                              className="dash-agent-monogram"
-                              aria-hidden="true"
-                            >
-                              {agentInitials(exec.agent_name)}
-                            </span>
-                            <span className="dash-run-agent-name">
-                              {exec.agent_name}
-                            </span>
-                          </span>
-                          <span className="dash-run-runtime-badge">
-                            {formatRuntimeLabel(exec.runtime)}
-                          </span>
-                        </div>
-                      </button>
+                        </button>
+                      </div>
                     );
                   })}
                 </div>

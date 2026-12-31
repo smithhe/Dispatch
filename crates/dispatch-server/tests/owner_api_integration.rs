@@ -9833,3 +9833,1350 @@ async fn harness_gated_auto_approve_and_full_access_validation() {
         "auto_edit"
     );
 }
+
+#[tokio::test]
+async fn unified_live_presence_tracks_active_chat_turn_lifecycle() {
+    use dispatch_core::{
+        ChatMessageId, ChatScopeKind, ChatSessionId, ChatTurnId, ChatTurnMode, ChatTurnStatus,
+    };
+    use dispatch_server::owner::OwnerBackend;
+    use dispatch_server::owner::backend::{
+        CompleteChatTurnInput, EnqueueChatTurnInput, NewChatSessionInput,
+    };
+
+    let h = setup_harness().await;
+    let team_b = TeamId::new("team_beta").unwrap();
+    let agent_chat = AgentId::new("agent_beta_chat").unwrap();
+    h.backend
+        .seed_agent(
+            Agent::new(
+                agent_chat.clone(),
+                h.org_b.clone(),
+                team_b,
+                "Beta Chat Engineer",
+                "engineer",
+                RuntimeKind::Codex,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // Baseline: idle agent, zero active activities.
+    let (dash_idle_st, dash_idle) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/dashboard?org_id={}", h.org_b),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(dash_idle_st, StatusCode::OK);
+    assert_eq!(dash_idle["agent_pulse"]["busy"], 0);
+    assert_eq!(dash_idle["agent_pulse"]["idle"], 1);
+    assert_eq!(
+        dash_idle["agent_pulse"]["active_activities"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Create a workspace chat session and enqueue a queued turn.
+    let session_id = ChatSessionId::new("csess_live_1").unwrap();
+    h.backend
+        .create_chat_session(&NewChatSessionInput {
+            id: session_id.clone(),
+            org_id: h.org_b.clone(),
+            agent_id: agent_chat.clone(),
+            scope_kind: ChatScopeKind::Workspace,
+            product_id: None,
+            project_id: None,
+            ticket_id: None,
+            title: "Investigate API latency".into(),
+            pinned: false,
+            repository: None,
+            base_ref: None,
+            autonomy_override: None,
+        })
+        .await
+        .unwrap();
+
+    let turn_id = ChatTurnId::new("cturn_live_1").unwrap();
+    h.backend
+        .enqueue_chat_turn(&EnqueueChatTurnInput {
+            turn_id: turn_id.clone(),
+            owner_message_id: ChatMessageId::new("cmsg_live_1").unwrap(),
+            org_id: h.org_b.clone(),
+            session_id: session_id.clone(),
+            mode: ChatTurnMode::Send,
+            initial_status: ChatTurnStatus::Queued,
+            content: "Check p99 latency spikes".into(),
+        })
+        .await
+        .unwrap();
+
+    // Queued chat turn makes the agent busy in both /dashboard and /agents.
+    let (dash_q_st, dash_q) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/dashboard?org_id={}", h.org_b),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(dash_q_st, StatusCode::OK);
+    assert_eq!(dash_q["agent_pulse"]["busy"], 1);
+    assert_eq!(dash_q["agent_pulse"]["idle"], 0);
+    assert_eq!(dash_q["agent_pulse"]["online"], 1);
+    let codex_rt = dash_q["agent_pulse"]["by_runtime"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["runtime"] == "codex")
+        .unwrap();
+    assert_eq!(codex_rt["busy"], 1);
+    assert_eq!(codex_rt["idle"], 0);
+    let activities_q = dash_q["agent_pulse"]["active_activities"]
+        .as_array()
+        .unwrap();
+    assert_eq!(activities_q.len(), 1);
+    assert_eq!(activities_q[0]["id"], turn_id.as_str());
+    assert_eq!(activities_q[0]["kind"], "chat");
+    assert_eq!(activities_q[0]["title"], "Investigate API latency");
+    assert_eq!(activities_q[0]["agent_id"], agent_chat.as_str());
+    assert_eq!(activities_q[0]["agent_name"], "Beta Chat Engineer");
+    assert_eq!(activities_q[0]["runtime"], "codex");
+    assert_eq!(activities_q[0]["status"], "queued");
+    assert_eq!(activities_q[0]["chat_session_id"], session_id.as_str());
+    assert!(activities_q[0].get("ticket_id").is_none());
+    assert!(activities_q[0].get("comms_room_id").is_none());
+    assert_eq!(dash_q["agents"][0]["presence"], "busy");
+    assert_eq!(dash_q["agents"][0]["active_activity_kind"], "chat");
+
+    let (agents_q_st, agents_q) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/agents?org_id={}", h.org_b),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(agents_q_st, StatusCode::OK);
+    let agent_row_q = agents_q["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == agent_chat.as_str())
+        .unwrap();
+    assert_eq!(agent_row_q["presence"], "busy");
+    assert_eq!(agent_row_q["active_activity"]["kind"], "chat");
+    assert_eq!(agent_row_q["active_activity"]["status"], "queued");
+    assert_eq!(
+        agent_row_q["active_activity"]["chat_session_id"],
+        session_id.as_str()
+    );
+    assert_eq!(
+        agent_row_q["active_activity"]["title"],
+        "Investigate API latency"
+    );
+    assert!(agent_row_q.get("active_execution").is_none());
+
+    // Claim the turn -> Running.
+    let claimed = h
+        .backend
+        .claim_next_queued_chat_turn(&h.org_b, &session_id)
+        .await
+        .unwrap();
+    assert!(claimed.claimed.is_some());
+
+    let (dash_r_st, dash_r) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/dashboard?org_id={}", h.org_b),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(dash_r_st, StatusCode::OK);
+    assert_eq!(dash_r["agent_pulse"]["busy"], 1);
+    assert_eq!(
+        dash_r["agent_pulse"]["active_activities"][0]["status"],
+        "running"
+    );
+
+    let (agents_r_st, agents_r) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/agents?org_id={}", h.org_b),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(agents_r_st, StatusCode::OK);
+    assert_eq!(agents_r["agents"][0]["presence"], "busy");
+    assert_eq!(
+        agents_r["agents"][0]["active_activity"]["status"],
+        "running"
+    );
+
+    // Complete the turn -> returns to idle and empty active_activities.
+    h.backend
+        .complete_chat_turn(&CompleteChatTurnInput {
+            org_id: h.org_b.clone(),
+            session_id: session_id.clone(),
+            turn_id: turn_id.clone(),
+            status: ChatTurnStatus::Completed,
+            agent_message: None,
+            checkpoint_ref: None,
+            error_summary: None,
+            mark_needs_attention: false,
+        })
+        .await
+        .unwrap();
+
+    let (dash_done_st, dash_done) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/dashboard?org_id={}", h.org_b),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(dash_done_st, StatusCode::OK);
+    assert_eq!(dash_done["agent_pulse"]["busy"], 0);
+    assert_eq!(dash_done["agent_pulse"]["idle"], 1);
+    let codex_rt_done = dash_done["agent_pulse"]["by_runtime"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["runtime"] == "codex")
+        .unwrap();
+    assert_eq!(codex_rt_done["busy"], 0);
+    assert_eq!(codex_rt_done["idle"], 1);
+    assert_eq!(
+        dash_done["agent_pulse"]["active_activities"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(dash_done["agents"][0]["presence"], "idle");
+    assert!(dash_done["agents"][0].get("active_activity_kind").is_none());
+
+    let (agents_done_st, agents_done) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/agents?org_id={}", h.org_b),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(agents_done_st, StatusCode::OK);
+    assert_eq!(agents_done["agents"][0]["presence"], "idle");
+    assert!(agents_done["agents"][0].get("active_activity").is_none());
+}
+
+#[tokio::test]
+async fn unified_live_presence_tracks_active_comms_turn_lifecycle() {
+    use dispatch_core::{
+        CommsMessageSenderKind, CommsRoomKind, CommsRoomStatus, CommsTurnStatus, RoomId,
+        RoomMessageId, RoomTurnId,
+    };
+    use dispatch_server::owner::OwnerBackend;
+    use dispatch_server::owner::backend::{
+        AppendCommsMessageInput, CommsParticipantRecord, CommsRoomRecord, CompleteCommsTurnInput,
+        EnqueueCommsTurnInput, NewCommsRoomInput,
+    };
+
+    let h = setup_harness().await;
+    let now = Utc::now();
+    let team_b = TeamId::new("team_beta").unwrap();
+    let agent_comms = AgentId::new("agent_beta_comms").unwrap();
+    h.backend
+        .seed_agent(
+            Agent::new(
+                agent_comms.clone(),
+                h.org_b.clone(),
+                team_b,
+                "Beta Comms Reviewer",
+                "reviewer",
+                RuntimeKind::CursorCloud,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let room_id = RoomId::new("room_live_1").unwrap();
+    h.backend
+        .create_comms_room(&NewCommsRoomInput {
+            room: CommsRoomRecord {
+                id: room_id.clone(),
+                org_id: h.org_b.clone(),
+                title: "Release Coordination".into(),
+                topic: "Coordinate release cut".into(),
+                kind: CommsRoomKind::IntraTeam,
+                status: CommsRoomStatus::Active,
+                pause_reason: None,
+                created_by_agent_id: None,
+                created_by_owner: true,
+                parent_chat_session_id: None,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                turn_count: 0,
+                turn_limit: 60,
+                escalation_card_id: None,
+                created_at: now,
+                updated_at: now,
+                closed_at: None,
+            },
+            participants: vec![CommsParticipantRecord {
+                room_id: room_id.clone(),
+                agent_id: agent_comms.clone(),
+                org_id: h.org_b.clone(),
+                invited_by_agent_id: None,
+                invited_by_owner: true,
+                joined_at: now,
+            }],
+        })
+        .await
+        .unwrap();
+
+    let msg_id = RoomMessageId::new("rmsg_live_1").unwrap();
+    h.backend
+        .append_comms_message(&AppendCommsMessageInput {
+            id: msg_id.clone(),
+            org_id: h.org_b.clone(),
+            room_id: room_id.clone(),
+            sender_kind: CommsMessageSenderKind::Owner,
+            sender_agent_id: None,
+            turn_id: None,
+            content: "@Beta Comms Reviewer please verify release notes".into(),
+            mentioned_agent_ids: vec![agent_comms.clone()],
+            model: None,
+            tool_summary_json: None,
+            resume_from_owner_input: false,
+            expected_escalation_card_id: None,
+            require_no_escalation_card: false,
+            allow_non_active_for_close: false,
+            delivery_events: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let turn_id = RoomTurnId::new("rturn_live_1").unwrap();
+    h.backend
+        .enqueue_comms_turns(&[EnqueueCommsTurnInput {
+            id: turn_id.clone(),
+            org_id: h.org_b.clone(),
+            room_id: room_id.clone(),
+            target_agent_id: agent_comms.clone(),
+            triggered_by_message_id: msg_id,
+        }])
+        .await
+        .unwrap();
+
+    // Queued comms turn makes agent busy in /dashboard and /agents.
+    let (dash_q_st, dash_q) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/dashboard?org_id={}", h.org_b),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(dash_q_st, StatusCode::OK);
+    assert_eq!(dash_q["agent_pulse"]["busy"], 1);
+    let cursor_rt = dash_q["agent_pulse"]["by_runtime"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["runtime"] == "cursor_cloud")
+        .unwrap();
+    assert_eq!(cursor_rt["busy"], 1);
+    let acts_q = dash_q["agent_pulse"]["active_activities"]
+        .as_array()
+        .unwrap();
+    assert_eq!(acts_q.len(), 1);
+    assert_eq!(acts_q[0]["id"], turn_id.as_str());
+    assert_eq!(acts_q[0]["kind"], "comms");
+    assert_eq!(acts_q[0]["title"], "Release Coordination");
+    assert_eq!(acts_q[0]["agent_id"], agent_comms.as_str());
+    assert_eq!(acts_q[0]["status"], "queued");
+    assert_eq!(acts_q[0]["comms_room_id"], room_id.as_str());
+    assert!(acts_q[0].get("chat_session_id").is_none());
+
+    let (agents_q_st, agents_q) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/agents?org_id={}", h.org_b),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(agents_q_st, StatusCode::OK);
+    assert_eq!(agents_q["agents"][0]["presence"], "busy");
+    assert_eq!(agents_q["agents"][0]["active_activity"]["kind"], "comms");
+    assert_eq!(
+        agents_q["agents"][0]["active_activity"]["comms_room_id"],
+        room_id.as_str()
+    );
+    assert_eq!(
+        agents_q["agents"][0]["active_activity"]["title"],
+        "Release Coordination"
+    );
+
+    // Claim -> Running.
+    let claim = h
+        .backend
+        .claim_next_queued_comms_turn(&h.org_b, &room_id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        claim,
+        dispatch_server::owner::backend::ClaimNextCommsTurnResult::Claimed { .. }
+    ));
+
+    let (dash_r_st, dash_r) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/dashboard?org_id={}", h.org_b),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(dash_r_st, StatusCode::OK);
+    assert_eq!(
+        dash_r["agent_pulse"]["active_activities"][0]["status"],
+        "running"
+    );
+
+    // Complete -> returns to idle and clears active_activities.
+    h.backend
+        .complete_comms_turn(&CompleteCommsTurnInput {
+            org_id: h.org_b.clone(),
+            room_id: room_id.clone(),
+            turn_id: turn_id.clone(),
+            status: CommsTurnStatus::Completed,
+            error_message: None,
+        })
+        .await
+        .unwrap();
+
+    let (dash_done_st, dash_done) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/dashboard?org_id={}", h.org_b),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(dash_done_st, StatusCode::OK);
+    assert_eq!(dash_done["agent_pulse"]["busy"], 0);
+    assert_eq!(dash_done["agent_pulse"]["idle"], 1);
+    assert_eq!(
+        dash_done["agent_pulse"]["active_activities"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let (agents_done_st, agents_done) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/agents?org_id={}", h.org_b),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(agents_done_st, StatusCode::OK);
+    assert_eq!(agents_done["agents"][0]["presence"], "idle");
+    assert!(agents_done["agents"][0].get("active_activity").is_none());
+}
+
+#[tokio::test]
+async fn unified_live_presence_deduplicates_busy_count_and_isolates_orgs() {
+    use dispatch_core::{
+        ChatMessageId, ChatScopeKind, ChatSessionId, ChatTurnId, ChatTurnMode, ChatTurnStatus,
+        CommsMessageSenderKind, CommsRoomKind, CommsRoomStatus, RoomId, RoomMessageId, RoomTurnId,
+    };
+    use dispatch_server::owner::OwnerBackend;
+    use dispatch_server::owner::backend::{
+        AppendCommsMessageInput, CommsParticipantRecord, CommsRoomRecord, EnqueueChatTurnInput,
+        EnqueueCommsTurnInput, NewChatSessionInput, NewCommsRoomInput,
+    };
+
+    let h = setup_harness().await;
+    let now = Utc::now();
+
+    // org_a already has agent_codex running ticket execution `exec_run_1`.
+    // Add a concurrent running /chat turn AND a queued /comms turn for the SAME agent_codex.
+    let alpha_sess = ChatSessionId::new("csess_alpha_conc").unwrap();
+    h.backend
+        .create_chat_session(&NewChatSessionInput {
+            id: alpha_sess.clone(),
+            org_id: h.org_a.clone(),
+            agent_id: h.agent_codex.clone(),
+            scope_kind: ChatScopeKind::Workspace,
+            product_id: None,
+            project_id: None,
+            ticket_id: None,
+            title: "Alpha Architecture Chat".into(),
+            pinned: false,
+            repository: None,
+            base_ref: None,
+            autonomy_override: None,
+        })
+        .await
+        .unwrap();
+    let alpha_chat_turn = ChatTurnId::new("cturn_alpha_conc").unwrap();
+    h.backend
+        .enqueue_chat_turn(&EnqueueChatTurnInput {
+            turn_id: alpha_chat_turn.clone(),
+            owner_message_id: ChatMessageId::new("cmsg_alpha_conc").unwrap(),
+            org_id: h.org_a.clone(),
+            session_id: alpha_sess.clone(),
+            mode: ChatTurnMode::Send,
+            initial_status: ChatTurnStatus::Running,
+            content: "Review migration plan".into(),
+        })
+        .await
+        .unwrap();
+
+    let alpha_room = RoomId::new("room_alpha_conc").unwrap();
+    h.backend
+        .create_comms_room(&NewCommsRoomInput {
+            room: CommsRoomRecord {
+                id: alpha_room.clone(),
+                org_id: h.org_a.clone(),
+                title: "Alpha Design Sync".into(),
+                topic: "Discuss schema".into(),
+                kind: CommsRoomKind::IntraTeam,
+                status: CommsRoomStatus::Active,
+                pause_reason: None,
+                created_by_agent_id: None,
+                created_by_owner: true,
+                parent_chat_session_id: None,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                turn_count: 0,
+                turn_limit: 60,
+                escalation_card_id: None,
+                created_at: now,
+                updated_at: now,
+                closed_at: None,
+            },
+            participants: vec![CommsParticipantRecord {
+                room_id: alpha_room.clone(),
+                agent_id: h.agent_codex.clone(),
+                org_id: h.org_a.clone(),
+                invited_by_agent_id: None,
+                invited_by_owner: true,
+                joined_at: now,
+            }],
+        })
+        .await
+        .unwrap();
+    let alpha_msg = RoomMessageId::new("rmsg_alpha_conc").unwrap();
+    h.backend
+        .append_comms_message(&AppendCommsMessageInput {
+            id: alpha_msg.clone(),
+            org_id: h.org_a.clone(),
+            room_id: alpha_room.clone(),
+            sender_kind: CommsMessageSenderKind::Owner,
+            sender_agent_id: None,
+            turn_id: None,
+            content: "@Codex Builder share thoughts".into(),
+            mentioned_agent_ids: vec![h.agent_codex.clone()],
+            model: None,
+            tool_summary_json: None,
+            resume_from_owner_input: false,
+            expected_escalation_card_id: None,
+            require_no_escalation_card: false,
+            allow_non_active_for_close: false,
+            delivery_events: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let alpha_comms_turn = RoomTurnId::new("rturn_alpha_conc").unwrap();
+    h.backend
+        .enqueue_comms_turns(&[EnqueueCommsTurnInput {
+            id: alpha_comms_turn.clone(),
+            org_id: h.org_a.clone(),
+            room_id: alpha_room.clone(),
+            target_agent_id: h.agent_codex.clone(),
+            triggered_by_message_id: alpha_msg,
+        }])
+        .await
+        .unwrap();
+
+    // Seed an active agent + active chat turn + active comms turn in org_b (must NEVER leak to org_a).
+    let team_b = TeamId::new("team_beta").unwrap();
+    let beta_agent = AgentId::new("agent_beta_iso").unwrap();
+    h.backend
+        .seed_agent(
+            Agent::new(
+                beta_agent.clone(),
+                h.org_b.clone(),
+                team_b,
+                "Beta Isolated Agent",
+                "engineer",
+                RuntimeKind::Codex,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let beta_sess = ChatSessionId::new("csess_beta_iso").unwrap();
+    h.backend
+        .create_chat_session(&NewChatSessionInput {
+            id: beta_sess.clone(),
+            org_id: h.org_b.clone(),
+            agent_id: beta_agent.clone(),
+            scope_kind: ChatScopeKind::Workspace,
+            product_id: None,
+            project_id: None,
+            ticket_id: None,
+            title: "Confidential Beta Chat".into(),
+            pinned: false,
+            repository: None,
+            base_ref: None,
+            autonomy_override: None,
+        })
+        .await
+        .unwrap();
+    let beta_chat_turn = ChatTurnId::new("cturn_beta_iso").unwrap();
+    h.backend
+        .enqueue_chat_turn(&EnqueueChatTurnInput {
+            turn_id: beta_chat_turn.clone(),
+            owner_message_id: ChatMessageId::new("cmsg_beta_iso").unwrap(),
+            org_id: h.org_b.clone(),
+            session_id: beta_sess.clone(),
+            mode: ChatTurnMode::Send,
+            initial_status: ChatTurnStatus::Running,
+            content: "Secret beta work".into(),
+        })
+        .await
+        .unwrap();
+
+    let beta_room = RoomId::new("room_beta_iso").unwrap();
+    h.backend
+        .create_comms_room(&NewCommsRoomInput {
+            room: CommsRoomRecord {
+                id: beta_room.clone(),
+                org_id: h.org_b.clone(),
+                title: "Confidential Beta Room".into(),
+                topic: "Secret beta room".into(),
+                kind: CommsRoomKind::IntraTeam,
+                status: CommsRoomStatus::Active,
+                pause_reason: None,
+                created_by_agent_id: None,
+                created_by_owner: true,
+                parent_chat_session_id: None,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                turn_count: 0,
+                turn_limit: 60,
+                escalation_card_id: None,
+                created_at: now,
+                updated_at: now,
+                closed_at: None,
+            },
+            participants: vec![CommsParticipantRecord {
+                room_id: beta_room.clone(),
+                agent_id: beta_agent.clone(),
+                org_id: h.org_b.clone(),
+                invited_by_agent_id: None,
+                invited_by_owner: true,
+                joined_at: now,
+            }],
+        })
+        .await
+        .unwrap();
+    let beta_msg = RoomMessageId::new("rmsg_beta_iso").unwrap();
+    h.backend
+        .append_comms_message(&AppendCommsMessageInput {
+            id: beta_msg.clone(),
+            org_id: h.org_b.clone(),
+            room_id: beta_room.clone(),
+            sender_kind: CommsMessageSenderKind::Owner,
+            sender_agent_id: None,
+            turn_id: None,
+            content: "@Beta Isolated Agent check".into(),
+            mentioned_agent_ids: vec![beta_agent.clone()],
+            model: None,
+            tool_summary_json: None,
+            resume_from_owner_input: false,
+            expected_escalation_card_id: None,
+            require_no_escalation_card: false,
+            allow_non_active_for_close: false,
+            delivery_events: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let beta_comms_turn = RoomTurnId::new("rturn_beta_iso").unwrap();
+    h.backend
+        .enqueue_comms_turns(&[EnqueueCommsTurnInput {
+            id: beta_comms_turn.clone(),
+            org_id: h.org_b.clone(),
+            room_id: beta_room.clone(),
+            target_agent_id: beta_agent.clone(),
+            triggered_by_message_id: beta_msg,
+        }])
+        .await
+        .unwrap();
+
+    // 1. Verify org_a dashboard: distinct busy count == 1, 3 activities (no org_b leaks).
+    let (dash_a_st, dash_a) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/dashboard?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(dash_a_st, StatusCode::OK);
+    assert_eq!(dash_a["agent_pulse"]["total_agents"], 3);
+    assert_eq!(dash_a["agent_pulse"]["busy"], 1);
+    assert_eq!(dash_a["agent_pulse"]["idle"], 1);
+    assert_eq!(dash_a["agent_pulse"]["offline"], 1);
+    assert_eq!(dash_a["agent_pulse"]["online"], 2);
+    let codex_rt_a = dash_a["agent_pulse"]["by_runtime"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["runtime"] == "codex")
+        .unwrap();
+    assert_eq!(codex_rt_a["busy"], 1);
+    assert_eq!(
+        dash_a["agent_pulse"]["active_executions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let acts_a = dash_a["agent_pulse"]["active_activities"]
+        .as_array()
+        .unwrap();
+    assert_eq!(acts_a.len(), 3);
+    let act_ids_a: Vec<&str> = acts_a.iter().map(|a| a["id"].as_str().unwrap()).collect();
+    assert!(act_ids_a.contains(&"exec_run_1"));
+    assert!(act_ids_a.contains(&alpha_chat_turn.as_str()));
+    assert!(act_ids_a.contains(&alpha_comms_turn.as_str()));
+    assert!(!act_ids_a.contains(&beta_chat_turn.as_str()));
+    assert!(!act_ids_a.contains(&beta_comms_turn.as_str()));
+    // Running items precede queued items deterministically.
+    assert_eq!(acts_a[0]["status"], "running");
+    assert_eq!(acts_a[1]["status"], "running");
+    assert_eq!(acts_a[2]["status"], "queued");
+    assert_eq!(acts_a[2]["id"], alpha_comms_turn.as_str());
+
+    let codex_summary = dash_a["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == h.agent_codex.as_str())
+        .unwrap();
+    assert_eq!(codex_summary["presence"], "busy");
+    assert_eq!(codex_summary["active_ticket_id"], h.ticket_code.as_str());
+    assert_eq!(codex_summary["active_activity_kind"], "ticket");
+
+    // 2. Verify org_a /agents prefers ticket execution as active_activity over chat/comms turns.
+    let (agents_a_st, agents_a) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/agents?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(agents_a_st, StatusCode::OK);
+    let codex_detail = agents_a["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == h.agent_codex.as_str())
+        .unwrap();
+    assert_eq!(codex_detail["presence"], "busy");
+    assert_eq!(
+        codex_detail["active_execution"]["execution_id"],
+        "exec_run_1"
+    );
+    assert_eq!(codex_detail["active_activity"]["kind"], "ticket");
+    assert_eq!(codex_detail["active_activity"]["id"], "exec_run_1");
+    assert_eq!(
+        codex_detail["active_activity"]["ticket_id"],
+        h.ticket_code.as_str()
+    );
+
+    // 3. Verify org_b dashboard sees ONLY org_b's 2 activities and distinct busy count == 1.
+    let (dash_b_st, dash_b) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/dashboard?org_id={}", h.org_b),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(dash_b_st, StatusCode::OK);
+    assert_eq!(dash_b["agent_pulse"]["busy"], 1);
+    let acts_b = dash_b["agent_pulse"]["active_activities"]
+        .as_array()
+        .unwrap();
+    assert_eq!(acts_b.len(), 2);
+    let act_ids_b: Vec<&str> = acts_b.iter().map(|a| a["id"].as_str().unwrap()).collect();
+    assert!(act_ids_b.contains(&beta_chat_turn.as_str()));
+    assert!(act_ids_b.contains(&beta_comms_turn.as_str()));
+    assert!(!act_ids_b.contains(&"exec_run_1"));
+    assert!(!act_ids_b.contains(&alpha_chat_turn.as_str()));
+    assert!(!act_ids_b.contains(&alpha_comms_turn.as_str()));
+}
+
+#[tokio::test]
+async fn org_scoped_active_turn_context_queries_preserve_scope_and_isolate_orgs() {
+    use dispatch_core::{
+        ChatMessageId, ChatScopeKind, ChatSessionId, ChatTurnId, ChatTurnMode, ChatTurnStatus,
+        CommsMessageSenderKind, CommsRoomKind, CommsRoomStatus, CommsTurnStatus, RoomId,
+        RoomMessageId, RoomTurnId,
+    };
+    use dispatch_server::owner::OwnerBackend;
+    use dispatch_server::owner::backend::{
+        AppendCommsMessageInput, CommsParticipantRecord, CommsRoomRecord, CompleteChatTurnInput,
+        CompleteCommsTurnInput, EnqueueChatTurnInput, EnqueueCommsTurnInput, NewChatSessionInput,
+        NewCommsRoomInput,
+    };
+
+    let h = setup_harness().await;
+    let now = Utc::now();
+
+    // Ticket-scoped chat session in org_a with one completed turn and one running turn.
+    let scoped_sess = ChatSessionId::new("csess_scoped_ctx").unwrap();
+    h.backend
+        .create_chat_session(&NewChatSessionInput {
+            id: scoped_sess.clone(),
+            org_id: h.org_a.clone(),
+            agent_id: h.agent_antigravity.clone(),
+            scope_kind: ChatScopeKind::Ticket,
+            product_id: Some(h.product_a.clone()),
+            project_id: Some(h.project_a.clone()),
+            ticket_id: Some(h.ticket_code.clone()),
+            title: "Ticket Scoped Chat".into(),
+            pinned: false,
+            repository: None,
+            base_ref: None,
+            autonomy_override: None,
+        })
+        .await
+        .unwrap();
+    let done_chat_turn = ChatTurnId::new("cturn_scoped_done").unwrap();
+    h.backend
+        .enqueue_chat_turn(&EnqueueChatTurnInput {
+            turn_id: done_chat_turn.clone(),
+            owner_message_id: ChatMessageId::new("cmsg_scoped_done").unwrap(),
+            org_id: h.org_a.clone(),
+            session_id: scoped_sess.clone(),
+            mode: ChatTurnMode::Send,
+            initial_status: ChatTurnStatus::Running,
+            content: "First pass".into(),
+        })
+        .await
+        .unwrap();
+    h.backend
+        .complete_chat_turn(&CompleteChatTurnInput {
+            org_id: h.org_a.clone(),
+            session_id: scoped_sess.clone(),
+            turn_id: done_chat_turn.clone(),
+            status: ChatTurnStatus::Completed,
+            agent_message: None,
+            checkpoint_ref: None,
+            error_summary: None,
+            mark_needs_attention: false,
+        })
+        .await
+        .unwrap();
+    let active_chat_turn = ChatTurnId::new("cturn_scoped_active").unwrap();
+    h.backend
+        .enqueue_chat_turn(&EnqueueChatTurnInput {
+            turn_id: active_chat_turn.clone(),
+            owner_message_id: ChatMessageId::new("cmsg_scoped_active").unwrap(),
+            org_id: h.org_a.clone(),
+            session_id: scoped_sess.clone(),
+            mode: ChatTurnMode::Send,
+            initial_status: ChatTurnStatus::Running,
+            content: "Follow up".into(),
+        })
+        .await
+        .unwrap();
+
+    // Ticket-scoped comms room in org_a with one completed turn and one queued turn.
+    let scoped_room = RoomId::new("room_scoped_ctx").unwrap();
+    h.backend
+        .create_comms_room(&NewCommsRoomInput {
+            room: CommsRoomRecord {
+                id: scoped_room.clone(),
+                org_id: h.org_a.clone(),
+                title: "Ticket Scoped Room".into(),
+                topic: "Review implementation".into(),
+                kind: CommsRoomKind::IntraTeam,
+                status: CommsRoomStatus::Active,
+                pause_reason: None,
+                created_by_agent_id: None,
+                created_by_owner: true,
+                parent_chat_session_id: None,
+                product_id: Some(h.product_a.clone()),
+                project_id: Some(h.project_a.clone()),
+                ticket_id: Some(h.ticket_code.clone()),
+                turn_count: 0,
+                turn_limit: 60,
+                escalation_card_id: None,
+                created_at: now,
+                updated_at: now,
+                closed_at: None,
+            },
+            participants: vec![CommsParticipantRecord {
+                room_id: scoped_room.clone(),
+                agent_id: h.agent_antigravity.clone(),
+                org_id: h.org_a.clone(),
+                invited_by_agent_id: None,
+                invited_by_owner: true,
+                joined_at: now,
+            }],
+        })
+        .await
+        .unwrap();
+    let scoped_msg = RoomMessageId::new("rmsg_scoped_ctx").unwrap();
+    h.backend
+        .append_comms_message(&AppendCommsMessageInput {
+            id: scoped_msg.clone(),
+            org_id: h.org_a.clone(),
+            room_id: scoped_room.clone(),
+            sender_kind: CommsMessageSenderKind::Owner,
+            sender_agent_id: None,
+            turn_id: None,
+            content: "@Antigravity Reviewer check diff".into(),
+            mentioned_agent_ids: vec![h.agent_antigravity.clone()],
+            model: None,
+            tool_summary_json: None,
+            resume_from_owner_input: false,
+            expected_escalation_card_id: None,
+            require_no_escalation_card: false,
+            allow_non_active_for_close: false,
+            delivery_events: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let done_comms_turn = RoomTurnId::new("rturn_scoped_done").unwrap();
+    let active_comms_turn = RoomTurnId::new("rturn_scoped_active").unwrap();
+    h.backend
+        .enqueue_comms_turns(&[
+            EnqueueCommsTurnInput {
+                id: done_comms_turn.clone(),
+                org_id: h.org_a.clone(),
+                room_id: scoped_room.clone(),
+                target_agent_id: h.agent_antigravity.clone(),
+                triggered_by_message_id: scoped_msg.clone(),
+            },
+            EnqueueCommsTurnInput {
+                id: active_comms_turn.clone(),
+                org_id: h.org_a.clone(),
+                room_id: scoped_room.clone(),
+                target_agent_id: h.agent_antigravity.clone(),
+                triggered_by_message_id: scoped_msg,
+            },
+        ])
+        .await
+        .unwrap();
+    h.backend
+        .complete_comms_turn(&CompleteCommsTurnInput {
+            org_id: h.org_a.clone(),
+            room_id: scoped_room.clone(),
+            turn_id: done_comms_turn,
+            status: CommsTurnStatus::Completed,
+            error_message: None,
+        })
+        .await
+        .unwrap();
+
+    // Direct org-scoped backend queries return ONLY active org_a rows with full context,
+    // and zero rows for org_b.
+    let chat_ctx_a = h
+        .backend
+        .list_active_chat_turns_with_context_for_org(&h.org_a)
+        .await
+        .unwrap();
+    assert_eq!(chat_ctx_a.len(), 1);
+    assert_eq!(chat_ctx_a[0].turn.id, active_chat_turn);
+    assert_eq!(chat_ctx_a[0].agent_id, h.agent_antigravity);
+    assert_eq!(chat_ctx_a[0].session_title, "Ticket Scoped Chat");
+    assert_eq!(chat_ctx_a[0].project_id.as_ref(), Some(&h.project_a));
+    assert_eq!(chat_ctx_a[0].ticket_id.as_ref(), Some(&h.ticket_code));
+    assert!(
+        h.backend
+            .list_active_chat_turns_with_context_for_org(&h.org_b)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let comms_ctx_a = h
+        .backend
+        .list_active_comms_turns_with_context_for_org(&h.org_a)
+        .await
+        .unwrap();
+    assert_eq!(comms_ctx_a.len(), 1);
+    assert_eq!(comms_ctx_a[0].turn.id, active_comms_turn);
+    assert_eq!(comms_ctx_a[0].room_title, "Ticket Scoped Room");
+    assert_eq!(comms_ctx_a[0].project_id.as_ref(), Some(&h.project_a));
+    assert_eq!(comms_ctx_a[0].ticket_id.as_ref(), Some(&h.ticket_code));
+    assert!(
+        h.backend
+            .list_active_comms_turns_with_context_for_org(&h.org_b)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Dashboard preserves joined project_id and ticket_id on both chat and comms activities.
+    let (dash_st, dash) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/dashboard?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(dash_st, StatusCode::OK);
+    let acts = dash["agent_pulse"]["active_activities"].as_array().unwrap();
+    let chat_act = acts
+        .iter()
+        .find(|a| a["id"] == active_chat_turn.as_str())
+        .unwrap();
+    assert_eq!(chat_act["title"], "Ticket Scoped Chat");
+    assert_eq!(chat_act["project_id"], h.project_a.as_str());
+    assert_eq!(chat_act["ticket_id"], h.ticket_code.as_str());
+
+    let comms_act = acts
+        .iter()
+        .find(|a| a["id"] == active_comms_turn.as_str())
+        .unwrap();
+    assert_eq!(comms_act["title"], "Ticket Scoped Room");
+    assert_eq!(comms_act["project_id"], h.project_a.as_str());
+    assert_eq!(comms_act["ticket_id"], h.ticket_code.as_str());
+}
+
+#[tokio::test]
+async fn unified_live_presence_excludes_queued_turns_in_paused_rooms_and_archived_sessions() {
+    use dispatch_core::{
+        ChatMessageId, ChatScopeKind, ChatSessionId, ChatSessionStatus, ChatTurnId, ChatTurnMode,
+        ChatTurnStatus, CommsMessageSenderKind, CommsRoomKind, CommsRoomStatus, CommsTurnStatus,
+        RoomId, RoomMessageId, RoomTurnId,
+    };
+    use dispatch_server::owner::OwnerBackend;
+    use dispatch_server::owner::backend::{
+        AppendCommsMessageInput, ChatSessionMutation, CommsParticipantRecord, CommsRoomRecord,
+        CompleteCommsTurnInput, EnqueueChatTurnInput, EnqueueCommsTurnInput, NewChatSessionInput,
+        NewCommsRoomInput,
+    };
+
+    let h = setup_harness().await;
+    let now = Utc::now();
+    let team_b = TeamId::new("team_beta").unwrap();
+    let agent_b = AgentId::new("agent_beta_pause_check").unwrap();
+    h.backend
+        .seed_agent(
+            Agent::new(
+                agent_b.clone(),
+                h.org_b.clone(),
+                team_b,
+                "Beta Presence Agent",
+                "engineer",
+                RuntimeKind::Codex,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // 1. Paused comms room excludes queued turns, while keeping an in-flight running turn visible.
+    let room_id = RoomId::new("room_pause_presence").unwrap();
+    h.backend
+        .create_comms_room(&NewCommsRoomInput {
+            room: CommsRoomRecord {
+                id: room_id.clone(),
+                org_id: h.org_b.clone(),
+                title: "Paused Presence Room".into(),
+                topic: "Verify queued vs running turns on pause".into(),
+                kind: CommsRoomKind::IntraTeam,
+                status: CommsRoomStatus::Active,
+                pause_reason: None,
+                created_by_agent_id: None,
+                created_by_owner: true,
+                parent_chat_session_id: None,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                turn_count: 0,
+                turn_limit: 20,
+                escalation_card_id: None,
+                created_at: now,
+                updated_at: now,
+                closed_at: None,
+            },
+            participants: vec![CommsParticipantRecord {
+                room_id: room_id.clone(),
+                agent_id: agent_b.clone(),
+                org_id: h.org_b.clone(),
+                invited_by_agent_id: None,
+                invited_by_owner: true,
+                joined_at: now,
+            }],
+        })
+        .await
+        .unwrap();
+
+    let msg_id = RoomMessageId::new("rmsg_pause_presence").unwrap();
+    h.backend
+        .append_comms_message(&AppendCommsMessageInput {
+            id: msg_id.clone(),
+            org_id: h.org_b.clone(),
+            room_id: room_id.clone(),
+            sender_kind: CommsMessageSenderKind::Owner,
+            sender_agent_id: None,
+            turn_id: None,
+            content: "@Beta Presence Agent check status".into(),
+            mentioned_agent_ids: vec![agent_b.clone()],
+            model: None,
+            tool_summary_json: None,
+            resume_from_owner_input: false,
+            expected_escalation_card_id: None,
+            require_no_escalation_card: false,
+            allow_non_active_for_close: false,
+            delivery_events: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let comms_turn_id = RoomTurnId::new("rturn_pause_presence").unwrap();
+    h.backend
+        .enqueue_comms_turns(&[EnqueueCommsTurnInput {
+            id: comms_turn_id.clone(),
+            org_id: h.org_b.clone(),
+            room_id: room_id.clone(),
+            target_agent_id: agent_b.clone(),
+            triggered_by_message_id: msg_id,
+        }])
+        .await
+        .unwrap();
+
+    // Pause the room while the turn is queued -> agent must NOT be busy or listed as active.
+    h.backend
+        .pause_comms_room(
+            &h.org_b,
+            &room_id,
+            CommsRoomStatus::Paused,
+            "Paused by owner",
+            None,
+        )
+        .await
+        .unwrap();
+
+    let (dash_paused_st, dash_paused) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/dashboard?org_id={}", h.org_b),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(dash_paused_st, StatusCode::OK);
+    assert_eq!(dash_paused["agent_pulse"]["busy"], 0);
+    assert!(
+        dash_paused["agent_pulse"]["active_activities"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let (agents_paused_st, agents_paused) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/agents?org_id={}", h.org_b),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(agents_paused_st, StatusCode::OK);
+    assert_eq!(agents_paused["agents"][0]["presence"], "idle");
+    assert!(agents_paused["agents"][0].get("active_activity").is_none());
+
+    // Resume, claim the turn into `running`, then pause again -> in-flight running turn stays visible.
+    h.backend
+        .continue_comms_room(&h.org_b, &room_id, 5)
+        .await
+        .unwrap();
+    let claim = h
+        .backend
+        .claim_next_queued_comms_turn(&h.org_b, &room_id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        claim,
+        dispatch_server::owner::backend::ClaimNextCommsTurnResult::Claimed { .. }
+    ));
+    h.backend
+        .pause_comms_room(
+            &h.org_b,
+            &room_id,
+            CommsRoomStatus::Paused,
+            "Paused during in-flight turn",
+            None,
+        )
+        .await
+        .unwrap();
+
+    let (dash_running_st, dash_running) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/dashboard?org_id={}", h.org_b),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(dash_running_st, StatusCode::OK);
+    assert_eq!(dash_running["agent_pulse"]["busy"], 1);
+    let running_acts = dash_running["agent_pulse"]["active_activities"]
+        .as_array()
+        .unwrap();
+    assert_eq!(running_acts.len(), 1);
+    assert_eq!(running_acts[0]["id"], comms_turn_id.as_str());
+    assert_eq!(running_acts[0]["status"], "running");
+
+    // Complete comms turn so the agent is clean for the archived chat session check.
+    h.backend
+        .complete_comms_turn(&CompleteCommsTurnInput {
+            org_id: h.org_b.clone(),
+            room_id: room_id.clone(),
+            turn_id: comms_turn_id,
+            status: CommsTurnStatus::Completed,
+            error_message: None,
+        })
+        .await
+        .unwrap();
+
+    // 2. Archived chat session excludes queued turns, while keeping an in-flight running turn visible.
+    let session_id = ChatSessionId::new("chat_archive_presence").unwrap();
+    h.backend
+        .create_chat_session(&NewChatSessionInput {
+            id: session_id.clone(),
+            org_id: h.org_b.clone(),
+            agent_id: agent_b.clone(),
+            scope_kind: ChatScopeKind::Workspace,
+            product_id: None,
+            project_id: None,
+            ticket_id: None,
+            title: "Archived Presence Chat".into(),
+            pinned: false,
+            repository: None,
+            base_ref: None,
+            autonomy_override: None,
+        })
+        .await
+        .unwrap();
+
+    let chat_turn_id = ChatTurnId::new("cturn_archive_presence").unwrap();
+    h.backend
+        .enqueue_chat_turn(&EnqueueChatTurnInput {
+            turn_id: chat_turn_id.clone(),
+            owner_message_id: ChatMessageId::new("cmsg_archive_presence").unwrap(),
+            org_id: h.org_b.clone(),
+            session_id: session_id.clone(),
+            mode: ChatTurnMode::Send,
+            initial_status: ChatTurnStatus::Queued,
+            content: "Run queued check".into(),
+        })
+        .await
+        .unwrap();
+
+    h.backend
+        .mutate_chat_session(
+            &h.org_b,
+            &session_id,
+            &ChatSessionMutation {
+                status: Some(ChatSessionStatus::Archived),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let (dash_arch_st, dash_arch) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/dashboard?org_id={}", h.org_b),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(dash_arch_st, StatusCode::OK);
+    assert_eq!(dash_arch["agent_pulse"]["busy"], 0);
+    assert!(
+        dash_arch["agent_pulse"]["active_activities"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Unarchive, claim into `running`, then re-archive -> in-flight running turn stays visible.
+    h.backend
+        .mutate_chat_session(
+            &h.org_b,
+            &session_id,
+            &ChatSessionMutation {
+                status: Some(ChatSessionStatus::Active),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        h.backend
+            .claim_next_queued_chat_turn(&h.org_b, &session_id)
+            .await
+            .unwrap()
+            .claimed
+            .is_some()
+    );
+    h.backend
+        .mutate_chat_session(
+            &h.org_b,
+            &session_id,
+            &ChatSessionMutation {
+                status: Some(ChatSessionStatus::Archived),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let (dash_chat_run_st, dash_chat_run) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/dashboard?org_id={}", h.org_b),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(dash_chat_run_st, StatusCode::OK);
+    assert_eq!(dash_chat_run["agent_pulse"]["busy"], 1);
+    let chat_run_acts = dash_chat_run["agent_pulse"]["active_activities"]
+        .as_array()
+        .unwrap();
+    assert_eq!(chat_run_acts.len(), 1);
+    assert_eq!(chat_run_acts[0]["id"], chat_turn_id.as_str());
+    assert_eq!(chat_run_acts[0]["status"], "running");
+}

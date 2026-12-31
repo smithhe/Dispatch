@@ -1410,6 +1410,11 @@ a {
   background: var(--status-running-surface);
 }
 
+.dash-tag.tone-queued {
+  color: var(--text-muted);
+  background: var(--bg-badge);
+}
+
 .dash-chevron {
   font-size: 15px;
   line-height: 1;
@@ -1660,6 +1665,26 @@ a {
   border-left-color: var(--status-blocked);
 }
 
+.dash-run-card.tone-warning:hover {
+  border-left-color: var(--status-blocked);
+}
+
+.dash-run-card.tone-queued,
+.dash-run-card.tone-queued:hover {
+  border-left-color: var(--text-faint);
+}
+
+.dash-run-card:disabled,
+.roster-exec-card:disabled {
+  cursor: default;
+}
+
+.dash-run-card:focus-visible,
+.roster-exec-card:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
 .dash-run-card-top {
   display: flex;
   align-items: flex-start;
@@ -1706,6 +1731,11 @@ a {
 .dash-run-beacon.tone-warning {
   background: var(--status-blocked);
   box-shadow: 0 0 0 3px rgba(241, 196, 15, 0.16);
+}
+
+/* Hollow: waiting for its turn, not working yet */
+.dash-run-beacon.tone-queued {
+  border: 1.5px solid var(--text-faint);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1806,6 +1836,37 @@ a {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.dash-run-origin {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.dash-run-runtime {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+/* Neutral on purpose: color on these cards means status */
+.dash-run-source {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--text-primary);
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  padding: 2px 7px;
+}
+
+.dash-run-source svg {
+  color: var(--text-muted);
 }
 
 .dash-run-runtime-badge {
@@ -4922,6 +4983,10 @@ a {
   border-top: 2px solid var(--status-running);
 }
 
+.roster-card-idle {
+  border-top: 2px solid var(--status-done);
+}
+
 .roster-card-hold {
   border-top: 2px solid var(--status-stopped);
 }
@@ -5048,13 +5113,23 @@ a {
   border-left-color: var(--status-running);
 }
 
-.roster-exec-card.is-hold {
+.roster-exec-card.tone-warning,
+.roster-exec-card.tone-warning:hover {
+  border-left-color: var(--status-blocked);
+}
+
+.roster-exec-card.tone-queued,
+.roster-exec-card.tone-queued:hover {
+  border-left-color: var(--text-faint);
+}
+
+.roster-exec-card.tone-danger {
   border-left-color: var(--status-stopped);
   background: var(--status-stopped-surface);
   border-color: rgba(244, 63, 94, 0.28);
 }
 
-.roster-exec-card.is-hold:hover {
+.roster-exec-card.tone-danger:hover {
   border-color: rgba(244, 63, 94, 0.45);
   border-left-color: var(--status-stopped);
 }
@@ -5077,7 +5152,15 @@ a {
   color: var(--status-running);
 }
 
-.roster-exec-status.is-hold {
+.roster-exec-card.tone-warning .roster-exec-status {
+  color: var(--status-blocked-text);
+}
+
+.roster-exec-card.tone-queued .roster-exec-status {
+  color: var(--text-muted);
+}
+
+.roster-exec-card.tone-danger .roster-exec-status {
   color: var(--status-stopped);
 }
 
@@ -5102,6 +5185,15 @@ a {
   font-weight: 550;
   color: var(--text-primary);
   line-height: 1.38;
+}
+
+.roster-exec-source {
+  color: var(--text-muted);
+}
+
+.roster-exec-source svg {
+  margin-right: 5px;
+  vertical-align: -1px;
 }
 
 .roster-exec-hold-reason {
