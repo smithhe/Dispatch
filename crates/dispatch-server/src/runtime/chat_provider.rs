@@ -4,7 +4,7 @@
 //! Designed so additional chat harnesses (e.g. Claude Code, OpenCode, etc.) can be added as
 //! standalone adapter modules implementing [`HarnessProvider`] without modifying turn orchestration.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -10030,6 +10030,7 @@ fn is_safe_read_only_acp_permission_request(
 }
 
 const MAX_TRACKED_CURSOR_TOOL_CALLS: usize = 256;
+const MAX_SEEN_SKIPPED_CURSOR_TOOL_CALLS: usize = 4096;
 
 const CURSOR_STRUCTURED_COMMAND_OR_INPUT_KEYS: &[&str] = &[
     "rawInput",
@@ -10054,6 +10055,8 @@ struct CursorTrackedToolCall {
 struct CursorTrackedToolCalls {
     entries: HashMap<String, Option<CursorTrackedToolCall>>,
     overflowed: bool,
+    seen_skipped_ids: HashSet<String>,
+    seen_skipped_overflowed: bool,
 }
 
 fn is_cursor_execute_like_kind(kind: &str) -> bool {
@@ -10063,7 +10066,31 @@ fn is_cursor_execute_like_kind(kind: &str) -> bool {
     )
 }
 
-fn cursor_update_has_command_key(update_map: &serde_json::Map<String, Value>) -> bool {
+fn is_cursor_skippable_benign_kind(kind_lower: &str) -> bool {
+    matches!(kind_lower, "other" | "mcp" | "read" | "search")
+}
+
+/// Returns `true` ONLY when `val` is a non-empty trimmed string or a non-empty array whose every
+/// element is a string with at least one non-empty trimmed element. Fails closed (`false`) on JSON
+/// objects, numbers, booleans, empty strings, empty arrays, and arrays containing non-string items.
+fn is_strict_non_empty_command_value(val: &Value) -> bool {
+    match val {
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(arr) => {
+            !arr.is_empty()
+                && arr.iter().all(Value::is_string)
+                && arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|s| !s.trim().is_empty())
+        }
+        _ => false,
+    }
+}
+
+fn cursor_update_has_command_or_suspicious_input(
+    update_map: &serde_json::Map<String, Value>,
+) -> bool {
     if ACP_READ_ONLY_COMMAND_VALUE_KEYS
         .iter()
         .any(|key| update_map.get(*key).is_some_and(|v| !v.is_null()))
@@ -10077,12 +10104,15 @@ fn cursor_update_has_command_key(update_map: &serde_json::Map<String, Value>) ->
         if val.is_null() {
             continue;
         }
-        let (objs, _) = normalize_acp_raw_input_objects(Some(val));
+        let (objs, had_err) = normalize_acp_raw_input_objects(Some(val));
+        if had_err {
+            return true;
+        }
         for obj in objs {
-            let trimmed_owned = contains_whitespace_padded_key(&obj)
-                .then(|| trim_json_keys_merging_collisions(&obj));
-            let obj_view = trimmed_owned.as_ref().unwrap_or(&obj);
-            if let Some(map) = obj_view.as_object()
+            if contains_whitespace_padded_key(&obj) {
+                return true;
+            }
+            if let Some(map) = obj.as_object()
                 && ACP_READ_ONLY_COMMAND_VALUE_KEYS
                     .iter()
                     .any(|key| map.get(*key).is_some_and(|v| !v.is_null()))
@@ -10094,10 +10124,11 @@ fn cursor_update_has_command_key(update_map: &serde_json::Map<String, Value>) ->
     false
 }
 
-/// Returns `true` when a Cursor Local ACP `session/update` `tool_call` frame needs execute or
-/// downgrade tracking in the bounded per-turn correlation map. Benign non-execute frames (such as
-/// `"other"`, `"mcp"`, `"read"`, `"search"`, `"edit"`, `"write"`) without padded keys or command
-/// keys are not tracked so they neither consume cache slots nor false-trigger downgrade guards.
+/// Returns `true` when a Cursor Local ACP `session/update` `tool_call` frame needs execute,
+/// mutation, or downgrade tracking in the bounded per-turn correlation map. Only benign read/MCP
+/// frames (`"other"`, `"mcp"`, `"read"`, `"search"`) without padded keys or command/malformed
+/// inputs are skipped; execute-like, mutating (`"edit"`, `"write"`, `"delete"`, `"move"`,
+/// `"rename"`), unknown, and suspicious frames are all tracked.
 fn cursor_tool_call_requires_tracking(
     update_map: &serde_json::Map<String, Value>,
     has_padded_keys: bool,
@@ -10113,16 +10144,16 @@ fn cursor_tool_call_requires_tracking(
     else {
         return true;
     };
-    if is_cursor_execute_like_kind(&kind_lower) {
+    if !is_cursor_skippable_benign_kind(&kind_lower) {
         return true;
     }
-    cursor_update_has_command_key(update_map)
+    cursor_update_has_command_or_suspicious_input(update_map)
 }
 
 /// Returns `true` when an untracked Cursor Local ACP `session/update` `tool_call_update` frame
 /// carries suspicious metadata (whitespace-padded keys, an explicit `kind` key that is not a valid
-/// non-execute kind string, or any command key) and therefore must insert a tombstone or trigger
-/// cache overflow protection.
+/// skippable benign kind string, or any command/malformed input) and therefore must insert a
+/// tombstone or trigger cache overflow protection.
 fn cursor_untracked_tool_call_update_requires_tombstone(
     update_map: &serde_json::Map<String, Value>,
     has_padded_keys: bool,
@@ -10131,20 +10162,20 @@ fn cursor_untracked_tool_call_update_requires_tombstone(
         return true;
     }
     if let Some(kind_val) = update_map.get("kind") {
-        let valid_non_execute_kind = kind_val
+        let valid_skippable_kind = kind_val
             .as_str()
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
-            .is_some_and(|k| !is_cursor_execute_like_kind(&k));
-        if !valid_non_execute_kind {
+            .is_some_and(|k| is_cursor_skippable_benign_kind(&k));
+        if !valid_skippable_kind {
             return true;
         }
     }
-    cursor_update_has_command_key(update_map)
+    cursor_update_has_command_or_suspicious_input(update_map)
 }
 
 /// Returns `true` ONLY when an untracked Cursor Local ACP execute-like `session/request_permission`
-/// payload carries at least one non-empty trimmed command value across
+/// payload carries at least one strict non-empty string or string-array command value across
 /// `ACP_READ_ONLY_COMMAND_VALUE_KEYS` on `params_view`, `tc_val`, or any valid normalized
 /// `rawInput` / `input` / `args` object.
 fn cursor_permission_has_non_empty_command(params_view: &Value, tc_val: &Value) -> bool {
@@ -10169,9 +10200,7 @@ fn cursor_permission_has_non_empty_command(params_view: &Value, tc_val: &Value) 
             continue;
         };
         for key in ACP_READ_ONLY_COMMAND_VALUE_KEYS {
-            if let Some(cmd) = map.get(*key).and_then(extract_command_value)
-                && !cmd.trim().is_empty()
-            {
+            if map.get(*key).is_some_and(is_strict_non_empty_command_value) {
                 return true;
             }
         }
@@ -10351,33 +10380,39 @@ fn collect_tracked_classification_params(
     merged
 }
 
-fn inline_structured_input_matches_tracked(
-    params_map: &serde_json::Map<String, Value>,
-    tc_map: &serde_json::Map<String, Value>,
+fn structured_input_map_matches_tracked(
+    container: &serde_json::Map<String, Value>,
     tracked_raw_input: &Value,
 ) -> bool {
     let Some(tracked_raw_map) = tracked_raw_input.as_object() else {
         return false;
     };
-    for container in [params_map, tc_map] {
-        for container_key in ["rawInput", "input", "args"] {
-            if let Some(val) = container.get(container_key)
-                && !val.is_null()
-                && val != tracked_raw_input
-            {
-                return false;
-            }
+    for container_key in ["rawInput", "input", "args"] {
+        if let Some(val) = container.get(container_key)
+            && !val.is_null()
+            && val != tracked_raw_input
+        {
+            return false;
         }
-        for cmd_key in ACP_READ_ONLY_COMMAND_VALUE_KEYS {
-            if let Some(val) = container.get(*cmd_key)
-                && !val.is_null()
-                && tracked_raw_map.get(*cmd_key) != Some(val)
-            {
-                return false;
-            }
+    }
+    for cmd_key in ACP_READ_ONLY_COMMAND_VALUE_KEYS {
+        if let Some(val) = container.get(*cmd_key)
+            && !val.is_null()
+            && tracked_raw_map.get(*cmd_key) != Some(val)
+        {
+            return false;
         }
     }
     true
+}
+
+fn inline_structured_input_matches_tracked(
+    params_map: &serde_json::Map<String, Value>,
+    tc_map: &serde_json::Map<String, Value>,
+    tracked_raw_input: &Value,
+) -> bool {
+    structured_input_map_matches_tracked(params_map, tracked_raw_input)
+        && structured_input_map_matches_tracked(tc_map, tracked_raw_input)
 }
 
 enum CursorPermissionCorrelation {
@@ -10418,21 +10453,25 @@ enum CursorPermissionCorrelation {
 /// - On `sessionUpdate == "tool_call"`:
 ///   - Any duplicate `toolCallId` on an already-tracked entry overwrites the entry with `None`
 ///     (poisoned).
-///   - Benign non-execute frames without padded keys or command keys are ignored when untracked so
-///     they neither consume cache capacity nor false-trigger downgrade protection.
+///   - Benign read/MCP frames (`"other"`, `"mcp"`, `"read"`, `"search"`) without padded keys or
+///     command/malformed inputs are skipped from `entries` and recorded in `seen_skipped_ids` (up
+///     to `MAX_SEEN_SKIPPED_CURSOR_TOOL_CALLS`) so reverse duplicate-ID reuse (skipped -> tracked)
+///     still poisons fail-closed without consuming the 256-entry `entries` budget.
 ///   - Refuses to insert new entries once `MAX_TRACKED_CURSOR_TOOL_CALLS` is reached and sets
 ///     `tracked.overflowed = true`.
-///   - Terminal (`"completed"`, `"succeeded"`, `"failed"`, `"error"`, `"cancelled"`) or non-string
-///     non-null `status` values store a `None` tombstone.
-///   - Records `Some(CursorTrackedToolCall)` only when `update.rawInput` is a JSON object and
-///     metadata types are valid; otherwise stores a `None` tombstone.
+///   - Reverse duplicate-ID reuse (`seen_skipped_ids` hit or `seen_skipped_overflowed`), terminal
+///     (`"completed"`, `"succeeded"`, `"failed"`, `"error"`, `"cancelled"`) or non-string non-null
+///     `status` values store a `None` tombstone.
+///   - Records `Some(CursorTrackedToolCall)` only when `update.rawInput` is a JSON object, no
+///     extra/conflicting `input`/`args`/command keys exist on `update`, and metadata types are
+///     valid; otherwise stores a `None` tombstone.
 /// - On `sessionUpdate == "tool_call_update"`:
 ///   - For already-tracked entries: terminal/invalid `status` or non-terminal updates carrying
-///     whitespace-padded keys or conflicting non-null `rawInput`, `kind`, `title`, or `locations`
-///     poison the entry to `None`.
+///     whitespace-padded keys or conflicting non-null `rawInput`, `input`, `args`, command keys,
+///     `kind`, `title`, or `locations` poison the entry to `None`.
 ///   - For untracked entries: inserts a `None` tombstone (or sets `tracked.overflowed = true` when
-///     full) ONLY when the update has whitespace-padded keys, an explicit execute/invalid `kind`, or
-///     any command key; benign untracked updates are ignored.
+///     full) ONLY when the update has whitespace-padded keys, an explicit non-skippable/invalid
+///     `kind`, or any command/malformed input; benign untracked updates are ignored.
 fn record_cursor_acp_tool_call_update(
     params: &Value,
     expected_session_id: &str,
@@ -10463,13 +10502,22 @@ fn record_cursor_acp_tool_call_update(
             }
             let has_padded_keys = contains_whitespace_padded_key(params);
             if !cursor_tool_call_requires_tracking(update, has_padded_keys) {
+                if !tracked.seen_skipped_ids.contains(tool_call_id) {
+                    if tracked.seen_skipped_ids.len() < MAX_SEEN_SKIPPED_CURSOR_TOOL_CALLS {
+                        tracked.seen_skipped_ids.insert(tool_call_id.to_string());
+                    } else {
+                        tracked.seen_skipped_overflowed = true;
+                    }
+                }
                 return;
             }
             if tracked.entries.len() >= MAX_TRACKED_CURSOR_TOOL_CALLS {
                 tracked.overflowed = true;
                 return;
             }
-            if has_padded_keys
+            if tracked.seen_skipped_ids.contains(tool_call_id)
+                || tracked.seen_skipped_overflowed
+                || has_padded_keys
                 || is_terminal_or_invalid_cursor_tool_call_status(update.get("status"))
             {
                 tracked.entries.insert(tool_call_id.to_string(), None);
@@ -10479,6 +10527,10 @@ fn record_cursor_acp_tool_call_update(
                 tracked.entries.insert(tool_call_id.to_string(), None);
                 return;
             };
+            if !structured_input_map_matches_tracked(update, raw_input) {
+                tracked.entries.insert(tool_call_id.to_string(), None);
+                return;
+            }
             let kind = match update.get("kind") {
                 None | Some(Value::Null) => String::new(),
                 Some(Value::String(s)) => s.trim().to_ascii_lowercase(),
@@ -10516,10 +10568,8 @@ fn record_cursor_acp_tool_call_update(
                     return;
                 }
                 if let Some(existing) = slot.as_ref() {
-                    let raw_input_conflict = update
-                        .get("rawInput")
-                        .filter(|v| !v.is_null())
-                        .is_some_and(|v| v != &existing.raw_input);
+                    let structured_input_conflict =
+                        !structured_input_map_matches_tracked(update, &existing.raw_input);
                     let kind_conflict =
                         update
                             .get("kind")
@@ -10537,7 +10587,7 @@ fn record_cursor_acp_tool_call_update(
                         .filter(|v| !v.is_null())
                         .is_some_and(|v| existing.locations.as_ref() != Some(v));
                     if has_padded_keys
-                        || raw_input_conflict
+                        || structured_input_conflict
                         || kind_conflict
                         || title_conflict
                         || locations_conflict
@@ -10814,20 +10864,85 @@ fn correlate_cursor_acp_permission_request(
     let any_tracked = tc_ids
         .iter()
         .any(|id| tracked.entries.contains_key(id.as_str()));
+    let any_seen_skipped = tc_ids
+        .iter()
+        .any(|id| tracked.seen_skipped_ids.contains(id.as_str()));
+    let single_tool_call_id = tc_map
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty());
 
     if !is_cursor_execute_like_kind(&req_kind_lower) {
         if any_tracked {
-            let classification_params = collect_tracked_classification_params(
-                params_view,
-                &tc_ids,
-                session_matches,
-                tracked,
-            );
-            return CursorPermissionCorrelation::MissingOrRejected {
+            if !session_matches {
+                let classification_params =
+                    collect_tracked_classification_params(params_view, &tc_ids, false, tracked);
+                return CursorPermissionCorrelation::MissingOrRejected {
+                    classification_params,
+                };
+            }
+            if has_padded_keys || malformed_tool_call_id || single_tool_call_id.is_none() {
+                let classification_params =
+                    collect_tracked_classification_params(params_view, &tc_ids, true, tracked);
+                return CursorPermissionCorrelation::MissingOrRejected {
+                    classification_params,
+                };
+            }
+            let tool_call_id = single_tool_call_id.unwrap();
+            let Some(tracked_entry) = tracked.entries.get_mut(tool_call_id).and_then(Option::take)
+            else {
+                return CursorPermissionCorrelation::MissingOrRejected {
+                    classification_params: None,
+                };
+            };
+            let classification_params =
+                build_cursor_classification_params(params_view, &tracked_entry);
+            let tracked_has_command_key = tracked_entry.raw_input.as_object().is_none_or(|map| {
+                ACP_READ_ONLY_COMMAND_VALUE_KEYS
+                    .iter()
+                    .any(|key| map.get(*key).is_some_and(|v| !v.is_null()))
+            });
+            if is_cursor_execute_like_kind(&tracked_entry.kind)
+                || tracked_entry.kind.is_empty()
+                || is_cursor_skippable_benign_kind(&tracked_entry.kind)
+                || tracked_entry.kind != req_kind_lower
+                || contains_whitespace_padded_key(&tracked_entry.raw_input)
+                || tracked_has_command_key
+                || !inline_structured_input_matches_tracked(
+                    params_map,
+                    tc_map,
+                    &tracked_entry.raw_input,
+                )
+            {
+                return CursorPermissionCorrelation::MissingOrRejected {
+                    classification_params: Some(classification_params),
+                };
+            }
+            let req_tc_locations = tc_map.get("locations").filter(|v| !v.is_null());
+            let req_params_locations = params_map.get("locations").filter(|v| !v.is_null());
+            if tracked_entry
+                .locations
+                .as_ref()
+                .is_some_and(contains_whitespace_padded_key)
+                || req_tc_locations != tracked_entry.locations.as_ref()
+                || (req_params_locations.is_some()
+                    && req_params_locations != tracked_entry.locations.as_ref())
+            {
+                return CursorPermissionCorrelation::MissingOrRejected {
+                    classification_params: Some(classification_params),
+                };
+            }
+            return CursorPermissionCorrelation::Correlated {
                 classification_params,
+                read_only_params: None,
             };
         }
-        if tracked.overflowed || has_padded_keys || malformed_tool_call_id {
+        if tracked.overflowed
+            || has_padded_keys
+            || malformed_tool_call_id
+            || ((any_seen_skipped || tracked.seen_skipped_overflowed)
+                && !is_cursor_skippable_benign_kind(&req_kind_lower))
+        {
             return CursorPermissionCorrelation::MissingOrRejected {
                 classification_params: None,
             };
@@ -10839,14 +10954,12 @@ fn correlate_cursor_acp_permission_request(
         params_map.get(*k).is_some_and(|v| !v.is_null())
             || tc_map.get(*k).is_some_and(|v| !v.is_null())
     });
-    let single_tool_call_id = tc_map
-        .get("toolCallId")
-        .and_then(Value::as_str)
-        .filter(|id| !id.trim().is_empty());
 
     if has_structured_input {
         if !any_tracked {
             if tracked.overflowed
+                || tracked.seen_skipped_overflowed
+                || any_seen_skipped
                 || has_padded_keys
                 || malformed_tool_call_id
                 || !session_matches
@@ -39522,13 +39635,15 @@ done
             );
         }
 
-        // 10. Benign non-execute `tool_call` frames (`other`, `mcp`, `read`, `search`, `edit`,
-        //     `write`) without padded keys or command keys are NOT tracked and NEVER flip
-        //     `overflowed`, while duplicates on already-tracked entries still poison to `None`,
-        //     and non-execute frames carrying command keys or invalid `kind` ARE tracked.
+        // 10. Only benign read/MCP `tool_call` frames (`other`, `mcp`, `read`, `search`) without
+        //     padded keys or command/malformed inputs are skipped from `tracked.entries` (recorded
+        //     in `seen_skipped_ids` instead) and NEVER flip `overflowed`. Mutating non-execute
+        //     kinds (`edit`, `write`, `delete`, `move`, `rename`, unknown) ARE tracked in
+        //     `tracked.entries`, duplicates in either direction poison to `None`, and non-execute
+        //     frames carrying command keys, malformed inputs, or invalid `kind` ARE tracked.
         {
             let mut tracked_benign = CursorTrackedToolCalls::default();
-            for benign_kind in ["other", "mcp", "read", "search", "edit", "write"] {
+            for benign_kind in ["other", "mcp", "read", "search"] {
                 record_cursor_acp_tool_call_update(
                     &json!({
                         "sessionId": sid,
@@ -39547,9 +39662,49 @@ done
             }
             assert!(
                 tracked_benign.entries.is_empty(),
-                "benign non-execute tool_call frames must not be inserted into tracked.entries"
+                "benign read/search/other/mcp tool_call frames must not be inserted into tracked.entries"
+            );
+            assert_eq!(
+                tracked_benign.seen_skipped_ids.len(),
+                4,
+                "skipped benign toolCallIds must be recorded in seen_skipped_ids"
             );
             assert!(!tracked_benign.overflowed);
+            assert!(!tracked_benign.seen_skipped_overflowed);
+
+            for mutating_kind in [
+                "edit",
+                "write",
+                "delete",
+                "move",
+                "rename",
+                "custom_mutating",
+            ] {
+                let tc_id = format!("call-mutating-{mutating_kind}");
+                record_cursor_acp_tool_call_update(
+                    &json!({
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": tc_id,
+                            "title": "Mutate README.md",
+                            "kind": mutating_kind,
+                            "status": "pending",
+                            "rawInput": { "path": "README.md" },
+                            "locations": ["README.md"]
+                        }
+                    }),
+                    sid,
+                    &mut tracked_benign,
+                );
+                assert!(
+                    tracked_benign
+                        .entries
+                        .get(&tc_id)
+                        .is_some_and(Option::is_some),
+                    "mutating/unknown non-execute kind `{mutating_kind}` must be tracked in tracked.entries"
+                );
+            }
 
             // Tracked execute call followed by duplicate benign `tool_call` with the same ID
             // MUST still poison the existing entry to `None`.
@@ -39761,6 +39916,91 @@ done
                         }
                     }),
                 ),
+                (
+                    "object_command_cwd_only",
+                    json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": "call-empty-7",
+                            "kind": "execute",
+                            "title": "Run shell command",
+                            "command": { "cwd": "." }
+                        }
+                    }),
+                ),
+                (
+                    "object_command_empty_nested",
+                    json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": "call-empty-8",
+                            "kind": "execute",
+                            "title": "Run shell command",
+                            "command": { "command": "" }
+                        }
+                    }),
+                ),
+                (
+                    "raw_input_object_command",
+                    json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": "call-empty-9",
+                            "kind": "execute",
+                            "title": "Run shell command",
+                            "rawInput": { "command": { "foo": "bar" } }
+                        }
+                    }),
+                ),
+                (
+                    "argv_array_with_object_item",
+                    json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": "call-empty-10",
+                            "kind": "execute",
+                            "title": "Run shell command",
+                            "argv": [{ "cwd": "." }]
+                        }
+                    }),
+                ),
+                (
+                    "argv_mixed_non_string_items",
+                    json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": "call-empty-11",
+                            "kind": "execute",
+                            "title": "Run shell command",
+                            "argv": ["ls", 1]
+                        }
+                    }),
+                ),
+                (
+                    "command_numeric_and_bool",
+                    json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": "call-empty-12",
+                            "kind": "execute",
+                            "title": "Run shell command",
+                            "command": 42,
+                            "cmd": true
+                        }
+                    }),
+                ),
+                (
+                    "argv_whitespace_only_strings",
+                    json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": "call-empty-13",
+                            "kind": "execute",
+                            "title": "Run shell command",
+                            "argv": ["", "   "]
+                        }
+                    }),
+                ),
             ] {
                 assert!(
                     matches!(
@@ -39927,6 +40167,377 @@ done
                 assert!(
                     tracked_long.entries.get(tc_id).is_some_and(Option::is_none),
                     "expected suspicious untracked tool_call_update `{tc_id}` to tombstone"
+                );
+            }
+        }
+
+        // 13. Reverse duplicate-ID poisoning (`seen_skipped_ids`), mutating non-execute
+        //     correlation (`edit` conflict/downgrade vs benign match), structured input validation
+        //     on `tool_call` and already-tracked `tool_call_update`, and fail-closed `had_err` /
+        //     padded-key JSON string detection.
+        {
+            // (a) Reverse duplicate-ID reuse: benign skipped `read` -> `execute` with SAME ID
+            //     MUST poison the slot to `None` and fail closed on permission correlation.
+            let mut tracked_rev = CursorTrackedToolCalls::default();
+            record_cursor_acp_tool_call_update(
+                &json!({
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call-rev-dup-1",
+                        "title": "Read README.md",
+                        "kind": "read",
+                        "status": "pending",
+                        "rawInput": { "path": "README.md" }
+                    }
+                }),
+                sid,
+                &mut tracked_rev,
+            );
+            assert!(tracked_rev.seen_skipped_ids.contains("call-rev-dup-1"));
+            assert!(!tracked_rev.entries.contains_key("call-rev-dup-1"));
+            record_cursor_acp_tool_call_update(
+                &json!({
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call-rev-dup-1",
+                        "title": "`ls -la`",
+                        "kind": "execute",
+                        "status": "pending",
+                        "rawInput": { "command": "ls -la" }
+                    }
+                }),
+                sid,
+                &mut tracked_rev,
+            );
+            assert!(
+                tracked_rev
+                    .entries
+                    .get("call-rev-dup-1")
+                    .is_some_and(Option::is_none),
+                "reverse duplicate-ID reuse (read -> execute) must tombstone to None"
+            );
+            assert!(matches!(
+                correlate_cursor_acp_permission_request(
+                    &json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": "call-rev-dup-1",
+                            "title": "`ls -la`",
+                            "kind": "execute",
+                            "status": "pending",
+                            "rawInput": { "command": "ls -la" }
+                        }
+                    }),
+                    sid,
+                    &mut tracked_rev,
+                    Some(ws_str),
+                    true,
+                ),
+                CursorPermissionCorrelation::MissingOrRejected {
+                    classification_params: None
+                }
+            ));
+
+            // (b) Mutating `tool_call` (`kind: "edit"`) with outside-workspace `rawInput` followed
+            //     by replacement `locations: ["README.md"]`, conflicting `rawInput`, or downgraded
+            //     `kind: "read"` MUST return `MissingOrRejected` preserving tracked metadata;
+            //     matching benign `edit` returns `Correlated { read_only_params: None }`.
+            let mut tracked_edit = CursorTrackedToolCalls::default();
+            for (tc_id, perm_req, label) in [
+                (
+                    "call-edit-replace-locs",
+                    json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": "call-edit-replace-locs",
+                            "title": "Edit README.md",
+                            "kind": "edit",
+                            "status": "pending",
+                            "locations": ["README.md"]
+                        }
+                    }),
+                    "replacement_locations_without_tracked_locations",
+                ),
+                (
+                    "call-edit-conflict-raw",
+                    json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": "call-edit-conflict-raw",
+                            "title": "Edit README.md",
+                            "kind": "edit",
+                            "status": "pending",
+                            "rawInput": { "path": "README.md" }
+                        }
+                    }),
+                    "conflicting_raw_input",
+                ),
+                (
+                    "call-edit-downgrade-read",
+                    json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": "call-edit-downgrade-read",
+                            "title": "Read README.md",
+                            "kind": "read",
+                            "status": "pending",
+                            "rawInput": { "path": "README.md" },
+                            "locations": ["README.md"]
+                        }
+                    }),
+                    "downgrade_edit_to_read",
+                ),
+            ] {
+                record_cursor_acp_tool_call_update(
+                    &json!({
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": tc_id,
+                            "title": "Edit outside file",
+                            "kind": "edit",
+                            "status": "pending",
+                            "rawInput": { "path": "/etc/outside.txt" }
+                        }
+                    }),
+                    sid,
+                    &mut tracked_edit,
+                );
+                match correlate_cursor_acp_permission_request(
+                    &perm_req,
+                    sid,
+                    &mut tracked_edit,
+                    Some(ws_str),
+                    true,
+                ) {
+                    CursorPermissionCorrelation::MissingOrRejected {
+                        classification_params: Some(cp),
+                    } => {
+                        let raw_serialized = cp["toolCall"]["rawInput"].to_string();
+                        assert!(
+                            raw_serialized.contains("/etc/outside.txt"),
+                            "expected `{label}` classification_params to preserve tracked path, got: {raw_serialized}"
+                        );
+                    }
+                    _ => panic!(
+                        "expected `{label}` to return MissingOrRejected with merged classification_params"
+                    ),
+                }
+            }
+
+            // Benign matching `edit` correlates with `classification_params` carrying `rawInput`
+            // and `read_only_params: None`.
+            record_cursor_acp_tool_call_update(
+                &json!({
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call-edit-benign-match",
+                        "title": "Edit README.md",
+                        "kind": "edit",
+                        "status": "pending",
+                        "rawInput": { "path": "README.md", "content": "# ok\n" },
+                        "locations": ["README.md"]
+                    }
+                }),
+                sid,
+                &mut tracked_edit,
+            );
+            match correlate_cursor_acp_permission_request(
+                &json!({
+                    "sessionId": sid,
+                    "toolCall": {
+                        "toolCallId": "call-edit-benign-match",
+                        "title": "Edit README.md",
+                        "kind": "edit",
+                        "status": "pending",
+                        "locations": ["README.md"]
+                    }
+                }),
+                sid,
+                &mut tracked_edit,
+                Some(ws_str),
+                true,
+            ) {
+                CursorPermissionCorrelation::Correlated {
+                    classification_params,
+                    read_only_params: None,
+                } => {
+                    assert_eq!(
+                        classification_params["toolCall"]["rawInput"],
+                        json!({ "path": "README.md", "content": "# ok\n" })
+                    );
+                }
+                _ => panic!(
+                    "expected benign matching edit to return Correlated with read_only_params: None"
+                ),
+            }
+
+            // (c) `tool_call` with benign `rawInput` + conflicting `input`/`args`/`command`/`argv`
+            //     MUST tombstone to `None`.
+            let mut tracked_conflict = CursorTrackedToolCalls::default();
+            for (tc_id, extra_key, extra_val) in [
+                (
+                    "call-tc-conflict-input",
+                    "input",
+                    json!({ "command": "kubectl apply -f prod.yaml" }),
+                ),
+                (
+                    "call-tc-conflict-args",
+                    "args",
+                    json!({ "command": "kubectl apply -f prod.yaml" }),
+                ),
+                (
+                    "call-tc-conflict-command",
+                    "command",
+                    json!("kubectl apply -f prod.yaml"),
+                ),
+                (
+                    "call-tc-conflict-argv",
+                    "argv",
+                    json!(["kubectl", "apply", "-f", "prod.yaml"]),
+                ),
+            ] {
+                let mut update_map = serde_json::Map::new();
+                update_map.insert("sessionUpdate".to_string(), json!("tool_call"));
+                update_map.insert("toolCallId".to_string(), json!(tc_id));
+                update_map.insert("kind".to_string(), json!("execute"));
+                update_map.insert("status".to_string(), json!("pending"));
+                update_map.insert("rawInput".to_string(), json!({ "command": "ls -la" }));
+                update_map.insert(extra_key.to_string(), extra_val);
+                record_cursor_acp_tool_call_update(
+                    &json!({ "sessionId": sid, "update": Value::Object(update_map) }),
+                    sid,
+                    &mut tracked_conflict,
+                );
+                assert!(
+                    tracked_conflict
+                        .entries
+                        .get(tc_id)
+                        .is_some_and(Option::is_none),
+                    "tool_call with conflicting `{extra_key}` must tombstone to None"
+                );
+            }
+
+            // (d) Already-tracked `tool_call_update` omitting `rawInput` while supplying
+            //     conflicting `command`, `argv`, `input`, or `args` MUST poison `*slot = None`.
+            for (tc_id, extra_key, extra_val) in [
+                (
+                    "call-tcu-conflict-command",
+                    "command",
+                    json!("kubectl apply -f prod.yaml"),
+                ),
+                (
+                    "call-tcu-conflict-argv",
+                    "argv",
+                    json!(["kubectl", "apply", "-f", "prod.yaml"]),
+                ),
+                (
+                    "call-tcu-conflict-input",
+                    "input",
+                    json!({ "command": "kubectl apply -f prod.yaml" }),
+                ),
+                (
+                    "call-tcu-conflict-args",
+                    "args",
+                    json!({ "command": "kubectl apply -f prod.yaml" }),
+                ),
+            ] {
+                record_cursor_acp_tool_call_update(
+                    &json!({
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": tc_id,
+                            "title": "`ls -la`",
+                            "kind": "execute",
+                            "status": "pending",
+                            "rawInput": { "command": "ls -la" }
+                        }
+                    }),
+                    sid,
+                    &mut tracked_conflict,
+                );
+                assert!(
+                    tracked_conflict
+                        .entries
+                        .get(tc_id)
+                        .is_some_and(Option::is_some)
+                );
+                let mut update_map = serde_json::Map::new();
+                update_map.insert("sessionUpdate".to_string(), json!("tool_call_update"));
+                update_map.insert("toolCallId".to_string(), json!(tc_id));
+                update_map.insert("status".to_string(), json!("in_progress"));
+                update_map.insert(extra_key.to_string(), extra_val);
+                record_cursor_acp_tool_call_update(
+                    &json!({ "sessionId": sid, "update": Value::Object(update_map) }),
+                    sid,
+                    &mut tracked_conflict,
+                );
+                assert!(
+                    tracked_conflict
+                        .entries
+                        .get(tc_id)
+                        .is_some_and(Option::is_none),
+                    "already-tracked tool_call_update omitting rawInput with conflicting `{extra_key}` must poison to None"
+                );
+            }
+
+            // (e) Non-execute `tool_call` AND untracked `tool_call_update` with malformed/string/
+            //     array `rawInput` (`had_err`) or JSON-encoded string containing padded keys MUST
+            //     be treated as suspicious and tombstoned fail-closed.
+            let mut tracked_malformed = CursorTrackedToolCalls::default();
+            for (suffix, raw_val) in [
+                ("plain_string", json!("kubectl apply -f prod.yaml")),
+                ("array", json!(["rm", "-rf", "/"])),
+                ("padded_json_string", json!("{\" path \": \"README.md\"}")),
+            ] {
+                let tc_id = format!("call-malformed-tc-{suffix}");
+                record_cursor_acp_tool_call_update(
+                    &json!({
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": tc_id,
+                            "kind": "read",
+                            "status": "pending",
+                            "rawInput": raw_val
+                        }
+                    }),
+                    sid,
+                    &mut tracked_malformed,
+                );
+                assert!(
+                    tracked_malformed
+                        .entries
+                        .get(&tc_id)
+                        .is_some_and(Option::is_none),
+                    "non-execute tool_call with `{suffix}` rawInput must be tracked and tombstoned"
+                );
+
+                let tcu_id = format!("call-malformed-tcu-{suffix}");
+                record_cursor_acp_tool_call_update(
+                    &json!({
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": tcu_id,
+                            "kind": "read",
+                            "status": "in_progress",
+                            "rawInput": raw_val
+                        }
+                    }),
+                    sid,
+                    &mut tracked_malformed,
+                );
+                assert!(
+                    tracked_malformed
+                        .entries
+                        .get(&tcu_id)
+                        .is_some_and(Option::is_none),
+                    "untracked non-execute tool_call_update with `{suffix}` rawInput must be tombstoned"
                 );
             }
         }
@@ -41582,6 +42193,42 @@ done
                     "args": {}
                 }),
             ),
+            (
+                "object_command_cwd",
+                json!({
+                    "toolCallId": "call-empty-fa-6",
+                    "kind": "execute",
+                    "title": "Run shell command",
+                    "command": { "cwd": "." }
+                }),
+            ),
+            (
+                "object_command_empty_nested",
+                json!({
+                    "toolCallId": "call-empty-fa-7",
+                    "kind": "execute",
+                    "title": "Run shell command",
+                    "command": { "command": "" }
+                }),
+            ),
+            (
+                "raw_input_object_command",
+                json!({
+                    "toolCallId": "call-empty-fa-8",
+                    "kind": "execute",
+                    "title": "Run shell command",
+                    "rawInput": { "command": { "foo": "bar" } }
+                }),
+            ),
+            (
+                "argv_object_item",
+                json!({
+                    "toolCallId": "call-empty-fa-9",
+                    "kind": "execute",
+                    "title": "Run shell command",
+                    "argv": [{ "cwd": "." }]
+                }),
+            ),
         ] {
             let sid = "cursor_sid_empty_cmd_fa";
             let (outcomes, bridge_reqs, _) = run_scripted_turn(
@@ -41842,6 +42489,158 @@ done
                     "auto_approved_read_only_inspection".to_string(),
                     "auto_approved_comms_room_mcp".to_string(),
                 ]
+            );
+        }
+
+        // 3U. Adversarial: Reverse duplicate-ID reuse (`kind: "read"` skipped -> `kind: "execute"`
+        //     reusing the SAME `toolCallId`) MUST poison fail-closed and escalate to
+        //     `approval_bridge` under BOTH `ApprovalRequired` AND `FullAccess`.
+        for (label, autonomy) in [
+            (
+                "rev_dup_approval_required",
+                ChatAutonomyMode::ApprovalRequired,
+            ),
+            ("rev_dup_full_access", ChatAutonomyMode::FullAccess),
+        ] {
+            let sid = "cursor_sid_rev_dup";
+            let tc_id = "call-rev-dup\nfc_0";
+            let (outcomes, bridge_reqs, _) = run_scripted_turn(
+                RuntimeKind::CursorCloud,
+                sid,
+                vec![
+                    json!({
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": tc_id,
+                            "title": "Read README.md",
+                            "kind": "read",
+                            "status": "pending",
+                            "rawInput": { "path": "README.md" }
+                        }
+                    }),
+                    json!({
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": tc_id,
+                            "title": "`ls -la`",
+                            "kind": "execute",
+                            "status": "pending",
+                            "rawInput": { "command": "ls -la" }
+                        }
+                    }),
+                ],
+                json!({
+                    "sessionId": sid,
+                    "toolCall": {
+                        "toolCallId": tc_id,
+                        "title": "`ls -la`",
+                        "kind": "execute",
+                        "status": "pending",
+                        "rawInput": { "command": "ls -la" }
+                    },
+                    "options": cursor_options()
+                }),
+                make_comms_req(&format!("t_cursor_{label}"), autonomy),
+            )
+            .await;
+            assert_eq!(
+                bridge_reqs.len(),
+                1,
+                "reverse duplicate-ID reuse `{label}` must escalate to approval_bridge"
+            );
+            assert_eq!(
+                outcomes,
+                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
+            );
+        }
+
+        // 3V. Adversarial: Mutating `tool_call` (`kind: "edit"` targeting `/etc/outside.txt`)
+        //     followed by `session/request_permission` with benign replacement
+        //     `locations: ["README.md"]` OR downgraded `kind: "read"` MUST escalate under BOTH
+        //     `AutoEdit` AND `ApprovalRequired`.
+        for (label, autonomy, perm_tc) in [
+            (
+                "edit_replace_locs_auto_edit",
+                ChatAutonomyMode::AutoEdit,
+                json!({
+                    "toolCallId": "call-edit-adv\nfc_0",
+                    "title": "Edit README.md",
+                    "kind": "edit",
+                    "status": "pending",
+                    "locations": ["README.md"]
+                }),
+            ),
+            (
+                "edit_replace_locs_approval_required",
+                ChatAutonomyMode::ApprovalRequired,
+                json!({
+                    "toolCallId": "call-edit-adv\nfc_0",
+                    "title": "Edit README.md",
+                    "kind": "edit",
+                    "status": "pending",
+                    "locations": ["README.md"]
+                }),
+            ),
+            (
+                "edit_downgrade_read_auto_edit",
+                ChatAutonomyMode::AutoEdit,
+                json!({
+                    "toolCallId": "call-edit-adv\nfc_0",
+                    "title": "Read README.md",
+                    "kind": "read",
+                    "status": "pending",
+                    "rawInput": { "path": "README.md" },
+                    "locations": ["README.md"]
+                }),
+            ),
+            (
+                "edit_downgrade_read_approval_required",
+                ChatAutonomyMode::ApprovalRequired,
+                json!({
+                    "toolCallId": "call-edit-adv\nfc_0",
+                    "title": "Read README.md",
+                    "kind": "read",
+                    "status": "pending",
+                    "rawInput": { "path": "README.md" },
+                    "locations": ["README.md"]
+                }),
+            ),
+        ] {
+            let sid = "cursor_sid_edit_adv";
+            let mut req = make_comms_req(&format!("t_cursor_{label}"), autonomy);
+            req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
+            let (outcomes, bridge_reqs, _) = run_scripted_turn(
+                RuntimeKind::CursorCloud,
+                sid,
+                vec![json!({
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call-edit-adv\nfc_0",
+                        "title": "Edit outside file",
+                        "kind": "edit",
+                        "status": "pending",
+                        "rawInput": { "path": "/etc/outside.txt" }
+                    }
+                })],
+                json!({
+                    "sessionId": sid,
+                    "toolCall": perm_tc,
+                    "options": cursor_options()
+                }),
+                req,
+            )
+            .await;
+            assert_eq!(
+                bridge_reqs.len(),
+                1,
+                "mutating edit attack `{label}` must escalate to approval_bridge"
+            );
+            assert_eq!(
+                outcomes,
+                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
             );
         }
     }
