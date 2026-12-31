@@ -30,6 +30,7 @@ import {
   isRoomBridgeMessage,
   isSessionSnoozed,
   isTerminalTurnStatus,
+  isToolIdentifier,
   mergeSessionSummary,
   parseCustomSnoozeIso,
   subAgentDetails,
@@ -43,6 +44,11 @@ import {
   questionElementId,
   useAgentQuestionActions,
 } from "../lib/agentQuestions";
+import {
+  reportError,
+  type FailedToolDetail,
+  type ReportedError,
+} from "../lib/errorFormatting";
 import {
   formatActionName,
   formatAgentInitials,
@@ -74,6 +80,8 @@ import {
 } from "../lib/agentAuth";
 import { ActionIcon } from "./ActionIcon";
 import { ChatComposer, type SlashPaletteEntry } from "./ChatComposer";
+import { CopyErrorButton } from "./CopyErrorButton";
+import { ErrorBanner } from "./ErrorBanner";
 import { InlineQuestionCard } from "./InlineQuestionCard";
 import { ModalLayer } from "./ModalLayer";
 import { SafeMarkdown } from "./SafeMarkdown";
@@ -214,10 +222,10 @@ function turnStatusPillClass(status: DerivedTurnStatus): string {
       return "pill pill-running";
     case "awaiting_approval":
     case "queued":
+    case "interrupted":
       return "pill pill-blocked";
     case "completed":
       return "pill pill-done";
-    case "interrupted":
     case "failed":
     case "unavailable":
       return "pill pill-stopped";
@@ -247,6 +255,82 @@ const SEND_CHAT_TURN_MUTATION_KEY = ["chat-create-turn"] as const;
 const MARK_READ_DEBOUNCE_MS = 750;
 const TERMINAL_REFETCH_RETRY_DELAYS_MS = [250, 750] as const;
 
+type ChatActionKind =
+  | "rename"
+  | "pin"
+  | "snooze"
+  | "archive"
+  | "interrupt"
+  | "steer"
+  | "compact"
+  | "rollback";
+
+const ACTION_ERROR_TITLES: Record<ChatActionKind, string> = {
+  rename: "Rename chat failed",
+  pin: "Pin chat failed",
+  snooze: "Snooze chat failed",
+  archive: "Archive or restore chat failed",
+  interrupt: "Stop turn failed",
+  steer: "Steer turn failed",
+  compact: "Compact context failed",
+  rollback: "Checkpoint rollback failed",
+};
+
+/** Stays until it is dismissed or the same action is tried again. */
+interface ChatActionError extends ReportedError {
+  kind: ChatActionKind;
+  turnId?: string;
+  retry?: () => void;
+}
+
+/** A turn that ended without a saved agent message, so it is shown from its events. */
+interface TerminalBubble {
+  turnId: string;
+  status: DerivedTurnStatus;
+  text?: string;
+  error?: string;
+  endedAt?: string;
+}
+
+interface TurnActionVariables {
+  requestOrgId: string | null;
+  sessionId: string;
+  turnId: string;
+}
+
+interface UpdateSessionVariables {
+  epoch: number;
+  requestOrgId: string | null;
+  sessionId: string;
+  title?: string;
+  pinned?: boolean;
+  status?: "active" | "archived";
+  snoozed_until?: string;
+  clear_snoozed_until?: boolean;
+  needs_attention?: boolean;
+}
+
+function updateActionKind(variables: UpdateSessionVariables): ChatActionKind {
+  if (variables.title !== undefined) return "rename";
+  if (variables.pinned !== undefined) return "pin";
+  if (variables.status !== undefined) return "archive";
+  return "snooze";
+}
+
+const STREAM_ERROR_MESSAGE =
+  "Live updates disconnected. New replies will not appear until you reconnect.";
+
+function failedToolDetails(
+  tools: readonly ChatToolCallCardState[] | undefined,
+): FailedToolDetail[] {
+  return (tools ?? [])
+    .filter((tool) => tool.status === "failed")
+    .map((tool) => ({
+      toolName: tool.displayName,
+      reason: tool.completedSummary,
+    }));
+}
+
 function sendFlightKey(requestOrgId: string | null, sessionId: string): string {
   return `${requestOrgId ?? ""}:${sessionId}`;
 }
@@ -267,10 +351,22 @@ function truncatePreview(text: string | undefined, maxLen = 120): string {
   return `${compact.slice(0, maxLen - 1)}…`;
 }
 
-function ToolCallCard({ card }: { card: ChatToolCallCardState }) {
+function ToolCallCard({
+  card,
+  sessionId,
+}: {
+  card: ChatToolCallCardState;
+  sessionId?: string;
+}) {
   const [expanded, setExpanded] = useState(false);
-  const hasDetails = Boolean(card.startedSummary || card.completedSummary);
-  const preview = truncatePreview(card.completedSummary ?? card.startedSummary);
+  // Shown in full below the header, so it is not repeated as a preview or as output.
+  const failureReason =
+    card.status === "failed" ? card.completedSummary : undefined;
+  const output = failureReason ? undefined : card.completedSummary;
+  const hasDetails = Boolean(card.startedSummary || output);
+  const preview = failureReason
+    ? ""
+    : truncatePreview(output ?? card.startedSummary);
   const isReasoning = card.kind === "reasoning";
 
   return (
@@ -313,7 +409,7 @@ function ToolCallCard({ card }: { card: ChatToolCallCardState }) {
                   : "Failed"}
             </span>
             <span
-              className={`chat-tool-name${card.displayName === card.toolName ? " is-mono" : ""}`}
+              className={`chat-tool-name${card.displayName === card.toolName || isToolIdentifier(card.displayName) ? " is-mono" : ""}`}
               title={card.toolName}
             >
               {card.displayName}
@@ -322,6 +418,18 @@ function ToolCallCard({ card }: { card: ChatToolCallCardState }) {
         )}
         {preview && !expanded ? (
           <span className="chat-tool-preview">{preview}</span>
+        ) : null}
+        {card.status === "failed" ? (
+          <CopyErrorButton
+            subject={card.displayName}
+            details={{
+              title: "Tool call failed",
+              failedTools: failedToolDetails([card]),
+              sessionId,
+              turnId: card.turnId,
+              timestamp: card.completedAt ?? card.createdAt,
+            }}
+          />
         ) : null}
         {hasDetails ? (
           <button
@@ -334,6 +442,9 @@ function ToolCallCard({ card }: { card: ChatToolCallCardState }) {
           </button>
         ) : null}
       </div>
+      {failureReason ? (
+        <p className="tool-failure-reason">{failureReason}</p>
+      ) : null}
       {expanded && hasDetails ? (
         <div className="chat-tool-body">
           {card.startedSummary ? (
@@ -348,8 +459,7 @@ function ToolCallCard({ card }: { card: ChatToolCallCardState }) {
               </pre>
             </div>
           ) : null}
-          {card.completedSummary &&
-          card.completedSummary !== card.startedSummary ? (
+          {output && output !== card.startedSummary ? (
             <div className="chat-tool-section">
               <span className="chat-tool-section-label">
                 {isReasoning
@@ -361,7 +471,7 @@ function ToolCallCard({ card }: { card: ChatToolCallCardState }) {
               <pre
                 className={`chat-tool-pre${isReasoning ? " is-reasoning" : ""}`}
               >
-                {card.completedSummary}
+                {output}
               </pre>
             </div>
           ) : null}
@@ -375,14 +485,18 @@ function InlineApprovalCard({
   card,
   resolving,
   error,
+  sessionId,
   onApprove,
   onReject,
+  onDismissError,
 }: {
   card: ChatApprovalCardState;
   resolving: boolean;
-  error?: string | null;
+  error?: ReportedError;
+  sessionId?: string;
   onApprove: (cardId: string) => void;
   onReject: (cardId: string, note: string) => void;
+  onDismissError: (cardId: string) => void;
 }) {
   const [rejectNote, setRejectNote] = useState("");
   const canAct = card.status === "pending" && Boolean(card.decisionCardId);
@@ -426,9 +540,16 @@ function InlineApprovalCard({
       ) : null}
 
       {error ? (
-        <div className="form-error" role="alert">
-          {error}
-        </div>
+        <ErrorBanner
+          details={{
+            title: `Resolving approval for ${formatActionName(card.action)} failed`,
+            message: error.message,
+            sessionId,
+            turnId: card.turnId,
+            timestamp: error.at,
+          }}
+          onDismiss={() => onDismissError(card.key)}
+        />
       ) : null}
 
       {canAct ? (
@@ -803,7 +924,12 @@ export function AgentChatPanel({
   const [customSnoozeError, setCustomSnoozeError] = useState<string | null>(
     null,
   );
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<ChatActionError | null>(null);
+  const [dismissedSendErrorId, setDismissedSendErrorId] = useState<
+    number | null
+  >(null);
+  // When the live stream gave up; null once it recovers or the owner dismisses it.
+  const [streamErrorAt, setStreamErrorAt] = useState<string | null>(null);
   const snoozeWrapRef = useRef<HTMLDivElement | null>(null);
   const drawerRef = useRef<HTMLElement | null>(null);
 
@@ -856,7 +982,7 @@ export function AgentChatPanel({
     () => new Set(),
   );
   const resolvingCardIdsRef = useRef<Set<string>>(new Set());
-  const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>(
+  const [approvalErrors, setApprovalErrors] = useState<Record<string, ReportedError>>(
     {},
   );
 
@@ -1015,6 +1141,10 @@ export function AgentChatPanel({
     document.addEventListener("pointerdown", onPointerDown);
     return () => document.removeEventListener("pointerdown", onPointerDown);
   }, [snoozeMenuOpen]);
+
+  function clearActionError(kind: ChatActionKind) {
+    setActionError((prev) => (prev?.kind === kind ? null : prev));
+  }
 
   function resetSessionTransientState() {
     flushPendingMarkRead();
@@ -1723,6 +1853,7 @@ export function AgentChatPanel({
   useEffect(() => {
     if (!activeSessionId || !eventsReadyForSession) {
       setStreamState("closed");
+      setStreamErrorAt(null);
       return;
     }
     const targetSessionId = activeSessionId;
@@ -1763,6 +1894,9 @@ export function AgentChatPanel({
           activeSessionIdRef.current === targetSessionId
         ) {
           setStreamState(nextState);
+          setStreamErrorAt(
+            nextState === "error" ? new Date().toISOString() : null,
+          );
         }
       },
       onEvent: (event) => {
@@ -2070,7 +2204,7 @@ export function AgentChatPanel({
         event.preventDefault();
         setRenaming(false);
         setRenameDraft("");
-        setActionError(null);
+        clearActionError("rename");
         return;
       }
       if (creatingNew) {
@@ -2114,7 +2248,6 @@ export function AgentChatPanel({
     interactionEpochRef.current += 1;
     setRenaming(false);
     setCreateError(null);
-    setActionError(null);
     setNewTitle("");
     setNewPinned(defaultPinned);
     setNewRepo("");
@@ -2227,18 +2360,28 @@ export function AgentChatPanel({
     },
   });
 
+  function retryUpdate(variables: UpdateSessionVariables): void {
+    updateSessionMutation.mutate({
+      ...variables,
+      epoch: interactionEpochRef.current,
+    });
+  }
+  function retryInterrupt(variables: TurnActionVariables): void {
+    interruptTurnMutation.mutate(variables);
+  }
+  function retrySteer(
+    variables: TurnActionVariables & { content: string },
+  ): void {
+    steerTurnMutation.mutate(variables);
+  }
+  function retryCompact(variables: Omit<TurnActionVariables, "turnId">): void {
+    compactSessionMutation.mutate(variables);
+  }
+
   const updateSessionMutation = useMutation({
-    mutationFn: (payload: {
-      epoch: number;
-      requestOrgId: string | null;
-      sessionId: string;
-      title?: string;
-      pinned?: boolean;
-      status?: "active" | "archived";
-      snoozed_until?: string;
-      clear_snoozed_until?: boolean;
-      needs_attention?: boolean;
-    }) =>
+    onMutate: (variables: UpdateSessionVariables) =>
+      clearActionError(updateActionKind(variables)),
+    mutationFn: (payload: UpdateSessionVariables) =>
       api.updateChatSession(
         payload.sessionId,
         {
@@ -2287,7 +2430,6 @@ export function AgentChatPanel({
       ) {
         return;
       }
-      setActionError(null);
       setSnoozeMenuOpen(false);
       setCustomSnoozeError(null);
       if (variables.title !== undefined) {
@@ -2303,11 +2445,11 @@ export function AgentChatPanel({
       ) {
         return;
       }
-      setActionError(
-        err instanceof ApiError
-          ? err.message
-          : "Failed to update chat session.",
-      );
+      setActionError({
+        ...reportError(err, "Failed to update chat session."),
+        kind: updateActionKind(variables),
+        retry: () => retryUpdate(variables),
+      });
     },
   });
 
@@ -2419,11 +2561,8 @@ export function AgentChatPanel({
   });
 
   const interruptTurnMutation = useMutation({
-    mutationFn: (payload: {
-      requestOrgId: string | null;
-      sessionId: string;
-      turnId: string;
-    }) =>
+    onMutate: () => clearActionError("interrupt"),
+    mutationFn: (payload: TurnActionVariables) =>
       api.interruptChatTurn(
         payload.sessionId,
         payload.turnId,
@@ -2462,21 +2601,18 @@ export function AgentChatPanel({
       ) {
         return;
       }
-      setActionError(
-        err instanceof ApiError
-          ? err.message
-          : "Unable to interrupt active turn.",
-      );
+      setActionError({
+        ...reportError(err, "Unable to interrupt active turn."),
+        kind: "interrupt",
+        turnId: variables.turnId,
+        retry: () => retryInterrupt(variables),
+      });
     },
   });
 
   const steerTurnMutation = useMutation({
-    mutationFn: (payload: {
-      requestOrgId: string | null;
-      sessionId: string;
-      turnId: string;
-      content: string;
-    }) =>
+    onMutate: () => clearActionError("steer"),
+    mutationFn: (payload: TurnActionVariables & { content: string }) =>
       api.steerChatTurn(
         payload.sessionId,
         payload.turnId,
@@ -2504,7 +2640,6 @@ export function AgentChatPanel({
         setMessageDraft((prev) =>
           prev.trim() === variables.content ? "" : prev,
         );
-        setActionError(null);
       }
       void queryClient.invalidateQueries({
         queryKey: ["chat-turns", variables.sessionId, variables.requestOrgId],
@@ -2518,19 +2653,18 @@ export function AgentChatPanel({
       ) {
         return;
       }
-      setActionError(
-        err instanceof ApiError
-          ? err.message
-          : "Unable to deliver steer instruction.",
-      );
+      setActionError({
+        ...reportError(err, "Unable to deliver steer instruction."),
+        kind: "steer",
+        turnId: variables.turnId,
+        retry: () => retrySteer(variables),
+      });
     },
   });
 
   const compactSessionMutation = useMutation({
-    mutationFn: (payload: {
-      requestOrgId: string | null;
-      sessionId: string;
-    }) =>
+    onMutate: () => clearActionError("compact"),
+    mutationFn: (payload: Omit<TurnActionVariables, "turnId">) =>
       api.compactChatSession(payload.sessionId, {
         orgId: payload.requestOrgId ?? undefined,
       }),
@@ -2590,7 +2724,6 @@ export function AgentChatPanel({
           activeSessionIdRef.current === variables.sessionId &&
           activeOrgIdRef.current === variables.requestOrgId
         ) {
-          setActionError(null);
           const pct = Math.round(res.context_usage.percent_used);
           setCompactNotice(
             `Context compacted (${pct}% · ${formatCompactTokens(res.context_usage.used_tokens)} / ${formatCompactTokens(res.context_usage.max_tokens)}).`,
@@ -2620,20 +2753,17 @@ export function AgentChatPanel({
       ) {
         return;
       }
-      setActionError(
-        err instanceof ApiError
-          ? err.message
-          : "Failed to compact conversation context.",
-      );
+      setActionError({
+        ...reportError(err, "Failed to compact conversation context."),
+        kind: "compact",
+        retry: () => retryCompact(variables),
+      });
     },
   });
 
   const rollbackMutation = useMutation({
-    mutationFn: (payload: {
-      requestOrgId: string | null;
-      sessionId: string;
-      turnId: string;
-    }) =>
+    onMutate: () => clearActionError("rollback"),
+    mutationFn: (payload: TurnActionVariables) =>
       api.rollbackChatCheckpoint(payload.sessionId, payload.turnId, {
         orgId: payload.requestOrgId ?? undefined,
       }),
@@ -2644,7 +2774,6 @@ export function AgentChatPanel({
       ) {
         setRollbackConfirmTarget(null);
         setDiffTarget(null);
-        setActionError(null);
         setRollbackNotice(
           `Restored checkpoint ${res.checkpoint_ref} (${res.restored_commit_sha.slice(0, 8)}).`,
         );
@@ -2676,11 +2805,11 @@ export function AgentChatPanel({
       ) {
         return;
       }
-      setActionError(
-        err instanceof ApiError
-          ? err.message
-          : "Failed to roll back checkpoint.",
-      );
+      setActionError({
+        ...reportError(err, "Failed to roll back checkpoint."),
+        kind: "rollback",
+        turnId: variables.turnId,
+      });
     },
   });
 
@@ -2724,6 +2853,7 @@ export function AgentChatPanel({
         | {
             requestOrgId: string | null;
             sessionId: string;
+            content: string;
             baselineSeq: number;
           }
         | undefined;
@@ -2731,6 +2861,8 @@ export function AgentChatPanel({
         id: mutation.mutationId,
         status: mutation.state.status,
         error: mutation.state.error,
+        submittedAt: mutation.state.submittedAt,
+        content: vars?.content ?? "",
         flightKey: vars
           ? sendFlightKey(vars.requestOrgId, vars.sessionId)
           : null,
@@ -2790,10 +2922,12 @@ export function AgentChatPanel({
     }
     const trimmed = renameDraft.trim();
     if (!trimmed) {
-      setActionError("Chat title cannot be empty.");
+      setActionError({
+        ...reportError(null, "Chat title cannot be empty."),
+        kind: "rename",
+      });
       return;
     }
-    setActionError(null);
     updateSessionMutation.mutate({
       epoch: interactionEpochRef.current,
       requestOrgId: orgId ?? null,
@@ -2866,10 +3000,10 @@ export function AgentChatPanel({
       ) {
         setApprovalErrors((prev) => ({
           ...prev,
-          [decisionCardId]:
-            err instanceof ApiError
-              ? err.message
-              : "Failed to resolve approval decision.",
+          [decisionCardId]: reportError(
+            err,
+            "Failed to resolve approval decision.",
+          ),
         }));
       }
     } finally {
@@ -2878,6 +3012,10 @@ export function AgentChatPanel({
         setResolvingCardIds(new Set(resolvingCardIdsRef.current));
       }
     }
+  }
+
+  function dismissApprovalError(cardId: string) {
+    setApprovalErrors(({ [cardId]: _dismissed, ...rest }) => rest);
   }
 
   const activeSendKey = activeSession
@@ -3028,14 +3166,13 @@ export function AgentChatPanel({
           m.seq >= latestActiveSendMutation.baselineSeq + 2,
       ),
   );
-  const sendError =
+  const failedSend =
     activeSession !== null &&
     detailSessionId === activeSession.id &&
     latestActiveSendMutation?.status === "error" &&
-    !hasRecoveredLatestSend
-      ? latestActiveSendMutation.error instanceof ApiError
-        ? latestActiveSendMutation.error.message
-        : "Failed to send message to agent."
+    !hasRecoveredLatestSend &&
+    latestActiveSendMutation.id !== dismissedSendErrorId
+      ? latestActiveSendMutation
       : null;
 
   // Per-agent host & single-harness auth readiness for the active session.
@@ -3240,11 +3377,16 @@ export function AgentChatPanel({
   function triggerCompactSession() {
     if (!activeSession) return;
     if (isTurnBusy) {
-      setActionError("Wait for the active turn to finish before compacting context.");
+      setActionError({
+        ...reportError(
+          null,
+          "Wait for the active turn to finish before compacting context.",
+        ),
+        kind: "compact",
+      });
       return;
     }
     if (!canCompactNow) return;
-    setActionError(null);
     setHasInteractedWithSession(true);
     setSlashPaletteManualOpen(false);
     setSlashDismissedDraft(null);
@@ -3318,6 +3460,11 @@ export function AgentChatPanel({
       composerTextareaRef.current?.focus();
       return;
     }
+    sendMessage(trimmed);
+  }
+
+  function sendMessage(content: string) {
+    if (!activeSession) return;
     const requestOrgId = orgId ?? null;
     const sendKey = sendFlightKey(requestOrgId, activeSession.id);
     if ((inFlightSendRef.current[sendKey] ?? 0) > 0) {
@@ -3332,7 +3479,7 @@ export function AgentChatPanel({
     createTurnMutation.mutate({
       requestOrgId,
       sessionId: activeSession.id,
-      content: trimmed,
+      content,
       baselineSeq: lastTranscriptMessageSeq,
     });
   }
@@ -3345,7 +3492,6 @@ export function AgentChatPanel({
     if (!trimmed || isSteerPendingForActive) {
       return;
     }
-    setActionError(null);
     setHasInteractedWithSession(true);
     setSlashPaletteManualOpen(false);
     steerTurnMutation.mutate({
@@ -3400,7 +3546,6 @@ export function AgentChatPanel({
 
   function applySnooze(preset: SnoozePreset) {
     if (!activeSession) return;
-    setActionError(null);
     setCustomSnoozeError(null);
     updateSessionMutation.mutate({
       epoch: interactionEpochRef.current,
@@ -3418,7 +3563,6 @@ export function AgentChatPanel({
       setCustomSnoozeError(parsed.error);
       return;
     }
-    setActionError(null);
     setCustomSnoozeError(null);
     updateSessionMutation.mutate({
       epoch: interactionEpochRef.current,
@@ -3430,7 +3574,6 @@ export function AgentChatPanel({
 
   function clearSnooze() {
     if (!activeSession) return;
-    setActionError(null);
     setCustomSnoozeError(null);
     updateSessionMutation.mutate({
       epoch: interactionEpochRef.current,
@@ -3546,18 +3689,40 @@ export function AgentChatPanel({
     [activeAndQueuedTurnIds, liveSseTurnIds, loadedTurnIds],
   );
 
+  const turnsById = useMemo(
+    () => new Map(turns.map((t) => [t.id, t])),
+    [turns],
+  );
+
+  /**
+   * Turns page in separately from messages, so a loaded turn can be older than every
+   * loaded message. It waits for its own messages rather than show below newer ones.
+   */
+  const isTurnAwaitingHistory = useCallback(
+    (turnId: string | undefined): boolean => {
+      const turn = turnId ? turnsById.get(turnId) : undefined;
+      const oldest = messages[0];
+      if (!turn?.owner_message_id || !oldest || !hasMoreMessages) return false;
+      return (
+        !persistedMessageIds.has(turn.owner_message_id) &&
+        !(
+          turn.agent_message_id &&
+          persistedMessageIds.has(turn.agent_message_id)
+        ) &&
+        Date.parse(turn.created_at) <= Date.parse(oldest.created_at)
+      );
+    },
+    [hasMoreMessages, messages, persistedMessageIds, turnsById],
+  );
+
   const reconciledTerminalBubbles = useMemo(() => {
-    const turnsById = new Map(turns.map((t) => [t.id, t]));
-    const items: {
-      turnId: string;
-      status: DerivedTurnStatus;
-      text?: string;
-      error?: string;
-    }[] = [];
+    const items: TerminalBubble[] = [];
 
     for (const [turnId, status] of runtimeState.turnStatuses.entries()) {
       if (!isTerminalTurnStatus(status)) continue;
-      if (!isTurnInVisibleWindow(turnId)) continue;
+      if (!isTurnInVisibleWindow(turnId) || isTurnAwaitingHistory(turnId)) {
+        continue;
+      }
       const turnRecord = turnsById.get(turnId);
       if (
         turnRecord?.agent_message_id &&
@@ -3569,7 +3734,15 @@ export function AgentChatPanel({
         runtimeState.finalTextByTurn.get(turnId) ??
         runtimeState.streamingTextByTurn.get(turnId);
       const error = runtimeState.errorByTurn.get(turnId);
-      if (!text && !error) continue;
+      // Without either, a turn that did not complete still shows that it ended, unless
+      // its own message is on the way.
+      if (
+        !text &&
+        !error &&
+        (status === "completed" || turnRecord?.agent_message_id)
+      ) {
+        continue;
+      }
       // Avoid duplicate fallback if a persisted agent message already has the identical final text.
       if (
         text &&
@@ -3578,10 +3751,17 @@ export function AgentChatPanel({
       ) {
         continue;
       }
-      items.push({ turnId, status, text, error });
+      items.push({
+        turnId,
+        status,
+        text,
+        error,
+        endedAt: turnRecord?.completed_at ?? turnRecord?.created_at,
+      });
     }
     return items;
   }, [
+    isTurnAwaitingHistory,
     isTurnInVisibleWindow,
     messages,
     persistedMessageIds,
@@ -3589,9 +3769,14 @@ export function AgentChatPanel({
     runtimeState.finalTextByTurn,
     runtimeState.streamingTextByTurn,
     runtimeState.turnStatuses,
-    turns,
+    turnsById,
   ]);
+  const terminalBubblesByTurnId = useMemo(
+    () => new Map(reconciledTerminalBubbles.map((item) => [item.turnId, item])),
+    [reconciledTerminalBubbles],
+  );
 
+  const renderedTerminalTurnIds = new Set<string>();
   const renderedCheckpointTurnIds = new Set<string>();
   const renderedToolCardKeys = new Set<string>();
   const renderedApprovalCardKeys = new Set<string>();
@@ -3640,11 +3825,6 @@ export function AgentChatPanel({
     const delta = el.scrollHeight - pending.prevScrollHeight;
     el.scrollTop = pending.prevScrollTop + Math.max(0, delta);
   }, [scrollRestoreNonce]);
-
-  const turnsById = useMemo(
-    () => new Map(turns.map((t) => [t.id, t])),
-    [turns],
-  );
 
   // Jump to bottom on initial session load/switch and stay pinned during live updates
   // unless the operator manually scrolled up (> 80px from bottom).
@@ -3907,13 +4087,21 @@ export function AgentChatPanel({
         {isExpanded ? (
           <div className="chat-work-summary-cards">
             {tools.map((toolCard) => (
-              <ToolCallCard key={toolCard.key} card={toolCard} />
+              <ToolCallCard
+                key={toolCard.key}
+                card={toolCard}
+                sessionId={activeSession?.id}
+              />
             ))}
           </div>
         ) : failedTools.length > 0 ? (
           <div className="chat-work-summary-cards">
             {failedTools.map((toolCard) => (
-              <ToolCallCard key={toolCard.key} card={toolCard} />
+              <ToolCallCard
+                key={toolCard.key}
+                card={toolCard}
+                sessionId={activeSession?.id}
+              />
             ))}
           </div>
         ) : null}
@@ -3966,8 +4154,87 @@ export function AgentChatPanel({
             onReject={(cardId, note) =>
               void handleResolveApproval(cardId, false, note)
             }
+            sessionId={activeSession?.id}
+            onDismissError={dismissApprovalError}
           />
         ))}
+      </>
+    );
+  }
+
+  function renderTerminalBubble(item: TerminalBubble) {
+    renderedTerminalTurnIds.add(item.turnId);
+    const isInterrupted = item.status === "interrupted";
+    const statusLabel = formatTurnStatusLabel(item.status);
+    return (
+      <div
+        key={`reconciled-${item.turnId}`}
+        className={`agent-chat-bubble is-agent${
+          item.status === "failed"
+            ? " is-error"
+            : item.status === "completed"
+              ? ""
+              : ` is-${item.status}`
+        }`}
+      >
+        <div className="agent-chat-bubble-head">
+          <strong>{activeSession?.agent_name}</strong>
+          {item.status !== "completed" ? (
+            <>
+              <span className={turnStatusPillClass(item.status)}>
+                {statusLabel}
+              </span>
+              <CopyErrorButton
+                details={{
+                  title: `Turn ${statusLabel}`,
+                  message: item.error,
+                  failedTools: failedToolDetails(
+                    toolCallsByTurnId.get(item.turnId),
+                  ),
+                  agentName: activeSession?.agent_name,
+                  sessionId: activeSession?.id,
+                  turnId: item.turnId,
+                  timestamp: item.endedAt,
+                }}
+              />
+            </>
+          ) : null}
+          {item.endedAt ? (
+            <span className="agent-chat-bubble-time">
+              {formatRelativeTime(item.endedAt)}
+            </span>
+          ) : null}
+        </div>
+        {item.text ? (
+          <div className="agent-chat-bubble-body">
+            <SafeMarkdown content={item.text} />
+          </div>
+        ) : null}
+        {item.error && !isInterrupted ? (
+          <div className="form-error" role="alert">
+            {item.error}
+          </div>
+        ) : item.error || !item.text ? (
+          <p className="chat-turn-ended-note">
+            {item.error ??
+              (isInterrupted
+                ? "The turn was interrupted before a reply was written."
+                : "The turn ended without a reply.")}
+          </p>
+        ) : null}
+      </div>
+    );
+  }
+
+  /** Tool work, approvals and the outcome of turns that have no saved agent message. */
+  function renderUnansweredTurns(turnIds: readonly string[] | undefined) {
+    return (
+      <>
+        {renderTurnActivityCards(turnIds)}
+        {turnIds?.map((turnId) => {
+          const item = terminalBubblesByTurnId.get(turnId);
+          return item ? renderTerminalBubble(item) : null;
+        })}
       </>
     );
   }
@@ -4436,7 +4703,7 @@ export function AgentChatPanel({
                           onClick={() => {
                             setRenaming(false);
                             setRenameDraft("");
-                            setActionError(null);
+                            clearActionError("rename");
                           }}
                         >
                           Cancel
@@ -4476,13 +4743,15 @@ export function AgentChatPanel({
                             >
                               Disconnected
                             </span>
-                            <button
-                              type="button"
-                              className="roster-inline-link"
-                              onClick={handleManualReconnect}
-                            >
-                              Reconnect
-                            </button>
+                            {streamErrorAt ? null : (
+                              <button
+                                type="button"
+                                className="roster-inline-link"
+                                onClick={handleManualReconnect}
+                              >
+                                Reconnect
+                              </button>
+                            )}
                           </span>
                         ) : null}
                       </div>
@@ -4537,7 +4806,6 @@ export function AgentChatPanel({
                       className="header-action"
                       disabled={isScopeArchived || isUpdatePendingForActive}
                       onClick={() => {
-                        setActionError(null);
                         setRenameDraft(activeSession.title);
                         setRenaming(true);
                       }}
@@ -4551,7 +4819,6 @@ export function AgentChatPanel({
                     className="header-action"
                     disabled={isScopeArchived || isUpdatePendingForActive}
                     onClick={() => {
-                      setActionError(null);
                       updateSessionMutation.mutate({
                         epoch: interactionEpochRef.current,
                         requestOrgId: orgId ?? null,
@@ -4673,7 +4940,6 @@ export function AgentChatPanel({
                       (isScopeArchived && activeSession.status === "archived")
                     }
                     onClick={() => {
-                      setActionError(null);
                       updateSessionMutation.mutate({
                         epoch: interactionEpochRef.current,
                         requestOrgId: orgId ?? null,
@@ -4808,10 +5074,34 @@ export function AgentChatPanel({
                 </div>
               ) : null}
 
+              {streamState === "error" && streamErrorAt ? (
+                <ErrorBanner
+                  className="agent-chat-inline-alert"
+                  details={{
+                    title: "Live stream failed",
+                    message: STREAM_ERROR_MESSAGE,
+                    sessionId: activeSession.id,
+                    timestamp: streamErrorAt,
+                  }}
+                  retryLabel="Reconnect"
+                  onRetry={handleManualReconnect}
+                  onDismiss={() => setStreamErrorAt(null)}
+                />
+              ) : null}
+
               {actionError ? (
-                <div className="form-error agent-chat-inline-alert" role="alert">
-                  {actionError}
-                </div>
+                <ErrorBanner
+                  className="agent-chat-inline-alert"
+                  details={{
+                    title: ACTION_ERROR_TITLES[actionError.kind],
+                    message: actionError.message,
+                    sessionId: activeSession.id,
+                    turnId: actionError.turnId,
+                    timestamp: actionError.at,
+                  }}
+                  onRetry={actionError.retry}
+                  onDismiss={() => setActionError(null)}
+                />
               ) : null}
 
               {/* Transcript log */}
@@ -4922,7 +5212,7 @@ export function AgentChatPanel({
                               </summary>
                               <SafeMarkdown content={msg.content} />
                             </details>
-                            {renderTurnActivityCards(
+                            {renderUnansweredTurns(
                               turnCardAnchorByMsgId.afterOwner.get(msg.id),
                             )}
                           </div>
@@ -4979,6 +5269,39 @@ export function AgentChatPanel({
                                 >
                                   {statusLabel}
                                 </span>
+                              ) : linkedTurn?.status === "interrupted" ? (
+                                <span
+                                  className={turnStatusPillClass("interrupted")}
+                                >
+                                  {formatTurnStatusLabel("interrupted")}
+                                </span>
+                              ) : null}
+                              {isHonestDegraded ||
+                              (linkedTurn &&
+                                linkedTurn.status !== "completed" &&
+                                isTerminalTurnStatus(linkedTurn.status)) ? (
+                                <CopyErrorButton
+                                  details={{
+                                    title: `Turn ${
+                                      linkedTurn
+                                        ? formatTurnStatusLabel(linkedTurn.status)
+                                        : statusLabel
+                                    }`,
+                                    message:
+                                      linkedTurn?.error_summary ??
+                                      (isHonestDegraded
+                                        ? msg.content
+                                        : undefined),
+                                    failedTools: failedToolDetails(
+                                      linkedTurn &&
+                                        toolCallsByTurnId.get(linkedTurn.id),
+                                    ),
+                                    agentName: activeSession.agent_name,
+                                    sessionId: activeSession.id,
+                                    turnId: linkedTurn?.id,
+                                    timestamp: msg.created_at,
+                                  }}
+                                />
                               ) : null}
                               {msg.model ? (
                                 <span className="ticket-id">
@@ -4993,7 +5316,7 @@ export function AgentChatPanel({
                               <SafeMarkdown content={msg.content} />
                             </div>
                           </div>
-                          {renderTurnActivityCards(afterOwnerTurnIds)}
+                          {renderUnansweredTurns(afterOwnerTurnIds)}
 
                           {linkedCheckpoint && linkedTurn ? (
                             <div
@@ -5063,7 +5386,8 @@ export function AgentChatPanel({
                       for (const toolCard of runtimeState.toolCalls) {
                         if (
                           renderedToolCardKeys.has(toolCard.key) ||
-                          !isTurnInVisibleWindow(toolCard.turnId)
+                          !isTurnInVisibleWindow(toolCard.turnId) ||
+                          isTurnAwaitingHistory(toolCard.turnId)
                         ) {
                           continue;
                         }
@@ -5109,6 +5433,8 @@ export function AgentChatPanel({
                           onReject={(cardId, note) =>
                             void handleResolveApproval(cardId, false, note)
                           }
+                          sessionId={activeSession?.id}
+                          onDismissError={dismissApprovalError}
                         />
                       ))}
 
@@ -5212,38 +5538,10 @@ export function AgentChatPanel({
                       </div>
                     ) : null}
 
-                    {/* Reconciled fallback bubbles for terminal turns before DB message commits */}
-                    {reconciledTerminalBubbles.map((item) => (
-                      <div
-                        key={`reconciled-${item.turnId}`}
-                        className={`agent-chat-bubble is-agent${
-                          item.status === "failed"
-                            ? " is-error"
-                            : item.status === "unavailable"
-                              ? " is-unavailable"
-                              : ""
-                        }`}
-                      >
-                        <div className="agent-chat-bubble-head">
-                          <strong>{activeSession.agent_name}</strong>
-                          {item.status !== "completed" ? (
-                            <span className={turnStatusPillClass(item.status)}>
-                              {formatTurnStatusLabel(item.status)}
-                            </span>
-                          ) : null}
-                        </div>
-                        {item.text ? (
-                          <div className="agent-chat-bubble-body">
-                            <SafeMarkdown content={item.text} />
-                          </div>
-                        ) : null}
-                        {item.error ? (
-                          <div className="form-error" role="alert">
-                            {item.error}
-                          </div>
-                        ) : null}
-                      </div>
-                    ))}
+                    {/* Terminal turns whose owner message is not in the thread */}
+                    {reconciledTerminalBubbles
+                      .filter((item) => !renderedTerminalTurnIds.has(item.turnId))
+                      .map(renderTerminalBubble)}
 
                     {/* Live streaming assistant delta bubble */}
                     {activeTurn && activeStreamingText ? (
@@ -5617,10 +5915,29 @@ export function AgentChatPanel({
                         remain readable, but new messages are disabled.
                       </div>
                     ) : null}
-                    {sendError ? (
-                      <div className="form-error" role="alert">
-                        {sendError}
-                      </div>
+                    {failedSend ? (
+                      <ErrorBanner
+                        details={{
+                          title: "Send message failed",
+                          message:
+                            failedSend.error instanceof ApiError
+                              ? failedSend.error.message
+                              : "Failed to send message to agent.",
+                          sessionId: activeSession.id,
+                          timestamp: new Date(
+                            failedSend.submittedAt,
+                          ).toISOString(),
+                        }}
+                        retryDisabled={
+                          !isTranscriptReady ||
+                          isSteerPendingForActive ||
+                          isScopeArchived ||
+                          isSessionArchived ||
+                          isAgentDisabled
+                        }
+                        onRetry={() => sendMessage(failedSend.content)}
+                        onDismiss={() => setDismissedSendErrorId(failedSend.id)}
+                      />
                     ) : null}
                   </>
                 }

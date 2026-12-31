@@ -2,13 +2,18 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import type { ChatSessionStreamOptions, DispatchApiClient } from "../api/client";
+import {
+  ApiError,
+  type ChatSessionStreamOptions,
+  type DispatchApiClient,
+} from "../api/client";
 import { WorkspaceApiProvider } from "../api/workspace";
 import { makeQuestion } from "../test/agentQuestionFixture";
 import type {
   AgentChatEventItem,
   AgentChatMessageItem,
   AgentChatSessionSummary,
+  AgentChatTurnItem,
   AgentQuestionItem,
 } from "../types";
 import { AgentChatPanel, type AgentChatPanelProps } from "./AgentChatPanel";
@@ -57,13 +62,31 @@ const event = (
   minute: number,
   event_type: string,
   payload: unknown,
+  turn_id?: string,
 ): AgentChatEventItem => ({
   org_id: "org_demo",
   session_id: "chat_1",
+  turn_id,
   seq,
   event_type,
   payload,
   created_at: at(minute),
+});
+
+const turn = (
+  turn_seq: number,
+  minute: number,
+  status: AgentChatTurnItem["status"],
+  changes: Partial<AgentChatTurnItem> = {},
+): AgentChatTurnItem => ({
+  id: `turn_${turn_seq}`,
+  session_id: "chat_1",
+  turn_seq,
+  mode: "send",
+  status,
+  created_at: at(minute),
+  completed_at: at(minute),
+  ...changes,
 });
 
 function renderPanel({
@@ -73,11 +96,15 @@ function renderPanel({
   ],
   questions = [],
   events = [],
+  turns = [],
+  hasMore = false,
   ...props
 }: {
   messages?: AgentChatMessageItem[];
   questions?: AgentQuestionItem[];
   events?: AgentChatEventItem[];
+  turns?: AgentChatTurnItem[];
+  hasMore?: boolean;
 } & Partial<AgentChatPanelProps> = {}) {
   let current = questions;
   let stream: ChatSessionStreamOptions | undefined;
@@ -103,12 +130,12 @@ function renderPanel({
       session,
       messages,
       questions: current,
-      has_more: false,
+      has_more: hasMore,
       oldest_seq: messages[0]?.seq,
     })),
     listChatTurns: vi.fn(async () => ({
       session_id: "chat_1",
-      turns: [],
+      turns,
       has_more: false,
     })),
     listChatEvents: vi.fn(async () => ({
@@ -116,6 +143,10 @@ function renderPanel({
       events,
       latest_seq: events.at(-1)?.seq ?? 1,
     })),
+    updateChatSession: vi.fn<DispatchApiClient["updateChatSession"]>(
+      async () => session,
+    ),
+    createChatTurn: vi.fn<DispatchApiClient["createChatTurn"]>(),
     markChatSessionRead: vi.fn(async () => ({ session })),
     openChatSessionStream: vi.fn(
       (_id: string, options: ChatSessionStreamOptions) => {
@@ -143,6 +174,8 @@ function renderPanel({
     user: userEvent.setup(),
     client,
     emit: (item: AgentChatEventItem) => act(() => stream!.onEvent(item)),
+    emitStreamState: (state: "open" | "error") =>
+      act(() => stream!.onStateChange?.(state)),
     setQuestions: (next: AgentQuestionItem[]) => {
       current = next;
     },
@@ -254,5 +287,201 @@ describe("AgentChatPanel room outcomes", () => {
       .closest("details")!;
     expect(note.open).toBe(false);
     expect(note).toHaveTextContent("Ship on Monday.");
+  });
+});
+
+/** The given elements must appear in this order. */
+function expectInOrder(...elements: Element[]) {
+  for (const [index, element] of elements.slice(1).entries()) {
+    expect(
+      elements[index]!.compareDocumentPosition(element) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  }
+}
+
+describe("AgentChatPanel failed and interrupted turns", () => {
+  const failedTool = (seq: number, turnId: string, tool_name: string) =>
+    event(
+      seq,
+      1,
+      "tool_call_completed",
+      {
+        call_id: `call_${seq}`,
+        tool_name,
+        succeeded: false,
+        summary: "Room limit reached",
+      },
+      turnId,
+    );
+
+  it("keeps each ended turn under the message that started it", async () => {
+    const { user } = renderPanel({
+      messages: [
+        message(1, 0, "First request", "owner"),
+        message(2, 2, "Second request", "owner"),
+        message(3, 4, "Third request", "owner"),
+        message(4, 5, "All done."),
+      ],
+      turns: [
+        // Stopped before it wrote anything, and without a recorded reason.
+        turn(1, 0, "interrupted", { owner_message_id: "msg_1" }),
+        turn(2, 2, "failed", {
+          owner_message_id: "msg_2",
+          error_summary: "Provider quota exceeded",
+        }),
+        turn(3, 4, "completed", {
+          owner_message_id: "msg_3",
+          agent_message_id: "msg_4",
+        }),
+      ],
+      events: [
+        failedTool(2, "turn_2", "MCP Tool open_agent_room"),
+        failedTool(3, "turn_3", "github:list_issues"),
+      ],
+    });
+    const failure = await screen.findByText("Provider quota exceeded");
+    const failedToolCard = screen.getByTestId("tool-card-call_2");
+    const recoveredToolCard = screen.getByTestId("tool-card-call_3");
+    expectInOrder(
+      screen.getByText("First request"),
+      screen.getByText("Interrupted"),
+      screen.getByText("Second request"),
+      failedToolCard,
+      failure,
+      screen.getByText("Third request"),
+      recoveredToolCard,
+      screen.getByText("All done."),
+    );
+
+    // Names and reasons are on screen without expanding anything.
+    expect(within(failedToolCard).getByText("open_agent_room")).toHaveAttribute(
+      "title",
+      "MCP Tool open_agent_room",
+    );
+    expect(
+      within(recoveredToolCard).getByText("github:list_issues"),
+    ).toBeInTheDocument();
+    expect(
+      within(recoveredToolCard).getByText("Room limit reached"),
+    ).toBeInTheDocument();
+
+    const bubble = failure.closest<HTMLElement>(".agent-chat-bubble")!;
+    await user.click(
+      within(bubble).getByRole("button", { name: "Copy error details" }),
+    );
+    expect(await navigator.clipboard.readText()).toBe(
+      [
+        "Turn Failed: Provider quota exceeded",
+        "Failed tool: open_agent_room - Room limit reached",
+        "Agent: Lead Engineer",
+        "Session: chat_1",
+        "Turn: turn_2",
+        `Time: ${at(2)}`,
+      ].join("\n"),
+    );
+    await user.click(
+      screen.getByRole("button", {
+        name: "Copy error details for github:list_issues",
+      }),
+    );
+    expect(await navigator.clipboard.readText()).toContain(
+      "Failed tool: github:list_issues - Room limit reached",
+    );
+  });
+
+  it.each([
+    { hasMore: true, shown: false },
+    { hasMore: false, shown: true },
+  ])(
+    "holds back a turn older than the loaded messages only while history remains: $hasMore",
+    async ({ hasMore, shown }) => {
+      renderPanel({
+        hasMore,
+        messages: [message(9, 4, "Latest message", "owner")],
+        turns: [
+          turn(1, 0, "failed", {
+            owner_message_id: "msg_1",
+            error_summary: "Old failure",
+          }),
+        ],
+        events: [failedTool(2, "turn_1", "ask_question")],
+      });
+      await screen.findByText("Latest message");
+      if (shown) {
+        expect(await screen.findByText("Old failure")).toBeInTheDocument();
+      } else {
+        await screen.findByText("Live");
+        expect(screen.queryByText("Old failure")).toBeNull();
+        expect(screen.queryByText("ask_question")).toBeNull();
+      }
+    },
+  );
+});
+
+describe("AgentChatPanel error banners", () => {
+  it("keeps an action error until it is retried or dismissed", async () => {
+    const { user, client } = renderPanel();
+    client.updateChatSession.mockRejectedValueOnce(
+      new ApiError(500, "internal", "Pin did not save"),
+    );
+    await user.click(await screen.findByRole("button", { name: "Pin" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Pin did not save",
+    );
+
+    // Unrelated work, even when it succeeds, leaves it alone.
+    await user.click(screen.getByRole("button", { name: "Rename" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByRole("button", { name: "Rename" });
+    expect(screen.getByRole("alert")).toHaveTextContent("Pin did not save");
+    await user.click(screen.getByRole("button", { name: "Copy error details" }));
+    expect(await navigator.clipboard.readText()).toMatch(
+      /^Pin chat failed: Pin did not save\nSession: chat_1\nTime: /,
+    );
+
+    client.updateChatSession.mockRejectedValueOnce(
+      new ApiError(500, "internal", "Still not saved"),
+    );
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Still not saved")).toBeInTheDocument();
+    expect(client.updateChatSession.mock.lastCall?.[1]).toMatchObject({
+      pinned: true,
+    });
+    await user.click(screen.getByRole("button", { name: "Dismiss error" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("resends or dismisses a message that failed to send", async () => {
+    const { user, client } = renderPanel();
+    client.createChatTurn.mockRejectedValue(
+      new ApiError(503, "unavailable", "Agent is offline"),
+    );
+    await screen.findByText("I will wait for you.");
+    await user.type(screen.getByRole("textbox"), "Ship it{Enter}");
+    await screen.findByText("Agent is offline");
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(client.createChatTurn).toHaveBeenCalledTimes(2));
+    expect(client.createChatTurn.mock.lastCall?.[1]).toMatchObject({
+      content: "Ship it",
+    });
+    await user.click(
+      await screen.findByRole("button", { name: "Dismiss error" }),
+    );
+    expect(screen.queryByText("Agent is offline")).toBeNull();
+  });
+
+  it("reports a lost live stream until it is back or dismissed", async () => {
+    const { user, client, emitStreamState } = renderPanel();
+    await screen.findByText("Live");
+    emitStreamState("error");
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Live updates disconnected",
+    );
+    await user.click(screen.getByRole("button", { name: "Dismiss error" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    // Reconnecting stays possible once the banner is gone.
+    await user.click(screen.getByRole("button", { name: "Reconnect" }));
+    expect(client.openChatSessionStream).toHaveBeenCalledTimes(2);
   });
 });

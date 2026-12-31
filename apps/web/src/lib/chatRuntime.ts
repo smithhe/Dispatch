@@ -577,6 +577,25 @@ export function isHiddenToolMessageWrapper(toolName: string): boolean {
 }
 
 /**
+ * The exact MCP tool name without the wrapper a harness put around it: `MCP Tool x`,
+ * `MCP: x`, `mcp__server__x`. Dispatch's own tools drop the server; others keep it as
+ * `server:tool`. Names without a wrapper are returned as they are.
+ */
+export function stripMcpToolWrapper(toolName: string): string {
+  const name = toolName
+    .trim()
+    .replace(/^mcp(?:[ _]tool(?:\s*[:/-]\s*|\s+)|:\s*)(?=\S+$)/i, "")
+    .replace(/^mcp__(.+?)__(?=.)/i, "$1:");
+  // `dispatch-` only counts before a bare tool name, not in another server's name.
+  return name.replace(/^dispatch(?:[:/](?=.)|-(?=\w+$))/i, "");
+}
+
+/** Whether a label is a code identifier, such as `open_agent_room` or `server:tool`. */
+export function isToolIdentifier(displayName: string): boolean {
+  return /^\S*[_:]\S*$/.test(displayName);
+}
+
+/**
  * Classifies a real tool/reasoning event into a semantic kind and clean display label.
  */
 export function classifyToolCall(toolName: string): {
@@ -598,7 +617,7 @@ export function classifyToolCall(toolName: string): {
   if (knownLabel) {
     return { kind: "tool", displayName: knownLabel };
   }
-  return { kind: "tool", displayName: trimmed || "Tool" };
+  return { kind: "tool", displayName: stripMcpToolWrapper(trimmed) || "Tool" };
 }
 
 export interface ChatToolCallCardState {
