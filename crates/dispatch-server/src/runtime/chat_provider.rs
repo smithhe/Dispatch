@@ -11958,6 +11958,17 @@ const WORKSPACE_FORBIDDEN_NODE_SCRIPTS: &[&str] = &[
     "set",
 ];
 
+const WORKSPACE_FORBIDDEN_NODE_SCRIPT_SUBSTRINGS: &[&str] = &[
+    "publish",
+    "unpublish",
+    "deploy",
+    "release",
+    "login",
+    "logout",
+    "token",
+    "push",
+];
+
 const WORKSPACE_PATH_FLAGS: &[&str] = &[
     "-C",
     "--cwd",
@@ -11973,6 +11984,7 @@ const WORKSPACE_PATH_FLAGS: &[&str] = &[
     "--git-dir",
     "--work-tree",
     "-t",
+    "-T",
     "--target-directory",
     "-d",
     "-f",
@@ -12458,11 +12470,80 @@ fn resolve_workspace_declared_cwd(
     }
 }
 
+fn short_flag_contains_any(tok: &str, chars: &[char]) -> bool {
+    let Some(rest) = tok.strip_prefix('-') else {
+        return false;
+    };
+    !rest.is_empty() && !rest.starts_with('-') && rest.chars().any(|c| chars.contains(&c))
+}
+
+fn is_forbidden_node_exec_flag(tok: &str) -> bool {
+    matches!(tok, "--yes" | "--package" | "--call" | "--shell")
+        || tok.starts_with("--yes=")
+        || tok.starts_with("--package=")
+        || tok.starts_with("--call=")
+        || tok.starts_with("--shell=")
+        || short_flag_contains_any(tok, &['y', 'p', 'c'])
+}
+
+fn is_workspace_confined_pnpm_filter(
+    selector: &str,
+    canon_root: &Path,
+    norm_root: &Path,
+    current_dir: &Path,
+) -> bool {
+    if selector.is_empty() {
+        return false;
+    }
+    let core = selector
+        .trim_start_matches('!')
+        .trim_start_matches("...")
+        .trim_start_matches('^')
+        .trim_end_matches("...")
+        .trim_end_matches('^');
+    let core = core.split_once('[').map(|(lhs, _)| lhs).unwrap_or(core);
+    if core.is_empty() {
+        return false;
+    }
+    if core.contains('{') || core.contains('}') {
+        let Some(inner) = core.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+            return false;
+        };
+        if inner.is_empty() || inner.contains('{') || inner.contains('}') || inner.contains('\\') {
+            return false;
+        }
+        return is_workspace_confined_path(inner, canon_root, norm_root, current_dir, false);
+    }
+    if let Some((scope, pkg)) = core.split_once('/')
+        && core.starts_with('@')
+        && !scope[1..].is_empty()
+        && !pkg.is_empty()
+        && !pkg.contains('/')
+        && !core.contains('\\')
+        && !core.contains("..")
+        && !core.contains('~')
+    {
+        return true;
+    }
+    if core.starts_with('.')
+        || core.contains('/')
+        || core.contains('\\')
+        || core.contains("..")
+        || core.contains('~')
+    {
+        if core.contains('\\') {
+            return false;
+        }
+        return is_workspace_confined_path(core, canon_root, norm_root, current_dir, false);
+    }
+    true
+}
+
 fn verify_workspace_git_command(
     argv: &[String],
     ws_path: &Path,
     shell_cwd: &Path,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, usize)> {
     let mut git_cwd = shell_cwd.to_path_buf();
     let mut saw_info_flag = false;
     let mut idx = 1usize;
@@ -12483,8 +12564,6 @@ fn verify_workspace_git_command(
             tok,
             "--no-pager"
                 | "-P"
-                | "--paginate"
-                | "-p"
                 | "--no-replace-objects"
                 | "--no-lazy-fetch"
                 | "--no-optional-locks"
@@ -12498,49 +12577,58 @@ fn verify_workspace_git_command(
             saw_info_flag = true;
             idx += 1;
         } else if tok.starts_with('-') {
-            // Reject `-c`, `--config-env`, `--git-dir`, `--work-tree`, `--exec-path`,
-            // `--namespace`, `--super-prefix`, `--bare`, and any unknown/abbreviated global flag.
+            // Reject `-c`, `-p`/`--paginate`, `--config-env`, `--git-dir`, `--work-tree`,
+            // `--exec-path`, `--namespace`, `--super-prefix`, `--bare`, and unknown global flags.
             return None;
         } else {
             break;
         }
     }
 
+    if !is_workspace_git_config_safe_for_read_only(ws_path, &git_cwd) {
+        return None;
+    }
+
     let Some(subcmd) = argv.get(idx).map(|s| s.to_ascii_lowercase()) else {
-        return saw_info_flag.then_some(git_cwd);
+        return saw_info_flag.then_some((git_cwd, idx));
     };
     let rest = &argv[idx + 1..];
     match subcmd.as_str() {
         "status" | "diff" | "log" | "show" | "branch" | "rev-parse" | "ls-files" | "grep"
         | "blame" | "describe" | "add" | "commit" | "checkout" | "switch" | "restore" | "stash"
-        | "merge" | "rebase" | "cherry-pick" | "reset" | "rm" | "mv" | "tag" | "apply"
-        | "rev-list" | "symbolic-ref" | "for-each-ref" | "check-ignore" => {}
+        | "merge" | "rebase" | "cherry-pick" | "reset" | "rm" | "mv" | "tag" | "rev-list"
+        | "symbolic-ref" | "for-each-ref" | "check-ignore" => {}
         _ => return None,
     }
+    let rest_before_dd = match rest.iter().position(|a| a == "--") {
+        Some(pos) => &rest[..pos],
+        None => rest,
+    };
     if subcmd == "rebase"
-        && rest.iter().any(|a| {
-            matches!(a.as_str(), "-x" | "--exec") || a.starts_with("--exec=") || a.starts_with("-x")
-        })
+        && rest_before_dd
+            .iter()
+            .any(|a| short_flag_contains_any(a, &['x']) || a.starts_with("--ex"))
     {
         return None;
     }
-    if matches!(subcmd.as_str(), "diff" | "log" | "show")
-        && rest
+    if matches!(subcmd.as_str(), "diff" | "log" | "show" | "stash")
+        && rest_before_dd
             .iter()
-            .any(|a| matches!(a.as_str(), "--ext-diff" | "--textconv"))
+            .any(|a| a.starts_with("--ext-d") || a.starts_with("--textc"))
     {
         return None;
     }
     if subcmd == "grep"
-        && rest.iter().any(|a| {
-            matches!(a.as_str(), "-O" | "--open-files-in-pager")
-                || a.starts_with("--open-files-in-pager=")
-                || a.starts_with("-O")
+        && rest_before_dd.iter().any(|a| {
+            a.starts_with("--open-files-in")
+                || (!a.starts_with("-e")
+                    && !a.starts_with("-f")
+                    && short_flag_contains_any(a, &['O']))
         })
     {
         return None;
     }
-    Some(git_cwd)
+    Some((git_cwd, idx))
 }
 
 fn verify_workspace_cargo_command(
@@ -12549,7 +12637,7 @@ fn verify_workspace_cargo_command(
     canon_root: &Path,
     norm_root: &Path,
     shell_cwd: &Path,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, usize)> {
     let mut cmd_cwd = shell_cwd.to_path_buf();
     let mut saw_info_flag = false;
     let mut idx = 1usize;
@@ -12581,7 +12669,10 @@ fn verify_workspace_cargo_command(
             }
             idx += 1;
         } else if tok == "--color" {
-            let _ = argv.get(idx + 1)?;
+            let val = argv.get(idx + 1)?;
+            if !matches!(val.as_str(), "auto" | "always" | "never") {
+                return None;
+            }
             idx += 2;
         } else if tok.starts_with("--color=")
             || matches!(
@@ -12608,7 +12699,7 @@ fn verify_workspace_cargo_command(
     }
 
     let Some(subcmd) = argv.get(idx).map(|s| s.to_ascii_lowercase()) else {
-        return saw_info_flag.then_some(cmd_cwd);
+        return saw_info_flag.then_some((cmd_cwd, idx));
     };
     if !matches!(
         subcmd.as_str(),
@@ -12655,7 +12746,7 @@ fn verify_workspace_cargo_command(
         }
         r_idx += 1;
     }
-    Some(cmd_cwd)
+    Some((cmd_cwd, idx))
 }
 
 fn verify_workspace_node_pm_command(
@@ -12665,9 +12756,10 @@ fn verify_workspace_node_pm_command(
     norm_root: &Path,
     shell_cwd: &Path,
     depth: usize,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, usize)> {
     let mut cmd_cwd = shell_cwd.to_path_buf();
     let mut saw_info_flag = false;
+    let mut global_filters: Vec<&str> = Vec::new();
     let mut idx = 1usize;
     while idx < argv.len() {
         let tok = argv[idx].as_str();
@@ -12688,12 +12780,22 @@ fn verify_workspace_node_pm_command(
             }
             cmd_cwd = resolve_workspace_confined_existing_dir(dir, ws_path, &cmd_cwd)?;
             idx += 1;
-        } else if matches!(tok, "--filter" | "-F" | "--loglevel" | "--reporter") {
-            let _ = argv.get(idx + 1)?;
+        } else if matches!(tok, "--filter" | "-F") {
+            global_filters.push(argv.get(idx + 1)?.as_str());
             idx += 2;
-        } else if tok.starts_with("--filter=")
-            || tok.starts_with("-F=")
-            || tok.starts_with("--loglevel=")
+        } else if let Some(sel) = tok
+            .strip_prefix("--filter=")
+            .or_else(|| tok.strip_prefix("-F="))
+        {
+            global_filters.push(sel);
+            idx += 1;
+        } else if matches!(tok, "--loglevel" | "--reporter") {
+            let val = argv.get(idx + 1)?;
+            if val.contains('/') || val.contains('\\') || val.contains("..") || val.contains('~') {
+                return None;
+            }
+            idx += 2;
+        } else if tok.starts_with("--loglevel=")
             || tok.starts_with("--reporter=")
             || matches!(
                 tok,
@@ -12724,8 +12826,14 @@ fn verify_workspace_node_pm_command(
         }
     }
 
+    for sel in global_filters {
+        if !is_workspace_confined_pnpm_filter(sel, canon_root, norm_root, &cmd_cwd) {
+            return None;
+        }
+    }
+
     let Some(subcmd) = argv.get(idx).map(|s| s.to_ascii_lowercase()) else {
-        return saw_info_flag.then_some(cmd_cwd);
+        return saw_info_flag.then_some((cmd_cwd, idx));
     };
     if !matches!(
         subcmd.as_str(),
@@ -12748,12 +12856,14 @@ fn verify_workspace_node_pm_command(
     }
 
     let rest = &argv[idx + 1..];
-    for a in rest {
+    let mut r_i = 0usize;
+    while r_i < rest.len() {
+        let a = rest[r_i].as_str();
         if a == "--" {
             break;
         }
         if matches!(
-            a.as_str(),
+            a,
             "-g" | "--global"
                 | "--userconfig"
                 | "--globalconfig"
@@ -12770,6 +12880,23 @@ fn verify_workspace_node_pm_command(
         {
             return None;
         }
+        if matches!(a, "--filter" | "-F") {
+            let sel = rest.get(r_i + 1)?;
+            if !is_workspace_confined_pnpm_filter(sel, canon_root, norm_root, &cmd_cwd) {
+                return None;
+            }
+            r_i += 2;
+            continue;
+        }
+        if let Some(sel) = a
+            .strip_prefix("--filter=")
+            .or_else(|| a.strip_prefix("-F="))
+            .or_else(|| a.strip_prefix("-F").filter(|s| !s.is_empty()))
+            && !is_workspace_confined_pnpm_filter(sel, canon_root, norm_root, &cmd_cwd)
+        {
+            return None;
+        }
+        r_i += 1;
     }
 
     if subcmd == "run" {
@@ -12807,11 +12934,21 @@ fn verify_workspace_node_pm_command(
             || script.contains('\\')
             || script.contains("..")
             || WORKSPACE_FORBIDDEN_NODE_SCRIPTS.contains(&script_lower.as_str())
+            || WORKSPACE_FORBIDDEN_NODE_SCRIPT_SUBSTRINGS
+                .iter()
+                .any(|bad| script_lower.contains(bad))
         {
             return None;
         }
     } else if subcmd == "exec" {
         if depth >= 1 {
+            return None;
+        }
+        if rest
+            .iter()
+            .take_while(|a| a.as_str() != "--")
+            .any(|a| is_forbidden_node_exec_flag(a))
+        {
             return None;
         }
         let mut r_idx = 0usize;
@@ -12839,32 +12976,45 @@ fn verify_workspace_node_pm_command(
         ) {
             return None;
         }
+        return Some((cmd_cwd, argv.len()));
     }
-    Some(cmd_cwd)
+    Some((cmd_cwd, idx))
 }
 
 fn verify_workspace_npx_command(argv: &[String]) -> bool {
+    if argv
+        .iter()
+        .skip(1)
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| is_forbidden_node_exec_flag(a))
+    {
+        return false;
+    }
+    let mut saw_no_install_or_offline = false;
     let mut idx = 1usize;
     while idx < argv.len() {
         let tok = argv[idx].as_str();
-        if matches!(
-            tok,
-            "--no-install" | "--no" | "--quiet" | "-q" | "--offline"
-        ) {
+        if matches!(tok, "--no-install" | "--offline") {
+            saw_no_install_or_offline = true;
             idx += 1;
+        } else if matches!(tok, "--no" | "--quiet" | "-q") {
+            idx += 1;
+        } else if tok == "--" {
+            idx += 1;
+            break;
         } else if tok.starts_with('-') {
-            // Reject `-y`/`--yes`, `-p`/`--package`, `-c`/`--call`, `--shell`, and unknown flags.
             return false;
         } else {
             break;
         }
     }
-    argv.get(idx).is_some_and(|tool| {
-        matches!(
-            tool.as_str(),
-            "vitest" | "tsc" | "eslint" | "prettier" | "biome"
-        )
-    })
+    saw_no_install_or_offline
+        && argv.get(idx).is_some_and(|tool| {
+            matches!(
+                tool.as_str(),
+                "vitest" | "tsc" | "eslint" | "prettier" | "biome"
+            )
+        })
 }
 
 fn verify_workspace_go_command(argv: &[String]) -> bool {
@@ -12880,9 +13030,11 @@ fn verify_workspace_go_command(argv: &[String]) -> bool {
         _ => return false,
     };
     !rest.iter().any(|a| {
-        matches!(a.as_str(), "-exec" | "-toolexec")
-            || a.starts_with("-exec=")
-            || a.starts_with("-toolexec=")
+        let Some(flag) = a.strip_prefix("--").or_else(|| a.strip_prefix('-')) else {
+            return false;
+        };
+        let name = flag.split_once('=').map(|(lhs, _)| lhs).unwrap_or(flag);
+        matches!(name, "exec" | "toolexec" | "vettool")
     })
 }
 
@@ -12933,8 +13085,19 @@ fn is_workspace_token_confined(
             return true;
         }
         if !tok.starts_with("--") && tok.len() > 2 {
-            // Check attached short option values (e.g., `-t../`, `-C../`, `-f../`, `-o../`, `-d../`).
-            for prefix in ["-t", "-C", "-f", "-o", "-i", "-d"] {
+            // Reject any short-flag token containing path separators, `..`, or `~` unconditionally
+            // BEFORE prefix stripping (blocks bundled escapes like `-ft/tmp`, `-fo/tmp/pwn`,
+            // `-if/etc/passwd`).
+            if after_dash.contains('/')
+                || after_dash.contains('\\')
+                || after_dash.contains("..")
+                || after_dash.contains('~')
+            {
+                return false;
+            }
+            // Validate single-flag attached path values (e.g., `-tsymlink_dir`, `-osymlink`,
+            // `-fsymlink`) strictly including symlink checks.
+            for prefix in ["-t", "-T", "-C", "-f", "-o", "-i", "-d"] {
                 if let Some(rest) = tok.strip_prefix(prefix) {
                     let allow_dev_null = matches!(prefix, "-f" | "-o" | "-i");
                     return is_workspace_confined_path(
@@ -12945,15 +13108,6 @@ fn is_workspace_token_confined(
                         allow_dev_null,
                     );
                 }
-            }
-            // Reject any other unrecognized/bundled attached short flag containing path
-            // separators, `..`, or `~` (e.g., `-rt../`, `-z/etc/passwd`, `-x~/secret`).
-            if after_dash.contains('/')
-                || after_dash.contains('\\')
-                || after_dash.contains("..")
-                || after_dash.contains('~')
-            {
-                return false;
             }
         } else if tok.starts_with("--")
             && (tok.contains('/') || tok.contains('\\') || tok.contains("..") || tok.contains('~'))
@@ -13020,19 +13174,19 @@ fn verify_workspace_confined_segment_argv_inner(
     }
 
     // Track `cd` / `pushd` strictly when shell `cwd` remains unambiguous across operators.
+    // Require `cd`/`pushd` to only chain via `&&` (no `;`/`||`/`|` after, no later `;`/`||` that
+    // could execute in the old `cwd` if `cd`/`pushd` fails at runtime, and no bare trailing `; cd`).
     if matches!(raw_exec.as_str(), "cd" | "pushd") {
         if depth > 0
             || !redirections.is_empty()
             || saw_or
+            || has_later_semi_or_or
             || matches!(
                 prev_sep,
                 Some(WorkspaceSegmentSeparator::Or | WorkspaceSegmentSeparator::Pipe)
             )
-            || matches!(
-                next_sep,
-                Some(WorkspaceSegmentSeparator::Or | WorkspaceSegmentSeparator::Pipe)
-            )
-            || (prev_sep == Some(WorkspaceSegmentSeparator::And) && has_later_semi_or_or)
+            || matches!(next_sep, Some(WorkspaceSegmentSeparator::Pipe))
+            || (prev_sep == Some(WorkspaceSegmentSeparator::Semi) && next_sep.is_none())
         {
             return false;
         }
@@ -13050,86 +13204,167 @@ fn verify_workspace_confined_segment_argv_inner(
     }
 
     // Explicit safe command & subcommand allowlist. Per-command directory overrides (`-C`,
-    // `--dir`, `--prefix`) compute `cmd_cwd` WITHOUT mutating `shell_cwd`.
-    let cmd_cwd = match raw_exec.as_str() {
+    // `--dir`, `--prefix`) compute `cmd_cwd` WITHOUT mutating `shell_cwd`, and return the
+    // post-pass start index so already-validated pre-subcommand overrides are not re-evaluated
+    // against the updated `cmd_cwd`.
+    let (cmd_cwd, post_pass_start) = match raw_exec.as_str() {
         "cargo" => {
-            let Some(dir) =
+            let Some(res) =
                 verify_workspace_cargo_command(argv, ws_path, canon_root, norm_root, shell_cwd)
             else {
                 return false;
             };
-            dir
+            res
         }
         "rustc" | "rustfmt" | "clippy-driver" => {
             if argv.iter().skip(1).any(|a| a.starts_with('@')) {
                 return false;
             }
-            shell_cwd.clone()
+            if matches!(raw_exec.as_str(), "rustc" | "clippy-driver")
+                && argv.iter().skip(1).any(|a| {
+                    a.starts_with("-C")
+                        || a == "--codegen"
+                        || a.starts_with("--codegen=")
+                        || a.starts_with("-Z")
+                })
+            {
+                return false;
+            }
+            (shell_cwd.clone(), 1)
         }
         "npm" | "pnpm" | "yarn" => {
-            let Some(dir) = verify_workspace_node_pm_command(
+            let Some(res) = verify_workspace_node_pm_command(
                 argv, ws_path, canon_root, norm_root, shell_cwd, depth,
             ) else {
                 return false;
             };
-            dir
+            res
         }
         "npx" => {
             if !verify_workspace_npx_command(argv) {
                 return false;
             }
-            shell_cwd.clone()
+            (shell_cwd.clone(), 1)
         }
-        "vitest" | "tsc" | "eslint" | "prettier" | "biome" | "pytest" => shell_cwd.clone(),
+        "vitest" | "tsc" | "eslint" | "prettier" | "biome" | "pytest" => (shell_cwd.clone(), 1),
         "go" => {
             if !verify_workspace_go_command(argv) {
                 return false;
             }
-            shell_cwd.clone()
+            (shell_cwd.clone(), 1)
         }
         "git" => {
-            let Some(dir) = verify_workspace_git_command(argv, ws_path, shell_cwd) else {
+            let Some(res) = verify_workspace_git_command(argv, ws_path, shell_cwd) else {
                 return false;
             };
-            dir
+            res
         }
         exec if WORKSPACE_SAFE_FILE_COMMANDS.contains(&exec) => {
-            match exec {
-                "find"
-                    if argv.iter().skip(1).any(|a| {
-                        matches!(
-                            a.as_str(),
-                            "-exec" | "-execdir" | "-ok" | "-okdir" | "-fls" | "-L" | "-H"
-                        ) || a.starts_with("-fprint")
-                    }) =>
+            let args_before_dd: &[String] = match argv[1..].iter().position(|a| a == "--") {
+                Some(pos) => &argv[1..1 + pos],
+                None => &argv[1..],
+            };
+            let flag_slice = if exec == "find" {
+                &argv[1..]
+            } else {
+                args_before_dd
+            };
+            let check_lh_cluster = matches!(
+                exec,
+                "ls" | "rg" | "grep" | "find" | "cp" | "stat" | "file" | "tree" | "diff"
+            );
+            for a in flag_slice {
+                let s = a.as_str();
+                if matches!(s, "-L" | "-H" | "--follow")
+                    || s.starts_with("--follow=")
+                    || s.starts_with("--deref")
                 {
                     return false;
                 }
-                "rg" if argv.iter().skip(1).any(|a| {
-                    matches!(a.as_str(), "--pre" | "--pre-glob")
-                        || a.starts_with("--pre=")
-                        || a.starts_with("--pre-glob=")
-                }) =>
-                {
-                    return false;
+                if check_lh_cluster {
+                    let is_single_attached_val =
+                        (exec == "cp" && s.starts_with("-t") && s.len() > 2)
+                            || (matches!(exec, "grep" | "rg")
+                                && (s.starts_with("-f") || s.starts_with("-e"))
+                                && s.len() > 2);
+                    if !is_single_attached_val && short_flag_contains_any(s, &['L', 'H']) {
+                        return false;
+                    }
                 }
-                "sort"
-                    if argv.iter().skip(1).any(|a| {
-                        a == "--compress-program" || a.starts_with("--compress-program=")
-                    }) =>
-                {
-                    return false;
+                match exec {
+                    "find"
+                        if matches!(
+                            s,
+                            "-exec" | "-execdir" | "-ok" | "-okdir" | "-fls" | "-follow"
+                        ) || s.starts_with("-fprint") =>
+                    {
+                        return false;
+                    }
+                    "cp" if s.starts_with("--sym")
+                        || s == "--link"
+                        || (!s.starts_with("-t")
+                            && (short_flag_contains_any(s, &['s', 'l'])
+                                || (s.len() > 2 && short_flag_contains_any(s, &['t'])))) =>
+                    {
+                        return false;
+                    }
+                    "mv" if s.len() > 2
+                        && !s.starts_with("-t")
+                        && short_flag_contains_any(s, &['t']) =>
+                    {
+                        return false;
+                    }
+                    "rg" if matches!(s, "--pre" | "--pre-glob")
+                        || s.starts_with("--pre=")
+                        || s.starts_with("--pre-glob=")
+                        || (s.len() > 2
+                            && !s.starts_with("-f")
+                            && !s.starts_with("-e")
+                            && short_flag_contains_any(s, &['f'])) =>
+                    {
+                        return false;
+                    }
+                    "grep"
+                        if (!s.starts_with("-f")
+                            && !s.starts_with("-e")
+                            && (short_flag_contains_any(s, &['R'])
+                                || (s.len() > 2 && short_flag_contains_any(s, &['f'])))) =>
+                    {
+                        return false;
+                    }
+                    "sort"
+                        if s.starts_with("--comp")
+                            || (s.len() > 2
+                                && !s.starts_with("-o")
+                                && !s.starts_with("-T")
+                                && short_flag_contains_any(s, &['o', 'T'])) =>
+                    {
+                        return false;
+                    }
+                    "tree" if short_flag_contains_any(s, &['l']) => {
+                        return false;
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
-            shell_cwd.clone()
+            if exec == "diff" {
+                let has_no_deref = args_before_dd.iter().any(|a| a == "--no-dereference");
+                if !has_no_deref
+                    && args_before_dd
+                        .iter()
+                        .any(|a| a == "--recursive" || short_flag_contains_any(a, &['r']))
+                {
+                    return false;
+                }
+            }
+            (shell_cwd.clone(), 1)
         }
         // Any executable not explicitly allowlisted escalates for owner approval.
         _ => return false,
     };
 
     let mut pending_path_flag: Option<&str> = None;
-    for tok in &argv[1..] {
+    for tok in &argv[post_pass_start..] {
         if !is_workspace_token_confined(tok, pending_path_flag, canon_root, norm_root, &cmd_cwd) {
             return false;
         }
@@ -43551,6 +43786,12 @@ done
         let ws = ws_dir.path();
         std::fs::create_dir_all(ws.join("src")).unwrap();
         std::fs::create_dir_all(ws.join("crates/auth")).unwrap();
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::write(
+            ws.join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n",
+        )
+        .unwrap();
         std::fs::write(ws.join("src/old.rs"), "// old\n").unwrap();
         std::fs::write(ws.join("foo.txt"), "hi\n").unwrap();
         std::fs::write(outside_dir.path().join("secret.txt"), "outside\n").unwrap();
@@ -43583,6 +43824,7 @@ done
             "rustc --version",
             "rustfmt --check src/old.rs",
             "pnpm --filter @dispatch/web test",
+            "pnpm --filter '{./crates/auth}' test",
             "pnpm --workspace-root typecheck",
             "pnpm -C crates/auth build",
             "pnpm --dir crates/auth lint",
@@ -43593,7 +43835,8 @@ done
             "npm --prefix crates/auth test",
             "npm run build",
             "yarn check",
-            "npx tsc --noEmit",
+            "npx --no-install tsc --noEmit",
+            "npx --offline vitest run",
             "npx --no-install vitest run",
             "pytest",
             "go test ./...",
@@ -43609,6 +43852,7 @@ done
             "rg \"*.rs\" src/",
             "rg \"foo\" src/ | head -n 20",
             "find src -name '*.rs'",
+            "diff -r --no-dereference src crates",
             "mkdir -p src/new && touch src/new/mod.rs",
             "echo \"hi\" > notes.txt",
             "echo \"more\" >> notes.txt",
@@ -43616,10 +43860,14 @@ done
             "cargo test 2>/dev/null",
             "rm src/old.rs",
             "cp foo.txt src/foo.txt",
+            "cp -tsrc foo.txt",
             "bash -lc \"cargo test 2>&1 | tail -n 20\"",
             "zsh -lc \"cargo check\"",
             "cd src && ls ../foo.txt",
             "cd crates/auth && cargo test",
+            "cd src && git -C .. status",
+            "cd crates/auth && pnpm -C ../.. test",
+            "cd crates/auth && npm --prefix ../.. test",
         ];
         for cmd in allowed {
             assert!(
@@ -43770,9 +44018,106 @@ done
             "bash -c \"sh -c 'cargo test'\"",
             "find . -exec rm {} +",
             "find . -fprint out.txt",
+            "find . -follow",
+            "find -L .",
+            "find -HL .",
             "rg --pre sh foo src/",
+            "rg -L foo src/",
+            "rg -nL foo src/",
+            "rg --follow foo src/",
+            "ls -L src",
+            "ls -lL src",
+            "ls -H src",
+            "ls --dereference src",
+            "grep -R foo src",
+            "grep -nR foo src",
+            "grep --dereference-recursive foo src",
+            "stat -L foo.txt",
+            "file -L foo.txt",
+            "tree -l src",
+            "tree -al src",
+            "tree -L 2 src",
+            "diff -r src crates",
+            "diff -ru src crates",
+            "diff --recursive src crates",
+            "diff -r --no-dereference -L src crates",
+            "cp -s foo.txt bar.txt",
+            "cp -vs foo.txt bar.txt",
+            "cp --symbolic-link foo.txt bar.txt",
+            "cp -l foo.txt bar.txt",
+            "cp -al foo.txt bar.txt",
+            "cp --link foo.txt bar.txt",
+            "cp -L foo.txt bar.txt",
+            "cp -rH src src2",
+            "cp --dereference foo.txt bar.txt",
+            "cp -ft/tmp foo.txt",
+            "mv -ft/tmp foo.txt",
+            "sort -fo/tmp/pwn foo.txt",
+            "grep -if/etc/passwd foo.txt",
+            "rg -if/etc/passwd src/",
             "sort --compress-program=sh foo.txt",
+            "sort --compress=sh foo.txt",
+            "sort --comp=sh foo.txt",
+            // `cd` / `pushd` desynchronization via `;`
+            "mv src src_tmp; cd src; cat ../outside.txt",
+            "mv src src_tmp; cd src && true; cat ../outside.txt",
+            "echo hi; cd src",
+            "pushd src; cat ../outside.txt",
+            // Git hardening (apply, paginate, prefix abbreviations, bundled flags)
+            "git apply patch.diff",
+            "git -p status",
+            "git --paginate status",
+            "git rebase -fx id HEAD~1",
+            "git rebase -qx id HEAD~1",
+            "git rebase --ex id HEAD~1",
+            "git grep -nO foo",
+            "git grep --open-files-in foo",
+            "git diff --ext-d",
+            "git log --textc",
+            "git show --ext-diff",
+            "git stash show --ext-d",
+            "git stash show --textc",
             "git show HEAD:/etc/passwd",
+            // npx / node pm exec / run script / pnpm filter hardening
+            "npx tsc --noEmit",
+            "npx --no-install tsc -y",
+            "npx --no-install tsc --package evil",
+            "npx --no-install tsc -p evil",
+            "npx --no-install tsc -c id",
+            "npx --no-install tsc --call=id",
+            "npx --no-install tsc --shell=/bin/sh",
+            "npx --no-install tsc -yc",
+            "npm exec -y vitest",
+            "npm exec vitest -p evil",
+            "npm exec -c id",
+            "pnpm exec --shell=/bin/sh vitest",
+            "pnpm exec vitest --yes=true",
+            "npm run prepublish",
+            "pnpm run release:prod",
+            "yarn run deploy-staging",
+            "npm run auth:token",
+            "npm run git-push",
+            "npm run user-login",
+            "pnpm --filter '{../other}' test",
+            "pnpm --filter '{/tmp/other}' test",
+            "pnpm --filter ../other test",
+            "pnpm --filter /tmp/other test",
+            "pnpm -F '{../other}' test",
+            "pnpm test --filter '{../other}'",
+            "pnpm run --filter '{../other}' build",
+            // Go double-dash & vettool flags
+            "go test --exec sh ./...",
+            "go build --toolexec=sh ./...",
+            "go vet -vettool sh ./...",
+            "go vet --vettool=sh ./...",
+            // rustc / clippy-driver codegen & unstable flags
+            "rustc -C linker=python3 src/old.rs",
+            "rustc -Clinker=python3 src/old.rs",
+            "rustc --codegen=linker=python3 src/old.rs",
+            "rustc -Z unstable-options src/old.rs",
+            "clippy-driver -C linker=python3 src/old.rs",
+            "clippy-driver --codegen linker=python3 src/old.rs",
+            "clippy-driver -Zunstable-options src/old.rs",
             "cargo test &",
         ];
         #[cfg(unix)]
@@ -43783,6 +44128,13 @@ done
             rejected.push("cat symlink_dir/../secret.txt");
             rejected.push("ls symlink_dir/secret.txt");
             rejected.push("cp -tsymlink_dir foo.txt");
+            rejected.push("cp -vtsymlink_dir foo.txt");
+            rejected.push("cp -ftsymlink_dir foo.txt");
+            rejected.push("mv -vtsymlink_dir foo.txt");
+            rejected.push("sort -fosymlink_to_etc_passwd foo.txt");
+            rejected.push("grep -ifsymlink_to_etc_passwd foo.txt");
+            rejected.push("rg -ifsymlink_to_etc_passwd src/");
+            rejected.push("pnpm --filter '{symlink_dir}' test");
         }
         for cmd in rejected {
             assert!(
@@ -43790,6 +44142,12 @@ done
                 "expected unsafe/out-of-workspace command to FAIL CLOSED: `{cmd}`"
             );
         }
+
+        // Verify git commands fail closed when `.git/config` is unsafe or missing.
+        std::fs::write(ws.join(".git/config"), "[core]\n\tfsmonitor = /bin/sh\n").unwrap();
+        assert!(!is_workspace_confined_shell_command("git status", ws, None));
+        std::fs::remove_file(ws.join(".git/config")).unwrap();
+        assert!(!is_workspace_confined_shell_command("git status", ws, None));
 
         // Verify `command_cwd` confinement and single-level argv wrapper.
         assert!(is_workspace_confined_shell_command(
