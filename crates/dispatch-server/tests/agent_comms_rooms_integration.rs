@@ -10146,3 +10146,926 @@ async fn worker_questions_enforces_strict_cryptographic_token_scope_isolation() 
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn chat_scoped_token_binds_open_room_parent_chat_session_id() {
+    let h = setup_comms_harness().await;
+
+    let (st, s_a) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        &h.owner_bearer,
+        Some(json!({
+            "org_id": h.org_id,
+            "agent_id": h.lead_a_id,
+            "scope_kind": "workspace",
+            "title": "Session A"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sid_a = ChatSessionId::new(s_a["session"]["id"].as_str().unwrap()).unwrap();
+
+    let (st, s_b) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        &h.owner_bearer,
+        Some(json!({
+            "org_id": h.org_id,
+            "agent_id": h.lead_a_id,
+            "scope_kind": "workspace",
+            "title": "Session B"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sid_b = ChatSessionId::new(s_b["session"]["id"].as_str().unwrap()).unwrap();
+
+    let chat_tok_a = h
+        .state
+        .auth
+        .issue_chat_turn_worker_token(
+            h.org_id.clone(),
+            h.lead_a_id.clone(),
+            sid_a.clone(),
+            ChatTurnId::new("turn_bind_a").unwrap(),
+            None,
+            Some(600),
+        )
+        .await
+        .unwrap();
+
+    // Chat-scoped token for session A attempting to bind a room to session B (same agent) -> 403.
+    let (st, err_body) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/worker/comms/rooms",
+        chat_tok_a.bearer_token.expose(),
+        Some(json!({
+            "title": "Redirected Room",
+            "participant_agent_ids": [h.ic_a1_id],
+            "initial_message": "Attempting cross-session parent link.",
+            "parent_chat_session_id": sid_b
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "err_body={err_body}");
+
+    // Omitting `parent_chat_session_id` defaults automatically to the bound session A.
+    let (st, opened) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/worker/comms/rooms",
+        chat_tok_a.bearer_token.expose(),
+        Some(json!({
+            "title": "Default Bound Room",
+            "participant_agent_ids": [h.ic_a1_id],
+            "initial_message": "Opening from session A without explicit parent id."
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "opened={opened}");
+    assert_eq!(opened["parent_chat_linked"], true);
+    assert_eq!(opened["room"]["parent_chat_session_id"], sid_a.as_str());
+}
+
+#[tokio::test]
+async fn dismissing_comms_and_escalated_questions_unblocks_room_clears_inbox_and_attention() {
+    let h = setup_comms_harness().await;
+
+    let (st, s) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        &h.owner_bearer,
+        Some(json!({
+            "org_id": h.org_id,
+            "agent_id": h.lead_a_id,
+            "scope_kind": "workspace",
+            "title": "Dismiss Origin Chat"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let origin_sid = ChatSessionId::new(s["session"]["id"].as_str().unwrap()).unwrap();
+
+    let (st, opened) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/worker/comms/rooms",
+        &h.tokens[&h.lead_a_id],
+        Some(json!({
+            "title": "Dismiss Reconciliation Room",
+            "participant_agent_ids": [h.ic_a1_id],
+            "initial_message": "Discussing rollout details.",
+            "parent_chat_session_id": origin_sid
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_id = RoomId::new(opened["room"]["id"].as_str().unwrap()).unwrap();
+
+    let room_tok = h
+        .state
+        .auth
+        .issue_comms_turn_worker_token(
+            h.org_id.clone(),
+            h.ic_a1_id.clone(),
+            room_id.clone(),
+            RoomTurnId::new("rturn_dismiss_1").unwrap(),
+            None,
+            Some(600),
+        )
+        .await
+        .unwrap();
+
+    // Part A: Dismissing a direct room `ask_question` unblocks the room and clears attention.
+    let (st, ask_resp) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/worker/questions",
+        room_tok.bearer_token.expose(),
+        Some(json!({
+            "title": "Direct room question",
+            "room_id": room_id,
+            "questions": [{
+                "prompt": "Enable canary flag?",
+                "options": [{ "label": "Yes" }, { "label": "No" }]
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "ask_resp={ask_resp}");
+    let qid_direct = ask_resp["question_id"].as_str().unwrap().to_string();
+
+    let (st, dismissed_direct) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/questions/{qid_direct}/dismiss"),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "dismissed_direct={dismissed_direct}");
+    assert_eq!(dismissed_direct["status"], "dismissed");
+
+    let (st, room_after_direct) = json_request(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/comms/rooms/{}", room_id.as_str()),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(room_after_direct["room"]["status"], "active");
+    assert_eq!(room_after_direct["room"]["pending_question_count"], 0);
+    assert!(
+        room_after_direct["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["sender_kind"] == "owner"
+                && m["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Owner dismissed inline question")),
+        "room should record concise dismissal note"
+    );
+
+    let (st, chat_after_direct) = json_request(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/chat/sessions/{}", origin_sid.as_str()),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(chat_after_direct["session"]["pending_question_count"], 0);
+    assert_eq!(chat_after_direct["session"]["needs_attention"], false);
+
+    // Part B: Dismissing an escalated room question resolves the linked DecisionCard,
+    // unblocks the room, and clears origin `/chat` attention.
+    let (st, esc_resp) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{}/escalate", room_id.as_str()),
+        room_tok.bearer_token.expose(),
+        Some(json!({
+            "reason": "Need owner sign-off on batch size",
+            "question": "Which batch size should we use?",
+            "options": ["100 rows", "500 rows"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "esc_resp={esc_resp}");
+    let esc_card_id = esc_resp["escalation_card_id"].as_str().unwrap().to_string();
+
+    let (st, inbox_pending) = json_request(
+        &h.app,
+        Method::GET,
+        "/api/v1/inbox?status=pending",
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(inbox_pending["pending_count"], 1);
+    let qid_esc = inbox_pending["cards"][0]["question_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st, dismissed_esc) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/questions/{qid_esc}/dismiss"),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "dismissed_esc={dismissed_esc}");
+    assert_eq!(dismissed_esc["status"], "dismissed");
+
+    let (st, room_after_esc) = json_request(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/comms/rooms/{}", room_id.as_str()),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(room_after_esc["room"]["status"], "active");
+    assert!(room_after_esc["room"]["escalation_card_id"].is_null());
+
+    let (st, inbox_after_dismiss) = json_request(
+        &h.app,
+        Method::GET,
+        "/api/v1/inbox?status=pending",
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        inbox_after_dismiss["pending_count"], 0,
+        "linked decision card must not remain pending after dismissal"
+    );
+
+    let (st, inbox_resolved) = json_request(
+        &h.app,
+        Method::GET,
+        "/api/v1/inbox?status=resolved",
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let resolved_card = inbox_resolved["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == esc_card_id)
+        .expect("dismissed escalation card should appear in resolved inbox");
+    assert!(
+        resolved_card["resolution"]["note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Owner dismissed inline question"),
+        "resolved_card={resolved_card}"
+    );
+
+    let (st, chat_after_esc) = json_request(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/chat/sessions/{}", origin_sid.as_str()),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(chat_after_esc["session"]["pending_question_count"], 0);
+    assert_eq!(chat_after_esc["session"]["needs_attention"], false);
+}
+
+#[tokio::test]
+async fn answer_agent_question_rejects_oversized_formatted_payload_before_settling() {
+    let h = setup_comms_harness().await;
+
+    let (st, s) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        &h.owner_bearer,
+        Some(json!({
+            "org_id": h.org_id,
+            "agent_id": h.lead_a_id,
+            "scope_kind": "workspace",
+            "title": "Length Guard Session"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sid = ChatSessionId::new(s["session"]["id"].as_str().unwrap()).unwrap();
+
+    let chat_tok = h
+        .state
+        .auth
+        .issue_chat_turn_worker_token(
+            h.org_id.clone(),
+            h.lead_a_id.clone(),
+            sid.clone(),
+            ChatTurnId::new("turn_len_guard").unwrap(),
+            None,
+            Some(600),
+        )
+        .await
+        .unwrap();
+
+    let (st, created_q) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/worker/questions",
+        chat_tok.bearer_token.expose(),
+        Some(json!({
+            "title": "Three detailed prompts",
+            "chat_session_id": sid,
+            "questions": [
+                { "id": "q1", "prompt": "First detail?", "allow_custom": true, "options": [] },
+                { "id": "q2", "prompt": "Second detail?", "allow_custom": true, "options": [] },
+                { "id": "q3", "prompt": "Third detail?", "allow_custom": true, "options": [] }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "created_q={created_q}");
+    let qid = created_q["question_id"].as_str().unwrap().to_string();
+
+    let long_chunk = "a".repeat(3000);
+    let (st, err_resp) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/questions/{qid}/answer"),
+        &h.owner_bearer,
+        Some(json!({
+            "answers": [
+                { "question_id": "q1", "selected_option_ids": [], "custom_text": long_chunk },
+                { "question_id": "q2", "selected_option_ids": [], "custom_text": long_chunk },
+                { "question_id": "q3", "selected_option_ids": [], "custom_text": long_chunk }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "err_resp={err_resp}");
+
+    // Question must remain `pending` so a shorter answer succeeds without hitting 409 Conflict.
+    let (st, chat_detail) = json_request(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/chat/sessions/{}", sid.as_str()),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(chat_detail["session"]["pending_question_count"], 1);
+    assert_eq!(chat_detail["questions"][0]["status"], "pending");
+
+    let (st, retry_resp) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/questions/{qid}/answer"),
+        &h.owner_bearer,
+        Some(json!({
+            "answers": [
+                { "question_id": "q1", "selected_option_ids": [], "custom_text": "Short 1" },
+                { "question_id": "q2", "selected_option_ids": [], "custom_text": "Short 2" },
+                { "question_id": "q3", "selected_option_ids": [], "custom_text": "Short 3" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "retry_resp={retry_resp}");
+    assert_eq!(retry_resp["status"], "answered");
+}
+
+#[tokio::test]
+async fn non_terminal_inbox_ask_question_keeps_linked_agent_question_pending() {
+    let h = setup_comms_harness().await;
+
+    let (st, opened) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/worker/comms/rooms",
+        &h.tokens[&h.lead_a_id],
+        Some(json!({
+            "title": "Follow-Up Preservation Room",
+            "participant_agent_ids": [h.ic_a1_id],
+            "initial_message": "Starting review."
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_id = RoomId::new(opened["room"]["id"].as_str().unwrap()).unwrap();
+
+    let room_tok = h
+        .state
+        .auth
+        .issue_comms_turn_worker_token(
+            h.org_id.clone(),
+            h.ic_a1_id.clone(),
+            room_id.clone(),
+            RoomTurnId::new("rturn_followup_1").unwrap(),
+            None,
+            Some(600),
+        )
+        .await
+        .unwrap();
+
+    let (st, esc_resp) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{}/escalate", room_id.as_str()),
+        room_tok.bearer_token.expose(),
+        Some(json!({
+            "reason": "Need owner choice on cache backend",
+            "question": "Which cache tier?",
+            "options": ["Memory", "Redis"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let card_id = esc_resp["escalation_card_id"].as_str().unwrap().to_string();
+
+    // Non-terminal `ask_question` resolution keeps both the DecisionCard and linked agent_question pending.
+    let (st, resolve_resp) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/inbox/{card_id}/resolve"),
+        &h.owner_bearer,
+        Some(json!({
+            "action": "ask_question",
+            "note": "What is the expected working set size?"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "resolve_resp={resolve_resp}");
+    assert_eq!(resolve_resp["card"]["status"], "pending");
+
+    let (st, room_detail) = json_request(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/comms/rooms/{}", room_id.as_str()),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(room_detail["room"]["status"], "needs_owner_input");
+    assert_eq!(room_detail["room"]["pending_question_count"], 1);
+    assert_eq!(room_detail["questions"][0]["status"], "pending");
+}
+
+#[tokio::test]
+async fn inline_escalation_answer_records_exact_selected_option_or_none_for_custom_text() {
+    let h = setup_comms_harness().await;
+
+    let (st, opened) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/worker/comms/rooms",
+        &h.tokens[&h.lead_a_id],
+        Some(json!({
+            "title": "Exact Option Recording Room",
+            "participant_agent_ids": [h.ic_a1_id],
+            "initial_message": "Evaluating options."
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_id = RoomId::new(opened["room"]["id"].as_str().unwrap()).unwrap();
+
+    let room_tok = h
+        .state
+        .auth
+        .issue_comms_turn_worker_token(
+            h.org_id.clone(),
+            h.ic_a1_id.clone(),
+            room_id.clone(),
+            RoomTurnId::new("rturn_opt_record").unwrap(),
+            None,
+            Some(600),
+        )
+        .await
+        .unwrap();
+
+    // Part A: Selecting option 2 must record option 2 (not option 1) on the linked DecisionCard.
+    let (st, esc1) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{}/escalate", room_id.as_str()),
+        room_tok.bearer_token.expose(),
+        Some(json!({
+            "reason": "Choose serialization format",
+            "question": "JSON or MessagePack?",
+            "options": ["JSON", "MessagePack"],
+            "recommended_option": "JSON"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let card1_id = esc1["escalation_card_id"].as_str().unwrap().to_string();
+
+    let (st, room1) = json_request(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/comms/rooms/{}", room_id.as_str()),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let qid1 = room1["questions"][0]["id"].as_str().unwrap().to_string();
+
+    let (st, ans1) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/questions/{qid1}/answer"),
+        &h.owner_bearer,
+        Some(json!({
+            "answers": [{ "question_id": "q1", "selected_option_ids": ["opt2"] }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "ans1={ans1}");
+    let _ = wait_until_turns_settled(&h, &room_id).await;
+
+    let (st, resolved_inbox1) = json_request(
+        &h.app,
+        Method::GET,
+        "/api/v1/inbox?status=resolved",
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let card1 = resolved_inbox1["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == card1_id)
+        .expect("card1 should be resolved");
+    assert_eq!(
+        card1["resolution"]["selected_option"], "MessagePack",
+        "card1={card1}"
+    );
+
+    // Part B: Custom-text-only answer must record `selected_option: null` (never option 1).
+    let (st, esc2) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{}/escalate", room_id.as_str()),
+        room_tok.bearer_token.expose(),
+        Some(json!({
+            "reason": "Choose retry window",
+            "question": "Which backoff window?",
+            "options": ["5 seconds", "30 seconds"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let card2_id = esc2["escalation_card_id"].as_str().unwrap().to_string();
+
+    let (st, room2) = json_request(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/comms/rooms/{}", room_id.as_str()),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let qid2 = room2["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|q| q["status"] == "pending")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st, ans2) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/questions/{qid2}/answer"),
+        &h.owner_bearer,
+        Some(json!({
+            "answers": [{
+                "question_id": "q1",
+                "selected_option_ids": [],
+                "custom_text": "Use 15 seconds with jitter"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "ans2={ans2}");
+    let _ = wait_until_turns_settled(&h, &room_id).await;
+
+    let (st, resolved_inbox2) = json_request(
+        &h.app,
+        Method::GET,
+        "/api/v1/inbox?status=resolved",
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let card2 = resolved_inbox2["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == card2_id)
+        .expect("card2 should be resolved");
+    assert!(
+        card2["resolution"]["selected_option"].is_null(),
+        "custom-text-only answer must record selected_option: None; card2={card2}"
+    );
+    assert!(
+        card2["resolution"]["note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Use 15 seconds with jitter"),
+        "card2={card2}"
+    );
+}
+
+#[tokio::test]
+async fn answering_stale_room_question_does_not_unblock_newer_blocking_escalation() {
+    let h = setup_comms_harness().await;
+
+    let (st, opened) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/worker/comms/rooms",
+        &h.tokens[&h.lead_a_id],
+        Some(json!({
+            "title": "Stale Question Guard Room",
+            "participant_agent_ids": [h.ic_a1_id],
+            "initial_message": "Starting coordination."
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_id = RoomId::new(opened["room"]["id"].as_str().unwrap()).unwrap();
+
+    let room_tok = h
+        .state
+        .auth
+        .issue_comms_turn_worker_token(
+            h.org_id.clone(),
+            h.ic_a1_id.clone(),
+            room_id.clone(),
+            RoomTurnId::new("rturn_stale_guard").unwrap(),
+            None,
+            Some(600),
+        )
+        .await
+        .unwrap();
+
+    // 1. Agent asks direct room question A -> room enters `needs_owner_input` (no escalation card).
+    let (st, ask_a) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/worker/questions",
+        room_tok.bearer_token.expose(),
+        Some(json!({
+            "title": "Older question A",
+            "room_id": room_id,
+            "questions": [{
+                "prompt": "Keep old endpoint?",
+                "options": [{ "label": "Keep" }, { "label": "Drop" }]
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let qid_a = ask_a["question_id"].as_str().unwrap().to_string();
+
+    // 2. Owner resumes room via a normal owner message (question A remains pending).
+    let (st, msg_resp) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{}/messages", room_id.as_str()),
+        &h.owner_bearer,
+        Some(json!({
+            "content": "Continue investigating first.",
+            "mentioned_agent_ids": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "msg_resp={msg_resp}");
+    assert_eq!(msg_resp["room"]["status"], "active");
+
+    // 3. Agent escalates B -> room becomes `needs_owner_input` blocked on escalation card B.
+    let (st, esc_b) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{}/escalate", room_id.as_str()),
+        room_tok.bearer_token.expose(),
+        Some(json!({
+            "reason": "Blocking migration decision B",
+            "question": "Approve schema migration B?",
+            "options": ["Approve", "Defer"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "esc_b={esc_b}");
+    let card_b_id = esc_b["escalation_card_id"].as_str().unwrap().to_string();
+
+    // 4. Owner answers stale question A -> must NOT unblock newer escalation B!
+    let (st, ans_a) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/questions/{qid_a}/answer"),
+        &h.owner_bearer,
+        Some(json!({
+            "answers": [{ "question_id": "q1", "selected_option_ids": ["opt1"] }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "ans_a={ans_a}");
+    assert_eq!(ans_a["status"], "answered");
+
+    let (st, room_after) = json_request(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/comms/rooms/{}", room_id.as_str()),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        room_after["room"]["status"], "needs_owner_input",
+        "answering stale question A must not resume room blocked on escalation B"
+    );
+    assert_eq!(room_after["room"]["escalation_card_id"], card_b_id);
+    assert!(
+        room_after["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["sender_kind"] == "owner"
+                && m["content"].as_str().unwrap_or("").contains("Keep")),
+        "stale question A answer should still be recorded cleanly in room transcript"
+    );
+}
+
+#[tokio::test]
+async fn inbox_projection_resolves_product_and_project_for_older_pending_room_question_beyond_200_rooms()
+ {
+    use dispatch_core::{CommsRoomKind, CommsRoomStatus, ProjectId};
+    use dispatch_server::owner::backend::{
+        CommsParticipantRecord, CommsRoomRecord, NewCommsRoomInput,
+    };
+
+    let h = setup_comms_harness().await;
+    let product_id = ProductId::new("prod_core").unwrap();
+
+    let (st, created_proj) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/projects",
+        &h.owner_bearer,
+        Some(json!({
+            "org_id": h.org_id,
+            "product_id": product_id,
+            "title": "Inbox Direct Lookup Project"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "created_proj={created_proj}");
+    let project_id = ProjectId::new(created_proj["id"].as_str().unwrap()).unwrap();
+
+    // Open a product + project scoped room and ask an unlinked direct room question.
+    let (st, opened_old) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/worker/comms/rooms",
+        &h.tokens[&h.lead_a_id],
+        Some(json!({
+            "title": "Older Scoped Room",
+            "participant_agent_ids": [h.ic_a1_id],
+            "initial_message": "Scoped room opening message.",
+            "product_id": product_id,
+            "project_id": project_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "opened_old={opened_old}");
+    let old_room_id = RoomId::new(opened_old["room"]["id"].as_str().unwrap()).unwrap();
+
+    let old_room_tok = h
+        .state
+        .auth
+        .issue_comms_turn_worker_token(
+            h.org_id.clone(),
+            h.ic_a1_id.clone(),
+            old_room_id.clone(),
+            RoomTurnId::new("rturn_old_room").unwrap(),
+            None,
+            Some(600),
+        )
+        .await
+        .unwrap();
+
+    let (st, ask_old) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/worker/questions",
+        old_room_tok.bearer_token.expose(),
+        Some(json!({
+            "title": "Older scoped room question",
+            "room_id": old_room_id,
+            "questions": [{
+                "prompt": "Ship v2 docs today?",
+                "options": [{ "label": "Yes" }, { "label": "Next week" }]
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "ask_old={ask_old}");
+    let qid_old = ask_old["question_id"].as_str().unwrap().to_string();
+
+    // Seed 205 newer closed rooms directly in the backend so `old_room_id` falls outside any
+    // 200-room recency slice.
+    let base_ts = Utc::now() + ChronoDuration::seconds(10);
+    for idx in 0..205 {
+        let rid = RoomId::new(format!("room_filler_{idx:03}")).unwrap();
+        let ts = base_ts + ChronoDuration::milliseconds(idx as i64);
+        h.state
+            .owner
+            .backend()
+            .create_comms_room(&NewCommsRoomInput {
+                room: CommsRoomRecord {
+                    id: rid.clone(),
+                    org_id: h.org_id.clone(),
+                    title: format!("Filler Room {idx}"),
+                    topic: String::new(),
+                    kind: CommsRoomKind::IntraTeam,
+                    status: CommsRoomStatus::Closed,
+                    pause_reason: None,
+                    created_by_agent_id: Some(h.lead_a_id.clone()),
+                    created_by_owner: false,
+                    parent_chat_session_id: None,
+                    product_id: None,
+                    project_id: None,
+                    ticket_id: None,
+                    turn_count: 0,
+                    turn_limit: DEFAULT_COMMS_ROOM_TURN_LIMIT,
+                    escalation_card_id: None,
+                    created_at: ts,
+                    updated_at: ts,
+                    closed_at: Some(ts),
+                },
+                participants: vec![CommsParticipantRecord {
+                    room_id: rid,
+                    agent_id: h.lead_a_id.clone(),
+                    org_id: h.org_id.clone(),
+                    invited_by_agent_id: None,
+                    invited_by_owner: false,
+                    joined_at: ts,
+                }],
+            })
+            .await
+            .unwrap();
+    }
+
+    // Filtered `/inbox` query by product_id + project_id must still find the older room question.
+    let (st, inbox_filtered) = json_request(
+        &h.app,
+        Method::GET,
+        &format!(
+            "/api/v1/inbox?status=pending&product_id={}&project_id={}",
+            product_id.as_str(),
+            project_id.as_str()
+        ),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "inbox_filtered={inbox_filtered}");
+    let matched = inbox_filtered["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == qid_old)
+        .expect("older pending room question must resolve product_id/project_id via direct lookup");
+    assert_eq!(matched["product_id"], product_id.as_str());
+    assert_eq!(matched["project_id"], project_id.as_str());
+}

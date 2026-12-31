@@ -10,8 +10,8 @@ use axum::http::header::{CACHE_CONTROL, PRAGMA};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use dispatch_core::{
-    AgentStatus, ChatSessionId, ChatSessionStatus, CommsMessageSenderKind, CommsRoomStatus, OrgId,
-    RoomId,
+    AgentStatus, ChatSessionId, ChatSessionStatus, CommsMessageSenderKind, CommsRoomStatus,
+    MAX_CHAT_MESSAGE_CONTENT_LEN, MAX_COMMS_MESSAGE_CONTENT_LEN, OrgId, RoomId,
 };
 use rand::TryRngCore as _;
 use rand::rngs::OsRng;
@@ -25,8 +25,8 @@ use crate::runtime::ChatTurnEvent;
 use super::OwnerError;
 use super::ai::WorkspaceAiService;
 use super::backend::{
-    AppendChatEventInput, CreateAgentQuestionRecord, DecisionCardRecord, EscalateCommsRoomInput,
-    ResolveDecisionCardInput,
+    AppendChatEventInput, ChatSessionMutation, CreateAgentQuestionRecord, DecisionCardRecord,
+    EscalateCommsRoomInput, ResolveDecisionCardInput,
 };
 use super::chat_engine::{ChatRuntimeEngine, format_chat_event};
 use super::comms_engine::CommsRuntimeEngine;
@@ -48,6 +48,12 @@ const MAX_QUESTION_PROMPT_CHARS: usize = 2000;
 const MAX_OPTION_LABEL_CHARS: usize = 160;
 const MAX_OPTION_DESCRIPTION_CHARS: usize = 512;
 const MAX_ANSWER_TEXT_CHARS: usize = 4000;
+const MAX_FORMATTED_ANSWER_BYTES: usize =
+    if MAX_COMMS_MESSAGE_CONTENT_LEN < MAX_CHAT_MESSAGE_CONTENT_LEN {
+        MAX_COMMS_MESSAGE_CONTENT_LEN
+    } else {
+        MAX_CHAT_MESSAGE_CONTENT_LEN
+    };
 const MAX_QUESTION_ID_LEN: usize = 64;
 const AWAITING_OWNER_ANSWER_INSTRUCTION: &str = "Your question has been delivered to the owner. Stop this turn now and wait for the owner's response.";
 
@@ -531,7 +537,23 @@ pub(crate) async fn emit_chat_question_answered(
     {
         Ok(persisted) => {
             let item = format_chat_event(persisted);
-            if let Ok(Some(session_rec)) = backend.get_chat_session(org_id, session_id).await {
+            if let Ok(Some(mut session_rec)) = backend.get_chat_session(org_id, session_id).await {
+                if session_rec.needs_attention
+                    && session_rec.pending_approval_count == 0
+                    && session_rec.pending_question_count == 0
+                    && let Ok(Some(cleared)) = backend
+                        .mutate_chat_session(
+                            org_id,
+                            session_id,
+                            &ChatSessionMutation {
+                                needs_attention: Some(false),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                {
+                    session_rec = cleared;
+                }
                 chat_runtime.publish_session_and_org_event(
                     &session_rec,
                     &item,
@@ -560,6 +582,9 @@ pub(crate) async fn sync_question_on_decision_card_resolved(
     operator_id: &str,
     record: &DecisionCardRecord,
 ) {
+    if record.card.is_pending() {
+        return;
+    }
     let org_id = record.card.org_id();
     let card_id = record.card.id();
     let Ok(Some(question)) = owner
@@ -960,6 +985,20 @@ pub async fn answer_agent_question(
         req.note.as_deref(),
     )?;
 
+    // Format and validate the combined delivery message length BEFORE atomically settling the
+    // question so an oversized response fails cleanly with `400 Bad Request` while leaving the
+    // question `pending` for the owner to shorten and retry without hitting `409 Conflict`.
+    let formatted_answers =
+        format_agent_question_answers(&existing, &validated_answers, clean_note.as_deref());
+    let (redacted_formatted, _) = state.ai_chat.redact_text(&formatted_answers);
+    if formatted_answers.len() > MAX_FORMATTED_ANSWER_BYTES
+        || redacted_formatted.trim().len() > MAX_FORMATTED_ANSWER_BYTES
+    {
+        return Err(OwnerError::BadRequest(
+            "formatted answer exceeds the 8192-byte message delivery limit; please shorten your response and retry",
+        ));
+    }
+
     let operator_id = derive_owner_operator_id(&owner);
     let Some(updated) = backend
         .answer_agent_question_atomic(
@@ -975,9 +1014,6 @@ pub async fn answer_agent_question(
             "question has already been answered or dismissed",
         ));
     };
-
-    let formatted_answers =
-        format_agent_question_answers(&updated, &validated_answers, clean_note.as_deref());
 
     match updated.source_kind {
         AgentQuestionSourceKind::Chat => {
@@ -1014,13 +1050,13 @@ pub async fn answer_agent_question(
         }
         AgentQuestionSourceKind::Comms => {
             if let Some(ref card_id) = updated.escalation_card_id {
-                let resolve_input = ResolveDecisionCardInput {
-                    action: InboxResolutionAction::Accept,
-                    selected_option: None,
-                    note: Some(formatted_answers.clone()),
-                    terminal_outcome: None,
-                    operator_id: operator_id.clone(),
-                };
+                let resolve_input = build_escalation_card_resolution_input(
+                    &updated,
+                    &validated_answers,
+                    clean_note.as_deref(),
+                    &formatted_answers,
+                    &operator_id,
+                );
                 if let Err(err) = backend
                     .resolve_decision_card_atomic(&org_id, card_id, &resolve_input)
                     .await
@@ -1052,42 +1088,15 @@ pub async fn answer_agent_question(
                     )
                     .await;
 
-                // Mention the asking agent if still an active participant so the room immediately resumes.
-                let mentions = resolve_active_room_mentions(
-                    backend.as_ref(),
+                deliver_comms_question_outcome(
+                    &state,
                     &org_id,
                     room_id,
-                    &updated.asked_by_agent_id,
+                    &updated,
+                    formatted_answers,
+                    true,
                 )
                 .await;
-
-                if let Err(err) = state
-                    .comms_runtime
-                    .post_message_internal_pub(
-                        &state.owner,
-                        &state.auth,
-                        &state.ai_chat,
-                        &state.chat_runtime,
-                        &state.hosts,
-                        &org_id,
-                        room_id,
-                        CommsMessageSenderKind::Owner,
-                        None,
-                        None,
-                        formatted_answers,
-                        mentions,
-                        true,
-                    )
-                    .await
-                {
-                    tracing::warn!(
-                        org_id = %org_id,
-                        room_id = %room_id,
-                        question_id = %updated.id,
-                        error = ?err,
-                        "failed to post owner question answer back into comms room"
-                    );
-                }
             }
 
             if let Some(ref origin_sid) = updated.chat_session_id {
@@ -1162,6 +1171,30 @@ pub async fn dismiss_agent_question(
         ));
     };
 
+    if updated.source_kind == AgentQuestionSourceKind::Comms
+        && let Some(ref card_id) = updated.escalation_card_id
+    {
+        let resolve_input = ResolveDecisionCardInput {
+            action: InboxResolutionAction::RequestChanges,
+            selected_option: None,
+            note: Some("Owner dismissed inline question.".to_string()),
+            terminal_outcome: None,
+            operator_id: operator_id.clone(),
+        };
+        if let Err(err) = backend
+            .resolve_decision_card_atomic(&org_id, card_id, &resolve_input)
+            .await
+        {
+            tracing::debug!(
+                org_id = %org_id,
+                card_id = %card_id,
+                question_id = %updated.id,
+                error = ?err,
+                "linked escalation card already resolved or unavailable while dismissing question"
+            );
+        }
+    }
+
     if let Some(ref room_id) = updated.comms_room_id {
         let _ = state
             .comms_runtime
@@ -1178,6 +1211,19 @@ pub async fn dismiss_agent_question(
                 }),
             )
             .await;
+
+        if updated.source_kind == AgentQuestionSourceKind::Comms {
+            let dismissal_note = format!("Owner dismissed inline question: {}", updated.title);
+            deliver_comms_question_outcome(
+                &state,
+                &org_id,
+                room_id,
+                &updated,
+                dismissal_note,
+                false,
+            )
+            .await;
+        }
     }
 
     if let Some(ref session_id) = updated.chat_session_id {
@@ -1192,6 +1238,164 @@ pub async fn dismiss_agent_question(
     }
 
     Ok(no_store_json(StatusCode::OK, updated))
+}
+
+/// Maps inline question answers onto the exact [`ResolveDecisionCardInput`] action so option 2+
+/// choices record `ChooseAlternative` with the chosen label and custom-text-only answers record
+/// `selected_option: None` without falsely selecting option 1.
+fn build_escalation_card_resolution_input(
+    question: &AgentQuestionItem,
+    answers: &[AgentQuestionAnswer],
+    clean_note: Option<&str>,
+    formatted_answers: &str,
+    operator_id: &str,
+) -> ResolveDecisionCardInput {
+    let primary_prompt = question.questions.first();
+    let primary_answer =
+        primary_prompt.and_then(|prompt| answers.iter().find(|ans| ans.question_id == prompt.id));
+
+    let selected_labels: Vec<&str> = match (primary_prompt, primary_answer) {
+        (Some(prompt), Some(ans)) => ans
+            .selected_option_ids
+            .iter()
+            .filter_map(|oid| {
+                prompt
+                    .options
+                    .iter()
+                    .find(|opt| opt.id == *oid)
+                    .map(|opt| opt.label.as_str())
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+
+    let custom_text = primary_answer
+        .and_then(|ans| ans.custom_text.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let extra_note: Option<String> = match (custom_text, clean_note) {
+        (Some(custom), Some(note)) => Some(format!("{custom}\nNote: {note}")),
+        (Some(custom), None) => Some(custom.to_string()),
+        (None, Some(note)) => Some(note.to_string()),
+        (None, None) => None,
+    };
+
+    if selected_labels.len() == 1 {
+        let chosen_label = selected_labels[0];
+        let first_option_label = primary_prompt
+            .and_then(|p| p.options.first())
+            .map(|o| o.label.as_str());
+        if first_option_label == Some(chosen_label) {
+            return ResolveDecisionCardInput {
+                action: InboxResolutionAction::Accept,
+                selected_option: None,
+                note: extra_note.or_else(|| Some(formatted_answers.to_string())),
+                terminal_outcome: None,
+                operator_id: operator_id.to_string(),
+            };
+        }
+        return ResolveDecisionCardInput {
+            action: InboxResolutionAction::ChooseAlternative,
+            selected_option: Some(chosen_label.to_string()),
+            note: extra_note,
+            terminal_outcome: None,
+            operator_id: operator_id.to_string(),
+        };
+    }
+
+    ResolveDecisionCardInput {
+        action: InboxResolutionAction::RequestChanges,
+        selected_option: None,
+        note: Some(extra_note.unwrap_or_else(|| formatted_answers.to_string())),
+        terminal_outcome: None,
+        operator_id: operator_id.to_string(),
+    }
+}
+
+/// Posts an answered or dismissed `Comms` question outcome back to its room while preserving any
+/// newer blocking escalation or pending room question.
+async fn deliver_comms_question_outcome(
+    state: &AppState,
+    org_id: &OrgId,
+    room_id: &RoomId,
+    question: &AgentQuestionItem,
+    content: String,
+    wake_asking_agent: bool,
+) {
+    let backend = state.owner.backend();
+    let Ok(Some(room)) = backend.get_comms_room(org_id, room_id).await else {
+        return;
+    };
+    if room.status.is_closed() {
+        return;
+    }
+
+    let (should_resume, expected_escalation_card_id) =
+        if let Some(ref cid) = question.escalation_card_id {
+            let matches_blocking_card = matches!(
+                room.status,
+                CommsRoomStatus::NeedsOwnerInput | CommsRoomStatus::Paused
+            ) && room.escalation_card_id.as_ref() == Some(cid);
+            (
+                matches_blocking_card,
+                matches_blocking_card.then(|| cid.clone()),
+            )
+        } else {
+            let has_other_pending = backend
+                .list_agent_questions_for_room(org_id, room_id)
+                .await
+                .unwrap_or_default()
+                .iter()
+                .any(|q| q.status == AgentQuestionStatus::Pending && q.id != question.id);
+            let can_resume = room.status == CommsRoomStatus::NeedsOwnerInput
+                && room.escalation_card_id.is_none()
+                && !has_other_pending;
+            (can_resume, None)
+        };
+
+    let mentions = if wake_asking_agent && (should_resume || room.status == CommsRoomStatus::Active)
+    {
+        resolve_active_room_mentions(
+            backend.as_ref(),
+            org_id,
+            room_id,
+            &question.asked_by_agent_id,
+        )
+        .await
+    } else {
+        Vec::new()
+    };
+
+    if let Err(err) = state
+        .comms_runtime
+        .post_message_internal_pub(
+            &state.owner,
+            &state.auth,
+            &state.ai_chat,
+            &state.chat_runtime,
+            &state.hosts,
+            org_id,
+            room_id,
+            CommsMessageSenderKind::Owner,
+            None,
+            None,
+            content,
+            mentions,
+            should_resume,
+            expected_escalation_card_id,
+            !should_resume,
+        )
+        .await
+    {
+        tracing::warn!(
+            org_id = %org_id,
+            room_id = %room_id,
+            question_id = %question.id,
+            error = ?err,
+            "failed to post owner question outcome back into comms room"
+        );
+    }
 }
 
 async fn resolve_active_room_mentions(

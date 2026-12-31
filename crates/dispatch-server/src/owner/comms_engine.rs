@@ -1958,8 +1958,24 @@ impl CommsRuntimeEngine {
             }
         }
 
+        // Bind `parent_chat_session_id` to `worker.chat_session_id` when authenticated with a
+        // chat-scoped worker token so a session A token cannot redirect escalations or closing
+        // reports to session B, and automatically links back to session A when omitted.
+        let parent_chat_session_id = if let Some(ref bound_sid) = worker.chat_session_id {
+            if let Some(ref supplied_sid) = req.parent_chat_session_id
+                && supplied_sid != bound_sid
+            {
+                return Err(OwnerError::Forbidden(
+                    "chat session token cannot link a comms room to a different chat session",
+                ));
+            }
+            Some(bound_sid.clone())
+        } else {
+            req.parent_chat_session_id.clone()
+        };
+
         // Validate optional parent chat session belongs to same org and worker agent.
-        let parent_chat_session = if let Some(ref parent_sid) = req.parent_chat_session_id {
+        let parent_chat_session = if let Some(ref parent_sid) = parent_chat_session_id {
             let session = backend
                 .get_chat_session(&worker.org_id, parent_sid)
                 .await?
@@ -1986,7 +2002,7 @@ impl CommsRuntimeEngine {
             pause_reason: None,
             created_by_agent_id: Some(worker.agent_id.clone()),
             created_by_owner: false,
-            parent_chat_session_id: req.parent_chat_session_id.clone(),
+            parent_chat_session_id: parent_chat_session_id.clone(),
             product_id: req.product_id.clone(),
             project_id: req.project_id.clone(),
             ticket_id: req.ticket_id.clone(),
@@ -4167,8 +4183,10 @@ impl CommsRuntimeEngine {
         content: String,
         mentions: Vec<AgentId>,
         resume_from_owner_input: bool,
+        expected_escalation_card_id: Option<DecisionCardId>,
+        allow_non_active_without_resume: bool,
     ) -> Result<PostCommsMessageResponse, OwnerError> {
-        self.post_message_internal(
+        self.post_message_internal_with_options(
             owner,
             auth,
             ai_service,
@@ -4182,6 +4200,8 @@ impl CommsRuntimeEngine {
             content,
             mentions,
             resume_from_owner_input,
+            expected_escalation_card_id,
+            allow_non_active_without_resume,
         )
         .await
     }
@@ -4206,6 +4226,45 @@ impl CommsRuntimeEngine {
         content: String,
         mentions: Vec<AgentId>,
         resume_from_owner_input: bool,
+    ) -> Result<PostCommsMessageResponse, OwnerError> {
+        self.post_message_internal_with_options(
+            owner,
+            auth,
+            ai_service,
+            chat_runtime,
+            hosts,
+            org_id,
+            room_id,
+            sender_kind,
+            sender_agent_id,
+            turn_id,
+            content,
+            mentions,
+            resume_from_owner_input,
+            None,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn post_message_internal_with_options(
+        &self,
+        owner: &OwnerService,
+        auth: &AuthService,
+        ai_service: &WorkspaceAiService,
+        chat_runtime: &ChatRuntimeEngine,
+        hosts: &HostService,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        sender_kind: CommsMessageSenderKind,
+        sender_agent_id: Option<AgentId>,
+        turn_id: Option<RoomTurnId>,
+        content: String,
+        mentions: Vec<AgentId>,
+        resume_from_owner_input: bool,
+        expected_escalation_card_id: Option<DecisionCardId>,
+        allow_non_active_without_resume: bool,
     ) -> Result<PostCommsMessageResponse, OwnerError> {
         let backend = owner.backend();
         if backend.get_comms_room(org_id, room_id).await?.is_none() {
@@ -4258,8 +4317,13 @@ impl CommsRuntimeEngine {
                     model: None,
                     tool_summary_json: None,
                     resume_from_owner_input,
-                    expected_escalation_card_id: None,
-                    allow_non_active_for_close: false,
+                    expected_escalation_card_id: if resume_from_owner_input {
+                        expected_escalation_card_id
+                    } else {
+                        None
+                    },
+                    allow_non_active_for_close: !resume_from_owner_input
+                        && allow_non_active_without_resume,
                     delivery_events: Vec::new(),
                 },
                 &turn_inputs,

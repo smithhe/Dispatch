@@ -189,12 +189,17 @@ impl OwnerService {
             let chat_sessions = self.backend.list_chat_sessions_for_org(&org_id).await?;
             let chat_by_id: HashMap<&ChatSessionId, &super::backend::AgentChatSessionRecord> =
                 chat_sessions.iter().map(|s| (&s.id, s)).collect();
-            let comms_rooms = self
-                .backend
-                .list_comms_rooms_for_org(&org_id, None, 200)
-                .await?;
-            let room_by_id: HashMap<&dispatch_core::RoomId, &super::backend::CommsRoomRecord> =
-                comms_rooms.iter().map(|r| (&r.id, r)).collect();
+            let mut room_by_id: HashMap<dispatch_core::RoomId, super::backend::CommsRoomRecord> =
+                HashMap::new();
+            let mut seen_room_ids: HashSet<&dispatch_core::RoomId> = HashSet::new();
+            for q in &unlinked_questions {
+                if let Some(ref rid) = q.comms_room_id
+                    && seen_room_ids.insert(rid)
+                    && let Some(room) = self.backend.get_comms_room(&org_id, rid).await?
+                {
+                    room_by_id.insert(rid.clone(), room);
+                }
+            }
 
             for q in unlinked_questions {
                 pending_count += 1;
