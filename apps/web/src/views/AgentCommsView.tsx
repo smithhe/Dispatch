@@ -13,6 +13,7 @@ import { Link, useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import { ActionIcon } from "../components/ActionIcon";
+import { ConversationBackBar, usePaneFocus } from "../components/ChatWorkspace";
 import {
   ChatComposer,
   type MentionPaletteEntry,
@@ -1155,6 +1156,11 @@ export function AgentCommsView({
   const [selectedRoomId, setSelectedRoomId] = useState<string | null>(
     initialSearch.room ?? null,
   );
+  // Whether the room was opened on purpose, not just preselected as the first in the list.
+  const [roomOpened, setRoomOpened] = useState(Boolean(initialSearch.room));
+  const pane = roomOpened ? "conversation" : "list";
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  usePaneFocus(shellRef, pane);
   const [bucket, setBucket] = useState<CommsRoomBucket>(
     initialSearch.status ?? "all",
   );
@@ -1250,6 +1256,7 @@ export function AgentCommsView({
     if (prevInitialRoomRef.current !== initialSearch.room) {
       prevInitialRoomRef.current = initialSearch.room;
       setSelectedRoomId(initialSearch.room ?? null);
+      setRoomOpened(Boolean(initialSearch.room));
     }
   }, [initialSearch.room]);
 
@@ -1262,7 +1269,11 @@ export function AgentCommsView({
 
   function syncUrlSearch(overrides: Partial<AgentCommsSearchParams>) {
     const nextRoom =
-      "room" in overrides ? overrides.room : (selectedRoomId ?? undefined);
+      "room" in overrides
+        ? overrides.room
+        : roomOpened
+          ? (selectedRoomId ?? undefined)
+          : undefined;
     const nextStatus =
       "status" in overrides
         ? overrides.status
@@ -1494,7 +1505,8 @@ export function AgentCommsView({
   // Pin initial selection once rooms load so SSE reorderings never silently jump selection mid-compose
   useEffect(() => {
     if (selectedRoomId === null && fallbackRoomId !== null) {
-      setSelectedRoomId(fallbackRoomId);
+      // A link may have selected a room in this same commit; never override it.
+      setSelectedRoomId((current) => current ?? fallbackRoomId);
     }
   }, [fallbackRoomId, selectedRoomId]);
 
@@ -1955,6 +1967,7 @@ export function AgentCommsView({
       setNewRoomError(null);
       pendingFocusRoomRef.current = created.room.id;
       setSelectedRoomId(created.room.id);
+      setRoomOpened(true);
       if (bucket === "closed") {
         setBucket("all");
       }
@@ -2221,7 +2234,13 @@ export function AgentCommsView({
 
   function handleSelectRoom(roomId: string) {
     setSelectedRoomId(roomId);
+    setRoomOpened(true);
     syncUrlSearch({ room: roomId });
+  }
+
+  function handleBackToRooms() {
+    setRoomOpened(false);
+    syncUrlSearch({ room: undefined });
   }
 
   function handleBucketChange(next: CommsRoomBucket) {
@@ -3328,9 +3347,13 @@ export function AgentCommsView({
 
   return (
     <div className="chat-hub-page comms-page">
-      <div className="chat-hub-shell comms-shell">
+      <div
+        className="chat-hub-shell comms-shell"
+        ref={shellRef}
+        data-pane={pane}
+      >
         {/* Left Rail: Rooms Sidebar */}
-        <aside className="chat-hub-sidebar" aria-label="Agent Comms rooms">
+        <aside className="chat-hub-sidebar" aria-label="Agent rooms">
           <div className="chat-hub-toolbar-wrap">
             <div className="chat-hub-toolbar">
               <input
@@ -3358,14 +3381,14 @@ export function AgentCommsView({
             </div>
           </div>
 
-          <div className="chat-hub-list" aria-label="Agent Comms rooms list">
+          <div className="chat-hub-list" aria-label="Agent rooms list">
             {roomsQuery.isLoading ? (
               <div className="agent-chat-rail-empty">Loading rooms...</div>
             ) : roomsQuery.isError ? (
               <div className="agent-chat-rail-empty" role="alert">
                 {roomsQuery.error instanceof ApiError
                   ? roomsQuery.error.message
-                  : "Unable to load Agent Comms rooms."}
+                  : "Unable to load Agent Rooms."}
               </div>
             ) : bucket === "all" ? (
               needsInputRooms.length === 0 && activeRooms.length === 0 ? (
@@ -3548,9 +3571,10 @@ export function AgentCommsView({
           className="chat-hub-main comms-room-pane"
           aria-label="Agent communication room"
         >
+          <ConversationBackBar section="rooms" onBack={handleBackToRooms} />
           {!effectiveRoomId ? (
             <div className="comms-empty-stage">
-              <h2>Agent Comms</h2>
+              <h2>Agent Rooms</h2>
               <p>
                 Structured multi-agent rooms for cross-team and intra-team
                 coordination. Select a room or start a new one.
@@ -4438,7 +4462,7 @@ export function AgentCommsView({
           >
             <div className="modal-head">
               <h2 id="new-comms-room-title" className="modal-title">
-                New Agent Comms Room
+                New Agent Room
               </h2>
               <button
                 type="button"

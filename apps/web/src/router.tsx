@@ -7,6 +7,7 @@ import {
 } from "@tanstack/react-router";
 import { ShellLayout } from "./components/ShellLayout";
 import type { ChatHubBucket } from "./lib/chatRuntime";
+import { resolveChatMode } from "./lib/chatWorkspace";
 import type { TicketKind, TicketStage } from "./types";
 import { AgentsTeamsView } from "./views/AgentsTeamsView";
 import {
@@ -127,15 +128,20 @@ function parseOptionalChatBucket(value: unknown): ChatHubBucket | undefined {
 const chatRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/chat",
-  validateSearch: (search: Record<string, unknown>): ChatHubSearchParams => ({
-    session: parseOptionalString(search.session),
-    agentId: parseOptionalString(search.agentId),
-    productId: parseOptionalString(search.productId),
-    projectId: parseOptionalString(search.projectId),
-    ticketId: parseOptionalString(search.ticketId),
-    bucket: parseOptionalChatBucket(search.bucket),
-    question: parseOptionalString(search.question),
-  }),
+  validateSearch: (search: Record<string, unknown>): ChatHubSearchParams => {
+    const params: ChatHubSearchParams = {
+      session: parseOptionalString(search.session),
+      agentId: parseOptionalString(search.agentId),
+      productId: parseOptionalString(search.productId),
+      projectId: parseOptionalString(search.projectId),
+      ticketId: parseOptionalString(search.ticketId),
+      bucket: parseOptionalChatBucket(search.bucket),
+      question: parseOptionalString(search.question),
+    };
+    // Direct is the default, so only Groups stays in the URL.
+    const mode = resolveChatMode({ ...params, mode: search.mode });
+    return { ...params, mode: mode === "groups" ? mode : undefined };
+  },
   component: function ChatRouteComponent() {
     const search = chatRoute.useSearch();
     return <ChatHubView initialSearch={search} />;

@@ -934,7 +934,33 @@ export function AgentChatPanel({
   const drawerRef = useRef<HTMLElement | null>(null);
 
   // Composer, slash command palette, compaction notice & sub-agent strip state
-  const [messageDraft, setMessageDraft] = useState("");
+  // Unsent drafts per session, so leaving a chat and coming back keeps its text.
+  const [draftsBySession, setDraftsBySession] = useState<
+    Record<string, string>
+  >({});
+  const messageDraft = activeSessionId
+    ? (draftsBySession[sendFlightKey(orgId ?? null, activeSessionId)] ?? "")
+    : "";
+  function setMessageDraft(next: string | ((prev: string) => string)) {
+    if (!activeSessionId) return;
+    const key = sendFlightKey(orgId ?? null, activeSessionId);
+    setDraftsBySession((drafts) => ({
+      ...drafts,
+      [key]: typeof next === "function" ? next(drafts[key] ?? "") : next,
+    }));
+  }
+  // The operator may have opened another chat, or edited the draft, since submitting.
+  const clearSubmittedDraft = useCallback(
+    (requestOrgId: string | null, sessionId: string, content: string) => {
+      const key = sendFlightKey(requestOrgId, sessionId);
+      setDraftsBySession((drafts) => {
+        if (drafts[key]?.trim() !== content) return drafts;
+        const { [key]: _submitted, ...rest } = drafts;
+        return rest;
+      });
+    },
+    [],
+  );
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const composerWrapRef = useRef<HTMLDivElement | null>(null);
   const [slashPaletteManualOpen, setSlashPaletteManualOpen] = useState(false);
@@ -1160,7 +1186,6 @@ export function AgentChatPanel({
     setSnoozeMenuOpen(false);
     setCustomSnoozeError(null);
     setActionError(null);
-    setMessageDraft("");
     setLiveEvents([]);
     setHasInteractedWithSession(false);
     setLocalApprovalOverrides({});
@@ -2640,14 +2665,11 @@ export function AgentChatPanel({
           };
         },
       );
-      if (
-        isMountedRef.current &&
-        activeSessionIdRef.current === variables.sessionId
-      ) {
-        setMessageDraft((prev) =>
-          prev.trim() === variables.content ? "" : prev,
-        );
-      }
+      clearSubmittedDraft(
+        variables.requestOrgId,
+        variables.sessionId,
+        variables.content,
+      );
       void queryClient.invalidateQueries({
         queryKey: ["chat-turns", variables.sessionId, variables.requestOrgId],
       });
@@ -2840,16 +2862,10 @@ export function AgentChatPanel({
       const vars = mutation.state.variables as
         | { requestOrgId: string | null; sessionId: string; content: string }
         | undefined;
-      if (
-        !vars ||
-        vars.requestOrgId !== activeOrgIdRef.current ||
-        vars.sessionId !== activeSessionIdRef.current
-      ) {
-        return;
-      }
-      setMessageDraft((prev) => (prev.trim() === vars.content ? "" : prev));
+      if (!vars) return;
+      clearSubmittedDraft(vars.requestOrgId, vars.sessionId, vars.content);
     });
-  }, [queryClient]);
+  }, [clearSubmittedDraft, queryClient]);
 
   const sendMutations = useMutationState({
     filters: {

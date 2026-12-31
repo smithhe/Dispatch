@@ -913,9 +913,9 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     );
 
     const nav = await screen.findByRole("navigation", {
-      name: "Primary navigation",
+      name: "Chat workspace sections",
     });
-    const chatNavLink = within(nav).getByRole("link", { name: /Chat/i });
+    const chatNavLink = within(nav).getByRole("link", { name: /^Direct/ });
 
     // Passive initial auto-selection on `/chat` (without explicit `?session=`) must NOT
     // clear unread/attention state until the user explicitly selects or interacts with the thread.
@@ -948,7 +948,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     });
 
     expect(
-      await within(chatNavLink).findByLabelText(/chat threads need attention/i),
+      await within(chatNavLink).findByLabelText(/chats? needs? attention/i),
     ).toBeInTheDocument();
 
     const hubSidebar = screen.getByLabelText("Chat threads hub");
