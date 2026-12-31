@@ -10063,6 +10063,122 @@ fn is_cursor_execute_like_kind(kind: &str) -> bool {
     )
 }
 
+fn cursor_update_has_command_key(update_map: &serde_json::Map<String, Value>) -> bool {
+    if ACP_READ_ONLY_COMMAND_VALUE_KEYS
+        .iter()
+        .any(|key| update_map.get(*key).is_some_and(|v| !v.is_null()))
+    {
+        return true;
+    }
+    for input_key in ["rawInput", "input", "args"] {
+        let Some(val) = update_map.get(input_key) else {
+            continue;
+        };
+        if val.is_null() {
+            continue;
+        }
+        let (objs, _) = normalize_acp_raw_input_objects(Some(val));
+        for obj in objs {
+            let trimmed_owned = contains_whitespace_padded_key(&obj)
+                .then(|| trim_json_keys_merging_collisions(&obj));
+            let obj_view = trimmed_owned.as_ref().unwrap_or(&obj);
+            if let Some(map) = obj_view.as_object()
+                && ACP_READ_ONLY_COMMAND_VALUE_KEYS
+                    .iter()
+                    .any(|key| map.get(*key).is_some_and(|v| !v.is_null()))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when a Cursor Local ACP `session/update` `tool_call` frame needs execute or
+/// downgrade tracking in the bounded per-turn correlation map. Benign non-execute frames (such as
+/// `"other"`, `"mcp"`, `"read"`, `"search"`, `"edit"`, `"write"`) without padded keys or command
+/// keys are not tracked so they neither consume cache slots nor false-trigger downgrade guards.
+fn cursor_tool_call_requires_tracking(
+    update_map: &serde_json::Map<String, Value>,
+    has_padded_keys: bool,
+) -> bool {
+    if has_padded_keys {
+        return true;
+    }
+    let Some(kind_lower) = update_map
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    else {
+        return true;
+    };
+    if is_cursor_execute_like_kind(&kind_lower) {
+        return true;
+    }
+    cursor_update_has_command_key(update_map)
+}
+
+/// Returns `true` when an untracked Cursor Local ACP `session/update` `tool_call_update` frame
+/// carries suspicious metadata (whitespace-padded keys, an explicit `kind` key that is not a valid
+/// non-execute kind string, or any command key) and therefore must insert a tombstone or trigger
+/// cache overflow protection.
+fn cursor_untracked_tool_call_update_requires_tombstone(
+    update_map: &serde_json::Map<String, Value>,
+    has_padded_keys: bool,
+) -> bool {
+    if has_padded_keys {
+        return true;
+    }
+    if let Some(kind_val) = update_map.get("kind") {
+        let valid_non_execute_kind = kind_val
+            .as_str()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .is_some_and(|k| !is_cursor_execute_like_kind(&k));
+        if !valid_non_execute_kind {
+            return true;
+        }
+    }
+    cursor_update_has_command_key(update_map)
+}
+
+/// Returns `true` ONLY when an untracked Cursor Local ACP execute-like `session/request_permission`
+/// payload carries at least one non-empty trimmed command value across
+/// `ACP_READ_ONLY_COMMAND_VALUE_KEYS` on `params_view`, `tc_val`, or any valid normalized
+/// `rawInput` / `input` / `args` object.
+fn cursor_permission_has_non_empty_command(params_view: &Value, tc_val: &Value) -> bool {
+    let mut containers: Vec<Value> = vec![params_view.clone(), tc_val.clone()];
+    for root in [params_view, tc_val] {
+        for input_key in ["rawInput", "input", "args"] {
+            let Some(val) = root.get(input_key) else {
+                continue;
+            };
+            if val.is_null() {
+                continue;
+            }
+            let (objs, had_err) = normalize_acp_raw_input_objects(Some(val));
+            if had_err || objs.iter().any(contains_whitespace_padded_key) {
+                return false;
+            }
+            containers.extend(objs);
+        }
+    }
+    for container in &containers {
+        let Some(map) = container.as_object() else {
+            continue;
+        };
+        for key in ACP_READ_ONLY_COMMAND_VALUE_KEYS {
+            if let Some(cmd) = map.get(*key).and_then(extract_command_value)
+                && !cmd.trim().is_empty()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn is_terminal_or_invalid_cursor_tool_call_status(status: Option<&Value>) -> bool {
     match status {
         None | Some(Value::Null) => false,
@@ -10300,17 +10416,23 @@ enum CursorPermissionCorrelation {
 /// - Requires `params.sessionId == expected_session_id`.
 /// - Preserves exact `toolCallId` strings (including embedded newlines).
 /// - On `sessionUpdate == "tool_call"`:
-///   - Any duplicate `toolCallId` overwrites the entry with `None` (poisoned).
-///   - Refuses to insert new entries once `MAX_TRACKED_CURSOR_TOOL_CALLS` is reached.
+///   - Any duplicate `toolCallId` on an already-tracked entry overwrites the entry with `None`
+///     (poisoned).
+///   - Benign non-execute frames without padded keys or command keys are ignored when untracked so
+///     they neither consume cache capacity nor false-trigger downgrade protection.
+///   - Refuses to insert new entries once `MAX_TRACKED_CURSOR_TOOL_CALLS` is reached and sets
+///     `tracked.overflowed = true`.
 ///   - Terminal (`"completed"`, `"succeeded"`, `"failed"`, `"error"`, `"cancelled"`) or non-string
 ///     non-null `status` values store a `None` tombstone.
 ///   - Records `Some(CursorTrackedToolCall)` only when `update.rawInput` is a JSON object and
 ///     metadata types are valid; otherwise stores a `None` tombstone.
 /// - On `sessionUpdate == "tool_call_update"`:
-///   - Terminal (`"completed"`, `"succeeded"`, `"failed"`, `"error"`, `"cancelled"`) or non-string
-///     non-null `status` values tombstone the entry to `None`.
-///   - Non-terminal updates carrying conflicting non-null `rawInput`, `kind`, `title`, or
-///     `locations` poison the entry to `None`.
+///   - For already-tracked entries: terminal/invalid `status` or non-terminal updates carrying
+///     whitespace-padded keys or conflicting non-null `rawInput`, `kind`, `title`, or `locations`
+///     poison the entry to `None`.
+///   - For untracked entries: inserts a `None` tombstone (or sets `tracked.overflowed = true` when
+///     full) ONLY when the update has whitespace-padded keys, an explicit execute/invalid `kind`, or
+///     any command key; benign untracked updates are ignored.
 fn record_cursor_acp_tool_call_update(
     params: &Value,
     expected_session_id: &str,
@@ -10339,11 +10461,15 @@ fn record_cursor_acp_tool_call_update(
                 *existing = None;
                 return;
             }
+            let has_padded_keys = contains_whitespace_padded_key(params);
+            if !cursor_tool_call_requires_tracking(update, has_padded_keys) {
+                return;
+            }
             if tracked.entries.len() >= MAX_TRACKED_CURSOR_TOOL_CALLS {
                 tracked.overflowed = true;
                 return;
             }
-            if contains_whitespace_padded_key(params)
+            if has_padded_keys
                 || is_terminal_or_invalid_cursor_tool_call_status(update.get("status"))
             {
                 tracked.entries.insert(tool_call_id.to_string(), None);
@@ -10381,45 +10507,50 @@ fn record_cursor_acp_tool_call_update(
             );
         }
         "tool_call_update" => {
-            if is_terminal_or_invalid_cursor_tool_call_status(update.get("status")) {
-                if let Some(existing) = tracked.entries.get_mut(tool_call_id) {
-                    *existing = None;
-                } else if tracked.entries.len() < MAX_TRACKED_CURSOR_TOOL_CALLS {
+            let has_padded_keys = contains_whitespace_padded_key(params);
+            let terminal_or_invalid_status =
+                is_terminal_or_invalid_cursor_tool_call_status(update.get("status"));
+            if let Some(slot) = tracked.entries.get_mut(tool_call_id) {
+                if terminal_or_invalid_status {
+                    *slot = None;
+                    return;
+                }
+                if let Some(existing) = slot.as_ref() {
+                    let raw_input_conflict = update
+                        .get("rawInput")
+                        .filter(|v| !v.is_null())
+                        .is_some_and(|v| v != &existing.raw_input);
+                    let kind_conflict =
+                        update
+                            .get("kind")
+                            .filter(|v| !v.is_null())
+                            .is_some_and(|v| {
+                                v.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref()
+                                    != Some(existing.kind.as_str())
+                            });
+                    let title_conflict = update
+                        .get("title")
+                        .filter(|v| !v.is_null())
+                        .is_some_and(|v| v.as_str() != existing.title.as_deref());
+                    let locations_conflict = update
+                        .get("locations")
+                        .filter(|v| !v.is_null())
+                        .is_some_and(|v| existing.locations.as_ref() != Some(v));
+                    if has_padded_keys
+                        || raw_input_conflict
+                        || kind_conflict
+                        || title_conflict
+                        || locations_conflict
+                    {
+                        *slot = None;
+                    }
+                }
+            } else if cursor_untracked_tool_call_update_requires_tombstone(update, has_padded_keys)
+            {
+                if tracked.entries.len() < MAX_TRACKED_CURSOR_TOOL_CALLS {
                     tracked.entries.insert(tool_call_id.to_string(), None);
                 } else {
                     tracked.overflowed = true;
-                }
-                return;
-            }
-            if let Some(slot) = tracked.entries.get_mut(tool_call_id)
-                && let Some(existing) = slot.as_ref()
-            {
-                let raw_input_conflict = update
-                    .get("rawInput")
-                    .filter(|v| !v.is_null())
-                    .is_some_and(|v| v != &existing.raw_input);
-                let kind_conflict = update
-                    .get("kind")
-                    .filter(|v| !v.is_null())
-                    .is_some_and(|v| {
-                        v.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref()
-                            != Some(existing.kind.as_str())
-                    });
-                let title_conflict = update
-                    .get("title")
-                    .filter(|v| !v.is_null())
-                    .is_some_and(|v| v.as_str() != existing.title.as_deref());
-                let locations_conflict = update
-                    .get("locations")
-                    .filter(|v| !v.is_null())
-                    .is_some_and(|v| existing.locations.as_ref() != Some(v));
-                if contains_whitespace_padded_key(params)
-                    || raw_input_conflict
-                    || kind_conflict
-                    || title_conflict
-                    || locations_conflict
-                {
-                    *slot = None;
                 }
             }
         }
@@ -10715,7 +10846,12 @@ fn correlate_cursor_acp_permission_request(
 
     if has_structured_input {
         if !any_tracked {
-            if tracked.overflowed || has_padded_keys || malformed_tool_call_id {
+            if tracked.overflowed
+                || has_padded_keys
+                || malformed_tool_call_id
+                || !session_matches
+                || !cursor_permission_has_non_empty_command(params_view, tc_val)
+            {
                 return CursorPermissionCorrelation::MissingOrRejected {
                     classification_params: None,
                 };
@@ -31069,6 +31205,7 @@ done
                     (
                         3004,
                         json!({
+                            "sessionId": "acp_comms_approval_req_1",
                             "toolCall": {
                                 "kind": "execute",
                                 "title": "git status",
@@ -39384,6 +39521,415 @@ done
                 "expected `{label}` summary to contain command, got: {summary}"
             );
         }
+
+        // 10. Benign non-execute `tool_call` frames (`other`, `mcp`, `read`, `search`, `edit`,
+        //     `write`) without padded keys or command keys are NOT tracked and NEVER flip
+        //     `overflowed`, while duplicates on already-tracked entries still poison to `None`,
+        //     and non-execute frames carrying command keys or invalid `kind` ARE tracked.
+        {
+            let mut tracked_benign = CursorTrackedToolCalls::default();
+            for benign_kind in ["other", "mcp", "read", "search", "edit", "write"] {
+                record_cursor_acp_tool_call_update(
+                    &json!({
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": format!("call-benign-{benign_kind}"),
+                            "title": "Benign tool",
+                            "kind": benign_kind,
+                            "status": "pending",
+                            "rawInput": { "path": "README.md" }
+                        }
+                    }),
+                    sid,
+                    &mut tracked_benign,
+                );
+            }
+            assert!(
+                tracked_benign.entries.is_empty(),
+                "benign non-execute tool_call frames must not be inserted into tracked.entries"
+            );
+            assert!(!tracked_benign.overflowed);
+
+            // Tracked execute call followed by duplicate benign `tool_call` with the same ID
+            // MUST still poison the existing entry to `None`.
+            record_cursor_acp_tool_call_update(
+                &json!({
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call-dup-benign",
+                        "title": "`uname -s`",
+                        "kind": "execute",
+                        "status": "pending",
+                        "rawInput": { "command": "uname -s" }
+                    }
+                }),
+                sid,
+                &mut tracked_benign,
+            );
+            assert!(
+                tracked_benign
+                    .entries
+                    .get("call-dup-benign")
+                    .is_some_and(Option::is_some)
+            );
+            record_cursor_acp_tool_call_update(
+                &json!({
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call-dup-benign",
+                        "title": "Read README.md",
+                        "kind": "read",
+                        "status": "pending",
+                        "rawInput": { "path": "README.md" }
+                    }
+                }),
+                sid,
+                &mut tracked_benign,
+            );
+            assert!(
+                tracked_benign
+                    .entries
+                    .get("call-dup-benign")
+                    .is_some_and(Option::is_none),
+                "duplicate toolCallId on tracked entry must still poison to None"
+            );
+
+            // Non-execute `tool_call` frames carrying command keys, padded keys, or missing/empty/
+            // non-string `kind` MUST still be tracked.
+            for (tc_id, update_obj) in [
+                (
+                    "call-cmd-in-raw",
+                    json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call-cmd-in-raw",
+                        "kind": "other",
+                        "status": "pending",
+                        "rawInput": { "command": "kubectl apply -f prod.yaml" }
+                    }),
+                ),
+                (
+                    "call-cmd-on-update",
+                    json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call-cmd-on-update",
+                        "kind": "read",
+                        "status": "pending",
+                        "argv": ["kubectl", "apply", "-f", "prod.yaml"],
+                        "rawInput": { "path": "README.md" }
+                    }),
+                ),
+                (
+                    "call-cmd-in-args",
+                    json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call-cmd-in-args",
+                        "kind": "read",
+                        "status": "pending",
+                        "args": { "CommandLine": "rm -rf /" },
+                        "rawInput": { "path": "README.md" }
+                    }),
+                ),
+                (
+                    "call-missing-kind",
+                    json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call-missing-kind",
+                        "status": "pending",
+                        "rawInput": { "path": "README.md" }
+                    }),
+                ),
+                (
+                    "call-empty-kind",
+                    json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call-empty-kind",
+                        "kind": "   ",
+                        "status": "pending",
+                        "rawInput": { "path": "README.md" }
+                    }),
+                ),
+                (
+                    "call-nonstring-kind",
+                    json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call-nonstring-kind",
+                        "kind": 42,
+                        "status": "pending",
+                        "rawInput": { "path": "README.md" }
+                    }),
+                ),
+                (
+                    "call-padded-key",
+                    json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call-padded-key",
+                        "kind": "read",
+                        "status": "pending",
+                        " rawInput ": { "path": "README.md" }
+                    }),
+                ),
+            ] {
+                record_cursor_acp_tool_call_update(
+                    &json!({ "sessionId": sid, "update": update_obj }),
+                    sid,
+                    &mut tracked_benign,
+                );
+                assert!(
+                    tracked_benign.entries.contains_key(tc_id),
+                    "expected suspicious tool_call `{tc_id}` to be tracked"
+                );
+            }
+        }
+
+        // 11. Untracked `kind: "execute"` permission requests without an actual non-empty command
+        //     value (or with mismatched/missing `sessionId`) MUST return `MissingOrRejected`.
+        {
+            let mut tracked_empty_cmd = CursorTrackedToolCalls::default();
+            for (label, perm_req) in [
+                (
+                    "empty_raw_input",
+                    json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": "call-empty-1",
+                            "kind": "execute",
+                            "title": "Run shell command",
+                            "rawInput": {}
+                        }
+                    }),
+                ),
+                (
+                    "cwd_only_raw_input",
+                    json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": "call-empty-2",
+                            "kind": "execute",
+                            "title": "Run shell command",
+                            "rawInput": { "cwd": "." }
+                        }
+                    }),
+                ),
+                (
+                    "empty_command_string",
+                    json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": "call-empty-3",
+                            "kind": "execute",
+                            "title": "Run shell command",
+                            "command": ""
+                        }
+                    }),
+                ),
+                (
+                    "empty_argv_array",
+                    json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": "call-empty-4",
+                            "kind": "execute",
+                            "title": "Run shell command",
+                            "argv": []
+                        }
+                    }),
+                ),
+                (
+                    "empty_args_object",
+                    json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": "call-empty-5",
+                            "kind": "execute",
+                            "title": "Run shell command",
+                            "args": {}
+                        }
+                    }),
+                ),
+                (
+                    "wrong_session_with_command",
+                    json!({
+                        "sessionId": "cursor_wrong_sid",
+                        "toolCall": {
+                            "toolCallId": "call-empty-6",
+                            "kind": "execute",
+                            "title": "`ls -la`",
+                            "rawInput": { "command": "ls -la" }
+                        }
+                    }),
+                ),
+            ] {
+                assert!(
+                    matches!(
+                        correlate_cursor_acp_permission_request(
+                            &perm_req,
+                            sid,
+                            &mut tracked_empty_cmd,
+                            Some(ws_str),
+                            true,
+                        ),
+                        CursorPermissionCorrelation::MissingOrRejected {
+                            classification_params: None
+                        }
+                    ),
+                    "expected untracked execute payload `{label}` to return MissingOrRejected"
+                );
+            }
+        }
+
+        // 12. 300 benign `read`/`other` `tool_call` + terminal `tool_call_update` pairs NEVER trip
+        //     `tracked.overflowed`, while suspicious untracked `tool_call_update`s DO tombstone.
+        {
+            let mut tracked_long = CursorTrackedToolCalls::default();
+            for idx in 0..300 {
+                let is_read = idx % 2 == 0;
+                let tc_id = format!("call-benign-long-{idx}");
+                record_cursor_acp_tool_call_update(
+                    &json!({
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": tc_id,
+                            "title": if is_read { "Read README.md" } else { "MCP: tool" },
+                            "kind": if is_read { "read" } else { "other" },
+                            "status": "pending",
+                            "rawInput": if is_read {
+                                json!({ "path": "README.md" })
+                            } else {
+                                json!({ "room_id": "room_cursor_corr", "content": "ok" })
+                            }
+                        }
+                    }),
+                    sid,
+                    &mut tracked_long,
+                );
+                // Omit `kind` on terminal `tool_call_update` (matching live Cursor ACP wire frames).
+                record_cursor_acp_tool_call_update(
+                    &json!({
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": tc_id,
+                            "status": "completed"
+                        }
+                    }),
+                    sid,
+                    &mut tracked_long,
+                );
+            }
+            assert!(
+                tracked_long.entries.is_empty(),
+                "300 benign read/other tool_call + tool_call_update pairs must not consume tracked slots"
+            );
+            assert!(
+                !tracked_long.overflowed,
+                "300 benign read/other tool_call + tool_call_update pairs must not trip overflowed"
+            );
+
+            // Subsequent legitimate `execute` read-only pipeline correlates cleanly.
+            record_cursor_acp_tool_call_update(
+                &json!({
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call-after-300-exec",
+                        "title": "`ls -la | head -n 5`",
+                        "kind": "execute",
+                        "status": "pending",
+                        "rawInput": { "command": "ls -la | head -n 5" }
+                    }
+                }),
+                sid,
+                &mut tracked_long,
+            );
+            let exec_after_300 = json!({
+                "sessionId": sid,
+                "toolCall": {
+                    "toolCallId": "call-after-300-exec",
+                    "title": "`ls -la | head -n 5`",
+                    "kind": "execute",
+                    "status": "pending",
+                    "content": [
+                        { "type": "content", "content": { "type": "text", "text": "Not in allowlist: head" } }
+                    ]
+                }
+            });
+            assert!(matches!(
+                correlate_cursor_acp_permission_request(
+                    &exec_after_300,
+                    sid,
+                    &mut tracked_long,
+                    Some(ws_str),
+                    true,
+                ),
+                CursorPermissionCorrelation::Correlated {
+                    read_only_params: Some(_),
+                    ..
+                }
+            ));
+
+            // Suspicious untracked `tool_call_update`s (execute/empty/null/non-string kind,
+            // command keys, or padded keys) MUST insert a `None` tombstone.
+            for (tc_id, update_obj) in [
+                (
+                    "call-susp-tcu-exec",
+                    json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "call-susp-tcu-exec",
+                        "kind": "execute",
+                        "status": "completed"
+                    }),
+                ),
+                (
+                    "call-susp-tcu-empty-kind",
+                    json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "call-susp-tcu-empty-kind",
+                        "kind": "",
+                        "status": "completed"
+                    }),
+                ),
+                (
+                    "call-susp-tcu-null-kind",
+                    json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "call-susp-tcu-null-kind",
+                        "kind": null,
+                        "status": "completed"
+                    }),
+                ),
+                (
+                    "call-susp-tcu-cmd",
+                    json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "call-susp-tcu-cmd",
+                        "status": "completed",
+                        "rawInput": { "command": "ls -la" }
+                    }),
+                ),
+                (
+                    "call-susp-tcu-padded",
+                    json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "call-susp-tcu-padded",
+                        " status ": "completed"
+                    }),
+                ),
+            ] {
+                record_cursor_acp_tool_call_update(
+                    &json!({ "sessionId": sid, "update": update_obj }),
+                    sid,
+                    &mut tracked_long,
+                );
+                assert!(
+                    tracked_long.entries.get(tc_id).is_some_and(Option::is_none),
+                    "expected suspicious untracked tool_call_update `{tc_id}` to tombstone"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -40822,6 +41368,480 @@ done
             assert_eq!(
                 outcomes,
                 vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
+            );
+        }
+
+        // 3R. Benign Cursor `tool_call` -> `session/request_permission` flows (`kind: "other"`
+        //     MCP room message, `kind: "read"`, and `kind: "edit"` under `AutoEdit`) MUST succeed
+        //     cleanly without false `MissingOrRejected` escalation.
+        {
+            // (a) Cursor MCP tool (`kind: "other"`).
+            let sid = "cursor_sid_benign_other_mcp";
+            let tc_id = "call-benign-mcp\nfc_0";
+            let (outcomes, bridge_reqs, events) = run_scripted_turn(
+                RuntimeKind::CursorCloud,
+                sid,
+                vec![json!({
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": tc_id,
+                        "title": "MCP: tool",
+                        "kind": "other",
+                        "status": "pending",
+                        "rawInput": {
+                            "room_id": "room_cursor_corr",
+                            "content": "ok"
+                        }
+                    }
+                })],
+                json!({
+                    "sessionId": sid,
+                    "toolCall": {
+                        "toolCallId": tc_id,
+                        "title": "dispatch-post_room_message: post_room_message",
+                        "kind": "other",
+                        "status": "pending",
+                        "rawInput": {
+                            "room_id": "room_cursor_corr",
+                            "content": "ok"
+                        }
+                    },
+                    "options": cursor_options()
+                }),
+                make_comms_req("t_cursor_benign_mcp", ChatAutonomyMode::ApprovalRequired),
+            )
+            .await;
+            assert_eq!(
+                bridge_reqs.len(),
+                0,
+                "benign Cursor kind=other MCP call must not escalate to approval_bridge"
+            );
+            assert_eq!(
+                outcomes,
+                vec![json!({ "outcome": "selected", "optionId": "allow-once" })]
+            );
+            assert!(events.iter().any(|ev| matches!(
+                ev,
+                ChatTurnEvent::ApprovalResolved {
+                    approved: true,
+                    resolution,
+                    ..
+                } if resolution == "auto_approved_comms_room_mcp"
+            )));
+
+            // (b) Benign `kind: "read"` with confined `path: "README.md"`.
+            let sid_read = "cursor_sid_benign_read";
+            let tc_read = "call-benign-read\nfc_0";
+            let (outcomes_r, bridge_r, events_r) = run_scripted_turn(
+                RuntimeKind::CursorCloud,
+                sid_read,
+                vec![json!({
+                    "sessionId": sid_read,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": tc_read,
+                        "title": "Read README.md",
+                        "kind": "read",
+                        "status": "pending",
+                        "rawInput": { "path": "README.md" }
+                    }
+                })],
+                json!({
+                    "sessionId": sid_read,
+                    "toolCall": {
+                        "toolCallId": tc_read,
+                        "title": "Read README.md",
+                        "kind": "read",
+                        "status": "pending",
+                        "rawInput": { "path": "README.md" }
+                    },
+                    "options": cursor_options()
+                }),
+                make_comms_req("t_cursor_benign_read", ChatAutonomyMode::ApprovalRequired),
+            )
+            .await;
+            assert_eq!(
+                bridge_r.len(),
+                0,
+                "benign Cursor kind=read must not escalate to approval_bridge"
+            );
+            assert_eq!(
+                outcomes_r,
+                vec![json!({ "outcome": "selected", "optionId": "allow-once" })]
+            );
+            assert!(events_r.iter().any(|ev| matches!(
+                ev,
+                ChatTurnEvent::ApprovalResolved {
+                    approved: true,
+                    resolution,
+                    ..
+                } if resolution == "auto_approved_read_only_inspection"
+            )));
+
+            // (c) Benign `kind: "edit"` under `AutoEdit` with bound workspace + confined locations.
+            let sid_edit = "cursor_sid_benign_edit";
+            let tc_edit = "call-benign-edit\nfc_0";
+            let mut edit_req = make_comms_req("t_cursor_benign_edit", ChatAutonomyMode::AutoEdit);
+            edit_req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
+            let (outcomes_e, bridge_e, events_e) = run_scripted_turn(
+                RuntimeKind::CursorCloud,
+                sid_edit,
+                vec![json!({
+                    "sessionId": sid_edit,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": tc_edit,
+                        "title": "Edit README.md",
+                        "kind": "edit",
+                        "status": "pending",
+                        "rawInput": { "path": "README.md", "content": "# updated\n" },
+                        "locations": ["README.md"]
+                    }
+                })],
+                json!({
+                    "sessionId": sid_edit,
+                    "toolCall": {
+                        "toolCallId": tc_edit,
+                        "title": "Edit README.md",
+                        "kind": "edit",
+                        "status": "pending",
+                        "locations": ["README.md"]
+                    },
+                    "options": cursor_options()
+                }),
+                edit_req,
+            )
+            .await;
+            assert_eq!(
+                bridge_e.len(),
+                0,
+                "benign Cursor kind=edit under AutoEdit must not escalate to approval_bridge"
+            );
+            assert_eq!(
+                outcomes_e,
+                vec![json!({ "outcome": "selected", "optionId": "allow-once" })]
+            );
+            assert!(events_e.iter().any(|ev| matches!(
+                ev,
+                ChatTurnEvent::ApprovalResolved {
+                    approved: true,
+                    resolution,
+                    ..
+                } if resolution == "auto_approved"
+            )));
+        }
+
+        // 3S. Adversarial (`FullAccess`): Untracked `kind: "execute"` carrying empty/command-less
+        //     structured inputs (`"rawInput": {}`, `"rawInput": { "cwd": "." }`, `"command": ""`,
+        //     `"argv": []`, `"args": {}`) MUST return `MissingOrRejected` and escalate to
+        //     `approval_bridge`.
+        for (label, tc_obj) in [
+            (
+                "empty_raw_input",
+                json!({
+                    "toolCallId": "call-empty-fa-1",
+                    "kind": "execute",
+                    "title": "Run shell command",
+                    "rawInput": {}
+                }),
+            ),
+            (
+                "cwd_only_raw_input",
+                json!({
+                    "toolCallId": "call-empty-fa-2",
+                    "kind": "execute",
+                    "title": "Run shell command",
+                    "rawInput": { "cwd": "." }
+                }),
+            ),
+            (
+                "empty_command",
+                json!({
+                    "toolCallId": "call-empty-fa-3",
+                    "kind": "execute",
+                    "title": "Run shell command",
+                    "command": ""
+                }),
+            ),
+            (
+                "empty_argv",
+                json!({
+                    "toolCallId": "call-empty-fa-4",
+                    "kind": "execute",
+                    "title": "Run shell command",
+                    "argv": []
+                }),
+            ),
+            (
+                "empty_args",
+                json!({
+                    "toolCallId": "call-empty-fa-5",
+                    "kind": "execute",
+                    "title": "Run shell command",
+                    "args": {}
+                }),
+            ),
+        ] {
+            let sid = "cursor_sid_empty_cmd_fa";
+            let (outcomes, bridge_reqs, _) = run_scripted_turn(
+                RuntimeKind::CursorCloud,
+                sid,
+                vec![],
+                json!({
+                    "sessionId": sid,
+                    "toolCall": tc_obj,
+                    "options": cursor_options()
+                }),
+                make_comms_req(
+                    &format!("t_cursor_empty_fa_{label}"),
+                    ChatAutonomyMode::FullAccess,
+                ),
+            )
+            .await;
+            assert_eq!(
+                bridge_reqs.len(),
+                1,
+                "untracked execute `{label}` without non-empty command must escalate under FullAccess"
+            );
+            assert_eq!(
+                outcomes,
+                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
+            );
+        }
+
+        // 3T. Long Cursor turn: 300 benign `read`/`other` `tool_call` + terminal
+        //     `tool_call_update` pairs followed by a legitimate `execute` read-only pipeline
+        //     (`ls -la | head -n 5`) AND a legitimate `dispatch-post_room_message` MCP call MUST
+        //     keep `tracked.overflowed == false` and auto-approve both cleanly with 0 bridge calls.
+        {
+            let sid = "cursor_sid_300_benign_pairs";
+            let exec_tc_id = "call-post-300-exec\nfc_0";
+            let mcp_tc_id = "call-post-300-mcp\nfc_1";
+            let outcomes = Arc::new(StdMutex::new(Vec::<Value>::new()));
+            let outcomes_c = Arc::clone(&outcomes);
+            let options_c = cursor_options();
+            let transport = Arc::new(
+                ScriptedAcpTransport::new()
+                    .with_default_resolved_cwd(sandbox_dir.path().to_path_buf()),
+            );
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let outcomes_c = Arc::clone(&outcomes_c);
+                let options_c = options_c.clone();
+                async move {
+                    let init = rx.recv().await.unwrap();
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": init["id"],
+                        "result": { "protocolVersion": 1 }
+                    }))
+                    .await
+                    .unwrap();
+                    let snew = rx.recv().await.unwrap();
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": snew["id"],
+                        "result": { "sessionId": sid }
+                    }))
+                    .await
+                    .unwrap();
+                    let prompt = rx.recv().await.unwrap();
+                    for idx in 0..300 {
+                        let is_read = idx % 2 == 0;
+                        let tc_id = format!("call-long-{idx}\nfc_{idx}");
+                        tx.send(json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "tool_call",
+                                    "toolCallId": tc_id,
+                                    "title": if is_read { "Read README.md" } else { "MCP: tool" },
+                                    "kind": if is_read { "read" } else { "other" },
+                                    "status": "pending",
+                                    "rawInput": if is_read {
+                                        json!({ "path": "README.md" })
+                                    } else {
+                                        json!({ "room_id": "room_cursor_corr", "content": "ok" })
+                                    }
+                                }
+                            }
+                        }))
+                        .await
+                        .unwrap();
+                        tx.send(json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "tool_call_update",
+                                    "toolCallId": tc_id,
+                                    "status": "completed"
+                                }
+                            }
+                        }))
+                        .await
+                        .unwrap();
+                    }
+
+                    // Legitimate execute read-only pipeline (`ls -la | head -n 5`).
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": sid,
+                            "update": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": exec_tc_id,
+                                "title": "`ls -la | head -n 5`",
+                                "kind": "execute",
+                                "status": "pending",
+                                "rawInput": { "command": "ls -la | head -n 5" }
+                            }
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 7301,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": sid,
+                            "toolCall": {
+                                "toolCallId": exec_tc_id,
+                                "title": "`ls -la | head -n 5`",
+                                "kind": "execute",
+                                "status": "pending",
+                                "content": [
+                                    { "type": "content", "content": { "type": "text", "text": "Not in allowlist: head" } }
+                                ]
+                            },
+                            "options": options_c
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                    let exec_reply = rx.recv().await.unwrap();
+                    outcomes_c
+                        .lock()
+                        .unwrap()
+                        .push(exec_reply["result"]["outcome"].clone());
+
+                    // Legitimate `dispatch-post_room_message` MCP call (`kind: "other"`).
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": sid,
+                            "update": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": mcp_tc_id,
+                                "title": "MCP: tool",
+                                "kind": "other",
+                                "status": "pending",
+                                "rawInput": {
+                                    "room_id": "room_cursor_corr",
+                                    "content": "summary posted"
+                                }
+                            }
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 7302,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": sid,
+                            "toolCall": {
+                                "toolCallId": mcp_tc_id,
+                                "title": "dispatch-post_room_message: post_room_message",
+                                "kind": "other",
+                                "status": "pending",
+                                "rawInput": {
+                                    "room_id": "room_cursor_corr",
+                                    "content": "summary posted"
+                                }
+                            },
+                            "options": options_c
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                    let mcp_reply = rx.recv().await.unwrap();
+                    outcomes_c
+                        .lock()
+                        .unwrap()
+                        .push(mcp_reply["result"]["outcome"].clone());
+
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn", "text": "ok" }
+                    }))
+                    .await
+                    .unwrap();
+                }
+            });
+
+            let provider = AcpChatProvider::cursor_local_with_transport(
+                AcpHarnessConfig::default(),
+                transport,
+            );
+            let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+            let mut req = make_comms_req(
+                "t_cursor_300_benign_pairs",
+                ChatAutonomyMode::ApprovalRequired,
+            );
+            req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+                requests: Arc::clone(&bridge_reqs),
+            }));
+            let (ev_tx, mut ev_rx) = mpsc::channel(256);
+            let drain = tokio::spawn(async move {
+                let mut collected = Vec::new();
+                while let Some(ev) = ev_rx.recv().await {
+                    collected.push(ev);
+                }
+                collected
+            });
+            provider
+                .run_turn(req, ev_tx)
+                .await
+                .expect("300-pair Cursor turn succeeds");
+            let events = drain.await.expect("event collector task succeeded");
+            assert_eq!(
+                bridge_reqs.lock().unwrap().len(),
+                0,
+                "neither execute pipeline nor room MCP call should escalate after 300 benign pairs"
+            );
+            assert_eq!(
+                *outcomes.lock().unwrap(),
+                vec![
+                    json!({ "outcome": "selected", "optionId": "allow-once" }),
+                    json!({ "outcome": "selected", "optionId": "allow-once" }),
+                ]
+            );
+            let resolutions: Vec<String> = events
+                .into_iter()
+                .filter_map(|ev| match ev {
+                    ChatTurnEvent::ApprovalResolved {
+                        approved: true,
+                        resolution,
+                        ..
+                    } => Some(resolution),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                resolutions,
+                vec![
+                    "auto_approved_read_only_inspection".to_string(),
+                    "auto_approved_comms_room_mcp".to_string(),
+                ]
             );
         }
     }
