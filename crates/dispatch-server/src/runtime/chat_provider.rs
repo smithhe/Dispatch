@@ -3519,11 +3519,18 @@ fn is_failed_tool_status(status: &str) -> bool {
     )
 }
 
+fn is_acp_failed_tool_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "failed" | "error" | "cancelled" | "canceled" | "declined" | "rejected"
+    )
+}
+
 fn is_terminal_tool_status(status: &str) -> bool {
     matches!(
         status.trim().to_ascii_lowercase().as_str(),
         "completed" | "succeeded"
-    ) || is_failed_tool_status(status)
+    ) || is_acp_failed_tool_status(status)
 }
 
 fn is_generic_tool_label(label: &str) -> bool {
@@ -3663,12 +3670,14 @@ fn extract_tool_error_text_bounded(val: &Value, depth: u8) -> Option<String> {
     }
 }
 
-fn sanitize_and_cap_failure_summary(raw: &str) -> Option<String> {
-    let sanitized = sanitize_provider_text(raw, &[]);
+fn sanitize_failure_summary_uncapped(raw: &str, secrets: &[&str]) -> Option<String> {
+    let sanitized = sanitize_provider_text(raw, secrets);
     let trimmed = sanitized.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn sanitize_and_cap_failure_summary(raw: &str, secrets: &[&str]) -> Option<String> {
+    let trimmed = sanitize_failure_summary_uncapped(raw, secrets)?;
     let mut chars = trimmed.chars();
     let capped: String = chars
         .by_ref()
@@ -3786,6 +3795,7 @@ fn extract_acp_tool_summary(
     update: &Value,
     succeeded: bool,
     allow_content_on_success: bool,
+    secrets: &[&str],
 ) -> Option<String> {
     let non_generic_title = || {
         update
@@ -3826,7 +3836,7 @@ fn extract_acp_tool_summary(
                     .filter(|s| !s.is_empty())
             })
             .or_else(non_generic_title)?;
-        return sanitize_and_cap_failure_summary(&raw);
+        return sanitize_failure_summary_uncapped(&raw, secrets);
     }
 
     update
@@ -3850,7 +3860,7 @@ fn extract_acp_tool_summary(
 }
 
 fn acp_update_indicates_failure(update: &Value, status: Option<&str>) -> bool {
-    if status.is_some_and(is_failed_tool_status) {
+    if status.is_some_and(is_acp_failed_tool_status) {
         return true;
     }
     if update
@@ -3901,6 +3911,22 @@ fn normalize_acp_notification_with_state(
     active_subagents: &mut HashMap<String, String>,
     active_tool_names: &mut HashMap<String, String>,
 ) -> Option<ChatTurnEvent> {
+    normalize_acp_notification_with_state_and_secrets(
+        method,
+        params,
+        active_subagents,
+        active_tool_names,
+        &[],
+    )
+}
+
+fn normalize_acp_notification_with_state_and_secrets(
+    method: &str,
+    params: &Value,
+    active_subagents: &mut HashMap<String, String>,
+    active_tool_names: &mut HashMap<String, String>,
+    secrets: &[&str],
+) -> Option<ChatTurnEvent> {
     if method != "session/update" {
         return None;
     }
@@ -3931,17 +3957,19 @@ fn normalize_acp_notification_with_state(
             let status = update.get("status").and_then(Value::as_str);
             let is_terminal = status.is_some_and(is_terminal_tool_status);
             let failed = is_terminal && acp_update_indicates_failure(update, status);
-            let summary = extract_acp_tool_summary(update, !failed, false);
+            let summary = extract_acp_tool_summary(update, !failed, false, secrets);
             if is_subagent_descriptor(
                 update.get("kind").and_then(Value::as_str),
                 update.get("name").and_then(Value::as_str),
                 update.get("title").and_then(Value::as_str),
             ) {
                 let role = extract_subagent_role(update, &tool_name);
-                let sub_status = match status {
-                    Some(s) if is_failed_tool_status(s) => "failed",
-                    Some("completed" | "succeeded") => "completed",
-                    _ => "running",
+                let sub_status = if failed {
+                    "failed"
+                } else if is_terminal {
+                    "completed"
+                } else {
+                    "running"
                 };
                 if sub_status == "running" {
                     active_subagents.insert(call_id.clone(), role.clone());
@@ -3989,7 +4017,7 @@ fn normalize_acp_notification_with_state(
                 extract_acp_tool_name(update, active_tool_names.get(&call_id).map(String::as_str));
             let is_terminal = is_terminal_tool_status(status);
             let failed = is_terminal && acp_update_indicates_failure(update, Some(status));
-            let summary = extract_acp_tool_summary(update, !failed, true);
+            let summary = extract_acp_tool_summary(update, !failed, true, secrets);
             let tracked_role = active_subagents.get(&call_id).cloned();
             if tracked_role.is_some()
                 || is_subagent_descriptor(
@@ -4003,11 +4031,12 @@ fn normalize_acp_notification_with_state(
                 } else {
                     extract_subagent_role(update, &tool_name)
                 };
-                let sub_status = if is_failed_tool_status(status) {
+                let sub_status = if failed {
                     "failed"
+                } else if is_terminal {
+                    "completed"
                 } else {
                     match status.trim().to_ascii_lowercase().as_str() {
-                        "completed" | "succeeded" => "completed",
                         "running" | "in_progress" | "queued" | "started" => "running",
                         _ => return None,
                     }
@@ -4086,7 +4115,13 @@ pub fn sanitize_provider_event(ev: ChatTurnEvent, secrets: &[&str]) -> ChatTurnE
             call_id: sanitize_provider_text(&call_id, secrets),
             tool_name: sanitize_provider_text(&tool_name, secrets),
             succeeded,
-            summary: summary.map(|s| sanitize_provider_text(&s, secrets)),
+            summary: summary.and_then(|s| {
+                if succeeded {
+                    Some(sanitize_provider_text(&s, secrets))
+                } else {
+                    sanitize_and_cap_failure_summary(&s, secrets)
+                }
+            }),
         },
         ChatTurnEvent::ApprovalRequested {
             decision_card_id,
@@ -4144,12 +4179,22 @@ pub fn sanitize_provider_event(ev: ChatTurnEvent, secrets: &[&str]) -> ChatTurnE
             role,
             status,
             summary,
-        } => ChatTurnEvent::SubAgentUpdated {
-            sub_agent_id: sanitize_provider_text(&sub_agent_id, secrets),
-            role: sanitize_provider_text(&role, secrets),
-            status: sanitize_provider_text(&status, secrets),
-            summary: summary.map(|s| sanitize_provider_text(&s, secrets)),
-        },
+        } => {
+            let safe_status = sanitize_provider_text(&status, secrets);
+            let is_failed = is_failed_tool_status(&safe_status);
+            ChatTurnEvent::SubAgentUpdated {
+                sub_agent_id: sanitize_provider_text(&sub_agent_id, secrets),
+                role: sanitize_provider_text(&role, secrets),
+                status: safe_status,
+                summary: summary.and_then(|s| {
+                    if is_failed {
+                        sanitize_and_cap_failure_summary(&s, secrets)
+                    } else {
+                        Some(sanitize_provider_text(&s, secrets))
+                    }
+                }),
+            }
+        }
         ChatTurnEvent::CommsRoomOpened {
             room_id,
             title,
@@ -14289,11 +14334,12 @@ impl HarnessProvider for AcpChatProvider {
                             Some(sanitize_provider_text(&updated_mode, &secret_refs));
                     }
                 }
-                if let Some(raw_ev) = normalize_acp_notification_with_state(
+                if let Some(raw_ev) = normalize_acp_notification_with_state_and_secrets(
                     method,
                     &params,
                     &mut active_subagents,
                     &mut active_tool_names,
+                    &secret_refs,
                 ) {
                     match sanitize_provider_event(raw_ev, &secret_refs) {
                         ChatTurnEvent::DeltaText { mut delta } => {
@@ -16187,7 +16233,7 @@ impl HarnessProvider for CodexChatProvider {
                     }
                     last_agent_message_item_id = Some(id.to_string());
                 }
-                match normalize_codex_notification(method, &params) {
+                match normalize_codex_notification_with_secrets(method, &params, &secret_refs) {
                     Some(ChatTurnEvent::DeltaText { delta }) => {
                         let mut safe_delta = sanitize_provider_text(&delta, &secret_refs);
                         if !safe_delta.is_empty() {
@@ -16498,6 +16544,7 @@ fn extract_codex_failure_summary(
     params: &Value,
     explicit_error: Option<String>,
     result_is_error: bool,
+    secrets: &[&str],
 ) -> Option<String> {
     let raw = explicit_error
         .or_else(|| {
@@ -16521,11 +16568,19 @@ fn extract_codex_failure_summary(
         })
         .or_else(|| item.get("result").and_then(extract_tool_error_text))
         .or_else(|| first_non_empty_str(params, &["reason", "message"]))?;
-    sanitize_and_cap_failure_summary(&raw)
+    sanitize_failure_summary_uncapped(&raw, secrets)
 }
 
 /// Normalizes a Codex `app-server` v2 JSON-RPC notification into a [`ChatTurnEvent`].
 pub fn normalize_codex_notification(method: &str, params: &Value) -> Option<ChatTurnEvent> {
+    normalize_codex_notification_with_secrets(method, params, &[])
+}
+
+fn normalize_codex_notification_with_secrets(
+    method: &str,
+    params: &Value,
+    secrets: &[&str],
+) -> Option<ChatTurnEvent> {
     match method {
         "item/agentMessage/delta" | "turn/delta" => {
             let delta = params
@@ -16600,7 +16655,13 @@ pub fn normalize_codex_notification(method: &str, params: &Value) -> Option<Chat
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
             } else {
-                extract_codex_failure_summary(item, params, explicit_error, result_is_error)
+                extract_codex_failure_summary(
+                    item,
+                    params,
+                    explicit_error,
+                    result_is_error,
+                    secrets,
+                )
             };
             if is_subagent_descriptor(
                 item.get("type").and_then(Value::as_str),
@@ -18503,22 +18564,25 @@ mod tests {
         let leaked_token = format!("ghp_{}", "a".repeat(36));
         let long_detail = "x".repeat(620);
 
-        let codex_failed = normalize_codex_notification(
-            "item/completed",
-            &json!({
-                "item": {
-                    "id": "codex_fail_1",
-                    "type": "mcpToolCall",
-                    "server": "dispatch",
-                    "tool": "open_agent_room",
-                    "status": "failed",
-                    "error": {
-                        "message": format!("Room creation denied for token={leaked_token}: {long_detail}")
+        let codex_failed = sanitize_provider_event(
+            normalize_codex_notification(
+                "item/completed",
+                &json!({
+                    "item": {
+                        "id": "codex_fail_1",
+                        "type": "mcpToolCall",
+                        "server": "dispatch",
+                        "tool": "open_agent_room",
+                        "status": "failed",
+                        "error": {
+                            "message": format!("Room creation denied for token={leaked_token}: {long_detail}")
+                        }
                     }
-                }
-            }),
-        )
-        .unwrap();
+                }),
+            )
+            .unwrap(),
+            &[],
+        );
         let codex_payload = codex_failed.to_payload_json();
         assert_eq!(codex_payload["tool_name"], "open_agent_room");
         assert_eq!(codex_payload["succeeded"], false);
@@ -18602,6 +18666,249 @@ mod tests {
             acp_cancelled_payload["summary"],
             "Blocked by read-only policy"
         );
+    }
+
+    #[test]
+    fn failure_summary_redacts_explicit_secret_before_truncation() {
+        let explicit_secret = "opaque-custom-ephemeral-secret-9876543210";
+        // Place the secret starting at char 490 so it straddles the 497-char truncation boundary.
+        let message = format!(
+            "{}{explicit_secret} trailing failure detail",
+            "a".repeat(490)
+        );
+        let secrets = [explicit_secret];
+
+        let acp_raw = normalize_acp_notification(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "acp_secret_boundary_1",
+                    "title": "MCP Tool open_agent_room",
+                    "status": "failed",
+                    "rawOutput": { "error": message }
+                }
+            }),
+        )
+        .unwrap();
+        let acp_safe = sanitize_provider_event(acp_raw, &secrets);
+        let acp_summary = acp_safe.to_payload_json()["summary"]
+            .as_str()
+            .expect("ACP failure summary must be present")
+            .to_string();
+        assert!(acp_summary.chars().count() <= MAX_TOOL_FAILURE_SUMMARY_CHARS);
+        assert!(acp_summary.ends_with("..."));
+        assert!(!acp_summary.contains(explicit_secret));
+        assert!(
+            !acp_summary.contains("opaque"),
+            "no prefix of explicit secret may survive truncation: {acp_summary}"
+        );
+
+        let codex_raw = normalize_codex_notification_with_secrets(
+            "item/completed",
+            &json!({
+                "item": {
+                    "id": "codex_secret_boundary_1",
+                    "type": "mcpToolCall",
+                    "server": "dispatch",
+                    "tool": "ask_question",
+                    "status": "failed",
+                    "error": { "message": message }
+                }
+            }),
+            &secrets,
+        )
+        .unwrap();
+        let codex_safe = sanitize_provider_event(codex_raw, &secrets);
+        let codex_summary = codex_safe.to_payload_json()["summary"]
+            .as_str()
+            .expect("Codex failure summary must be present")
+            .to_string();
+        assert!(codex_summary.chars().count() <= MAX_TOOL_FAILURE_SUMMARY_CHARS);
+        assert!(codex_summary.ends_with("..."));
+        assert!(!codex_summary.contains(explicit_secret));
+        assert!(
+            !codex_summary.contains("opaque"),
+            "no prefix of explicit secret may survive truncation: {codex_summary}"
+        );
+    }
+
+    #[test]
+    fn acp_blocked_status_is_non_terminal_while_codex_item_completed_blocked_fails() {
+        let mut active_subagents = HashMap::new();
+        let mut active_tool_names = HashMap::new();
+
+        let started = normalize_acp_notification_with_state(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "acp_blocked_1",
+                    "kind": "execute",
+                    "name": "call_mcp_tool",
+                    "title": "MCP Tool",
+                    "rawInput": {
+                        "ServerName": "dispatch",
+                        "ToolName": "open_agent_room"
+                    }
+                }
+            }),
+            &mut active_subagents,
+            &mut active_tool_names,
+        )
+        .unwrap();
+        assert_eq!(started.kind(), ChatTurnEventKind::ToolCallStarted);
+        assert_eq!(
+            active_tool_names.get("acp_blocked_1").map(String::as_str),
+            Some("open_agent_room")
+        );
+
+        let blocked = normalize_acp_notification_with_state(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "acp_blocked_1",
+                    "title": "MCP Tool",
+                    "status": "blocked"
+                }
+            }),
+            &mut active_subagents,
+            &mut active_tool_names,
+        );
+        assert!(
+            blocked.is_none(),
+            "ACP status=blocked without terminal completion must not emit ToolCallCompleted"
+        );
+        assert_eq!(
+            active_tool_names.get("acp_blocked_1").map(String::as_str),
+            Some("open_agent_room"),
+            "ACP status=blocked must not evict call_id from active_tool_names"
+        );
+
+        let completed = normalize_acp_notification_with_state(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "acp_blocked_1",
+                    "title": "MCP Tool",
+                    "status": "completed"
+                }
+            }),
+            &mut active_subagents,
+            &mut active_tool_names,
+        )
+        .unwrap();
+        assert_eq!(completed.kind(), ChatTurnEventKind::ToolCallCompleted);
+        assert_eq!(completed.to_payload_json()["tool_name"], "open_agent_room");
+        assert_eq!(completed.to_payload_json()["succeeded"], true);
+        assert!(!active_tool_names.contains_key("acp_blocked_1"));
+
+        // On Codex item/completed, the RPC itself is terminal so status=blocked remains a failure.
+        let codex_blocked = normalize_codex_notification(
+            "item/completed",
+            &json!({
+                "item": {
+                    "id": "codex_blocked_1",
+                    "type": "mcpToolCall",
+                    "server": "dispatch",
+                    "tool": "open_agent_room",
+                    "status": "blocked",
+                    "reason": "Blocked by policy"
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(codex_blocked.kind(), ChatTurnEventKind::ToolCallCompleted);
+        assert_eq!(codex_blocked.to_payload_json()["succeeded"], false);
+        assert_eq!(
+            codex_blocked.to_payload_json()["summary"],
+            "Blocked by policy"
+        );
+    }
+
+    #[test]
+    fn acp_subagent_completed_with_error_payload_emits_failed_status() {
+        let mut active_subagents = HashMap::new();
+        let mut active_tool_names = HashMap::new();
+
+        // Direct terminal `tool_call` with status="completed" and rawOutput.isError=true.
+        let tool_call_err = normalize_acp_notification_with_state(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "acp_sa_err_1",
+                    "kind": "subagent",
+                    "role": "Verifier",
+                    "status": "completed",
+                    "rawOutput": { "isError": true, "message": "boom" }
+                }
+            }),
+            &mut active_subagents,
+            &mut active_tool_names,
+        )
+        .unwrap();
+        assert_eq!(tool_call_err.kind(), ChatTurnEventKind::SubAgentUpdated);
+        assert_eq!(tool_call_err.to_payload_json()["status"], "failed");
+        assert_eq!(tool_call_err.to_payload_json()["summary"], "boom");
+        assert!(!active_subagents.contains_key("acp_sa_err_1"));
+
+        // Tracked sub-agent receives non-terminal `blocked`, then `tool_call_update` with
+        // status="completed" and rawOutput.isError=true.
+        let started = normalize_acp_notification_with_state(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "acp_sa_err_2",
+                    "kind": "subagent",
+                    "role": "Debugger",
+                    "status": "in_progress"
+                }
+            }),
+            &mut active_subagents,
+            &mut active_tool_names,
+        )
+        .unwrap();
+        assert_eq!(started.to_payload_json()["status"], "running");
+        assert!(active_subagents.contains_key("acp_sa_err_2"));
+
+        let blocked = normalize_acp_notification_with_state(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "acp_sa_err_2",
+                    "status": "blocked"
+                }
+            }),
+            &mut active_subagents,
+            &mut active_tool_names,
+        );
+        assert!(blocked.is_none());
+        assert!(active_subagents.contains_key("acp_sa_err_2"));
+
+        let update_err = normalize_acp_notification_with_state(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "acp_sa_err_2",
+                    "status": "COMPLETED",
+                    "rawOutput": { "isError": true, "message": "boom" }
+                }
+            }),
+            &mut active_subagents,
+            &mut active_tool_names,
+        )
+        .unwrap();
+        assert_eq!(update_err.kind(), ChatTurnEventKind::SubAgentUpdated);
+        assert_eq!(update_err.to_payload_json()["role"], "Debugger");
+        assert_eq!(update_err.to_payload_json()["status"], "failed");
+        assert_eq!(update_err.to_payload_json()["summary"], "boom");
+        assert!(!active_subagents.contains_key("acp_sa_err_2"));
     }
 
     #[tokio::test]
