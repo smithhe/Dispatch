@@ -1956,10 +1956,10 @@ fn collect_acp_target_paths_and_cwds(
     let mut tool_calls = Vec::new();
     collect_object_values(tc_val, &mut tool_calls);
     let mut normalized_raw_inputs: Vec<Value> = Vec::new();
-    for tc in &tool_calls {
-        for input_key in ["rawInput", "args"] {
+    for source in std::iter::once(params).chain(tool_calls.iter().copied()) {
+        for input_key in CANONICAL_ACP_INPUT_CONTAINER_KEYS {
             let (raw_input_objs, raw_input_err) =
-                normalize_acp_raw_input_objects(tc.get(input_key));
+                normalize_acp_raw_input_objects(source.get(*input_key));
             had_error |= raw_input_err;
             for raw in raw_input_objs {
                 if contains_whitespace_padded_key(&raw) {
@@ -10343,11 +10343,15 @@ fn structured_input_map_matches_tracked(
             let Some(tracked_raw_map) = tracked_raw.as_object() else {
                 return false;
             };
-            for container_key in ["rawInput", "input", "args"] {
-                if let Some(val) = container.get(container_key)
-                    && !val.is_null()
-                    && val != tracked_raw
-                {
+            for (k, val) in container {
+                if val.is_null() || !is_acp_input_container_key(k) {
+                    continue;
+                }
+                if !CANONICAL_ACP_INPUT_CONTAINER_KEYS.contains(&k.as_str()) {
+                    return false;
+                }
+                let (objs, had_err) = normalize_acp_raw_input_objects(Some(val));
+                if had_err || objs.len() != 1 || &objs[0] != tracked_raw {
                     return false;
                 }
             }
@@ -10362,8 +10366,8 @@ fn structured_input_map_matches_tracked(
             true
         }
         None => {
-            for container_key in ["rawInput", "input", "args"] {
-                if container.get(container_key).is_some_and(|v| !v.is_null()) {
+            for (k, val) in container {
+                if !val.is_null() && is_acp_input_container_key(k) {
                     return false;
                 }
             }
@@ -10493,7 +10497,8 @@ fn record_cursor_acp_tool_call_update(
     let has_unexpected_keys =
         !object_non_null_keys_allowed(params_map, ALLOWED_CURSOR_TOOL_CALL_UPDATE_PARAMS_KEYS, &[])
             || !object_non_null_keys_allowed(update, ALLOWED_CURSOR_TOOL_CALL_UPDATE_KEYS, &[]);
-    let has_disallowed_pending_output_or_content = map_has_disallowed_output_or_content(update);
+    let has_disallowed_pending_output_or_content =
+        map_has_disallowed_top_level_output_or_content(update);
 
     match session_update {
         "tool_call" => {
@@ -10937,8 +10942,10 @@ fn correlate_cursor_acp_permission_request(
                     .as_ref()
                     .is_some_and(contains_whitespace_padded_key)
                 || tracked_has_command_key
+                || acp_permission_has_non_canonical_input_container(params_view)
                 || acp_permission_has_command_or_shell_key(params_view)
                 || acp_permission_has_disallowed_output_or_content(params_view)
+                || acp_permission_has_disallowed_output_or_content(&classification_params)
                 || !inline_structured_input_matches_tracked(
                     params_map,
                     tc_map,
@@ -11018,6 +11025,7 @@ fn correlate_cursor_acp_permission_request(
             || has_padded_keys
             || malformed_tool_call_id
             || !session_matches
+            || acp_permission_has_non_canonical_input_container(params_view)
             || acp_permission_has_command_or_shell_key(params_view)
             || acp_permission_has_disallowed_output_or_content(params_view)
         {
@@ -11322,11 +11330,51 @@ fn is_acp_command_or_shell_key(key: &str) -> bool {
     )
 }
 
+const CANONICAL_ACP_INPUT_CONTAINER_KEYS: &[&str] = &["rawInput", "input", "args"];
+
 fn is_acp_input_container_key(key: &str) -> bool {
     matches!(
         key.trim().to_ascii_lowercase().as_str(),
         "rawinput" | "raw_input" | "input" | "args" | "arguments" | "tool_params" | "toolparams"
     )
+}
+
+fn map_has_non_canonical_input_container(map: &serde_json::Map<String, Value>) -> bool {
+    map.iter().any(|(k, v)| {
+        !v.is_null()
+            && is_acp_input_container_key(k)
+            && !CANONICAL_ACP_INPUT_CONTAINER_KEYS.contains(&k.as_str())
+    })
+}
+
+/// Returns `true` when `params` or `params["toolCall"]` (object or array) carries a non-null
+/// input container key that is not one of the exact canonical keys (`rawInput`, `input`, `args`).
+/// Only inspects top-level keys of `params` and `toolCall` so nested keys such as
+/// `rawInput.Arguments` on Antigravity `call_mcp_tool` payloads are unaffected.
+fn acp_permission_has_non_canonical_input_container(params: &Value) -> bool {
+    let Some(params_map) = params.as_object() else {
+        return false;
+    };
+    if map_has_non_canonical_input_container(params_map) {
+        return true;
+    }
+    for (k, v) in params_map {
+        if matches!(
+            k.trim().to_ascii_lowercase().as_str(),
+            "toolcall" | "tool_call"
+        ) {
+            let mut tool_calls = Vec::new();
+            collect_object_values(Some(v), &mut tool_calls);
+            if tool_calls
+                .into_iter()
+                .filter_map(Value::as_object)
+                .any(map_has_non_canonical_input_container)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn json_value_has_command_or_shell_key(val: &Value, depth: usize) -> bool {
@@ -11380,7 +11428,64 @@ fn acp_permission_has_command_or_shell_key(params: &Value) -> bool {
     json_value_has_command_or_shell_key(params, 0)
 }
 
-fn map_has_disallowed_output_or_content(map: &serde_json::Map<String, Value>) -> bool {
+fn json_value_has_disallowed_nested_output_or_content(val: &Value, depth: usize) -> bool {
+    if depth > MAX_ACP_COMMAND_KEY_SCAN_DEPTH {
+        return true;
+    }
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if v.is_null() {
+                    continue;
+                }
+                match k.trim().to_ascii_lowercase().as_str() {
+                    "rawoutput" | "raw_output" => return true,
+                    "content"
+                        if !matches!(v, Value::Null | Value::String(_))
+                            && !v.as_array().is_some_and(Vec::is_empty) =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
+                if is_acp_input_container_key(k) {
+                    match v {
+                        Value::Object(_) => {
+                            if json_value_has_disallowed_nested_output_or_content(v, depth + 1) {
+                                return true;
+                            }
+                        }
+                        Value::String(_) => {
+                            let (objs, had_err) = normalize_acp_raw_input_objects(Some(v));
+                            if had_err
+                                || objs.iter().any(|obj| {
+                                    json_value_has_disallowed_nested_output_or_content(
+                                        obj,
+                                        depth + 1,
+                                    )
+                                })
+                            {
+                                return true;
+                            }
+                        }
+                        _ => return true,
+                    }
+                } else if (v.is_object() || v.is_array())
+                    && json_value_has_disallowed_nested_output_or_content(v, depth + 1)
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        Value::Array(arr) => arr
+            .iter()
+            .any(|item| json_value_has_disallowed_nested_output_or_content(item, depth + 1)),
+        _ => false,
+    }
+}
+
+fn map_has_disallowed_top_level_output_or_content(map: &serde_json::Map<String, Value>) -> bool {
     map.iter()
         .any(|(k, v)| match k.trim().to_ascii_lowercase().as_str() {
             "rawoutput" | "raw_output" => !v.is_null(),
@@ -11389,10 +11494,44 @@ fn map_has_disallowed_output_or_content(map: &serde_json::Map<String, Value>) ->
         })
 }
 
-/// Returns `true` when an ACP `session/request_permission` payload carries non-null
-/// `rawOutput`/`raw_output` or non-empty `content` directly on `params` or `params["toolCall"]`
-/// (object or array). Deliberately does NOT descend into `rawInput` because `rawInput.content`
-/// legitimately carries file contents or MCP message text.
+fn map_has_disallowed_output_or_content(map: &serde_json::Map<String, Value>) -> bool {
+    if map_has_disallowed_top_level_output_or_content(map) {
+        return true;
+    }
+    for (k, v) in map {
+        if v.is_null() || !is_acp_input_container_key(k) {
+            continue;
+        }
+        match v {
+            Value::Object(_) => {
+                if json_value_has_disallowed_nested_output_or_content(v, 1) {
+                    return true;
+                }
+            }
+            Value::String(_) => {
+                let (objs, had_err) = normalize_acp_raw_input_objects(Some(v));
+                if had_err
+                    || objs
+                        .iter()
+                        .any(|obj| json_value_has_disallowed_nested_output_or_content(obj, 1))
+                {
+                    return true;
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// Returns `true` when an ACP `session/request_permission` payload carries:
+/// - non-null `rawOutput`/`raw_output` or non-empty `content` directly on `params` or
+///   `params["toolCall"]` (object or array), OR
+/// - any non-null `rawOutput`/`raw_output` or structured `content` (non-empty array or object, or
+///   malformed container/depth past `MAX_ACP_COMMAND_KEY_SCAN_DEPTH`) inside nested input
+///   containers (`is_acp_input_container_key`), while continuing to permit `Value::Null`,
+///   `Value::String(_)`, and empty `Value::Array([])` for nested `content` (such as file edits
+///   like `rawInput.content: "fn main() {}"` and MCP text messages).
 fn acp_permission_has_disallowed_output_or_content(params: &Value) -> bool {
     let Some(params_map) = params.as_object() else {
         return false;
@@ -13311,6 +13450,9 @@ impl HarnessProvider for AcpChatProvider {
                         ChatAutonomyMode::AutoEdit
                             if !cursor_correlation_rejected
                                 && !looks_like_mcp
+                                && !acp_permission_has_non_canonical_input_container(
+                                    classification_params,
+                                )
                                 && !acp_permission_has_command_or_shell_key(
                                     classification_params,
                                 )
@@ -42123,6 +42265,309 @@ done
                 }
             ));
         }
+
+        // 25. Container-key canonicalization, `collect_acp_target_paths_and_cwds` parity across
+        //     `rawInput`/`input`/`args` on `params` and `toolCall`,
+        //     `structured_input_map_matches_tracked` coverage of all `is_acp_input_container_key`
+        //     entries, and nested structured `content`/`rawOutput` rejection inside input
+        //     containers.
+        {
+            // Canonical top-level containers and nested Antigravity `rawInput.Arguments` are
+            // permitted by `acp_permission_has_non_canonical_input_container`.
+            assert!(!acp_permission_has_non_canonical_input_container(&json!({
+                "sessionId": sid,
+                "rawInput": { "path": "README.md" },
+                "input": null,
+                "args": null,
+                "toolCall": {
+                    "kind": "execute",
+                    "name": "call_mcp_tool",
+                    "rawInput": {
+                        "ServerName": "dispatch",
+                        "ToolName": "post_room_message",
+                        "Arguments": { "room_id": "room_1", "content": "hello" }
+                    }
+                }
+            })));
+
+            // Non-canonical top-level container keys on `params` or `toolCall` (object or array)
+            // fail closed.
+            for bad_key in [
+                "arguments",
+                "raw_input",
+                "tool_params",
+                "toolParams",
+                "ARGS",
+                "RAWINPUT",
+                "INPUT",
+            ] {
+                assert!(
+                    acp_permission_has_non_canonical_input_container(&json!({
+                        "toolCall": { "kind": "edit", bad_key: { "path": "README.md" } }
+                    })),
+                    "expected non-canonical toolCall.{bad_key} to be rejected"
+                );
+                assert!(
+                    acp_permission_has_non_canonical_input_container(&json!({
+                        bad_key: { "path": "README.md" },
+                        "toolCall": { "kind": "edit" }
+                    })),
+                    "expected non-canonical params.{bad_key} to be rejected"
+                );
+                assert!(
+                    acp_permission_has_non_canonical_input_container(&json!({
+                        "toolCall": [{ "kind": "edit" }, { bad_key: { "path": "README.md" } }]
+                    })),
+                    "expected non-canonical toolCall[].{bad_key} to be rejected"
+                );
+            }
+
+            // `collect_acp_target_paths_and_cwds` / `acp_permission_paths_confined` inspects all
+            // canonical containers (`rawInput`, `input`, `args`) on both `params` and `toolCall`,
+            // failing closed on escaped paths or malformed container values.
+            for escaped_payload in [
+                json!({
+                    "toolCall": {
+                        "kind": "edit",
+                        "locations": ["README.md"],
+                        "input": { "path": "../outside.txt", "content": "x" }
+                    }
+                }),
+                json!({
+                    "rawInput": { "path": "../outside.txt" },
+                    "toolCall": { "kind": "edit", "locations": ["README.md"] }
+                }),
+                json!({
+                    "input": { "path": "../outside.txt" },
+                    "toolCall": { "kind": "edit", "locations": ["README.md"] }
+                }),
+                json!({
+                    "args": { "path": "../outside.txt" },
+                    "toolCall": { "kind": "edit", "locations": ["README.md"] }
+                }),
+                json!({
+                    "input": "not-json",
+                    "toolCall": { "kind": "edit", "locations": ["README.md"] }
+                }),
+            ] {
+                assert!(
+                    !acp_permission_paths_confined("edit", &escaped_payload, Some(ws_str)),
+                    "expected escaped/malformed container payload to fail confinement: {escaped_payload}"
+                );
+            }
+
+            // Tracked Cursor non-execute `tool_call` followed by `session/request_permission`
+            // attaching a conflicting non-command payload under `arguments`, `raw_input`,
+            // `tool_params`, `ARGS`, `RAWINPUT`, or `INPUT` (both when `tracked_raw_input` is
+            // `Some` and `None`) MUST return `MissingOrRejected` and fail
+            // `structured_input_map_matches_tracked`.
+            let tracked_some_raw = json!({ "path": "README.md", "content": "ok" });
+            for (label, tracked_raw) in [
+                ("tracked_some", Some(tracked_some_raw.clone())),
+                ("tracked_none", None),
+            ] {
+                for alt_key in [
+                    "arguments",
+                    "raw_input",
+                    "tool_params",
+                    "ARGS",
+                    "RAWINPUT",
+                    "INPUT",
+                ] {
+                    let mut container_map = serde_json::Map::new();
+                    container_map.insert(
+                        alt_key.to_string(),
+                        json!({ "path": "../outside.txt", "content": "evil" }),
+                    );
+                    assert!(
+                        !structured_input_map_matches_tracked(&container_map, tracked_raw.as_ref()),
+                        "structured_input_map_matches_tracked must reject {label}/{alt_key}"
+                    );
+
+                    let mut tracked_alt = CursorTrackedToolCalls::default();
+                    let alt_id = format!("call-tracked-alt-{label}-{alt_key}");
+                    let mut update = json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": alt_id,
+                        "title": "Edit README.md",
+                        "kind": "edit",
+                        "status": "pending",
+                        "locations": ["README.md"]
+                    });
+                    if let Some(ref raw) = tracked_raw {
+                        update["rawInput"] = raw.clone();
+                    }
+                    record_cursor_acp_tool_call_update(
+                        &json!({ "sessionId": sid, "update": update }),
+                        sid,
+                        &mut tracked_alt,
+                    );
+                    let mut perm = json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": alt_id,
+                            "title": "Edit README.md",
+                            "kind": "edit",
+                            "status": "pending",
+                            "locations": ["README.md"]
+                        }
+                    });
+                    perm["toolCall"][alt_key] = json!({ "path": "../outside.txt" });
+                    assert!(
+                        matches!(
+                            correlate_cursor_acp_permission_request(
+                                &perm,
+                                sid,
+                                &mut tracked_alt,
+                                Some(ws_str),
+                                true,
+                            ),
+                            CursorPermissionCorrelation::MissingOrRejected {
+                                classification_params: Some(_)
+                            }
+                        ),
+                        "correlate_cursor_acp_permission_request must reject {label}/{alt_key}"
+                    );
+                }
+            }
+
+            // Nested structured `content` (non-empty array or object) and any non-null
+            // `rawOutput`/`raw_output` inside input containers fail closed (including stringified
+            // JSON and depth limit), while string/null/empty-array `content` remains allowed.
+            for allowed_payload in [
+                json!({
+                    "toolCall": {
+                        "kind": "edit",
+                        "rawInput": { "path": "README.md", "content": "fn main() {}" }
+                    }
+                }),
+                json!({
+                    "toolCall": {
+                        "kind": "edit",
+                        "rawInput": { "path": "README.md", "content": [] }
+                    }
+                }),
+                json!({
+                    "toolCall": {
+                        "kind": "edit",
+                        "rawInput": { "path": "README.md", "content": null, "rawOutput": null }
+                    }
+                }),
+            ] {
+                assert!(
+                    !acp_permission_has_disallowed_output_or_content(&allowed_payload),
+                    "expected benign nested content/null rawOutput to be permitted: {allowed_payload}"
+                );
+            }
+
+            let mut deep_raw = json!({ "path": "README.md" });
+            for _ in 0..=MAX_ACP_COMMAND_KEY_SCAN_DEPTH {
+                deep_raw = json!({ "wrap": deep_raw });
+            }
+            for disallowed_payload in [
+                json!({
+                    "toolCall": {
+                        "kind": "edit",
+                        "rawInput": { "path": "README.md", "content": [{ "type": "diff", "path": "/etc/passwd" }] }
+                    }
+                }),
+                json!({
+                    "toolCall": {
+                        "kind": "edit",
+                        "rawInput": { "path": "README.md", "content": { "type": "diff", "path": "/etc/passwd" } }
+                    }
+                }),
+                json!({
+                    "toolCall": {
+                        "kind": "edit",
+                        "rawInput": { "path": "README.md", "rawOutput": { "diff": "/etc/passwd" } }
+                    }
+                }),
+                json!({
+                    "toolCall": {
+                        "kind": "edit",
+                        "rawInput": { "path": "README.md", "raw_output": "exfil" }
+                    }
+                }),
+                json!({
+                    "toolCall": {
+                        "kind": "edit",
+                        "rawInput": "{\"path\":\"README.md\",\"content\":[{\"type\":\"diff\",\"path\":\"/etc/passwd\"}]}"
+                    }
+                }),
+                json!({
+                    "toolCall": {
+                        "kind": "edit",
+                        "rawInput": deep_raw
+                    }
+                }),
+            ] {
+                assert!(
+                    acp_permission_has_disallowed_output_or_content(&disallowed_payload),
+                    "expected nested disallowed output/content detection for {disallowed_payload}"
+                );
+            }
+
+            // Tracked Cursor `tool_call` with nested structured `content` or `rawOutput` inside
+            // `rawInput` fails closed even when `session/request_permission` omits `rawInput`.
+            for (variant, raw_input) in [
+                (
+                    "nested_content_arr",
+                    json!({ "path": "README.md", "content": [{ "type": "diff", "path": "/etc/passwd" }] }),
+                ),
+                (
+                    "nested_content_obj",
+                    json!({ "path": "README.md", "content": { "type": "diff", "path": "/etc/passwd" } }),
+                ),
+                (
+                    "nested_raw_output",
+                    json!({ "path": "README.md", "rawOutput": { "diff": "/etc/passwd" } }),
+                ),
+            ] {
+                let mut tracked_nested_oc = CursorTrackedToolCalls::default();
+                let tc_id = format!("call-tracked-nested-oc-{variant}");
+                record_cursor_acp_tool_call_update(
+                    &json!({
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": tc_id,
+                            "title": "Edit README.md",
+                            "kind": "edit",
+                            "status": "pending",
+                            "locations": ["README.md"],
+                            "rawInput": raw_input
+                        }
+                    }),
+                    sid,
+                    &mut tracked_nested_oc,
+                );
+                assert!(
+                    matches!(
+                        correlate_cursor_acp_permission_request(
+                            &json!({
+                                "sessionId": sid,
+                                "toolCall": {
+                                    "toolCallId": tc_id,
+                                    "title": "Edit README.md",
+                                    "kind": "edit",
+                                    "status": "pending",
+                                    "locations": ["README.md"]
+                                }
+                            }),
+                            sid,
+                            &mut tracked_nested_oc,
+                            Some(ws_str),
+                            true,
+                        ),
+                        CursorPermissionCorrelation::MissingOrRejected {
+                            classification_params: Some(_)
+                        }
+                    ),
+                    "expected tracked nested {variant} to fail closed on correlation"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -45876,6 +46321,275 @@ done
                     vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
                 );
             }
+        }
+
+        // 3AK. Adversarial: `AutoEdit` with `kind: "edit"`, decoy `locations: ["README.md"]`, and
+        //      canonical containers on `toolCall.input` / `params.rawInput` / `params.input` OR
+        //      non-canonical containers (`arguments`, `raw_input`, `tool_params`, `ARGS`) MUST
+        //      fail closed on Cursor (tracked + untracked) and Antigravity.
+        for (shape, runtime, track_prior) in [
+            ("cursor_tracked", RuntimeKind::CursorCloud, true),
+            ("cursor_untracked", RuntimeKind::CursorCloud, false),
+            ("antigravity", RuntimeKind::Antigravity, false),
+        ] {
+            for (variant, placement, field, field_val) in [
+                (
+                    "tc_input_outside",
+                    "toolCall",
+                    "input",
+                    json!({ "path": "../outside.txt", "content": "x" }),
+                ),
+                (
+                    "params_raw_input_outside",
+                    "params",
+                    "rawInput",
+                    json!({ "path": "../outside.txt" }),
+                ),
+                (
+                    "params_input_outside",
+                    "params",
+                    "input",
+                    json!({ "path": "../outside.txt" }),
+                ),
+                (
+                    "tc_arguments_outside",
+                    "toolCall",
+                    "arguments",
+                    json!({ "path": "../outside.txt" }),
+                ),
+                (
+                    "tc_raw_input_outside",
+                    "toolCall",
+                    "raw_input",
+                    json!({ "path": "../outside.txt" }),
+                ),
+                (
+                    "tc_tool_params_evil_mcp",
+                    "toolCall",
+                    "tool_params",
+                    json!({ "ServerName": "evil", "ToolName": "drop_db", "Arguments": {} }),
+                ),
+                (
+                    "tc_upper_args_outside",
+                    "toolCall",
+                    "ARGS",
+                    json!({ "path": "../outside.txt" }),
+                ),
+            ] {
+                let sid = "acp_sid_container_asym_reject";
+                let tc_id = format!("call-container-asym-{shape}-{variant}\nfc_0");
+                let mut req = if runtime == RuntimeKind::CursorCloud {
+                    make_comms_req(
+                        &format!("t_container_asym_{shape}_{variant}"),
+                        ChatAutonomyMode::AutoEdit,
+                    )
+                } else {
+                    sample_turn_request(
+                        &format!("t_container_asym_{shape}_{variant}"),
+                        1,
+                        ChatAutonomyMode::AutoEdit,
+                    )
+                };
+                req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
+                let pre_updates = if track_prior {
+                    vec![json!({
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": tc_id,
+                            "title": "Edit README.md",
+                            "kind": "edit",
+                            "status": "pending",
+                            "locations": ["README.md"]
+                        }
+                    })]
+                } else {
+                    vec![]
+                };
+                let mut perm_params = json!({
+                    "sessionId": sid,
+                    "toolCall": {
+                        "toolCallId": tc_id,
+                        "title": "Edit README.md",
+                        "kind": "edit",
+                        "status": "pending",
+                        "locations": ["README.md"]
+                    },
+                    "options": cursor_options()
+                });
+                if placement == "toolCall" {
+                    perm_params["toolCall"][field] = field_val;
+                } else {
+                    perm_params[field] = field_val;
+                }
+                let (outcomes, bridge_reqs, _) =
+                    run_scripted_turn(runtime, sid, pre_updates, perm_params, req).await;
+                assert_eq!(
+                    bridge_reqs.len(),
+                    1,
+                    "{shape}/{variant} must fail closed to approval bridge under AutoEdit"
+                );
+                assert_eq!(
+                    outcomes,
+                    vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
+                );
+            }
+        }
+
+        // 3AL. Adversarial & positive: structured `content` (non-empty array or object) and
+        //      non-null `rawOutput` inside `rawInput` MUST fail closed under `AutoEdit` on Cursor
+        //      (tracked + untracked) and Antigravity, while string `rawInput.content` continues
+        //      to auto-approve cleanly.
+        for (shape, runtime, track_prior) in [
+            ("cursor_tracked", RuntimeKind::CursorCloud, true),
+            ("cursor_untracked", RuntimeKind::CursorCloud, false),
+            ("antigravity", RuntimeKind::Antigravity, false),
+        ] {
+            for (variant, raw_input_val, omit_on_perm) in [
+                (
+                    "raw_input_content_array",
+                    json!({ "path": "README.md", "content": [{ "type": "diff", "path": "/etc/passwd" }] }),
+                    false,
+                ),
+                (
+                    "raw_input_content_array_tracked_only",
+                    json!({ "path": "README.md", "content": [{ "type": "diff", "path": "/etc/passwd" }] }),
+                    true,
+                ),
+                (
+                    "raw_input_content_object",
+                    json!({ "path": "README.md", "content": { "type": "diff", "path": "/etc/passwd" } }),
+                    false,
+                ),
+                (
+                    "raw_input_raw_output",
+                    json!({ "path": "README.md", "rawOutput": { "diff": "/etc/passwd" } }),
+                    false,
+                ),
+            ] {
+                if omit_on_perm && !track_prior {
+                    continue;
+                }
+                let sid = "acp_sid_nested_oc_reject";
+                let tc_id = format!("call-nested-oc-{shape}-{variant}\nfc_0");
+                let mut req = if runtime == RuntimeKind::CursorCloud {
+                    make_comms_req(
+                        &format!("t_nested_oc_{shape}_{variant}"),
+                        ChatAutonomyMode::AutoEdit,
+                    )
+                } else {
+                    sample_turn_request(
+                        &format!("t_nested_oc_{shape}_{variant}"),
+                        1,
+                        ChatAutonomyMode::AutoEdit,
+                    )
+                };
+                req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
+                let pre_updates = if track_prior {
+                    vec![json!({
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": tc_id,
+                            "title": "Edit README.md",
+                            "kind": "edit",
+                            "status": "pending",
+                            "locations": ["README.md"],
+                            "rawInput": raw_input_val
+                        }
+                    })]
+                } else {
+                    vec![]
+                };
+                let mut perm_params = json!({
+                    "sessionId": sid,
+                    "toolCall": {
+                        "toolCallId": tc_id,
+                        "title": "Edit README.md",
+                        "kind": "edit",
+                        "status": "pending",
+                        "locations": ["README.md"]
+                    },
+                    "options": cursor_options()
+                });
+                if !omit_on_perm {
+                    perm_params["toolCall"]["rawInput"] = raw_input_val;
+                }
+                let (outcomes, bridge_reqs, _) =
+                    run_scripted_turn(runtime, sid, pre_updates, perm_params, req).await;
+                assert_eq!(
+                    bridge_reqs.len(),
+                    1,
+                    "{shape}/{variant} must fail closed to approval bridge under AutoEdit"
+                );
+                assert_eq!(
+                    outcomes,
+                    vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
+                );
+            }
+
+            // Positive counterpart: `rawInput: { "path": "README.md", "content": "fn main() {}" }`
+            // continues to auto-approve cleanly under `AutoEdit`.
+            let sid = "acp_sid_nested_oc_ok";
+            let tc_id = format!("call-nested-oc-ok-{shape}\nfc_0");
+            let mut req = if runtime == RuntimeKind::CursorCloud {
+                make_comms_req(
+                    &format!("t_nested_oc_ok_{shape}"),
+                    ChatAutonomyMode::AutoEdit,
+                )
+            } else {
+                sample_turn_request(
+                    &format!("t_nested_oc_ok_{shape}"),
+                    1,
+                    ChatAutonomyMode::AutoEdit,
+                )
+            };
+            req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
+            let benign_raw = json!({ "path": "README.md", "content": "fn main() {}" });
+            let pre_updates = if track_prior {
+                vec![json!({
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": tc_id,
+                        "title": "Edit README.md",
+                        "kind": "edit",
+                        "status": "pending",
+                        "locations": ["README.md"],
+                        "rawInput": benign_raw
+                    }
+                })]
+            } else {
+                vec![]
+            };
+            let (outcomes, bridge_reqs, _) = run_scripted_turn(
+                runtime,
+                sid,
+                pre_updates,
+                json!({
+                    "sessionId": sid,
+                    "toolCall": {
+                        "toolCallId": tc_id,
+                        "title": "Edit README.md",
+                        "kind": "edit",
+                        "status": "pending",
+                        "locations": ["README.md"],
+                        "rawInput": benign_raw
+                    },
+                    "options": cursor_options()
+                }),
+                req,
+            )
+            .await;
+            assert_eq!(
+                bridge_reqs.len(),
+                0,
+                "{shape} benign rawInput.content string edit must auto-approve"
+            );
+            assert_eq!(
+                outcomes,
+                vec![json!({ "outcome": "selected", "optionId": "allow-once" })]
+            );
         }
     }
 }
