@@ -57,8 +57,14 @@ type PendingRegistrationMap =
 type PendingCancelAckMap = Arc<StdMutex<HashMap<String, oneshot::Sender<CancelApprovalOutcome>>>>;
 type CardToApprovalMap = Arc<StdMutex<HashMap<DecisionCardId, String>>>;
 type CardServerClaimedMap = Arc<StdMutex<HashMap<DecisionCardId, Arc<AtomicBool>>>>;
-type CachedProviderMap =
-    Arc<StdMutex<HashMap<(AgentId, RuntimeKind, String), Arc<dyn HarnessProvider>>>>;
+#[derive(Default)]
+struct CachedProviderState {
+    entries: HashMap<(AgentId, RuntimeKind, String), Arc<dyn HarnessProvider>>,
+    agent_epochs: HashMap<AgentId, u64>,
+    shutdown_epoch: u64,
+}
+
+type CachedProviderMap = Arc<StdMutex<CachedProviderState>>;
 
 const APPROVAL_REGISTER_TIMEOUT: Duration = Duration::from_secs(15);
 const APPROVAL_CANCEL_ACK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -69,9 +75,11 @@ struct ActiveRemoteTurn {
     provider: Arc<dyn HarnessProvider>,
 }
 
+#[derive(Debug)]
 struct ResolveProviderError {
     code: HostRpcErrorCode,
     message: String,
+    retryable: bool,
 }
 
 impl ResolveProviderError {
@@ -79,6 +87,15 @@ impl ResolveProviderError {
         Self {
             code,
             message: message.into(),
+            retryable: false,
+        }
+    }
+
+    fn retryable(code: HostRpcErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            retryable: true,
         }
     }
 
@@ -87,7 +104,7 @@ impl ResolveProviderError {
             code: self.code,
             message: self.message,
             partial_text: None,
-            retryable: false,
+            retryable: self.retryable,
         }
     }
 }
@@ -139,7 +156,7 @@ impl HostRuntimeExecutor {
             codex_transport: Arc::new(StdManagedCodexTransport),
             managed_codex_agents: Arc::new(StdMutex::new(HashMap::new())),
             active_managed_ports: Arc::new(StdMutex::new(HashMap::new())),
-            cached_providers: Arc::new(StdMutex::new(HashMap::new())),
+            cached_providers: Arc::new(StdMutex::new(CachedProviderState::default())),
             active_turns: Arc::new(StdMutex::new(HashMap::new())),
             active_turn_count: Arc::new(AtomicUsize::new(0)),
             turns_drained_notify: Arc::new(Notify::new()),
@@ -378,13 +395,16 @@ impl HostRuntimeExecutor {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        // Drain cached providers and await async teardown of all pooled ACP sessions.
+        // Drain cached providers, bump `shutdown_epoch`, and await async teardown of all pooled
+        // ACP sessions so concurrent provider resolutions fail closed instead of caching stale
+        // instances during shutdown.
         let providers: Vec<Arc<dyn HarnessProvider>> = {
             let mut cache = self
                 .cached_providers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            cache.drain().map(|(_, p)| p).collect()
+            cache.shutdown_epoch = cache.shutdown_epoch.saturating_add(1);
+            cache.entries.drain().map(|(_, p)| p).collect()
         };
         for provider in providers {
             provider.evict_all_sessions().await;
@@ -720,6 +740,65 @@ impl HostRuntimeExecutor {
         }
     }
 
+    async fn evict_cached_providers_for_agent(&self, agent_id: &AgentId) {
+        let evicted_providers: Vec<Arc<dyn HarnessProvider>> = {
+            let mut cache = self
+                .cached_providers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let epoch = cache.agent_epochs.entry(agent_id.clone()).or_insert(0);
+            *epoch = epoch.saturating_add(1);
+            let keys: Vec<_> = cache
+                .entries
+                .keys()
+                .filter(|(aid, _, _)| aid == agent_id)
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| cache.entries.remove(&k))
+                .collect()
+        };
+        for provider in evicted_providers {
+            provider.evict_all_sessions().await;
+        }
+    }
+
+    fn snapshot_provider_epochs(&self, agent_id: &AgentId) -> (u64, u64) {
+        let cache = self
+            .cached_providers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let agent_epoch = cache.agent_epochs.get(agent_id).copied().unwrap_or(0);
+        (cache.shutdown_epoch, agent_epoch)
+    }
+
+    fn insert_cached_provider(
+        &self,
+        cache_key: (AgentId, RuntimeKind, String),
+        expected_shutdown_epoch: u64,
+        expected_agent_epoch: u64,
+        provider: Arc<dyn HarnessProvider>,
+    ) -> Result<Arc<dyn HarnessProvider>, ResolveProviderError> {
+        let mut cache = self
+            .cached_providers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let current_agent_epoch = cache.agent_epochs.get(&cache_key.0).copied().unwrap_or(0);
+        if cache.shutdown_epoch != expected_shutdown_epoch
+            || current_agent_epoch != expected_agent_epoch
+        {
+            return Err(ResolveProviderError::retryable(
+                HostRpcErrorCode::Unavailable,
+                "agent runtime configuration or authentication changed; retry turn",
+            ));
+        }
+        if let Some(existing) = cache.entries.get(&cache_key) {
+            return Ok(Arc::clone(existing));
+        }
+        cache.entries.insert(cache_key, Arc::clone(&provider));
+        Ok(provider)
+    }
+
     async fn handle_auth_logout(
         &self,
         agent_id: &AgentId,
@@ -742,21 +821,7 @@ impl HostRuntimeExecutor {
                 sup.shutdown().await;
             }
         }
-        let evicted_providers: Vec<Arc<dyn HarnessProvider>> = {
-            let mut cache = self
-                .cached_providers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let keys: Vec<_> = cache
-                .keys()
-                .filter(|(aid, _, _)| aid == agent_id)
-                .cloned()
-                .collect();
-            keys.into_iter().filter_map(|k| cache.remove(&k)).collect()
-        };
-        for provider in evicted_providers {
-            provider.evict_all_sessions().await;
-        }
+        self.evict_cached_providers_for_agent(agent_id).await;
 
         let binary = match self.resolve_binary(runtime_kind, binary_path.as_deref()) {
             Ok(b) => b,
@@ -787,6 +852,9 @@ impl HostRuntimeExecutor {
             let error = clear_isolated_home_contents(&self.data_dir, &isolated_home)
                 .err()
                 .map(|e| format!("failed clearing isolated agent home: {e}"));
+            // Re-evict and bump generation after clearing credentials to close any concurrent turn
+            // window while logout was executing.
+            self.evict_cached_providers_for_agent(agent_id).await;
             return HostRpcResult::Ok {
                 payload: HostRpcResponse::AuthLogout {
                     signed_out: error.is_none(),
@@ -803,6 +871,9 @@ impl HostRuntimeExecutor {
             &binary,
         )
         .await;
+        // Re-evict and bump generation after CLI logout completes to close any concurrent turn
+        // window while logout was executing.
+        self.evict_cached_providers_for_agent(agent_id).await;
         HostRpcResult::Ok {
             payload: HostRpcResponse::AuthLogout {
                 signed_out,
@@ -816,6 +887,8 @@ impl HostRuntimeExecutor {
         &self,
         req: &RemoteTurnStartPayload,
     ) -> Result<Arc<dyn HarnessProvider>, ResolveProviderError> {
+        let (snap_shutdown_epoch, snap_agent_epoch) = self.snapshot_provider_epochs(&req.agent_id);
+
         if let Some(ref factory) = self.custom_harness_factory
             && let Some(custom) = factory(req)
         {
@@ -824,11 +897,12 @@ impl HostRuntimeExecutor {
                 req.runtime_kind,
                 format!("custom:{}", req.mode),
             );
-            self.cached_providers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(cache_key, Arc::clone(&custom));
-            return Ok(custom);
+            return self.insert_cached_provider(
+                cache_key,
+                snap_shutdown_epoch,
+                snap_agent_epoch,
+                custom,
+            );
         }
 
         let isolated_home = agent_isolated_home_dir(&self.data_dir, &req.agent_id)
@@ -885,11 +959,12 @@ impl HostRuntimeExecutor {
                 }
                 let provider: Arc<dyn HarnessProvider> =
                     Arc::new(ManagedCodexChatProvider::new(supervisor));
-                self.cached_providers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(cache_key, Arc::clone(&provider));
-                Ok(provider)
+                self.insert_cached_provider(
+                    cache_key,
+                    snap_shutdown_epoch,
+                    snap_agent_epoch,
+                    provider,
+                )
             }
             (RuntimeKind::Codex, MODE_EXTERNAL_WS) => {
                 let Some(ref ws_url) = req.ws_url else {
@@ -912,14 +987,24 @@ impl HostRuntimeExecutor {
                     })
             }
             (RuntimeKind::Antigravity, MODE_LOCAL_ACP) => {
-                if let Some(cached) = self
-                    .cached_providers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&cache_key)
-                    .cloned()
                 {
-                    return Ok(cached);
+                    let cache = self
+                        .cached_providers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let current_agent_epoch =
+                        cache.agent_epochs.get(&req.agent_id).copied().unwrap_or(0);
+                    if cache.shutdown_epoch != snap_shutdown_epoch
+                        || current_agent_epoch != snap_agent_epoch
+                    {
+                        return Err(ResolveProviderError::retryable(
+                            HostRpcErrorCode::Unavailable,
+                            "agent runtime configuration or authentication changed; retry turn",
+                        ));
+                    }
+                    if let Some(cached) = cache.entries.get(&cache_key).cloned() {
+                        return Ok(cached);
+                    }
                 }
                 ensure_persistent_restricted_dir_under(&self.data_dir, &isolated_home).map_err(
                     |err| {
@@ -942,21 +1027,32 @@ impl HostRuntimeExecutor {
                     .map_err(|err| {
                         ResolveProviderError::new(HostRpcErrorCode::Unavailable, err.to_string())
                     })?;
-                self.cached_providers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(cache_key, Arc::clone(&provider));
-                Ok(provider)
+                self.insert_cached_provider(
+                    cache_key,
+                    snap_shutdown_epoch,
+                    snap_agent_epoch,
+                    provider,
+                )
             }
             (RuntimeKind::CursorCloud, MODE_LOCAL_ACP) => {
-                if let Some(cached) = self
-                    .cached_providers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&cache_key)
-                    .cloned()
                 {
-                    return Ok(cached);
+                    let cache = self
+                        .cached_providers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let current_agent_epoch =
+                        cache.agent_epochs.get(&req.agent_id).copied().unwrap_or(0);
+                    if cache.shutdown_epoch != snap_shutdown_epoch
+                        || current_agent_epoch != snap_agent_epoch
+                    {
+                        return Err(ResolveProviderError::retryable(
+                            HostRpcErrorCode::Unavailable,
+                            "agent runtime configuration or authentication changed; retry turn",
+                        ));
+                    }
+                    if let Some(cached) = cache.entries.get(&cache_key).cloned() {
+                        return Ok(cached);
+                    }
                 }
                 ensure_persistent_restricted_dir_under(&self.data_dir, &isolated_home).map_err(
                     |err| {
@@ -982,11 +1078,12 @@ impl HostRuntimeExecutor {
                     .map_err(|err| {
                         ResolveProviderError::new(HostRpcErrorCode::Unavailable, err.to_string())
                     })?;
-                self.cached_providers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(cache_key, Arc::clone(&provider));
-                Ok(provider)
+                self.insert_cached_provider(
+                    cache_key,
+                    snap_shutdown_epoch,
+                    snap_agent_epoch,
+                    provider,
+                )
             }
             (RuntimeKind::CursorCloud, MODE_CLOUD_API) => {
                 let Some(ref api_key) = req.api_secret else {
@@ -1213,7 +1310,7 @@ impl HostRuntimeExecutor {
                 .cached_providers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            cache.values().cloned().collect()
+            cache.entries.values().cloned().collect()
         };
         for provider in providers {
             provider.evict_session(org_id, session_id).await;
@@ -1904,5 +2001,249 @@ mod tests {
         assert!(pending_approvals.lock().unwrap().is_empty());
         assert!(card_to_approval.lock().unwrap().is_empty());
         assert!(card_server_claimed.lock().unwrap().is_empty());
+    }
+
+    struct SpyCachedProvider {
+        evict_all_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl HarnessProvider for SpyCachedProvider {
+        fn runtime_kind(&self) -> RuntimeKind {
+            RuntimeKind::Antigravity
+        }
+
+        fn descriptor(&self) -> dispatch_server::runtime::HarnessProviderDescriptor {
+            dispatch_server::runtime::HarnessProviderDescriptor {
+                runtime_kind: RuntimeKind::Antigravity,
+                provider_id: "spy-host-acp".to_string(),
+                display_name: "Spy Host ACP".to_string(),
+                configured: true,
+                models: vec![],
+                capabilities: dispatch_server::runtime::HarnessCapabilities::default(),
+            }
+        }
+
+        async fn run_turn(
+            &self,
+            _req: ChatProviderTurnRequest,
+            _event_tx: mpsc::Sender<ChatTurnEvent>,
+        ) -> Result<dispatch_server::runtime::ChatProviderTurnOutput, ChatProviderError> {
+            Err(ChatProviderError::Unconfigured)
+        }
+
+        async fn steer_turn(
+            &self,
+            _session_id: &ChatSessionId,
+            _turn_id: &ChatTurnId,
+            _guidance: &str,
+        ) -> Result<(), ChatProviderError> {
+            Err(ChatProviderError::TurnNotRunning)
+        }
+
+        async fn interrupt_turn(
+            &self,
+            _session_id: &ChatSessionId,
+            _turn_id: &ChatTurnId,
+            _reason: &str,
+        ) -> Result<(), ChatProviderError> {
+            Err(ChatProviderError::TurnNotRunning)
+        }
+
+        async fn evict_all_sessions(&self) {
+            self.evict_all_calls.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct LogoutHookCliTransport {
+        on_logout: Arc<dyn Fn() + Send + Sync>,
+    }
+
+    #[async_trait]
+    impl ProviderCliTransport for LogoutHookCliTransport {
+        fn binary_exists(&self, _binary: &str) -> bool {
+            true
+        }
+
+        async fn run_command(
+            &self,
+            _spec: dispatch_server::runtime::CliCommandSpec,
+        ) -> Result<dispatch_server::runtime::CliCommandOutput, ProviderAuthError> {
+            (self.on_logout)();
+            Ok(dispatch_server::runtime::CliCommandOutput {
+                exit_code: Some(0),
+                stdout: "logged out".to_string(),
+                stderr: String::new(),
+            })
+        }
+
+        async fn spawn_login(
+            &self,
+            _spec: dispatch_server::runtime::CliLoginSpec,
+        ) -> Result<Box<dyn dispatch_server::runtime::ProviderAuthProcess>, ProviderAuthError>
+        {
+            Err(ProviderAuthError::CommandFailed(
+                "not used in test".to_string(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_cache_generation_fence_and_post_logout_re_eviction() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let agent_id = AgentId::new("agt_fence_1").unwrap();
+        let cache_key = (
+            agent_id.clone(),
+            RuntimeKind::Antigravity,
+            format!("{MODE_LOCAL_ACP}:agy"),
+        );
+
+        let mid_logout_evictions = Arc::new(AtomicUsize::new(0));
+        let mid_logout_provider: Arc<dyn HarnessProvider> = Arc::new(SpyCachedProvider {
+            evict_all_calls: Arc::clone(&mid_logout_evictions),
+        });
+        let mid_logout_slot: Arc<StdMutex<Option<CachedProviderMap>>> =
+            Arc::new(StdMutex::new(None));
+        let slot_for_hook = Arc::clone(&mid_logout_slot);
+        let key_for_hook = cache_key.clone();
+        let provider_for_hook = Arc::clone(&mid_logout_provider);
+
+        let transport = Arc::new(LogoutHookCliTransport {
+            on_logout: Arc::new(move || {
+                // Simulate a concurrent turn populating `cached_providers` while CLI logout runs.
+                if let Some(map) = slot_for_hook.lock().unwrap().as_ref() {
+                    map.lock()
+                        .unwrap()
+                        .entries
+                        .insert(key_for_hook.clone(), Arc::clone(&provider_for_hook));
+                }
+            }),
+        });
+        let auth_mgr = Arc::new(ProviderAuthManager::with_transport(
+            transport,
+            Duration::from_secs(5),
+        ));
+        let executor =
+            HostRuntimeExecutor::new(tmp.path().to_path_buf()).with_auth_manager(auth_mgr);
+        *mid_logout_slot.lock().unwrap() = Some(Arc::clone(&executor.cached_providers));
+
+        // 1. Concurrent insert with the same key reuses the existing entry without overwriting it.
+        let (snap_shutdown, snap_agent) = executor.snapshot_provider_epochs(&agent_id);
+        let pre_logout_evictions = Arc::new(AtomicUsize::new(0));
+        let pre_provider: Arc<dyn HarnessProvider> = Arc::new(SpyCachedProvider {
+            evict_all_calls: Arc::clone(&pre_logout_evictions),
+        });
+        let inserted = executor
+            .insert_cached_provider(
+                cache_key.clone(),
+                snap_shutdown,
+                snap_agent,
+                Arc::clone(&pre_provider),
+            )
+            .expect("initial insert succeeds");
+        assert!(Arc::ptr_eq(&inserted, &pre_provider));
+
+        let racing_provider: Arc<dyn HarnessProvider> = Arc::new(SpyCachedProvider {
+            evict_all_calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let reused = executor
+            .insert_cached_provider(
+                cache_key.clone(),
+                snap_shutdown,
+                snap_agent,
+                Arc::clone(&racing_provider),
+            )
+            .expect("same-key concurrent insert reuses existing");
+        assert!(
+            Arc::ptr_eq(&reused, &pre_provider),
+            "concurrent insert must return Arc::clone(&existing) instead of overwriting"
+        );
+
+        // 2. `handle_auth_logout` bumps `agent_epochs` and evicts BEFORE logout AND re-evicts +
+        //    bumps a second time AFTER logout completes (catching providers inserted mid-logout).
+        let res = executor
+            .handle_auth_logout(&agent_id, RuntimeKind::Antigravity, None)
+            .await;
+        assert!(matches!(
+            res,
+            HostRpcResult::Ok {
+                payload: HostRpcResponse::AuthLogout {
+                    signed_out: true,
+                    ..
+                }
+            }
+        ));
+        assert_eq!(
+            pre_logout_evictions.load(Ordering::SeqCst),
+            1,
+            "pre-logout provider must be evicted before CLI logout"
+        );
+        assert_eq!(
+            mid_logout_evictions.load(Ordering::SeqCst),
+            1,
+            "provider inserted during logout must be evicted by post-logout pass"
+        );
+        let (_, post_logout_agent_epoch) = executor.snapshot_provider_epochs(&agent_id);
+        assert_eq!(
+            post_logout_agent_epoch,
+            snap_agent + 2,
+            "handle_auth_logout must bump agent epoch both before and after logout"
+        );
+        assert!(executor.cached_providers.lock().unwrap().entries.is_empty());
+
+        // 3. Stale snapshot taken before logout fails closed with retryable `Unavailable` and
+        //    does NOT insert into `entries`.
+        let stale_err = executor
+            .insert_cached_provider(
+                cache_key.clone(),
+                snap_shutdown,
+                snap_agent,
+                Arc::clone(&racing_provider),
+            )
+            .err()
+            .expect("stale agent epoch must fail closed");
+        assert_eq!(stale_err.code, HostRpcErrorCode::Unavailable);
+        assert!(
+            stale_err.retryable,
+            "epoch mismatch error must be retryable"
+        );
+        assert!(executor.cached_providers.lock().unwrap().entries.is_empty());
+
+        // 4. `shutdown()` bumps `shutdown_epoch`, drains all entries, awaits `evict_all_sessions`,
+        //    and causes pre-shutdown snapshots to fail closed with retryable `Unavailable`.
+        let (pre_shutdown_epoch, current_agent_epoch) =
+            executor.snapshot_provider_epochs(&agent_id);
+        let shutdown_evictions = Arc::new(AtomicUsize::new(0));
+        let shutdown_provider: Arc<dyn HarnessProvider> = Arc::new(SpyCachedProvider {
+            evict_all_calls: Arc::clone(&shutdown_evictions),
+        });
+        executor
+            .insert_cached_provider(
+                cache_key.clone(),
+                pre_shutdown_epoch,
+                current_agent_epoch,
+                shutdown_provider,
+            )
+            .expect("fresh epoch insert succeeds");
+
+        executor.shutdown().await;
+        assert_eq!(shutdown_evictions.load(Ordering::SeqCst), 1);
+        assert!(executor.cached_providers.lock().unwrap().entries.is_empty());
+
+        let post_shutdown_err = executor
+            .insert_cached_provider(
+                cache_key,
+                pre_shutdown_epoch,
+                current_agent_epoch,
+                racing_provider,
+            )
+            .err()
+            .expect("stale shutdown epoch must fail closed");
+        assert_eq!(post_shutdown_err.code, HostRpcErrorCode::Unavailable);
+        assert!(
+            post_shutdown_err.retryable,
+            "shutdown epoch mismatch error must be retryable"
+        );
+        assert!(executor.cached_providers.lock().unwrap().entries.is_empty());
     }
 }

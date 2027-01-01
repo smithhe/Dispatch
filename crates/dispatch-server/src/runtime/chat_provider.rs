@@ -9,7 +9,7 @@ use std::fmt;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
@@ -3414,14 +3414,27 @@ fn probe_mcp_dynamic_token_file_blocking(mcp_bin: &str) -> bool {
                     }
                 }
             };
-            // Kill the probe process group on every exit path (normal exit, non-zero exit, or
-            // timeout) so no descendant holding stdout open can outlive the probe or block EOF.
-            let _ = signal_acp_process_group(pgid, "KILL");
             match exit_status {
                 Some(status) if status.success() => match stdout_rx {
                     Some(rx) => {
                         let remaining = deadline.saturating_duration_since(Instant::now());
-                        match rx.recv_timeout(remaining) {
+                        let read_result = match rx
+                            .recv_timeout(remaining.min(Duration::from_millis(50)))
+                        {
+                            Ok(buf) => Ok(buf),
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                // A descendant process is still holding stdout open after
+                                // the child exited; kill the process group so EOF arrives.
+                                let _ = signal_acp_process_group(pgid, "KILL");
+                                let remaining_after_kill =
+                                    deadline.saturating_duration_since(Instant::now());
+                                rx.recv_timeout(remaining_after_kill.max(Duration::from_millis(50)))
+                            }
+                        };
+                        match read_result {
                             Ok(stdout_buf) => {
                                 let ok = serde_json::from_slice::<Value>(&stdout_buf)
                                     .ok()
@@ -3439,7 +3452,17 @@ fn probe_mcp_dynamic_token_file_blocking(mcp_bin: &str) -> bool {
                 },
                 Some(_) => {
                     if let Some(rx) = stdout_rx {
-                        let _ = rx.recv_timeout(Duration::ZERO);
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if matches!(
+                            rx.recv_timeout(remaining.min(Duration::from_millis(50))),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                        ) {
+                            let _ = signal_acp_process_group(pgid, "KILL");
+                            let remaining_after_kill =
+                                deadline.saturating_duration_since(Instant::now());
+                            let _ = rx
+                                .recv_timeout(remaining_after_kill.max(Duration::from_millis(50)));
+                        }
                     }
                     (false, true)
                 }
@@ -14919,8 +14942,10 @@ pub struct AcpChatProvider {
     active_cancels: ActiveReasonCancels,
     active_steers: ActiveAcpSteers,
     live_sessions: LiveAcpSessionPool,
+    pool_epoch: Arc<AtomicU64>,
     sweep_task_active: Arc<AtomicBool>,
     sweep_shutdown: Arc<tokio::sync::Notify>,
+    sweep_teardown_lock: Arc<tokio::sync::Mutex<()>>,
     max_live_sessions: usize,
     live_session_idle_ttl: Duration,
     steer_cancel_timeout: Duration,
@@ -14999,8 +15024,10 @@ impl AcpChatProvider {
             active_cancels: Arc::new(StdMutex::new(HashMap::new())),
             active_steers: Arc::new(StdMutex::new(HashMap::new())),
             live_sessions: Arc::new(StdMutex::new(HashMap::new())),
+            pool_epoch: Arc::new(AtomicU64::new(0)),
             sweep_task_active: Arc::new(AtomicBool::new(false)),
             sweep_shutdown: Arc::new(tokio::sync::Notify::new()),
+            sweep_teardown_lock: Arc::new(tokio::sync::Mutex::new(())),
             max_live_sessions: DEFAULT_MAX_LIVE_ACP_SESSIONS,
             live_session_idle_ttl: DEFAULT_LIVE_ACP_SESSION_IDLE_TTL,
             steer_cancel_timeout: DEFAULT_ACP_STEER_CANCEL_TIMEOUT,
@@ -15051,8 +15078,10 @@ impl AcpChatProvider {
             active_cancels: Arc::new(StdMutex::new(HashMap::new())),
             active_steers: Arc::new(StdMutex::new(HashMap::new())),
             live_sessions: Arc::new(StdMutex::new(HashMap::new())),
+            pool_epoch: Arc::new(AtomicU64::new(0)),
             sweep_task_active: Arc::new(AtomicBool::new(false)),
             sweep_shutdown: Arc::new(tokio::sync::Notify::new()),
+            sweep_teardown_lock: Arc::new(tokio::sync::Mutex::new(())),
             max_live_sessions: DEFAULT_MAX_LIVE_ACP_SESSIONS,
             live_session_idle_ttl: DEFAULT_LIVE_ACP_SESSION_IDLE_TTL,
             steer_cancel_timeout: DEFAULT_ACP_STEER_CANCEL_TIMEOUT,
@@ -15144,6 +15173,7 @@ impl AcpChatProvider {
         let weak_pool = Arc::downgrade(&self.live_sessions);
         let active_flag = Arc::clone(&self.sweep_task_active);
         let shutdown = Arc::clone(&self.sweep_shutdown);
+        let teardown_lock = Arc::clone(&self.sweep_teardown_lock);
         let idle_ttl = self.live_session_idle_ttl;
         let slack = idle_ttl.min(Duration::from_millis(25));
         tokio::spawn(async move {
@@ -15153,6 +15183,7 @@ impl AcpChatProvider {
                         active_flag.store(false, Ordering::Release);
                         return;
                     };
+                    let _teardown_guard = teardown_lock.lock().await;
                     let now = Instant::now();
                     let (evicted, earliest_expiry) = {
                         let mut pool = pool_arc.lock().unwrap_or_else(|e| e.into_inner());
@@ -15246,48 +15277,62 @@ impl AcpChatProvider {
     }
 
     /// Inserts a healthy [`LiveAcpSession`] into the bounded pool, evicting expired,
-    /// dead, replaced, or LRU entries outside the lock.
-    async fn return_to_pool(&self, key: (OrgId, ChatSessionId), mut session: LiveAcpSession) {
+    /// dead, replaced, or LRU entries outside the lock. If [`Self::evict_all_sessions`] ran since
+    /// `expected_pool_epoch` was captured, terminates `session` without re-pooling or re-arming
+    /// the idle sweeper.
+    async fn return_to_pool(
+        &self,
+        key: (OrgId, ChatSessionId),
+        mut session: LiveAcpSession,
+        expected_pool_epoch: u64,
+    ) {
         session.last_used = Instant::now();
         let now = session.last_used;
-        let evicted = {
+        let (repooled, evicted) = {
             let mut pool = self.live_sessions.lock().unwrap_or_else(|e| e.into_inner());
-            let mut to_terminate = Vec::new();
-            let expired_keys: Vec<_> = pool
-                .iter()
-                .filter(|(_, v)| {
-                    !v.conn.is_alive()
-                        || now.saturating_duration_since(v.last_used) >= self.live_session_idle_ttl
-                })
-                .map(|(k, _)| k.clone())
-                .collect();
-            for k in expired_keys {
-                if let Some(s) = pool.remove(&k) {
-                    to_terminate.push(s);
-                }
-            }
-            if let Some(replaced) = pool.insert(key.clone(), session) {
-                to_terminate.push(replaced);
-            }
-            while pool.len() > self.max_live_sessions {
-                let lru_key = pool
+            if self.pool_epoch.load(Ordering::Acquire) != expected_pool_epoch {
+                (false, vec![session])
+            } else {
+                let mut to_terminate = Vec::new();
+                let expired_keys: Vec<_> = pool
                     .iter()
-                    .filter(|(k, _)| *k != &key)
-                    .min_by_key(|(_, v)| v.last_used)
-                    .map(|(k, _)| k.clone());
-                let Some(evict_key) = lru_key else {
-                    break;
-                };
-                if let Some(s) = pool.remove(&evict_key) {
-                    to_terminate.push(s);
+                    .filter(|(_, v)| {
+                        !v.conn.is_alive()
+                            || now.saturating_duration_since(v.last_used)
+                                >= self.live_session_idle_ttl
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in expired_keys {
+                    if let Some(s) = pool.remove(&k) {
+                        to_terminate.push(s);
+                    }
                 }
+                if let Some(replaced) = pool.insert(key.clone(), session) {
+                    to_terminate.push(replaced);
+                }
+                while pool.len() > self.max_live_sessions {
+                    let lru_key = pool
+                        .iter()
+                        .filter(|(k, _)| *k != &key)
+                        .min_by_key(|(_, v)| v.last_used)
+                        .map(|(k, _)| k.clone());
+                    let Some(evict_key) = lru_key else {
+                        break;
+                    };
+                    if let Some(s) = pool.remove(&evict_key) {
+                        to_terminate.push(s);
+                    }
+                }
+                (true, to_terminate)
             }
-            to_terminate
         };
         for mut stale in evicted {
             stale.conn.terminate().await;
         }
-        self.ensure_idle_sweep_scheduled();
+        if repooled {
+            self.ensure_idle_sweep_scheduled();
+        }
     }
 
     /// Honest capabilities reflecting persistent streaming ACP v1 stdio execution.
@@ -15421,6 +15466,7 @@ impl HarnessProvider for AcpChatProvider {
             (cwd_matches && mcp_matches && autonomy_matches).then(|| sid.to_string())
         });
 
+        let turn_pool_epoch = self.pool_epoch.load(Ordering::Acquire);
         let session_pool_key = (req.org_id.clone(), req.session_id.clone());
         let pooled = self.take_pooled_and_sweep(&session_pool_key).await;
 
@@ -18133,7 +18179,8 @@ impl HarnessProvider for AcpChatProvider {
                                     && live.mcp_token_file.is_some()))
                             && live.conn.is_alive();
                         if can_pool {
-                            self.return_to_pool(session_pool_key, live).await;
+                            self.return_to_pool(session_pool_key, live, turn_pool_epoch)
+                                .await;
                         } else {
                             live.conn.terminate().await;
                         }
@@ -18384,12 +18431,14 @@ impl HarnessProvider for AcpChatProvider {
     async fn evict_all_sessions(&self) {
         let evicted: Vec<LiveAcpSession> = {
             let mut pool = self.live_sessions.lock().unwrap_or_else(|e| e.into_inner());
+            self.pool_epoch.fetch_add(1, Ordering::AcqRel);
             pool.drain().map(|(_, s)| s).collect()
         };
         self.sweep_shutdown.notify_one();
         for mut live in evicted {
             live.conn.terminate().await;
         }
+        let _ = self.sweep_teardown_lock.lock().await;
     }
 }
 
@@ -52327,5 +52376,221 @@ done
         provider.evict_all_sessions().await;
         assert_eq!(transport.terminated_flags(), vec![true, true]);
         assert!(provider.0.live_sessions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn acp_evict_all_sessions_during_in_flight_turn_prevents_repooling_and_terminates_session()
+     {
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        let prompt_started = Arc::new(tokio::sync::Notify::new());
+        let release_prompt = Arc::new(tokio::sync::Notify::new());
+        let ps = Arc::clone(&prompt_started);
+        let rp = Arc::clone(&release_prompt);
+
+        transport.push_connection(move |_wd, mut rx, tx, _alive| {
+            let ps = Arc::clone(&ps);
+            let rp = Arc::clone(&rp);
+            async move {
+                let init = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
+                    .await
+                    .unwrap();
+                let snew = rx.recv().await.unwrap();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": snew["id"],
+                    "result": { "sessionId": "acp_inflight_evict" }
+                }))
+                .await
+                .unwrap();
+                let prompt = rx.recv().await.unwrap();
+                // Signal that the turn is actively in flight, then wait for `evict_all_sessions`.
+                ps.notify_one();
+                rp.notified().await;
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn", "text": "completed after eviction" }
+                }))
+                .await
+                .unwrap();
+                let _ = rx.recv().await;
+            }
+        });
+
+        let provider = Arc::new(AcpChatProvider::antigravity_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        ));
+
+        let req = sample_turn_request("t_inflight_evict", 1, ChatAutonomyMode::ApprovalRequired);
+        let (tx, _rx) = mpsc::channel(8);
+        let p_turn = Arc::clone(&provider);
+        let turn_handle = tokio::spawn(async move { p_turn.run_turn(req, tx).await });
+
+        // Wait until the prompt is in flight, then invoke `evict_all_sessions()`.
+        prompt_started.notified().await;
+        provider.evict_all_sessions().await;
+
+        // Release the in-flight turn so it attempts to return its session to the pool.
+        release_prompt.notify_one();
+        let out = turn_handle.await.unwrap().expect("in-flight turn ok");
+        assert_eq!(out.final_text.as_deref(), Some("completed after eviction"));
+
+        // Because `pool_epoch` advanced during the turn, the session must be terminated and NOT
+        // re-pooled.
+        assert_eq!(
+            transport.terminated_flags(),
+            vec![true],
+            "in-flight session must be terminated on return_to_pool after evict_all_sessions"
+        );
+        assert!(
+            provider.live_sessions.lock().unwrap().is_empty(),
+            "in-flight session must NOT be re-pooled after evict_all_sessions"
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_evict_all_sessions_awaits_in_flight_idle_sweeper_teardown() {
+        struct BlockingTerminateConn {
+            inner: Box<dyn AcpChatConnection>,
+            terminate_entered: Arc<tokio::sync::Notify>,
+            terminate_release: Arc<tokio::sync::Notify>,
+            terminate_finished: Arc<AtomicBool>,
+        }
+
+        #[async_trait]
+        impl AcpChatConnection for BlockingTerminateConn {
+            async fn send_frame(&mut self, frame: Value) -> Result<(), ChatProviderError> {
+                self.inner.send_frame(frame).await
+            }
+
+            async fn recv_frame(&mut self) -> Result<Option<Value>, ChatProviderError> {
+                self.inner.recv_frame().await
+            }
+
+            fn drain_stale_frames(&mut self) {
+                self.inner.drain_stale_frames();
+            }
+
+            fn is_alive(&self) -> bool {
+                self.inner.is_alive()
+            }
+
+            async fn terminate(&mut self) {
+                self.terminate_entered.notify_one();
+                self.terminate_release.notified().await;
+                self.inner.terminate().await;
+                self.terminate_finished.store(true, Ordering::SeqCst);
+            }
+        }
+
+        struct BlockingTerminateTransport {
+            inner: Arc<ScriptedAcpTransport>,
+            terminate_entered: Arc<tokio::sync::Notify>,
+            terminate_release: Arc<tokio::sync::Notify>,
+            terminate_finished: Arc<AtomicBool>,
+        }
+
+        #[async_trait]
+        impl AcpChatTransport for BlockingTerminateTransport {
+            async fn connect(
+                &self,
+                working_directory: Option<&Path>,
+                isolate_git_config: bool,
+            ) -> Result<(Box<dyn AcpChatConnection>, PathBuf), ChatProviderError> {
+                let (conn, cwd) = self
+                    .inner
+                    .connect(working_directory, isolate_git_config)
+                    .await?;
+                Ok((
+                    Box::new(BlockingTerminateConn {
+                        inner: conn,
+                        terminate_entered: Arc::clone(&self.terminate_entered),
+                        terminate_release: Arc::clone(&self.terminate_release),
+                        terminate_finished: Arc::clone(&self.terminate_finished),
+                    }),
+                    cwd,
+                ))
+            }
+        }
+
+        let inner_transport = Arc::new(ScriptedAcpTransport::new());
+        inner_transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.unwrap();
+            tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
+                .await
+                .unwrap();
+            let snew = rx.recv().await.unwrap();
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": snew["id"],
+                "result": { "sessionId": "acp_sweeper_sync" }
+            }))
+            .await
+            .unwrap();
+            let prompt = rx.recv().await.unwrap();
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn", "text": "parked for sweeper" }
+            }))
+            .await
+            .unwrap();
+            let _ = rx.recv().await;
+        });
+
+        let terminate_entered = Arc::new(tokio::sync::Notify::new());
+        let terminate_release = Arc::new(tokio::sync::Notify::new());
+        let terminate_finished = Arc::new(AtomicBool::new(false));
+        let transport = Arc::new(BlockingTerminateTransport {
+            inner: Arc::clone(&inner_transport),
+            terminate_entered: Arc::clone(&terminate_entered),
+            terminate_release: Arc::clone(&terminate_release),
+            terminate_finished: Arc::clone(&terminate_finished),
+        });
+
+        let provider = Arc::new(
+            AcpChatProvider::antigravity_with_transport(
+                AcpHarnessConfig::default(),
+                transport as Arc<dyn AcpChatTransport>,
+            )
+            .with_pool_limits(4, Duration::from_millis(25)),
+        );
+
+        let req = sample_turn_request("t_sweep_sync", 1, ChatAutonomyMode::ApprovalRequired);
+        let (tx, _rx) = mpsc::channel(8);
+        provider.run_turn(req, tx).await.expect("turn ok");
+
+        // Wait until the idle sweeper pops the expired session and blocks inside `terminate()`.
+        tokio::time::timeout(Duration::from_secs(2), terminate_entered.notified())
+            .await
+            .expect("idle sweeper must enter terminate() after TTL");
+
+        // Start `evict_all_sessions()` while the sweeper is mid-teardown.
+        let p_evict = Arc::clone(&provider);
+        let evict_done = Arc::new(AtomicBool::new(false));
+        let ed = Arc::clone(&evict_done);
+        let evict_task = tokio::spawn(async move {
+            p_evict.evict_all_sessions().await;
+            ed.store(true, Ordering::SeqCst);
+        });
+
+        // `evict_all_sessions()` must NOT return while the sweeper's `terminate()` is still in
+        // flight.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !evict_done.load(Ordering::SeqCst),
+            "evict_all_sessions must wait for in-flight idle sweeper teardown to finish"
+        );
+
+        // Release the sweeper teardown and verify `evict_all_sessions()` completes strictly after.
+        terminate_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), evict_task)
+            .await
+            .expect("evict_all_sessions must complete once sweeper teardown finishes")
+            .unwrap();
+        assert!(terminate_finished.load(Ordering::SeqCst));
+        assert!(provider.live_sessions.lock().unwrap().is_empty());
     }
 }
