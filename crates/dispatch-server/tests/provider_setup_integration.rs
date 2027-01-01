@@ -107,25 +107,86 @@ fn secret_cipher_encrypts_with_unique_nonces_and_rejects_wrong_aad_or_tamper() {
 // 2. Generic AcpChatProvider — Cursor Local ACP (`cursor-agent acp`) Parity
 // ---------------------------------------------------------------------------
 
+struct MockAcpStep {
+    wait_for_id: u64,
+    wait_for_method: Option<&'static str>,
+    responses: Vec<Value>,
+}
+
 struct MockAcpConn {
     sent: Arc<Mutex<Vec<Value>>>,
-    scripted: VecDeque<Value>,
+    outbound_tx: Option<mpsc::UnboundedSender<Value>>,
+    inbound_rx: mpsc::UnboundedReceiver<Value>,
     alive: Arc<AtomicBool>,
     terminated: Arc<AtomicBool>,
+}
+
+impl MockAcpConn {
+    fn new(sent: Arc<Mutex<Vec<Value>>>, steps: Vec<MockAcpStep>) -> Self {
+        let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Value>();
+        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<Value>();
+        let alive = Arc::new(AtomicBool::new(true));
+        let terminated = Arc::new(AtomicBool::new(false));
+        let peer_alive = Arc::clone(&alive);
+
+        tokio::spawn(async move {
+            let mut remaining = VecDeque::from(steps);
+            while let Some(frame) = outbound_rx.recv().await {
+                if !peer_alive.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Some(next) = remaining.front() else {
+                    continue;
+                };
+                let id_matches = frame.get("id").and_then(Value::as_u64) == Some(next.wait_for_id);
+                let method_matches = match next.wait_for_method {
+                    Some(expected) => frame.get("method").and_then(Value::as_str) == Some(expected),
+                    None => frame.get("method").is_none(),
+                };
+                if id_matches && method_matches {
+                    let step = remaining.pop_front().expect("checked front");
+                    for reply in step.responses {
+                        if inbound_tx.send(reply).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+
+        Self {
+            sent,
+            outbound_tx: Some(outbound_tx),
+            inbound_rx,
+            alive,
+            terminated,
+        }
+    }
 }
 
 #[async_trait]
 impl AcpChatConnection for MockAcpConn {
     async fn send_frame(&mut self, frame: Value) -> Result<(), ChatProviderError> {
-        self.sent.lock().unwrap().push(frame);
-        Ok(())
+        self.sent.lock().unwrap().push(frame.clone());
+        let Some(ref tx) = self.outbound_tx else {
+            return Err(ChatProviderError::Unavailable {
+                reason: "mock ACP connection terminated".to_string(),
+                retryable: true,
+            });
+        };
+        tx.send(frame).map_err(|_| ChatProviderError::Unavailable {
+            reason: "mock ACP peer closed".to_string(),
+            retryable: true,
+        })
     }
 
     async fn recv_frame(&mut self) -> Result<Option<Value>, ChatProviderError> {
-        Ok(self.scripted.pop_front())
+        Ok(self.inbound_rx.recv().await)
     }
 
-    fn drain_stale_frames(&mut self) {}
+    fn drain_stale_frames(&mut self) {
+        while self.inbound_rx.try_recv().is_ok() {}
+    }
 
     fn is_alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
@@ -134,6 +195,8 @@ impl AcpChatConnection for MockAcpConn {
     async fn terminate(&mut self) {
         self.alive.store(false, Ordering::SeqCst);
         self.terminated.store(true, Ordering::SeqCst);
+        self.outbound_tx.take();
+        self.inbound_rx.close();
     }
 }
 
@@ -196,91 +259,141 @@ impl ChatApprovalBridge for AutoApproveBridge {
 #[tokio::test]
 async fn acp_chat_provider_cursor_local_supports_streaming_resume_worktree_mcp_and_approvals() {
     let sent_turn1 = Arc::new(Mutex::new(Vec::new()));
-    let conn1 = MockAcpConn {
-        sent: Arc::clone(&sent_turn1),
-        scripted: VecDeque::from(vec![
-            json!({ "jsonrpc": "2.0", "id": 1, "result": { "agentCapabilities": { "loadSession": true } } }),
-            json!({ "jsonrpc": "2.0", "id": 2, "result": { "sessionId": "cur_sess_42" } }),
-            json!({ "jsonrpc": "2.0", "id": 3, "result": {} }),
-            // Mid-turn permission request requiring owner Decision Inbox approval.
-            json!({
-                "jsonrpc": "2.0",
-                "id": 99,
-                "method": "session/request_permission",
-                "params": {
-                    "sessionId": "cur_sess_42",
-                    "toolCall": {
-                        "title": "Run cargo test",
-                        "kind": "execute",
-                        "rawInput": { "command": "cargo test" }
-                    },
-                    "options": [
-                        { "optionId": "allow_once", "kind": "allow_once", "name": "Allow once" },
-                        { "optionId": "reject_once", "kind": "reject_once", "name": "Reject" }
-                    ]
-                }
-            }),
-            // Streaming delta chunks.
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": { "type": "text", "text": "Cursor ACP " }
+    let conn1 = MockAcpConn::new(
+        Arc::clone(&sent_turn1),
+        vec![
+            MockAcpStep {
+                wait_for_id: 1,
+                wait_for_method: Some("initialize"),
+                responses: vec![
+                    json!({ "jsonrpc": "2.0", "id": 1, "result": { "agentCapabilities": { "loadSession": true } } }),
+                ],
+            },
+            MockAcpStep {
+                wait_for_id: 2,
+                wait_for_method: Some("session/new"),
+                responses: vec![
+                    json!({ "jsonrpc": "2.0", "id": 2, "result": { "sessionId": "cur_sess_42" } }),
+                ],
+            },
+            MockAcpStep {
+                wait_for_id: 3,
+                wait_for_method: Some("session/set_config_option"),
+                responses: vec![json!({ "jsonrpc": "2.0", "id": 3, "result": {} })],
+            },
+            // Prompt turn 1 triggers a mid-turn permission request; subsequent streaming frames
+            // are strictly gated behind the client's permission response (`id: 99`).
+            MockAcpStep {
+                wait_for_id: 4,
+                wait_for_method: Some("session/prompt"),
+                responses: vec![json!({
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": "cur_sess_42",
+                        "toolCall": {
+                            "title": "Run cargo test",
+                            "kind": "execute",
+                            "rawInput": { "command": "cargo test" }
+                        },
+                        "options": [
+                            { "optionId": "allow_once", "kind": "allow_once", "name": "Allow once" },
+                            { "optionId": "reject_once", "kind": "reject_once", "name": "Reject" }
+                        ]
                     }
-                }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": { "type": "text", "text": "streaming parity!" }
-                    }
-                }
-            }),
-            json!({ "jsonrpc": "2.0", "id": 4, "result": { "stopReason": "end_turn", "model": "claude-4.5-sonnet" } }),
+                })],
+            },
+            MockAcpStep {
+                wait_for_id: 99,
+                wait_for_method: None,
+                responses: vec![
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": "Cursor ACP " }
+                            }
+                        }
+                    }),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": "streaming parity!" }
+                            }
+                        }
+                    }),
+                    json!({ "jsonrpc": "2.0", "id": 4, "result": { "stopReason": "end_turn", "model": "claude-4.5-sonnet" } }),
+                ],
+            },
             // Turn 2 warm reuse on the same pooled connection (prompt id = 5).
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": { "type": "text", "text": "Warm pooled turn 2." }
-                    }
-                }
-            }),
-            json!({ "jsonrpc": "2.0", "id": 5, "result": { "stopReason": "end_turn" } }),
-        ]),
-        alive: Arc::new(AtomicBool::new(true)),
-        terminated: Arc::new(AtomicBool::new(false)),
-    };
+            MockAcpStep {
+                wait_for_id: 5,
+                wait_for_method: Some("session/prompt"),
+                responses: vec![
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": "Warm pooled turn 2." }
+                            }
+                        }
+                    }),
+                    json!({ "jsonrpc": "2.0", "id": 5, "result": { "stopReason": "end_turn" } }),
+                ],
+            },
+        ],
+    );
 
     let sent_turn3 = Arc::new(Mutex::new(Vec::new()));
-    let conn2 = MockAcpConn {
-        sent: Arc::clone(&sent_turn3),
-        scripted: VecDeque::from(vec![
-            json!({ "jsonrpc": "2.0", "id": 1, "result": { "agentCapabilities": { "loadSession": true } } }),
-            json!({ "jsonrpc": "2.0", "id": 2, "result": { "sessionId": "cur_sess_42" } }),
-            json!({ "jsonrpc": "2.0", "id": 3, "result": {} }),
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": { "type": "text", "text": "Cold resumed turn 3." }
-                    }
-                }
-            }),
-            json!({ "jsonrpc": "2.0", "id": 4, "result": { "stopReason": "end_turn" } }),
-        ]),
-        alive: Arc::new(AtomicBool::new(true)),
-        terminated: Arc::new(AtomicBool::new(false)),
-    };
+    let conn2 = MockAcpConn::new(
+        Arc::clone(&sent_turn3),
+        vec![
+            MockAcpStep {
+                wait_for_id: 1,
+                wait_for_method: Some("initialize"),
+                responses: vec![
+                    json!({ "jsonrpc": "2.0", "id": 1, "result": { "agentCapabilities": { "loadSession": true } } }),
+                ],
+            },
+            MockAcpStep {
+                wait_for_id: 2,
+                wait_for_method: Some("session/load"),
+                responses: vec![
+                    json!({ "jsonrpc": "2.0", "id": 2, "result": { "sessionId": "cur_sess_42" } }),
+                ],
+            },
+            MockAcpStep {
+                wait_for_id: 3,
+                wait_for_method: Some("session/set_config_option"),
+                responses: vec![json!({ "jsonrpc": "2.0", "id": 3, "result": {} })],
+            },
+            MockAcpStep {
+                wait_for_id: 4,
+                wait_for_method: Some("session/prompt"),
+                responses: vec![
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": "Cold resumed turn 3." }
+                            }
+                        }
+                    }),
+                    json!({ "jsonrpc": "2.0", "id": 4, "result": { "stopReason": "end_turn" } }),
+                ],
+            },
+        ],
+    );
 
     let transport = Arc::new(MockAcpTransport {
         connections: Mutex::new(VecDeque::from(vec![conn1, conn2])),
