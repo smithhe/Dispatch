@@ -528,11 +528,11 @@ impl HostService {
         }
     }
 
-    /// Atomically bumps `agent_epochs[agent_id]` and removes all cached local ACP providers and
-    /// any managed Codex supervisor for `agent_id` under the strict
-    /// `local_acp_providers` -> `managed_codex_agents` lock order, then awaits async teardown
-    /// outside both locks.
-    pub async fn evict_local_runtime_caches_for_agent(&self, agent_id: &AgentId) {
+    async fn evict_local_runtime_caches_inner(
+        &self,
+        agent_id: &AgentId,
+        expected_epochs: Option<(u64, u64)>,
+    ) {
         let (removed_acp, removed_codex): (
             Vec<CachedLocalAcpProvider>,
             Option<Arc<ManagedCodexSupervisor>>,
@@ -541,6 +541,15 @@ impl HostService {
                 .local_acp_providers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if let Some((expected_global, expected_agent)) = expected_epochs {
+                let current_agent_epoch = cache.agent_epochs.get(agent_id).copied().unwrap_or(0);
+                if cache.shutting_down
+                    || cache.global_epoch != expected_global
+                    || current_agent_epoch != expected_agent
+                {
+                    return;
+                }
+            }
             let epoch = cache.agent_epochs.entry(agent_id.clone()).or_insert(0);
             *epoch = epoch.saturating_add(1);
             let keys: Vec<(OrgId, AgentId)> = cache
@@ -566,6 +575,27 @@ impl HostService {
         if let Some(sup) = removed_codex {
             sup.shutdown().await;
         }
+    }
+
+    /// Atomically bumps `agent_epochs[agent_id]` and removes all cached local ACP providers and
+    /// any managed Codex supervisor for `agent_id` under the strict
+    /// `local_acp_providers` -> `managed_codex_agents` lock order, then awaits async teardown
+    /// outside both locks.
+    pub async fn evict_local_runtime_caches_for_agent(&self, agent_id: &AgentId) {
+        self.evict_local_runtime_caches_inner(agent_id, None).await;
+    }
+
+    /// Epoch-gated counterpart to [`Self::evict_local_runtime_caches_for_agent`]: returns without
+    /// mutating epochs or evicting if `shutting_down` is set or `(global_epoch, agent_epoch)` no
+    /// longer matches the caller's snapshot.
+    async fn evict_local_runtime_caches_if_epochs_match(
+        &self,
+        agent_id: &AgentId,
+        expected_global: u64,
+        expected_agent: u64,
+    ) {
+        self.evict_local_runtime_caches_inner(agent_id, Some((expected_global, expected_agent)))
+            .await;
     }
 
     /// Evicts all cached local runtime providers (ACP and managed Codex) for `agent_id`, bumps
@@ -2170,9 +2200,6 @@ impl HostService {
                 last_error.clone(),
             )
             .await;
-        if status != AgentHarnessAuthStatus::Connected && persisted.is_some() {
-            self.evict_local_runtime_caches_for_agent(agent_id).await;
-        }
 
         let binary_found = status != AgentHarnessAuthStatus::BinaryMissing
             && status != AgentHarnessAuthStatus::HostOffline;
@@ -2512,6 +2539,16 @@ impl HostService {
             .await
             .ok()?;
         self.bump_agent_auth_probe_epoch(agent_id);
+        if status != AgentHarnessAuthStatus::Connected {
+            self.evict_local_runtime_caches_for_agent(agent_id).await;
+        } else {
+            let mut cache = self
+                .local_acp_providers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let epoch = cache.agent_epochs.entry(agent_id.clone()).or_insert(0);
+            *epoch = epoch.saturating_add(1);
+        }
         Some(saved)
     }
 
@@ -2691,7 +2728,12 @@ impl HostService {
         });
 
         if !host_id.is_local() {
-            self.evict_local_acp_provider(org_id, agent.id()).await;
+            self.evict_local_runtime_caches_if_epochs_match(
+                agent.id(),
+                cache_epochs.0,
+                cache_epochs.1,
+            )
+            .await;
             let host_name = owner
                 .backend()
                 .get_linked_host(org_id, &host_id)
@@ -2725,11 +2767,21 @@ impl HostService {
         // shared org/env credentials. Reserve `LegacyFallback` strictly for unmigrated or mock
         // legacy local agents with no per-agent auth record at all.
         let Some(ref rec) = auth_rec else {
-            self.evict_local_acp_provider(org_id, agent.id()).await;
+            self.evict_local_runtime_caches_if_epochs_match(
+                agent.id(),
+                cache_epochs.0,
+                cache_epochs.1,
+            )
+            .await;
             return ResolvedAgentHarness::LegacyFallback;
         };
         if rec.last_status.as_deref() != Some(AgentHarnessAuthStatus::Connected.as_str()) {
-            self.evict_local_runtime_caches_for_agent(agent.id()).await;
+            self.evict_local_runtime_caches_if_epochs_match(
+                agent.id(),
+                cache_epochs.0,
+                cache_epochs.1,
+            )
+            .await;
             let harness_name = display_name_for(runtime_kind);
             return ResolvedAgentHarness::AuthRequired(format!(
                 "{harness_name} is not authenticated for {} on Local Host. Open Agent Settings to sign in.",
@@ -2871,7 +2923,12 @@ impl HostService {
             }
             (RuntimeKind::Antigravity, MODE_LOCAL_ACP) => {
                 if ensure_persistent_restricted_dir_under(&self.data_dir, &isolated_home).is_err() {
-                    self.evict_local_acp_provider(org_id, agent.id()).await;
+                    self.evict_local_runtime_caches_if_epochs_match(
+                        agent.id(),
+                        cache_epochs.0,
+                        cache_epochs.1,
+                    )
+                    .await;
                     return ResolvedAgentHarness::AuthRequired(
                         "Unable to secure isolated home directory for Antigravity on Local Host."
                             .to_string(),
@@ -2944,14 +3001,24 @@ impl HostService {
                         }
                     }
                     Err(err) => {
-                        self.evict_local_acp_provider(org_id, agent.id()).await;
+                        self.evict_local_runtime_caches_if_epochs_match(
+                            agent.id(),
+                            cache_epochs.0,
+                            cache_epochs.1,
+                        )
+                        .await;
                         ResolvedAgentHarness::AuthRequired(sanitize_msg(&err.to_string()))
                     }
                 }
             }
             (RuntimeKind::CursorCloud, MODE_LOCAL_ACP) => {
                 if ensure_persistent_restricted_dir_under(&self.data_dir, &isolated_home).is_err() {
-                    self.evict_local_acp_provider(org_id, agent.id()).await;
+                    self.evict_local_runtime_caches_if_epochs_match(
+                        agent.id(),
+                        cache_epochs.0,
+                        cache_epochs.1,
+                    )
+                    .await;
                     return ResolvedAgentHarness::AuthRequired(
                         "Unable to secure isolated home directory for Cursor on Local Host."
                             .to_string(),
@@ -3027,7 +3094,12 @@ impl HostService {
                         }
                     }
                     Err(err) => {
-                        self.evict_local_acp_provider(org_id, agent.id()).await;
+                        self.evict_local_runtime_caches_if_epochs_match(
+                            agent.id(),
+                            cache_epochs.0,
+                            cache_epochs.1,
+                        )
+                        .await;
                         ResolvedAgentHarness::AuthRequired(sanitize_msg(&err.to_string()))
                     }
                 }
@@ -3076,7 +3148,12 @@ impl HostService {
                 ResolvedAgentHarness::Resolved(Arc::new(provider))
             }
             _ => {
-                self.evict_local_acp_provider(org_id, agent.id()).await;
+                self.evict_local_runtime_caches_if_epochs_match(
+                    agent.id(),
+                    cache_epochs.0,
+                    cache_epochs.1,
+                )
+                .await;
                 ResolvedAgentHarness::AuthRequired(format!(
                     "Unsupported harness mode `{mode}` configured for this agent."
                 ))
@@ -5106,7 +5183,9 @@ mod tests {
             acp_mode_epoch_before,
             "stale evict_local_acp_for_mode_switch must not mutate acp_mode_epochs"
         );
-        // Combined atomic eviction removes any managed Codex supervisor as well.
+        // `persist_agent_auth_probe_status(Connected)` bumps `agent_epochs` without evicting,
+        // preventing a stale pre-OAuth `evict_local_runtime_caches_if_epochs_match` from tearing
+        // down newly authenticated runtimes, while a non-Connected persist evicts under the lock.
         assert!(
             matches!(
                 codex_race_hosts
@@ -5123,8 +5202,83 @@ mod tests {
                 .unwrap()
                 .contains_key(&codex_race_agent_id)
         );
+        let pre_oauth_epochs = codex_race_hosts
+            .snapshot_local_acp_cache_epochs(&codex_race_agent_id)
+            .expect("not shutting down");
+        let existing_codex_auth = owner
+            .backend()
+            .get_agent_harness_auth(&org_id, &codex_race_agent_id)
+            .await
+            .unwrap();
+        let oauth_connected_ctx = AgentAuthProbeContext::from_snapshot(
+            HostId::local(),
+            MODE_MANAGED_LOCAL,
+            &StoredAgentHarnessConfigJson::default(),
+            existing_codex_auth.as_ref(),
+            codex_race_hosts.agent_auth_mutation_epoch(&codex_race_agent_id),
+            codex_race_hosts.agent_auth_probe_epoch(&codex_race_agent_id),
+            true,
+        );
+        assert!(
+            codex_race_hosts
+                .persist_agent_auth_probe_status(
+                    &owner,
+                    &org_id,
+                    &codex_race_agent_id,
+                    RuntimeKind::Codex,
+                    &oauth_connected_ctx,
+                    AgentHarnessAuthStatus::Connected,
+                    Some("post-oauth@example.test".to_string()),
+                    None,
+                )
+                .await
+                .is_some()
+        );
+        let post_oauth_epochs = codex_race_hosts
+            .snapshot_local_acp_cache_epochs(&codex_race_agent_id)
+            .expect("not shutting down");
+        assert_eq!(
+            post_oauth_epochs.1,
+            pre_oauth_epochs.1 + 1,
+            "Connected probe persistence must bump agent_epochs without evicting"
+        );
+        assert!(
+            codex_race_hosts
+                .managed_codex_agents
+                .lock()
+                .unwrap()
+                .contains_key(&codex_race_agent_id),
+            "Connected probe persistence must not evict existing runtime caches"
+        );
         codex_race_hosts
-            .evict_local_runtime_caches_for_agent(&codex_race_agent_id)
+            .evict_local_runtime_caches_if_epochs_match(
+                &codex_race_agent_id,
+                pre_oauth_epochs.0,
+                pre_oauth_epochs.1,
+            )
+            .await;
+        assert!(
+            codex_race_hosts
+                .managed_codex_agents
+                .lock()
+                .unwrap()
+                .contains_key(&codex_race_agent_id),
+            "stale evict_local_runtime_caches_if_epochs_match must not evict post-OAuth runtime"
+        );
+        assert_eq!(
+            codex_race_hosts
+                .snapshot_local_acp_cache_epochs(&codex_race_agent_id)
+                .expect("not shutting down")
+                .1,
+            post_oauth_epochs.1,
+            "stale evict_local_runtime_caches_if_epochs_match must not mutate agent_epochs"
+        );
+        codex_race_hosts
+            .evict_local_runtime_caches_if_epochs_match(
+                &codex_race_agent_id,
+                post_oauth_epochs.0,
+                post_oauth_epochs.1,
+            )
             .await;
         assert!(
             codex_race_hosts
@@ -5132,7 +5286,60 @@ mod tests {
                 .lock()
                 .unwrap()
                 .is_empty(),
-            "evict_local_runtime_caches_for_agent must remove managed Codex supervisor"
+            "matching evict_local_runtime_caches_if_epochs_match must evict managed Codex supervisor"
+        );
+        assert!(
+            matches!(
+                codex_race_hosts
+                    .resolve_harness_provider_for_agent(&owner, &org_id, &codex_race_agent)
+                    .await,
+                ResolvedAgentHarness::Resolved(_)
+            ),
+            "second Codex MODE_MANAGED_LOCAL resolution must succeed"
+        );
+        assert!(
+            codex_race_hosts
+                .managed_codex_agents
+                .lock()
+                .unwrap()
+                .contains_key(&codex_race_agent_id)
+        );
+        let non_connected_ctx = AgentAuthProbeContext::from_snapshot(
+            HostId::local(),
+            MODE_MANAGED_LOCAL,
+            &StoredAgentHarnessConfigJson::default(),
+            owner
+                .backend()
+                .get_agent_harness_auth(&org_id, &codex_race_agent_id)
+                .await
+                .unwrap()
+                .as_ref(),
+            codex_race_hosts.agent_auth_mutation_epoch(&codex_race_agent_id),
+            codex_race_hosts.agent_auth_probe_epoch(&codex_race_agent_id),
+            false,
+        );
+        assert!(
+            codex_race_hosts
+                .persist_agent_auth_probe_status(
+                    &owner,
+                    &org_id,
+                    &codex_race_agent_id,
+                    RuntimeKind::Codex,
+                    &non_connected_ctx,
+                    AgentHarnessAuthStatus::AuthRequired,
+                    None,
+                    None,
+                )
+                .await
+                .is_some()
+        );
+        assert!(
+            codex_race_hosts
+                .managed_codex_agents
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "non-Connected persist_agent_auth_probe_status must evict managed Codex supervisor under lock"
         );
 
         assert!(
