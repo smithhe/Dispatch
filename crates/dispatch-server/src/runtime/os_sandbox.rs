@@ -6,8 +6,19 @@
 //! ephemeral `TMPDIR`, and required character/PTY devices (`/dev/null`, `/dev/ptmx`, `/dev/tty`,
 //! `/dev/pts`).
 //!
-//! On unsupported platforms or kernels without Landlock, [`probe_os_sandbox`] reports
-//! [`OsSandboxProbeStatus::Unavailable`] and callers fail closed to the static command verifier.
+//! On unsupported platforms or kernels without Landlock ABI v3+ (Linux >= 6.2),
+//! [`probe_os_sandbox`] reports [`OsSandboxProbeStatus::Unavailable`] and callers fail closed to
+//! the static command verifier.
+
+/// Minimum Linux Landlock ABI version required for workspace-write sandboxing.
+///
+/// Linux >= 6.2 implements Landlock ABI v3, which guarantees both:
+/// - `LANDLOCK_ACCESS_FS_REFER` (ABI v2+): allows cross-directory `rename()` and `link()` inside
+///   writable roots instead of unconditionally failing with `EXDEV` (which breaks staged builds,
+///   `mv a/f b/f`, `cargo`, and `git`).
+/// - `LANDLOCK_ACCESS_FS_TRUNCATE` (ABI v3+): enforces truncation denial on existing files
+///   outside the writable roots so confined processes cannot zero out host files via `truncate()`.
+pub const MIN_WORKSPACE_SANDBOX_LANDLOCK_ABI: u32 = 3;
 
 /// Requested OS-level sandbox confinement mode for a spawned ACP subprocess.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,19 +34,42 @@ pub enum AcpOsSandboxMode {
 /// Availability of kernel-enforced OS-level workspace sandboxing on the current host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OsSandboxProbeStatus {
-    /// Linux Landlock LSM is active and supports `abi_version`.
+    /// Linux Landlock LSM is active and supports `abi_version`
+    /// (`>= MIN_WORKSPACE_SANDBOX_LANDLOCK_ABI`).
     Supported { abi_version: u32 },
-    /// OS-level sandboxing is unavailable on this platform or kernel.
+    /// OS-level sandboxing is unavailable on this platform or kernel (including Landlock
+    /// ABI versions below [`MIN_WORKSPACE_SANDBOX_LANDLOCK_ABI`]).
     Unavailable,
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn probe_status_for_landlock_abi(abi_version: Option<u32>) -> OsSandboxProbeStatus {
+    match abi_version {
+        Some(abi_version) if abi_version >= MIN_WORKSPACE_SANDBOX_LANDLOCK_ABI => {
+            OsSandboxProbeStatus::Supported { abi_version }
+        }
+        Some(abi_version) => {
+            tracing::debug!(
+                abi_version,
+                min_abi = MIN_WORKSPACE_SANDBOX_LANDLOCK_ABI,
+                "Linux Landlock ABI version is below minimum required for workspace-write sandboxing (ABI >= 3 required for REFER and TRUNCATE); treating OS sandbox as unavailable"
+            );
+            OsSandboxProbeStatus::Unavailable
+        }
+        None => OsSandboxProbeStatus::Unavailable,
+    }
+}
+
 /// Probes whether OS-level workspace sandboxing is supported by the running kernel.
+///
+/// On Linux, requires Landlock ABI >= [`MIN_WORKSPACE_SANDBOX_LANDLOCK_ABI`] (Linux >= 6.2) so
+/// both `LANDLOCK_ACCESS_FS_REFER` and `LANDLOCK_ACCESS_FS_TRUNCATE` are enforced.
 pub fn probe_os_sandbox() -> OsSandboxProbeStatus {
     #[cfg(target_os = "linux")]
     {
         match linux::probe_landlock_abi() {
-            Ok(Some(abi_version)) => OsSandboxProbeStatus::Supported { abi_version },
-            Ok(None) | Err(_) => OsSandboxProbeStatus::Unavailable,
+            Ok(abi_version) => probe_status_for_landlock_abi(abi_version),
+            Err(_) => OsSandboxProbeStatus::Unavailable,
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -265,9 +299,17 @@ mod linux {
     /// Prepares a Linux Landlock workspace-write ruleset granting read-only access to `/` and
     /// write access strictly to the canonicalized `writable_dirs` plus standard char/PTY devices.
     ///
+    /// Requires Landlock ABI >= [`super::MIN_WORKSPACE_SANDBOX_LANDLOCK_ABI`] (Linux >= 6.2) so
+    /// both `LANDLOCK_ACCESS_FS_REFER` (cross-directory `rename()`/`link()` inside the workspace)
+    /// and `LANDLOCK_ACCESS_FS_TRUNCATE` (blocking `truncate()` on existing out-of-workspace
+    /// files) are enforced by the kernel.
+    ///
     /// Returns:
-    /// - `Ok(Some(PreparedLandlockSandbox))` when Landlock is supported and the ruleset is ready.
-    /// - `Ok(None)` when the kernel reports Landlock is unsupported (`ENOSYS` / `EOPNOTSUPP`).
+    /// - `Ok(Some(PreparedLandlockSandbox))` when Landlock ABI >= 3 is supported and the ruleset
+    ///   is ready.
+    /// - `Ok(None)` when the kernel reports Landlock is unsupported (`ENOSYS` / `EOPNOTSUPP`) or
+    ///   reports an ABI version below [`super::MIN_WORKSPACE_SANDBOX_LANDLOCK_ABI`], so callers
+    ///   fail closed cleanly to the static command verifier.
     /// - `Err(io::Error)` on invalid arguments (e.g. empty `writable_dirs` or `/`) or unexpected
     ///   OS/kernel errors.
     pub fn prepare_linux_landlock_workspace_sandbox(
@@ -291,6 +333,14 @@ mod linux {
         let Some(abi_version) = probe_landlock_abi()? else {
             return Ok(None);
         };
+        if abi_version < super::MIN_WORKSPACE_SANDBOX_LANDLOCK_ABI {
+            tracing::debug!(
+                abi_version,
+                min_abi = super::MIN_WORKSPACE_SANDBOX_LANDLOCK_ABI,
+                "Linux Landlock ABI version is below minimum required for workspace-write sandboxing (ABI >= 3 required for REFER and TRUNCATE); declining OS sandbox to fail closed to static verifier"
+            );
+            return Ok(None);
+        }
 
         // Canonicalize and deduplicate writable directories before creating the ruleset FD.
         let mut seen = BTreeSet::new();
@@ -308,26 +358,21 @@ mod linux {
             }
         }
 
-        let mut handled_access_fs = LANDLOCK_ACCESS_FS_V1_ALL;
-        let mut dir_write_mask = DIR_WRITE_MASK_V1;
-        let mut char_dev_rw_mask = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE;
-        let mut pts_dir_mask = LANDLOCK_ACCESS_FS_READ_FILE
+        // ABI >= 3 (Linux >= 6.2) is enforced above, so both `REFER` and `TRUNCATE` are always
+        // handled by the ruleset. Deliberately omit `IOCTL_DEV` (ABI v5) and `handled_access_net`
+        // (ABI v4) so PTY/device ioctls and outbound HTTPS/MCP traffic remain unaffected while
+        // all out-of-workspace filesystem mutations (including `truncate(2)`) are kernel-denied.
+        let handled_access_fs =
+            LANDLOCK_ACCESS_FS_V1_ALL | LANDLOCK_ACCESS_FS_REFER | LANDLOCK_ACCESS_FS_TRUNCATE;
+        let dir_write_mask =
+            DIR_WRITE_MASK_V1 | LANDLOCK_ACCESS_FS_REFER | LANDLOCK_ACCESS_FS_TRUNCATE;
+        let char_dev_rw_mask = LANDLOCK_ACCESS_FS_READ_FILE
             | LANDLOCK_ACCESS_FS_WRITE_FILE
-            | LANDLOCK_ACCESS_FS_READ_DIR;
-
-        if abi_version >= 2 {
-            handled_access_fs |= LANDLOCK_ACCESS_FS_REFER;
-            dir_write_mask |= LANDLOCK_ACCESS_FS_REFER;
-        }
-        if abi_version >= 3 {
-            handled_access_fs |= LANDLOCK_ACCESS_FS_TRUNCATE;
-            dir_write_mask |= LANDLOCK_ACCESS_FS_TRUNCATE;
-            char_dev_rw_mask |= LANDLOCK_ACCESS_FS_TRUNCATE;
-            pts_dir_mask |= LANDLOCK_ACCESS_FS_TRUNCATE;
-        }
-        // Deliberately omit `IOCTL_DEV` (ABI v5) and `handled_access_net` (ABI v4) so PTY/device
-        // ioctls and outbound HTTPS/MCP traffic remain unaffected while all out-of-workspace
-        // filesystem mutations are denied by the kernel.
+            | LANDLOCK_ACCESS_FS_TRUNCATE;
+        let pts_dir_mask = LANDLOCK_ACCESS_FS_READ_FILE
+            | LANDLOCK_ACCESS_FS_WRITE_FILE
+            | LANDLOCK_ACCESS_FS_READ_DIR
+            | LANDLOCK_ACCESS_FS_TRUNCATE;
 
         let ruleset_attr = LandlockRulesetAttr { handled_access_fs };
         #[allow(unsafe_code)]
@@ -452,9 +497,39 @@ mod tests {
     use std::process::Command;
 
     use super::{
-        OsSandboxProbeStatus, apply_prepared_landlock_in_pre_exec,
-        prepare_linux_landlock_workspace_sandbox, probe_os_sandbox,
+        MIN_WORKSPACE_SANDBOX_LANDLOCK_ABI, OsSandboxProbeStatus,
+        apply_prepared_landlock_in_pre_exec, prepare_linux_landlock_workspace_sandbox,
+        probe_os_sandbox, probe_status_for_landlock_abi,
     };
+
+    #[test]
+    fn landlock_probe_requires_abi_v3_or_higher() {
+        assert_eq!(MIN_WORKSPACE_SANDBOX_LANDLOCK_ABI, 3);
+        assert_eq!(
+            probe_status_for_landlock_abi(None),
+            OsSandboxProbeStatus::Unavailable
+        );
+        assert_eq!(
+            probe_status_for_landlock_abi(Some(0)),
+            OsSandboxProbeStatus::Unavailable
+        );
+        assert_eq!(
+            probe_status_for_landlock_abi(Some(1)),
+            OsSandboxProbeStatus::Unavailable
+        );
+        assert_eq!(
+            probe_status_for_landlock_abi(Some(2)),
+            OsSandboxProbeStatus::Unavailable
+        );
+        assert_eq!(
+            probe_status_for_landlock_abi(Some(3)),
+            OsSandboxProbeStatus::Supported { abi_version: 3 }
+        );
+        assert_eq!(
+            probe_status_for_landlock_abi(Some(5)),
+            OsSandboxProbeStatus::Supported { abi_version: 5 }
+        );
+    }
 
     #[test]
     fn landlock_rejects_root_as_writable_dir() {
@@ -472,7 +547,7 @@ mod tests {
         let OsSandboxProbeStatus::Supported { abi_version } = probe_os_sandbox() else {
             return;
         };
-        assert!(abi_version >= 1);
+        assert!(abi_version >= MIN_WORKSPACE_SANDBOX_LANDLOCK_ABI);
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let prepared = prepare_linux_landlock_workspace_sandbox(&[tmp.path().to_path_buf()])
@@ -612,5 +687,103 @@ grep -qi "permission denied" "$WS/err_sub.txt"
         assert!(!outside.join("new.txt").exists());
         assert!(!outside.join("via_symlink.txt").exists());
         assert!(!outside.join("subshell.txt").exists());
+    }
+
+    #[test]
+    fn landlock_workspace_sandbox_allows_cross_dir_move_and_blocks_outside_truncate() {
+        let OsSandboxProbeStatus::Supported { abi_version } = probe_os_sandbox() else {
+            return;
+        };
+        assert!(abi_version >= MIN_WORKSPACE_SANDBOX_LANDLOCK_ABI);
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = root.path().join("workspace");
+        let tmpdir = root.path().join("tmpdir");
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&workspace).expect("create workspace");
+        std::fs::create_dir(&tmpdir).expect("create tmpdir");
+        std::fs::create_dir(&outside).expect("create outside");
+
+        let outside_existing = outside.join("existing.txt");
+        let original_contents = "do-not-truncate-outside-content\n";
+        std::fs::write(&outside_existing, original_contents).expect("write outside existing.txt");
+
+        let prepared =
+            prepare_linux_landlock_workspace_sandbox(&[workspace.clone(), tmpdir.clone()])
+                .expect("prepare landlock")
+                .expect("landlock ABI >= 3 supported");
+        let raw_fd = prepared.as_raw_fd();
+
+        let script = r#"
+set -eu
+export LC_ALL=C
+WS="$1"
+OUT="$2"
+
+# 1. Cross-directory file move inside the writable workspace requires LANDLOCK_ACCESS_FS_REFER
+#    (ABI >= 2) and must succeed while preserving file contents.
+mkdir -p "$WS/dir_a" "$WS/dir_b"
+echo "ok" > "$WS/dir_a/f.txt"
+mv "$WS/dir_a/f.txt" "$WS/dir_b/f.txt"
+
+# 2. Truncating an existing pre-populated file outside the workspace via shell redirection
+#    (`O_WRONLY | O_TRUNC`) must fail with EACCES / Permission denied.
+if (: > "$OUT/existing.txt") 2>"$WS/err_colon_trunc.txt"; then
+    echo "FAIL: truncated existing outside file via shell redirection" >&2
+    exit 20
+fi
+grep -qi "permission denied" "$WS/err_colon_trunc.txt"
+
+# 3. Direct truncate(2) syscall via `truncate -s 0` specifically exercises
+#    LANDLOCK_ACCESS_FS_TRUNCATE (ABI >= 3) and must also fail with Permission denied.
+if command -v truncate >/dev/null 2>&1; then
+    if truncate -s 0 "$OUT/existing.txt" 2>"$WS/err_syscall_trunc.txt"; then
+        echo "FAIL: truncate(2) succeeded on existing outside file" >&2
+        exit 21
+    fi
+    grep -qi "permission denied" "$WS/err_syscall_trunc.txt"
+fi
+"#;
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            script,
+            "_",
+            workspace.to_str().expect("utf8 workspace"),
+            outside.to_str().expect("utf8 outside"),
+        ]);
+        #[allow(unsafe_code)]
+        // SAFETY: `apply_prepared_landlock_in_pre_exec` performs only async-signal-safe syscalls,
+        // and `prepared` stays alive in this test until after `spawn()` completes.
+        unsafe {
+            cmd.pre_exec(move || apply_prepared_landlock_in_pre_exec(raw_fd));
+        }
+
+        let child = cmd.spawn().expect("spawn sandboxed sh");
+        drop(prepared);
+
+        let output = child.wait_with_output().expect("wait for sandboxed sh");
+        assert!(
+            output.status.success(),
+            "sandboxed sh failed (status={:?}): stdout={}, stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        assert!(
+            !workspace.join("dir_a/f.txt").exists(),
+            "source file must have been moved out of dir_a"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("dir_b/f.txt")).expect("read moved file"),
+            "ok\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside_existing).expect("read outside existing.txt"),
+            original_contents,
+            "outside file contents must remain completely intact after blocked truncation attempts"
+        );
     }
 }

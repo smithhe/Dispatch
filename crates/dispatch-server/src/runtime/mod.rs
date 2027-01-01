@@ -45,7 +45,9 @@ pub use managed_codex::{
     ManagedCodexChatProvider, ManagedCodexConfig, ManagedCodexProcess, ManagedCodexSupervisor,
     ManagedCodexTransport, StdManagedCodexTransport,
 };
-pub use os_sandbox::{AcpOsSandboxMode, OsSandboxProbeStatus, probe_os_sandbox};
+pub use os_sandbox::{
+    AcpOsSandboxMode, MIN_WORKSPACE_SANDBOX_LANDLOCK_ABI, OsSandboxProbeStatus, probe_os_sandbox,
+};
 pub use provider_auth::{
     CliCommandOutput, CliCommandSpec, CliLoginSpec, DEFAULT_AUTH_SESSION_TTL,
     DEFAULT_CLI_PROBE_TIMEOUT, MAX_AUTH_CODE_BYTES, OnAuthCompletedCallback,

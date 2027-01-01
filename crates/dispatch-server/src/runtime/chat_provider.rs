@@ -14602,6 +14602,178 @@ fn has_blocked_multiword_remote_action(text: &str) -> bool {
     false
 }
 
+fn is_git_binary_token(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    lower == "git" || lower.ends_with("/git") || lower.ends_with("\\git")
+}
+
+fn is_git_config_binary_token(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    lower == "git-config" || lower.ends_with("/git-config") || lower.ends_with("\\git-config")
+}
+
+fn is_shell_redirection_token(token: &str) -> (bool, bool) {
+    let trimmed = token.trim_start_matches(|c: char| c.is_ascii_digit());
+    let Some(rest) = trimmed
+        .strip_prefix(">>")
+        .or_else(|| trimmed.strip_prefix("<<"))
+        .or_else(|| trimmed.strip_prefix(">&"))
+        .or_else(|| trimmed.strip_prefix("<&"))
+        .or_else(|| trimmed.strip_prefix("<>"))
+        .or_else(|| trimmed.strip_prefix(">|"))
+        .or_else(|| trimmed.strip_prefix('>'))
+        .or_else(|| trimmed.strip_prefix('<'))
+    else {
+        return (false, false);
+    };
+    (true, rest.is_empty())
+}
+
+fn split_shell_segments_and_words(text: &str) -> Vec<Vec<String>> {
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut current_seg: Vec<String> = Vec::new();
+    let mut current_word = String::new();
+    let mut in_word = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = text.chars();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current_word.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    current_word.push(next);
+                }
+            } else {
+                current_word.push(ch);
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' => {
+                in_single = true;
+                in_word = true;
+            }
+            '"' => {
+                in_double = true;
+                in_word = true;
+            }
+            '\\' => {
+                in_word = true;
+                if let Some(next) = chars.next() {
+                    current_word.push(next);
+                }
+            }
+            ';' | '|' | '&' | '\n' | '\r' | '`' | '(' | ')' => {
+                if matches!(ch, '&' | '|')
+                    && in_word
+                    && (current_word.ends_with('>') || current_word.ends_with('<'))
+                {
+                    current_word.push(ch);
+                    continue;
+                }
+                if in_word {
+                    current_seg.push(std::mem::take(&mut current_word));
+                    in_word = false;
+                }
+                if !current_seg.is_empty() {
+                    segments.push(std::mem::take(&mut current_seg));
+                }
+            }
+            c if c.is_ascii_whitespace() => {
+                if in_word {
+                    current_seg.push(std::mem::take(&mut current_word));
+                    in_word = false;
+                }
+            }
+            other => {
+                in_word = true;
+                current_word.push(other);
+            }
+        }
+    }
+
+    if in_word {
+        current_seg.push(current_word);
+    }
+    if !current_seg.is_empty() {
+        segments.push(current_seg);
+    }
+    segments
+}
+
+fn has_blocked_git_config_subcommand(text: &str) -> bool {
+    has_blocked_git_config_subcommand_inner(text, 0)
+}
+
+fn has_blocked_git_config_subcommand_inner(text: &str, depth: u8) -> bool {
+    if depth >= 4 {
+        return false;
+    }
+    for segment in split_shell_segments_and_words(text) {
+        for (idx, token) in segment.iter().enumerate() {
+            if is_git_config_binary_token(token) {
+                return true;
+            }
+            if is_git_binary_token(token) {
+                let mut j = idx + 1;
+                while j < segment.len() {
+                    let arg = segment[j].as_str();
+                    let (is_redir, needs_target) = is_shell_redirection_token(arg);
+                    if is_redir {
+                        j += if needs_target { 2 } else { 1 };
+                        continue;
+                    }
+                    let lower = arg.to_ascii_lowercase();
+                    if lower == "--" {
+                        break;
+                    }
+                    if matches!(
+                        lower.as_str(),
+                        "-c" | "--git-dir"
+                            | "--work-tree"
+                            | "--namespace"
+                            | "--super-prefix"
+                            | "--config-env"
+                    ) {
+                        j += 2;
+                        continue;
+                    }
+                    if lower.starts_with('-') {
+                        j += 1;
+                        continue;
+                    }
+                    if lower == "config" {
+                        return true;
+                    }
+                    break;
+                }
+            }
+            if token.as_str() != text
+                && token.chars().any(|c| {
+                    c.is_ascii_whitespace()
+                        || matches!(c, ';' | '|' | '&' | '\n' | '\r' | '`' | '(' | ')')
+                })
+                && has_blocked_git_config_subcommand_inner(token, depth + 1)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn has_blocked_git_poisoning_target(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     if lower.contains(".git/hooks")
@@ -14614,9 +14786,12 @@ fn has_blocked_git_poisoning_target(text: &str) -> bool {
     {
         return true;
     }
-    extract_shell_words_lowercase(text).iter().any(|w| {
+    if extract_shell_words_lowercase(text).iter().any(|w| {
         w == "git_dir" || w == "git_work_tree" || w == "git_config" || w.starts_with("git_config_")
-    })
+    }) {
+        return true;
+    }
+    has_blocked_git_config_subcommand(text)
 }
 
 fn contains_dollar_home_ref(text: &str) -> bool {
@@ -53623,10 +53798,18 @@ done
             "cargo test && rg foo | head -n 5".to_string(),
             "sort --co=sh".to_string(),
             "git diff HEAD~1".to_string(),
+            "git diff src/config.rs".to_string(),
+            "git log -n 5 -- config.toml".to_string(),
+            "git add src/config.rs && git commit -m 'update config'".to_string(),
         ];
         let blocked_cases: Vec<(String, Option<String>)> = vec![
             ("echo pwn > .git/hooks/pre-commit".to_string(), None),
             ("echo '[core]' >> .git/config".to_string(), None),
+            ("git config user.name foo".to_string(), None),
+            ("git config alias.st '!id'".to_string(), None),
+            ("git -C repo config alias.st '!id'".to_string(), None),
+            ("git --no-pager config --list".to_string(), None),
+            ("sh -c 'git config user.name foo'".to_string(), None),
             ("cat $HOME/.config".to_string(), None),
             (format!("ls {iso_home_str}"), None),
             ("sudo ls".to_string(), None),
@@ -53756,6 +53939,51 @@ done
             }
         }
         assert_eq!(os_sandbox_events, allowed_commands.len());
+    }
+
+    #[test]
+    fn os_sandbox_command_text_blocks_git_config_subcommand_variants_and_allows_other_git_cmds() {
+        let iso: Vec<String> = Vec::new();
+        for blocked in [
+            "git config user.name foo",
+            "git config alias.st '!id'",
+            "git -C repo config user.name foo",
+            "git -C \"my repo\" config alias.st '!id'",
+            "git -c color.ui=always config --list",
+            "git --no-pager config user.email a@b.c",
+            "git --work-tree /tmp/wt config user.name foo",
+            "git \"con\"\"fig\" user.name foo",
+            "git \\config user.name foo",
+            "git 2>&1 config user.name foo",
+            "git > /dev/null config user.name foo",
+            "/usr/bin/git config user.name foo",
+            "/usr/lib/git-core/git-config user.name foo",
+            "sh -c 'git config user.name foo'",
+            "sh -c 'git -C \"my repo\" config alias.st \"!id\"'",
+            "echo ok && git config core.editor vim",
+            "git -C config config --list",
+        ] {
+            assert!(
+                !os_sandbox_command_text_is_safe(blocked, &iso),
+                "expected git config command `{blocked}` to be blocked"
+            );
+        }
+
+        for allowed in [
+            "git status 2>&1 || true",
+            "git diff",
+            "git diff src/config.rs",
+            "git log -n 10 -- config.toml",
+            "git add config.toml",
+            "git commit -m 'update config'",
+            "git -C config status",
+            "git show HEAD:config.toml",
+        ] {
+            assert!(
+                os_sandbox_command_text_is_safe(allowed, &iso),
+                "expected normal git command `{allowed}` to be allowed"
+            );
+        }
     }
 
     #[tokio::test]
