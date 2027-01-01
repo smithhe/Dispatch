@@ -569,9 +569,12 @@ export function ShellLayout() {
           case "turn_queued":
           case "turn_started":
           case "turn_completed":
+            schedulePresenceRefresh();
+            break;
           case "turn_failed":
           case "turn_interrupted":
           case "turn_cancelled":
+            scheduleCommsRoomsRefresh();
             schedulePresenceRefresh();
             break;
           case "room_created":

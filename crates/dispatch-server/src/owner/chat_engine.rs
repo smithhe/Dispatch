@@ -5141,17 +5141,42 @@ fn map_cancel_decision_card_result(res: Result<(), OwnerError>) -> CancelApprova
 
 impl EngineChatApprovalBridge {
     async fn renew_worker_token(&self) {
-        if let Some(ref token_id) = self.worker_token_id {
-            let _ = self
+        let Some(ref token_id) = self.worker_token_id else {
+            return;
+        };
+        const RETRY_BACKOFFS_MS: [Option<u64>; 3] = [Some(50), Some(100), None];
+        for (attempt, backoff_ms) in RETRY_BACKOFFS_MS.into_iter().enumerate() {
+            match self
                 .auth
                 .extend_worker_token_expiry(token_id, EPHEMERAL_CHAT_MCP_TOKEN_TTL_SECS)
-                .await;
+                .await
+            {
+                Ok(_) => return,
+                Err(err) => {
+                    tracing::warn!(
+                        org_id = %self.org_id,
+                        session_id = %self.session.id,
+                        turn_id = %self.turn_id,
+                        token_id = %token_id,
+                        attempt = attempt + 1,
+                        error = ?err,
+                        "failed to renew ephemeral chat worker token expiry"
+                    );
+                    let Some(delay_ms) = backoff_ms else {
+                        return;
+                    };
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+            }
         }
     }
 
     fn spawn_worker_token_heartbeat(&self) -> Option<oneshot::Sender<()>> {
         let token_id = self.worker_token_id.clone()?;
         let auth = self.auth.clone();
+        let org_id = self.org_id.clone();
+        let session_id = self.session.id.clone();
+        let turn_id = self.turn_id.clone();
         let interval = self.token_renew_interval.max(Duration::from_millis(10));
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         tokio::spawn(async move {
@@ -5172,8 +5197,19 @@ impl EngineChatApprovalBridge {
                                 EPHEMERAL_CHAT_MCP_TOKEN_TTL_SECS,
                             ) => res,
                         };
-                        if matches!(res, Ok(false)) {
-                            break;
+                        match res {
+                            Ok(true) => {}
+                            Ok(false) => break,
+                            Err(err) => {
+                                tracing::warn!(
+                                    org_id = %org_id,
+                                    session_id = %session_id,
+                                    turn_id = %turn_id,
+                                    token_id = %token_id,
+                                    error = ?err,
+                                    "failed to renew ephemeral chat worker token expiry on heartbeat"
+                                );
+                            }
                         }
                     }
                 }
@@ -9059,5 +9095,226 @@ mod tests {
                 .await,
             Err(crate::auth::AuthError::Unauthorized)
         ));
+    }
+
+    #[tokio::test]
+    async fn chat_approval_bridge_retries_worker_token_renewal_on_transient_errors() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct FlakyExtendWorkerTokenStore {
+            inner: crate::auth::InMemoryWorkerTokenStore,
+            fail_remaining: StdMutex<usize>,
+            extend_calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::auth::WorkerTokenStore for FlakyExtendWorkerTokenStore {
+            async fn insert(
+                &self,
+                record: crate::auth::WorkerTokenRecord,
+            ) -> Result<(), crate::auth::AuthStoreError> {
+                self.inner.insert(record).await
+            }
+
+            async fn find_by_token_hash(
+                &self,
+                token_hash: &[u8; 32],
+            ) -> Result<Option<crate::auth::WorkerTokenRecord>, crate::auth::AuthStoreError>
+            {
+                self.inner.find_by_token_hash(token_hash).await
+            }
+
+            async fn find_by_id(
+                &self,
+                token_id: &CredentialId,
+            ) -> Result<Option<crate::auth::WorkerTokenRecord>, crate::auth::AuthStoreError>
+            {
+                self.inner.find_by_id(token_id).await
+            }
+
+            async fn revoke(
+                &self,
+                token_id: &CredentialId,
+                revoked_at: chrono::DateTime<Utc>,
+            ) -> Result<bool, crate::auth::AuthStoreError> {
+                self.inner.revoke(token_id, revoked_at).await
+            }
+
+            async fn extend_expiry(
+                &self,
+                token_id: &CredentialId,
+                new_expires_at: chrono::DateTime<Utc>,
+            ) -> Result<bool, crate::auth::AuthStoreError> {
+                self.extend_calls.fetch_add(1, Ordering::SeqCst);
+                let should_fail = {
+                    let mut rem = self.fail_remaining.lock().unwrap();
+                    if *rem > 0 {
+                        *rem -= 1;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_fail {
+                    return Err(crate::auth::AuthStoreError::Storage(
+                        "transient db failure".to_string(),
+                    ));
+                }
+                self.inner.extend_expiry(token_id, new_expires_at).await
+            }
+
+            async fn revoke_for_agent(
+                &self,
+                org_id: &OrgId,
+                agent_id: &AgentId,
+                revoked_at: chrono::DateTime<Utc>,
+            ) -> Result<u64, crate::auth::AuthStoreError> {
+                self.inner
+                    .revoke_for_agent(org_id, agent_id, revoked_at)
+                    .await
+            }
+
+            async fn rotate_for_agent(
+                &self,
+                org_id: &OrgId,
+                agent_id: &AgentId,
+                replacement: crate::auth::WorkerTokenRecord,
+                revoked_at: chrono::DateTime<Utc>,
+            ) -> Result<u64, crate::auth::AuthStoreError> {
+                self.inner
+                    .rotate_for_agent(org_id, agent_id, replacement, revoked_at)
+                    .await
+            }
+
+            async fn list_for_agent(
+                &self,
+                org_id: &OrgId,
+                agent_id: &AgentId,
+            ) -> Result<Vec<crate::auth::WorkerTokenRecord>, crate::auth::AuthStoreError>
+            {
+                self.inner.list_for_agent(org_id, agent_id).await
+            }
+
+            async fn purge_expired(
+                &self,
+                now: chrono::DateTime<Utc>,
+            ) -> Result<u64, crate::auth::AuthStoreError> {
+                self.inner.purge_expired(now).await
+            }
+        }
+
+        let backend = Arc::new(InMemoryOwnerBackend::new());
+        let org_id = OrgId::new("org_chat_tok_retry").unwrap();
+        let team_id = TeamId::new("team_chat_tok_retry").unwrap();
+        let agent_id = AgentId::new("ag_chat_tok_retry").unwrap();
+        let sess_id = ChatSessionId::new("csess_tok_retry").unwrap();
+        let turn_id = ChatTurnId::new("cturn_tok_retry").unwrap();
+
+        backend
+            .seed_organization(
+                Organization::new(org_id.clone(), "Token Retry Org", "token-retry-org").unwrap(),
+            )
+            .await
+            .unwrap();
+        backend
+            .seed_team(Team::new(team_id.clone(), org_id.clone(), "Core", "COR").unwrap())
+            .await
+            .unwrap();
+        backend
+            .seed_agent(
+                Agent::new(
+                    agent_id.clone(),
+                    org_id.clone(),
+                    team_id,
+                    "Retry Agent",
+                    "Engineer",
+                    RuntimeKind::Antigravity,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: sess_id.clone(),
+                org_id: org_id.clone(),
+                agent_id: agent_id.clone(),
+                title: "Token retry chat".into(),
+                scope_kind: ChatScopeKind::Workspace,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                repository: None,
+                base_ref: None,
+                pinned: false,
+                autonomy_override: Some(ChatAutonomyMode::ApprovalRequired),
+            })
+            .await
+            .unwrap();
+
+        let base = Utc::now();
+        let clock_now = Arc::new(StdMutex::new(base));
+        let clock_ref = Arc::clone(&clock_now);
+        let clock: crate::auth::Clock = Arc::new(move || *clock_ref.lock().unwrap());
+        let store = Arc::new(FlakyExtendWorkerTokenStore {
+            inner: crate::auth::InMemoryWorkerTokenStore::new(),
+            fail_remaining: StdMutex::new(2),
+            extend_calls: AtomicUsize::new(0),
+        });
+        let cfg = Arc::new(ServerConfig::from_map(&HashMap::new()).unwrap());
+        let auth = AuthService::new(
+            cfg,
+            Arc::new(crate::auth::InMemorySessionStore::new()),
+            store.clone(),
+            crate::auth::AuthPolicy::default(),
+            clock,
+        );
+        let issued = auth
+            .issue_chat_turn_worker_token(
+                org_id.clone(),
+                agent_id,
+                sess_id.clone(),
+                turn_id.clone(),
+                Some("chat-approval-retry".to_string()),
+                Some(EPHEMERAL_CHAT_MCP_TOKEN_TTL_SECS),
+            )
+            .await
+            .unwrap();
+        let token_id = issued.record.token_id.clone();
+        let sess_rec = backend
+            .get_chat_session(&org_id, &sess_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let bridge = EngineChatApprovalBridge {
+            engine: ChatRuntimeEngine::new(
+                HarnessProviderRegistry::new(),
+                Arc::new(NoopChatWorktreeManager),
+            ),
+            backend: Arc::clone(&backend) as Arc<dyn OwnerBackend>,
+            auth: auth.clone(),
+            ai_service: WorkspaceAiService::unconfigured(),
+            org_id,
+            session: sess_rec,
+            turn_id,
+            worker_token_id: Some(token_id.clone()),
+            token_renew_interval: Duration::from_secs(60),
+        };
+
+        *clock_now.lock().unwrap() = base + chrono::Duration::seconds(1000);
+        assert!(bridge.on_approval_wait_finished().await);
+        assert_eq!(
+            store.extend_calls.load(Ordering::SeqCst),
+            3,
+            "renew_worker_token must retry transient failures up to 3 attempts"
+        );
+        let authed = auth
+            .authenticate_worker_token(issued.bearer_token.expose())
+            .await
+            .expect("token must be renewed once 3rd retry succeeds");
+        assert_eq!(
+            authed.expires_at,
+            base + chrono::Duration::seconds(1000 + EPHEMERAL_CHAT_MCP_TOKEN_TTL_SECS)
+        );
     }
 }

@@ -280,6 +280,20 @@ function renderWorkspace(path: string) {
         }),
       );
     },
+    emitRoomTurn(
+      event_type: "turn_failed" | "turn_interrupted" | "turn_cancelled",
+      payload: Record<string, unknown> = {},
+    ) {
+      act(() =>
+        commsStreams.at(-1)!.onEvent({
+          org_id: ORG_ID,
+          room_id: "room_2",
+          event_type,
+          payload_json: payload,
+          created_at: "2026-12-27T18:06:00Z",
+        }),
+      );
+    },
     /** Escalates a room and adds an Inbox item, announced over the live stream. */
     escalateRoom() {
       state.inboxCount += 1;
@@ -752,6 +766,40 @@ describe("Pending approvals", () => {
       decision_card_id: "card_1",
       approved: true,
     });
+    await waitFor(() => {
+      expect(sectionTab("Rooms")).toHaveTextContent(/^Rooms$/);
+      expect(screen.queryByText("Needs approval")).toBeNull();
+    }, live);
+  });
+
+  it("clears the sidebar Chat badge when a room turn with a pending approval fails abnormally", async () => {
+    const shell = renderWorkspace("/dashboard");
+    await shell.streamsOpen();
+    expect(chatLink()).toHaveTextContent(/^Chat$/);
+
+    shell.updateRoom({ pending_approval_count: 1 });
+    shell.emitRoomApproval("approval_requested", { decision_card_id: "card_fail_1" });
+    await waitFor(() => expect(chatLink()).toHaveTextContent(/^Chat1$/), live);
+
+    shell.updateRoom({ pending_approval_count: 0 });
+    shell.emitRoomTurn("turn_failed", { turn_id: "turn_fail_1" });
+    await waitFor(() => expect(chatLink()).toHaveTextContent(/^Chat$/), live);
+  });
+
+  it("clears the Rooms tab badge when a room turn with a pending approval is interrupted", async () => {
+    const shell = renderWorkspace("/comms?room=room_1");
+    await shell.streamsOpen();
+    await screen.findByRole("heading", { name: "Release sync" });
+
+    shell.updateRoom({ pending_approval_count: 1 });
+    shell.emitRoomApproval("approval_requested", { decision_card_id: "card_int_1" });
+    await waitFor(() => {
+      expect(sectionTab("Rooms")).toHaveTextContent(/^Rooms1$/);
+      expect(within(roomRow()).getByText("Needs approval")).toBeInTheDocument();
+    }, live);
+
+    shell.updateRoom({ pending_approval_count: 0 });
+    shell.emitRoomTurn("turn_interrupted", { turn_id: "turn_int_1" });
     await waitFor(() => {
       expect(sectionTab("Rooms")).toHaveTextContent(/^Rooms$/);
       expect(screen.queryByText("Needs approval")).toBeNull();
