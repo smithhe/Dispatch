@@ -197,6 +197,16 @@ mod linux {
         }
     }
 
+    /// Returns `true` when `landlock_create_ruleset` failed with an `errno` indicating that
+    /// Landlock is unavailable in this kernel or blocked by container/systemd seccomp policy
+    /// rather than an unexpected argument or runtime error.
+    pub(super) fn is_landlock_unsupported_errno(errno: i32) -> bool {
+        matches!(
+            errno,
+            libc::ENOSYS | libc::EOPNOTSUPP | libc::EPERM | libc::EACCES
+        )
+    }
+
     pub(super) fn probe_landlock_abi() -> io::Result<Option<u32>> {
         #[allow(unsafe_code)]
         // SAFETY: Querying Landlock ABI version with NULL attr, size 0, and
@@ -211,10 +221,10 @@ mod linux {
         };
         if raw_abi < 0 {
             let err = io::Error::last_os_error();
-            if matches!(
-                err.raw_os_error(),
-                Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP)
-            ) {
+            if err
+                .raw_os_error()
+                .is_some_and(is_landlock_unsupported_errno)
+            {
                 return Ok(None);
             }
             return Err(err);
@@ -389,9 +399,10 @@ mod linux {
     /// Returns:
     /// - `Ok(Some(PreparedLandlockSandbox))` when Landlock ABI >= 3 is supported and the ruleset
     ///   is ready.
-    /// - `Ok(None)` when the kernel reports Landlock is unsupported (`ENOSYS` / `EOPNOTSUPP`) or
-    ///   reports an ABI version below [`super::MIN_WORKSPACE_SANDBOX_LANDLOCK_ABI`], so callers
-    ///   fail closed cleanly to the static command verifier.
+    /// - `Ok(None)` when the kernel reports Landlock is unsupported or blocked by seccomp policy
+    ///   (`ENOSYS` / `EOPNOTSUPP` / `EPERM` / `EACCES`) or reports an ABI version below
+    ///   [`super::MIN_WORKSPACE_SANDBOX_LANDLOCK_ABI`], so callers fail closed cleanly to the
+    ///   static command verifier.
     /// - `Err(io::Error)` on invalid arguments (e.g. empty `writable_dirs` or `/`) or unexpected
     ///   OS/kernel errors.
     pub fn prepare_linux_landlock_workspace_sandbox(
@@ -633,9 +644,26 @@ mod tests {
     use std::process::Command;
 
     use super::{
-        MIN_WORKSPACE_SANDBOX_LANDLOCK_ABI, OsSandboxProbeStatus, linux::open_o_path_dir_nofollow,
+        MIN_WORKSPACE_SANDBOX_LANDLOCK_ABI, OsSandboxProbeStatus,
+        linux::{is_landlock_unsupported_errno, open_o_path_dir_nofollow},
         prepare_linux_landlock_workspace_sandbox, probe_os_sandbox,
     };
+
+    #[test]
+    fn landlock_unsupported_errno_classifies_seccomp_and_unsupported_separately_from_hard_errors() {
+        for errno in [libc::ENOSYS, libc::EOPNOTSUPP, libc::EPERM, libc::EACCES] {
+            assert!(
+                is_landlock_unsupported_errno(errno),
+                "errno {errno} should be treated as Landlock unsupported/blocked"
+            );
+        }
+        for errno in [libc::EINVAL, libc::EBADF, libc::ELOOP] {
+            assert!(
+                !is_landlock_unsupported_errno(errno),
+                "errno {errno} should remain a hard error"
+            );
+        }
+    }
 
     #[test]
     fn landlock_rejects_root_as_writable_dir() {
