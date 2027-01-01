@@ -30,6 +30,19 @@ const HOST_OUTBOUND_CHANNEL_CAPACITY: usize = 256;
 const TURN_EVENT_DELIVERY_TIMEOUT: Duration = Duration::from_millis(250);
 const TURN_APPROVAL_DELIVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Negotiated `SessionNativeCompact` RPC support state for a remote host tunnel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostNativeCompactSupport {
+    /// Host currently has no active tunnel connection.
+    Offline,
+    /// Host tunnel is connected, awaiting its initial `Hello` capability handshake.
+    Handshaking,
+    /// Host advertised `supports_native_compact_rpc: true` in `Hello`.
+    Supported,
+    /// Host completed `Hello` without `SessionNativeCompact` RPC support.
+    Unsupported,
+}
+
 /// Live metadata tracked for an active remote host tunnel connection.
 #[derive(Debug, Clone)]
 pub struct LiveHostMetadata {
@@ -39,7 +52,8 @@ pub struct LiveHostMetadata {
     pub arch: Option<String>,
     pub daemon_version: Option<String>,
     pub installed_runtimes: InstalledRuntimesSummary,
-    pub supports_native_compact_rpc: bool,
+    /// `None` until the daemon's initial `Hello` frame is processed, then `Some(flag)`.
+    pub supports_native_compact_rpc: Option<bool>,
     pub connected_at: DateTime<Utc>,
     pub last_seen_at: DateTime<Utc>,
 }
@@ -252,14 +266,22 @@ impl HostRegistry {
             .map(|c| c.metadata.clone())
     }
 
-    /// Returns whether `host_id` advertised `SessionNativeCompact` RPC support in `Hello`,
-    /// or `None` if the host is currently offline.
-    pub fn host_supports_native_compact_rpc(&self, host_id: &HostId) -> Option<bool> {
-        self.inner
+    /// Returns the negotiated `SessionNativeCompact` RPC support state for `host_id`:
+    /// `Offline` if disconnected, `Handshaking` if connected before `Hello`, or
+    /// `Supported`/`Unsupported` once `Hello` has been processed.
+    pub fn host_supports_native_compact_rpc(&self, host_id: &HostId) -> HostNativeCompactSupport {
+        match self
+            .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(host_id)
             .map(|c| c.metadata.supports_native_compact_rpc)
+        {
+            None => HostNativeCompactSupport::Offline,
+            Some(None) => HostNativeCompactSupport::Handshaking,
+            Some(Some(true)) => HostNativeCompactSupport::Supported,
+            Some(Some(false)) => HostNativeCompactSupport::Unsupported,
+        }
     }
 
     /// Updates live metadata & heartbeat timestamp upon receiving a `Hello` or `Ping`/`Pong`.
@@ -286,7 +308,7 @@ impl HostRegistry {
                 conn.metadata.daemon_version = presence.daemon_version;
             }
             conn.metadata.installed_runtimes = presence.installed_runtimes;
-            conn.metadata.supports_native_compact_rpc = presence.supports_native_compact_rpc;
+            conn.metadata.supports_native_compact_rpc = Some(presence.supports_native_compact_rpc);
             conn.metadata.last_seen_at = Utc::now();
         }
     }

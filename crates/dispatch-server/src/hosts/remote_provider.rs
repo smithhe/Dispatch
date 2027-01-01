@@ -26,7 +26,9 @@ use super::protocol::{
     HostRpcErrorCode, HostRpcRequest, HostRpcResponse, RemoteCancelApprovalOutcome,
     RemoteMcpBridgePayload, RemoteTurnStartPayload, TunnelFrame,
 };
-use super::registry::{HostRegistry, HostRegistryError, InboundTurnApprovalMessage};
+use super::registry::{
+    HostNativeCompactSupport, HostRegistry, HostRegistryError, InboundTurnApprovalMessage,
+};
 
 const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_TURN_RPC_TIMEOUT_GRACE: Duration = Duration::from_secs(15);
@@ -1012,13 +1014,22 @@ impl HarnessProvider for RemoteHostHarnessProvider {
             .registry
             .host_supports_native_compact_rpc(&self.config.host_id)
         {
-            Some(true) => {}
-            Some(false) => {
+            HostNativeCompactSupport::Supported => {}
+            HostNativeCompactSupport::Unsupported => {
                 return Err(ChatProviderError::UnsupportedCapability(
                     "session_native_compact_rpc",
                 ));
             }
-            None => {
+            HostNativeCompactSupport::Handshaking => {
+                return Err(ChatProviderError::Unavailable {
+                    reason: format!(
+                        "Assigned host `{}` is still completing its tunnel handshake; retry context compaction momentarily.",
+                        self.config.host_name
+                    ),
+                    retryable: true,
+                });
+            }
+            HostNativeCompactSupport::Offline => {
                 return Err(ChatProviderError::Unavailable {
                     reason: format!(
                         "Assigned host `{}` is currently offline. Check Settings → Hosts to reconnect it.",
@@ -1077,9 +1088,9 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                 ..
             }) if {
                 let lower = message.to_ascii_lowercase();
-                lower.contains("session_native_compact")
-                    || lower.contains("sessionnativecompact")
-                    || lower.contains("unknown variant")
+                lower.contains("unknown variant")
+                    && (lower.contains("session_native_compact")
+                        || lower.contains("sessionnativecompact"))
             } =>
             {
                 Err(ChatProviderError::UnsupportedCapability("compact_session"))
@@ -1209,7 +1220,7 @@ mod tests {
                 arch: Some("x86_64".to_string()),
                 daemon_version: Some("0.1.0".to_string()),
                 installed_runtimes: InstalledRuntimesSummary::default(),
-                supports_native_compact_rpc: true,
+                supports_native_compact_rpc: Some(true),
                 connected_at: now,
                 last_seen_at: now,
             },
@@ -1440,7 +1451,7 @@ mod tests {
                 arch: Some("x86_64".to_string()),
                 daemon_version: Some("0.1.0".to_string()),
                 installed_runtimes: InstalledRuntimesSummary::default(),
-                supports_native_compact_rpc: true,
+                supports_native_compact_rpc: Some(true),
                 connected_at: now,
                 last_seen_at: now,
             },
@@ -1797,7 +1808,7 @@ mod tests {
                 arch: Some("x86_64".to_string()),
                 daemon_version: Some("0.1.0".to_string()),
                 installed_runtimes: InstalledRuntimesSummary::default(),
-                supports_native_compact_rpc: true,
+                supports_native_compact_rpc: Some(true),
                 connected_at: now,
                 last_seen_at: now,
             },
@@ -2061,7 +2072,7 @@ mod tests {
                 arch: Some("x86_64".to_string()),
                 daemon_version: Some("0.1.0".to_string()),
                 installed_runtimes: InstalledRuntimesSummary::default(),
-                supports_native_compact_rpc: true,
+                supports_native_compact_rpc: Some(true),
                 connected_at: now,
                 last_seen_at: now,
             },
@@ -2383,7 +2394,7 @@ mod tests {
                 arch: Some("x86_64".to_string()),
                 daemon_version: Some("0.1.0".to_string()),
                 installed_runtimes: InstalledRuntimesSummary::default(),
-                supports_native_compact_rpc: true,
+                supports_native_compact_rpc: Some(true),
                 connected_at: now,
                 last_seen_at: now,
             },
@@ -2611,7 +2622,7 @@ mod tests {
                 arch: Some("x86_64".to_string()),
                 daemon_version: Some("0.1.0".to_string()),
                 installed_runtimes: InstalledRuntimesSummary::default(),
-                supports_native_compact_rpc: true,
+                supports_native_compact_rpc: Some(true),
                 connected_at: now,
                 last_seen_at: now,
             },
@@ -2973,7 +2984,7 @@ mod tests {
                 arch: Some("x86_64".to_string()),
                 daemon_version: Some("0.1.0".to_string()),
                 installed_runtimes: InstalledRuntimesSummary::default(),
-                supports_native_compact_rpc: true,
+                supports_native_compact_rpc: Some(true),
                 connected_at: now,
                 last_seen_at: now,
             },
@@ -3123,6 +3134,54 @@ mod tests {
             h2.await.unwrap().unwrap_err(),
             ChatProviderError::HandleExpired { .. }
         ));
+
+        // 3. An unrelated BadRequest mentioning `unknown variant` WITHOUT `session_native_compact`
+        //    must stay fail-closed (`Unavailable`), NEVER mapping to `UnsupportedCapability`.
+        let cp3 = codex_provider.clone();
+        let org3 = OrgId::new("org_test_remote_cmp").unwrap();
+        let h3 = tokio::spawn(async move {
+            cp3.compact_session(ChatSessionCompactRequest {
+                org_id: org3,
+                session_id: ChatSessionId::new("cses_codex_other_badreq").unwrap(),
+                existing_handle: serde_json::json!({ "thread_id": "thr_3" }),
+                working_directory: None,
+                timeout: Duration::from_secs(5),
+            })
+            .await
+        });
+        let req3_id =
+            match tokio::time::timeout(Duration::from_secs(2), registered.outbound_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                TunnelFrame::RpcRequest { request_id, .. } => request_id,
+                other => panic!("expected RpcRequest, got {other:?}"),
+            };
+        registry
+            .handle_inbound_frame(
+                &host_id,
+                conn_id,
+                TunnelFrame::RpcResponse {
+                    request_id: req3_id,
+                    result: HostRpcResult::Err {
+                        code: HostRpcErrorCode::BadRequest,
+                        message: "unknown variant `other_field`, expected one of ...".to_string(),
+                        partial_text: None,
+                        retryable: false,
+                    },
+                },
+            )
+            .await;
+        let other_err = h3.await.unwrap().unwrap_err();
+        assert!(
+            matches!(
+                other_err,
+                ChatProviderError::Unavailable { ref reason, .. }
+                    if reason.contains("other_field")
+            ),
+            "unrelated BadRequest unknown variant must stay fail-closed as Unavailable, got {other_err:?}"
+        );
     }
 
     #[tokio::test]
@@ -3151,6 +3210,10 @@ mod tests {
         );
 
         // 1. Offline host returns retryable Unavailable without hanging.
+        assert_eq!(
+            registry.host_supports_native_compact_rpc(&host_id),
+            HostNativeCompactSupport::Offline
+        );
         let offline_err = provider
             .compact_session(ChatSessionCompactRequest {
                 org_id: org_id.clone(),
@@ -3169,7 +3232,53 @@ mod tests {
             }
         ));
 
-        // 2. Simulated older `dispatch-host` sends a `Hello` JSON frame omitting
+        // 2. Newly registered host awaiting `Hello` (`supports_native_compact_rpc: None`) MUST
+        //    report `Handshaking` and return retryable `Unavailable` (NOT `UnsupportedCapability`),
+        //    preserving the live Codex handle until capability negotiation completes.
+        let mut registered = registry.register_connection(
+            host_id.clone(),
+            LiveHostMetadata {
+                org_id: org_id.clone(),
+                hostname: None,
+                os: None,
+                arch: None,
+                daemon_version: None,
+                installed_runtimes: InstalledRuntimesSummary::default(),
+                supports_native_compact_rpc: None,
+                connected_at: now,
+                last_seen_at: now,
+            },
+        );
+        assert_eq!(
+            registry.host_supports_native_compact_rpc(&host_id),
+            HostNativeCompactSupport::Handshaking
+        );
+        let handshaking_err = provider
+            .compact_session(ChatSessionCompactRequest {
+                org_id: org_id.clone(),
+                session_id: ChatSessionId::new("cses_handshaking").unwrap(),
+                existing_handle: serde_json::json!({ "thread_id": "thr_hs_1" }),
+                working_directory: None,
+                timeout: Duration::from_secs(60),
+            })
+            .await
+            .expect_err("handshaking host awaiting Hello must return retryable Unavailable");
+        assert!(
+            matches!(
+                handshaking_err,
+                ChatProviderError::Unavailable {
+                    retryable: true,
+                    ..
+                }
+            ),
+            "handshaking host must NOT fall back via UnsupportedCapability, got {handshaking_err:?}"
+        );
+        assert!(
+            registered.outbound_rx.try_recv().is_err(),
+            "must not send SessionNativeCompact frame while awaiting Hello"
+        );
+
+        // 3. Simulated older `dispatch-host` sends a `Hello` JSON frame omitting
         //    `supports_native_compact_rpc` -> defaults to `false`.
         let legacy_hello_json = serde_json::json!({
             "type": "hello",
@@ -3207,20 +3316,6 @@ mod tests {
             "legacy Hello omitting supports_native_compact_rpc must default to false"
         );
 
-        let mut registered = registry.register_connection(
-            host_id.clone(),
-            LiveHostMetadata {
-                org_id: org_id.clone(),
-                hostname: None,
-                os: None,
-                arch: None,
-                daemon_version: None,
-                installed_runtimes: InstalledRuntimesSummary::default(),
-                supports_native_compact_rpc: false,
-                connected_at: now,
-                last_seen_at: now,
-            },
-        );
         registry.update_metadata(
             &host_id,
             registered.connection_id,
@@ -3235,7 +3330,7 @@ mod tests {
         );
         assert_eq!(
             registry.host_supports_native_compact_rpc(&host_id),
-            Some(false)
+            HostNativeCompactSupport::Unsupported
         );
 
         // 0ms immediate fallback: MUST return UnsupportedCapability("session_native_compact_rpc")

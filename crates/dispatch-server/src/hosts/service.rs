@@ -4246,7 +4246,7 @@ mod tests {
                 arch: Some("x86_64".to_string()),
                 daemon_version: Some("0.1.0".to_string()),
                 installed_runtimes: InstalledRuntimesSummary::default(),
-                supports_native_compact_rpc: true,
+                supports_native_compact_rpc: Some(true),
                 connected_at: now,
                 last_seen_at: now,
             },

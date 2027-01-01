@@ -1873,6 +1873,7 @@ impl ChatRuntimeEngine {
             compacted_at,
             summary: Some(compaction_summary),
             compacted_through_message_seq,
+            preserve_runtime_handle: native_compaction.is_some(),
         };
         let persisted = owner
             .backend()
@@ -4133,6 +4134,12 @@ impl ChatRuntimeEngine {
                 .map(str::to_string)
         });
         let compacted_at_ts = latest_compaction.as_ref().map(|ev| ev.created_at);
+        let latest_compaction_preserves_handle = latest_compaction.as_ref().is_some_and(|ev| {
+            ev.payload_json
+                .get("preserve_runtime_handle")
+                .and_then(Value::as_bool)
+                == Some(true)
+        });
 
         let mut history: Vec<(String, String)> = Vec::new();
         if let Some(summary_text) = compacted_summary {
@@ -4359,7 +4366,8 @@ impl ChatRuntimeEngine {
             .flatten()
         {
             Some(h) if h.runtime_kind == runtime_kind => {
-                let stale_pre_compaction = compacted_at_ts.is_some_and(|ts| h.updated_at <= ts);
+                let stale_pre_compaction = !latest_compaction_preserves_handle
+                    && compacted_at_ts.is_some_and(|ts| h.updated_at <= ts);
                 if stale_pre_compaction {
                     let _ = backend.delete_chat_runtime_handle(org_id, session_id).await;
                     None
@@ -5543,6 +5551,7 @@ fn sanitize_chat_event(
             compacted_at,
             summary,
             compacted_through_message_seq,
+            preserve_runtime_handle,
         } => (
             ChatTurnEvent::ContextCompacted {
                 used_tokens,
@@ -5550,6 +5559,7 @@ fn sanitize_chat_event(
                 compacted_at,
                 summary: summary.map(|s| redact(&s, 2400)),
                 compacted_through_message_seq,
+                preserve_runtime_handle,
             },
             false,
         ),
@@ -9934,5 +9944,197 @@ mod tests {
             latest_compacted.created_at
         );
         assert_eq!(refreshed.handle_json["gen"], 3);
+    }
+
+    #[tokio::test]
+    async fn native_compaction_failed_handle_upsert_does_not_delete_handle_on_next_turn() {
+        use crate::runtime::{
+            ChatSessionCompactOutput, HarnessCapabilities, MockCompactBehavior,
+            MockHarnessProvider, MockTurnBehavior,
+        };
+
+        let backend = Arc::new(InMemoryOwnerBackend::new());
+        let org_id = OrgId::new("org_cmp_keep_hdl").unwrap();
+        let team_id = TeamId::new("team_cmp_keep_hdl").unwrap();
+        let agent_id = AgentId::new("ag_cmp_keep_hdl").unwrap();
+        let sid = ChatSessionId::new("csess_cmp_keep_hdl").unwrap();
+
+        backend
+            .seed_organization(
+                Organization::new(org_id.clone(), "Keep Handle Org", "keep-handle-org").unwrap(),
+            )
+            .await
+            .unwrap();
+        backend
+            .seed_team(Team::new(team_id.clone(), org_id.clone(), "Core", "COR").unwrap())
+            .await
+            .unwrap();
+        backend
+            .seed_agent(
+                Agent::new(
+                    agent_id.clone(),
+                    org_id.clone(),
+                    team_id,
+                    "Codex Agent",
+                    "Engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: sid.clone(),
+                org_id: org_id.clone(),
+                agent_id: agent_id.clone(),
+                title: "Preserve Handle On Upsert Failure".into(),
+                scope_kind: ChatScopeKind::Workspace,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                repository: None,
+                base_ref: None,
+                pinned: false,
+                autonomy_override: None,
+            })
+            .await
+            .unwrap();
+        let initial_handle = json!({ "provider": "codex", "thread_id": "thr_keep_after_err" });
+        backend
+            .upsert_chat_runtime_handle(&AgentChatRuntimeHandleRecord {
+                org_id: org_id.clone(),
+                session_id: sid.clone(),
+                runtime_kind: RuntimeKind::Codex,
+                handle_json: initial_handle.clone(),
+                updated_at: Utc::now() - chrono::Duration::seconds(30),
+            })
+            .await
+            .unwrap();
+
+        let mock = Arc::new(MockHarnessProvider::new(
+            RuntimeKind::Codex,
+            HarnessCapabilities {
+                supports_streaming: true,
+                supports_session_resume: true,
+                supports_mcp: true,
+                supports_steer: true,
+                supports_interrupt: true,
+                supports_worktree_edits: true,
+                supports_native_compact: true,
+            },
+        ));
+        mock.push_compact_behavior(MockCompactBehavior::Succeed(ChatSessionCompactOutput {
+            updated_handle: Some(initial_handle.clone()),
+            used_tokens: Some(8_000),
+            max_tokens: Some(200_000),
+        }));
+        mock.push_behavior(MockTurnBehavior::Complete {
+            events: Vec::new(),
+            final_text: "Resumed compacted thread cleanly.".to_string(),
+            model: Some("codex-test".to_string()),
+            new_handle: Some(initial_handle.clone()),
+            delay: Duration::ZERO,
+        });
+
+        let mut reg = HarnessProviderRegistry::new();
+        reg.register(mock.clone());
+        let engine = ChatRuntimeEngine::new(reg, Arc::new(NoopChatWorktreeManager));
+        let cfg = Arc::new(ServerConfig::from_map(&HashMap::new()).unwrap());
+        let owner = OwnerService::new(Arc::clone(&backend) as Arc<dyn OwnerBackend>, cfg.clone());
+        let auth = AuthService::new(
+            cfg,
+            Arc::new(crate::auth::InMemorySessionStore::new()),
+            Arc::new(crate::auth::InMemoryWorkerTokenStore::new()),
+            crate::auth::AuthPolicy::default(),
+            Arc::new(Utc::now),
+        );
+        let ai_service = WorkspaceAiService::unconfigured();
+
+        // Fail handle upsert during native compaction: event is persisted with
+        // `preserve_runtime_handle: true`, leaving `handle.updated_at <= event.created_at`.
+        backend.set_fail_chat_runtime_handle_upserts(true).await;
+        let err = engine
+            .compact_session(&owner, Some(org_id.as_str()), &sid)
+            .await
+            .expect_err("failed handle upsert must propagate error");
+        assert!(matches!(err, OwnerError::Internal));
+
+        let events = backend
+            .list_chat_telemetry_events(&org_id, &sid)
+            .await
+            .unwrap();
+        let compacted_ev = events
+            .iter()
+            .rev()
+            .find(|e| e.event_type == "context_compacted")
+            .expect("context_compacted event persisted");
+        assert_eq!(
+            compacted_ev.payload_json.get("preserve_runtime_handle"),
+            Some(&json!(true)),
+            "native context_compacted event must set preserve_runtime_handle: true"
+        );
+        let stored_before_turn = backend
+            .get_chat_runtime_handle(&org_id, &sid)
+            .await
+            .unwrap()
+            .expect("handle must still exist");
+        assert!(
+            stored_before_turn.updated_at <= compacted_ev.created_at,
+            "precondition: handle updated_at is older than context_compacted event"
+        );
+
+        // Storage recovers before the next turn: the next turn MUST NOT delete the handle and
+        // MUST pass the compacted handle to `run_turn` for clean resumption!
+        backend.set_fail_chat_runtime_handle_upserts(false).await;
+        let submitted = engine
+            .submit_turn(
+                &owner,
+                &auth,
+                &ai_service,
+                Some(org_id.as_str()),
+                &sid,
+                CreateChatTurnRequest {
+                    content: "Continue after compaction".to_string(),
+                    mode: ChatTurnMode::Send,
+                },
+            )
+            .await
+            .expect("submit_turn must succeed");
+
+        let turn_id = submitted.turn.id;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let turn = backend
+                .get_chat_turn(&org_id, &sid, &turn_id)
+                .await
+                .unwrap()
+                .expect("turn exists");
+            if turn.status == ChatTurnStatus::Completed {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for turn completion; last status = {:?}",
+                turn.status
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let calls = mock.calls();
+        assert_eq!(calls.len(), 1, "expected exactly one provider turn call");
+        assert_eq!(
+            calls[0].existing_handle.as_ref(),
+            Some(&initial_handle),
+            "subsequent turn must resume the preserved compacted handle instead of deleting it"
+        );
+        assert!(
+            backend
+                .get_chat_runtime_handle(&org_id, &sid)
+                .await
+                .unwrap()
+                .is_some(),
+            "persisted runtime handle must remain intact"
+        );
     }
 }

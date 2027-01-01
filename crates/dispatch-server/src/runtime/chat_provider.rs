@@ -131,6 +131,8 @@ pub enum ChatTurnEvent {
         summary: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         compacted_through_message_seq: Option<i64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        preserve_runtime_handle: bool,
     },
     SubAgentUpdated {
         sub_agent_id: String,
@@ -4913,12 +4915,14 @@ pub fn sanitize_provider_event(ev: ChatTurnEvent, secrets: &[&str]) -> ChatTurnE
             compacted_at,
             summary,
             compacted_through_message_seq,
+            preserve_runtime_handle,
         } => ChatTurnEvent::ContextCompacted {
             used_tokens,
             max_tokens,
             compacted_at,
             summary: summary.map(|s| sanitize_provider_text(&s, secrets)),
             compacted_through_message_seq,
+            preserve_runtime_handle,
         },
         ChatTurnEvent::SubAgentUpdated {
             sub_agent_id,
@@ -21143,29 +21147,55 @@ impl HarnessProvider for CodexChatProvider {
         )
         .await?;
 
+        const COMPACT_UNCORRELATED_GRACE: Duration = Duration::from_millis(300);
+
         let mut compact_rpc_acked = false;
         let mut compact_turn_id: Option<String> = None;
+        let mut compact_turn_id_authoritative = false;
         let mut saw_compaction_marker = false;
         let mut buffered_turn_outcomes: HashMap<Option<String>, Result<(), ChatProviderError>> =
             HashMap::new();
         let mut buffered_token_usage: HashMap<Option<String>, (u64, Option<u64>)> = HashMap::new();
         let mut post_ack_uncorrelated_failure: Option<ChatProviderError> = None;
+        let mut grace_deadline: Option<tokio::time::Instant> = None;
 
         let compact_outcome: Result<(), ChatProviderError> = loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if compact_turn_id.is_some() {
+                grace_deadline = None;
+            } else if compact_rpc_acked
+                && (saw_compaction_marker || post_ack_uncorrelated_failure.is_some())
+                && grace_deadline.is_none()
+            {
+                grace_deadline =
+                    Some((tokio::time::Instant::now() + COMPACT_UNCORRELATED_GRACE).min(deadline));
+            }
+
+            let effective_deadline = grace_deadline.map_or(deadline, |g| g.min(deadline));
+            let remaining =
+                effective_deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
+                if compact_rpc_acked && compact_turn_id.is_none() {
+                    if saw_compaction_marker {
+                        break Ok(());
+                    }
+                    if let Some(err) = post_ack_uncorrelated_failure.take() {
+                        break Err(err);
+                    }
+                }
                 break Err(ChatProviderError::Unavailable {
                     reason: "codex compaction timed out".to_string(),
                     retryable: true,
                 });
             }
-            match timeout(remaining, ws.next()).await {
+            match tokio::time::timeout_at(effective_deadline, ws.next()).await {
                 Err(_) => {
-                    if compact_rpc_acked
-                        && compact_turn_id.is_none()
-                        && let Some(err) = post_ack_uncorrelated_failure.take()
-                    {
-                        break Err(err);
+                    if compact_rpc_acked && compact_turn_id.is_none() {
+                        if saw_compaction_marker {
+                            break Ok(());
+                        }
+                        if let Some(err) = post_ack_uncorrelated_failure.take() {
+                            break Err(err);
+                        }
                     }
                     break Err(ChatProviderError::Unavailable {
                         reason: "codex compaction timed out".to_string(),
@@ -21253,7 +21283,11 @@ impl HarnessProvider for CodexChatProvider {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(str::to_string);
-                        set_compact_turn_id_once(&mut compact_turn_id, ack_turn_id);
+                        if let Some(id) = ack_turn_id {
+                            compact_turn_id = Some(id);
+                            compact_turn_id_authoritative = true;
+                            grace_deadline = None;
+                        }
                         if let Some(ref ctid) = compact_turn_id
                             && let Some(res) = buffered_turn_outcomes.remove(&Some(ctid.clone()))
                         {
@@ -21310,43 +21344,53 @@ impl HarnessProvider for CodexChatProvider {
 
                     match method {
                         "turn/started" => {
-                            if set_compact_turn_id_once(
-                                &mut compact_turn_id,
-                                extract_codex_notif_turn_id(&params),
-                            ) && compact_rpc_acked
-                                && let Some(ref ctid) = compact_turn_id
-                                && let Some(res) =
-                                    buffered_turn_outcomes.remove(&Some(ctid.clone()))
+                            if compact_rpc_acked
+                                && compact_turn_id.is_none()
+                                && let Some(id) = extract_codex_notif_turn_id(&params)
                             {
-                                break res;
+                                compact_turn_id = Some(id);
+                                grace_deadline = None;
+                                if let Some(ref ctid) = compact_turn_id
+                                    && let Some(res) =
+                                        buffered_turn_outcomes.remove(&Some(ctid.clone()))
+                                {
+                                    break res;
+                                }
                             }
                         }
                         "item/started" => {
                             if is_codex_context_compaction_item(&params)
-                                && set_compact_turn_id_once(
-                                    &mut compact_turn_id,
-                                    extract_codex_notif_turn_id(&params),
-                                )
-                                && compact_rpc_acked
-                                && let Some(ref ctid) = compact_turn_id
-                                && let Some(res) =
-                                    buffered_turn_outcomes.remove(&Some(ctid.clone()))
+                                && !compact_turn_id_authoritative
+                                && let Some(id) = extract_codex_notif_turn_id(&params)
                             {
-                                break res;
-                            }
-                        }
-                        "item/completed" => {
-                            if is_codex_context_compaction_item(&params) {
-                                saw_compaction_marker = true;
-                                if set_compact_turn_id_once(
-                                    &mut compact_turn_id,
-                                    extract_codex_notif_turn_id(&params),
-                                ) && compact_rpc_acked
+                                compact_turn_id = Some(id);
+                                compact_turn_id_authoritative = true;
+                                grace_deadline = None;
+                                if compact_rpc_acked
                                     && let Some(ref ctid) = compact_turn_id
                                     && let Some(res) =
                                         buffered_turn_outcomes.remove(&Some(ctid.clone()))
                                 {
                                     break res;
+                                }
+                            }
+                        }
+                        "item/completed" => {
+                            if is_codex_context_compaction_item(&params) {
+                                saw_compaction_marker = true;
+                                if !compact_turn_id_authoritative
+                                    && let Some(id) = extract_codex_notif_turn_id(&params)
+                                {
+                                    compact_turn_id = Some(id);
+                                    compact_turn_id_authoritative = true;
+                                    grace_deadline = None;
+                                    if compact_rpc_acked
+                                        && let Some(ref ctid) = compact_turn_id
+                                        && let Some(res) =
+                                            buffered_turn_outcomes.remove(&Some(ctid.clone()))
+                                    {
+                                        break res;
+                                    }
                                 }
                             }
                         }
@@ -21409,6 +21453,8 @@ impl HarnessProvider for CodexChatProvider {
                                         break outcome;
                                     }
                                     buffered_turn_outcomes.insert(notif_turn_id, outcome);
+                                } else if !compact_turn_id_authoritative {
+                                    buffered_turn_outcomes.insert(notif_turn_id, outcome);
                                 }
                             } else {
                                 if compact_rpc_acked && let Err(ref err) = outcome {
@@ -21433,6 +21479,8 @@ impl HarnessProvider for CodexChatProvider {
                                     if compact_rpc_acked {
                                         break outcome;
                                     }
+                                    buffered_turn_outcomes.insert(notif_turn_id, outcome);
+                                } else if !compact_turn_id_authoritative {
                                     buffered_turn_outcomes.insert(notif_turn_id, outcome);
                                 }
                             } else {
@@ -21468,16 +21516,6 @@ impl HarnessProvider for CodexChatProvider {
             max_tokens,
         })
     }
-}
-
-fn set_compact_turn_id_once(slot: &mut Option<String>, candidate: Option<String>) -> bool {
-    if slot.is_none()
-        && let Some(id) = candidate
-    {
-        *slot = Some(id);
-        return true;
-    }
-    false
 }
 
 fn is_codex_context_compaction_item(params: &Value) -> bool {
@@ -55269,6 +55307,7 @@ done
                     "method": "item/completed",
                     "params": {
                         "threadId": "thr_race_1",
+                        "turnId": "turn_race_1",
                         "item": { "id": "c1", "type": "contextCompaction" }
                     }
                 }),
@@ -56146,6 +56185,446 @@ done
                 matches!(err, ChatProviderError::Unavailable { .. }),
                 "`{err_msg}` must map to Unavailable (not HandleExpired), got {err:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_compact_session_resolves_thread_compacted_and_uncorrelated_failure_on_open_ws() {
+        use tokio::net::TcpListener;
+
+        // 1. Server emits `thread/compacted` and keeps the WebSocket open: client must resolve
+        //    cleanly with `Ok` within the bounded ~300ms grace window instead of hanging until
+        //    the outer 10s timeout.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 1, "result": {} })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 2, "result": { "thread": { "id": "thr_open_ok" } } })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 3, "result": {} })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "thread/compacted",
+                        "params": { "threadId": "thr_open_ok" }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                // Keep the WebSocket intentionally open until the client initiates close!
+                let _ = tokio::time::timeout(Duration::from_secs(10), ws.next()).await;
+            });
+
+            let provider = CodexChatProvider::new(
+                CodexAdapterConfig::new(format!("ws://{addr}")).with_enforce_public_ws_ip(false),
+            )
+            .unwrap();
+            let started = std::time::Instant::now();
+            let out = provider
+                .compact_session(ChatSessionCompactRequest {
+                    org_id: OrgId::new("org_open_ok").unwrap(),
+                    session_id: ChatSessionId::new("cses_open_ok").unwrap(),
+                    existing_handle: json!({ "provider": "codex", "thread_id": "thr_open_ok" }),
+                    working_directory: None,
+                    timeout: Duration::from_secs(10),
+                })
+                .await
+                .expect(
+                    "thread/compacted on persistent open WS must resolve Ok after grace deadline",
+                );
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(3),
+                "thread/compacted must resolve within bounded grace window, took {elapsed:?}"
+            );
+            assert_eq!(out.updated_handle.unwrap()["thread_id"], "thr_open_ok");
+            srv.await.unwrap();
+        }
+
+        // 2. Server emits an uncorrelated `turn/failed` (without `turn/started`) and keeps the
+        //    WebSocket open: client must return `Err(Unavailable)` promptly after the bounded
+        //    grace deadline instead of hanging until timeout.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 1, "result": {} })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 2, "result": { "thread": { "id": "thr_open_err" } } })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 3, "result": {} })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/failed",
+                        "params": {
+                            "threadId": "thr_open_err",
+                            "error": "compaction backend overloaded"
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                // Keep the WebSocket intentionally open until the client closes it.
+                let _ = tokio::time::timeout(Duration::from_secs(10), ws.next()).await;
+            });
+
+            let provider = CodexChatProvider::new(
+                CodexAdapterConfig::new(format!("ws://{addr}")).with_enforce_public_ws_ip(false),
+            )
+            .unwrap();
+            let started = std::time::Instant::now();
+            let err = provider
+                .compact_session(ChatSessionCompactRequest {
+                    org_id: OrgId::new("org_open_err").unwrap(),
+                    session_id: ChatSessionId::new("cses_open_err").unwrap(),
+                    existing_handle: json!({ "provider": "codex", "thread_id": "thr_open_err" }),
+                    working_directory: None,
+                    timeout: Duration::from_secs(10),
+                })
+                .await
+                .expect_err("uncorrelated turn/failed on open WS must return Err");
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(3),
+                "uncorrelated turn/failed must resolve within bounded grace window, took {elapsed:?}"
+            );
+            assert!(
+                matches!(
+                    err,
+                    ChatProviderError::Unavailable {
+                        retryable: true,
+                        ref reason
+                    } if reason.contains("compaction backend overloaded")
+                ),
+                "expected uncorrelated failure error, got {err:?}"
+            );
+            srv.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_compact_session_authoritative_turn_id_overrides_stale_pre_ack_turn_started() {
+        use tokio::net::TcpListener;
+
+        // 1. Stale pre-ack `turn/started` + `turn/completed` arrives before `thread/compact/start`
+        //    ack carrying `result.turn.id`: the ack's authoritative turn ID MUST take precedence
+        //    and wait for the real compaction turn's outcome & token usage.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let real_done_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let real_done_sent_srv = Arc::clone(&real_done_sent);
+
+            let srv = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 1, "result": {} })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 2, "result": { "thread": { "id": "thr_auth_1" } } })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await; // thread/compact/start
+
+                // Stale pre-ack turn/started + token usage + turn/completed for an older turn!
+                for frame in [
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/started",
+                        "params": { "threadId": "thr_auth_1", "turn": { "id": "turn_stale_pre" } }
+                    }),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "thread/tokenUsage/updated",
+                        "params": {
+                            "threadId": "thr_auth_1",
+                            "turnId": "turn_stale_pre",
+                            "tokenUsage": {
+                                "last": { "totalTokens": 195_000 },
+                                "modelContextWindow": 200_000
+                            }
+                        }
+                    }),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "thr_auth_1",
+                            "turn": { "id": "turn_stale_pre", "status": "completed" }
+                        }
+                    }),
+                    // Authoritative ack turn ID for the real compaction turn.
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "result": { "turn": { "id": "turn_cmp_auth_ack" } }
+                    }),
+                ] {
+                    ws.send(Message::Text(frame.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "thread/tokenUsage/updated",
+                        "params": {
+                            "threadId": "thr_auth_1",
+                            "turnId": "turn_cmp_auth_ack",
+                            "tokenUsage": {
+                                "last": { "totalTokens": 15_500 },
+                                "modelContextWindow": 200_000
+                            }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                real_done_sent_srv.store(true, Ordering::SeqCst);
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "thr_auth_1",
+                            "turn": { "id": "turn_cmp_auth_ack", "status": "completed" }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+            });
+
+            let provider = CodexChatProvider::new(
+                CodexAdapterConfig::new(format!("ws://{addr}")).with_enforce_public_ws_ip(false),
+            )
+            .unwrap();
+            let out = provider
+                .compact_session(ChatSessionCompactRequest {
+                    org_id: OrgId::new("org_auth_1").unwrap(),
+                    session_id: ChatSessionId::new("cses_auth_1").unwrap(),
+                    existing_handle: json!({ "provider": "codex", "thread_id": "thr_auth_1" }),
+                    working_directory: None,
+                    timeout: Duration::from_secs(5),
+                })
+                .await
+                .expect("compaction must wait for authoritative ack turn ID");
+            assert!(
+                real_done_sent.load(Ordering::SeqCst),
+                "compaction returned prematurely on stale pre-ack turn"
+            );
+            assert_eq!(out.used_tokens, Some(15_500));
+            assert_eq!(out.max_tokens, Some(200_000));
+            srv.await.unwrap();
+        }
+
+        // 2. Stale pre-ack `turn/started` AND a post-ack stray `turn/started` arrive before an
+        //    authoritative `item/started(contextCompaction)` carrying `turnId`: the
+        //    `contextCompaction` item's turn ID MUST override the non-authoritative turn ID and
+        //    return the real compaction turn's outcome & token usage.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let real_done_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let real_done_sent_srv = Arc::clone(&real_done_sent);
+
+            let srv = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 1, "result": {} })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 2, "result": { "thread": { "id": "thr_auth_2" } } })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await; // thread/compact/start
+
+                for frame in [
+                    // Pre-ack stale turn/started + completed (must never latch).
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/started",
+                        "params": { "threadId": "thr_auth_2", "turn": { "id": "turn_pre_stale_2" } }
+                    }),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "thr_auth_2",
+                            "turn": { "id": "turn_pre_stale_2", "status": "completed" }
+                        }
+                    }),
+                    // Ack without turnId.
+                    json!({ "jsonrpc": "2.0", "id": 3, "result": {} }),
+                    // Post-ack non-authoritative generic turn/started for a stray turn.
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/started",
+                        "params": { "threadId": "thr_auth_2", "turn": { "id": "turn_stray_post" } }
+                    }),
+                    // Authoritative contextCompaction item overrides non-authoritative turn_id.
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/started",
+                        "params": {
+                            "threadId": "thr_auth_2",
+                            "turnId": "turn_cmp_auth_item",
+                            "item": { "id": "ic_auth", "type": "contextCompaction" }
+                        }
+                    }),
+                    // Stray turn fails — must be ignored since authoritative ID is turn_cmp_auth_item!
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "thr_auth_2",
+                            "turn": { "id": "turn_stray_post", "status": "failed" }
+                        }
+                    }),
+                ] {
+                    ws.send(Message::Text(frame.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "thread/tokenUsage/updated",
+                        "params": {
+                            "threadId": "thr_auth_2",
+                            "turnId": "turn_cmp_auth_item",
+                            "tokenUsage": {
+                                "last": { "totalTokens": 19_200 },
+                                "modelContextWindow": 258_400
+                            }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                real_done_sent_srv.store(true, Ordering::SeqCst);
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "thr_auth_2",
+                            "turn": { "id": "turn_cmp_auth_item", "status": "completed" }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+            });
+
+            let provider = CodexChatProvider::new(
+                CodexAdapterConfig::new(format!("ws://{addr}")).with_enforce_public_ws_ip(false),
+            )
+            .unwrap();
+            let out = provider
+                .compact_session(ChatSessionCompactRequest {
+                    org_id: OrgId::new("org_auth_2").unwrap(),
+                    session_id: ChatSessionId::new("cses_auth_2").unwrap(),
+                    existing_handle: json!({ "provider": "codex", "thread_id": "thr_auth_2" }),
+                    working_directory: None,
+                    timeout: Duration::from_secs(5),
+                })
+                .await
+                .expect("compaction must wait for authoritative contextCompaction turn ID");
+            assert!(
+                real_done_sent.load(Ordering::SeqCst),
+                "compaction returned prematurely before authoritative contextCompaction turn"
+            );
+            assert_eq!(out.used_tokens, Some(19_200));
+            assert_eq!(out.max_tokens, Some(258_400));
+            srv.await.unwrap();
         }
     }
 }

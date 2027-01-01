@@ -50,8 +50,8 @@ pub use protocol::{
     TunnelFrame, decode_tunnel_frame, encode_tunnel_frame,
 };
 pub use registry::{
-    HostRegistry, HostRegistryError, InboundTurnApprovalMessage, LiveHostMetadata,
-    RegisteredHostConnection, TurnChannelGuard,
+    HostNativeCompactSupport, HostRegistry, HostRegistryError, InboundTurnApprovalMessage,
+    LiveHostMetadata, RegisteredHostConnection, TurnChannelGuard,
 };
 pub use remote_provider::{RemoteHostHarnessProvider, RemoteHostProviderConfig};
 pub use scheduler::{
@@ -546,7 +546,7 @@ pub async fn ws_host_tunnel(
         installed_runtimes: InstalledRuntimesSummary::from_json_value(
             &host_record.installed_runtimes_json,
         ),
-        supports_native_compact_rpc: false,
+        supports_native_compact_rpc: None,
         connected_at: Utc::now(),
         last_seen_at: Utc::now(),
     };
