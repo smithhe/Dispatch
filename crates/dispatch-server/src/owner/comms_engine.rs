@@ -7083,8 +7083,12 @@ impl CommsRoomApprovalBridge {
     }
 
     fn mark_interrupted_and_spawn_interrupt(&self, reason: &'static str) {
-        self.interrupt_flag.store(true, Ordering::SeqCst);
-        if let Ok(mut r) = self.interrupt_reason.lock() {
+        if self.interrupt_flag.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Ok(mut r) = self.interrupt_reason.lock()
+            && r.is_none()
+        {
             *r = Some(reason.to_string());
         }
         let matching_ctrl = {
@@ -7099,7 +7103,9 @@ impl CommsRoomApprovalBridge {
         };
         if let Some(ctrl) = matching_ctrl {
             ctrl.interrupt_flag.store(true, Ordering::SeqCst);
-            if let Ok(mut r) = ctrl.interrupt_reason.lock() {
+            if let Ok(mut r) = ctrl.interrupt_reason.lock()
+                && r.is_none()
+            {
                 *r = Some(reason.to_string());
             }
         }
@@ -7177,15 +7183,7 @@ impl CommsRoomApprovalBridge {
                     turn_id = %self.turn_id,
                     "initial comms turn lease renewal returned false; interrupting turn"
                 );
-                let _ = self
-                    .engine
-                    .interrupt_room_turn_if_active_turn_matches(
-                        &self.org_id,
-                        &self.room.id,
-                        &self.turn_id,
-                        "Turn lease lost before approval wait",
-                    )
-                    .await;
+                self.mark_interrupted_and_spawn_interrupt("Turn lease lost before approval wait");
                 false
             }
             Err(err) => {
@@ -7196,15 +7194,9 @@ impl CommsRoomApprovalBridge {
                     error = ?err,
                     "failed to confirm initial comms turn lease after retries; failing closed"
                 );
-                let _ = self
-                    .engine
-                    .interrupt_room_turn_if_active_turn_matches(
-                        &self.org_id,
-                        &self.room.id,
-                        &self.turn_id,
-                        "Unable to confirm turn lease before approval wait",
-                    )
-                    .await;
+                self.mark_interrupted_and_spawn_interrupt(
+                    "Unable to confirm turn lease before approval wait",
+                );
                 false
             }
         }
@@ -15118,12 +15110,25 @@ mod tests {
                 }
             };
 
+            registry
+                .handle_inbound_frame(
+                    &host_id,
+                    conn_id,
+                    TunnelFrame::TurnApprovalCancel {
+                        approval_id: "happr_deadlock_cas".to_string(),
+                        decision_card_id: Some(card_id.clone()),
+                        resolution: "timed_out".to_string(),
+                        reason: "approval timed out".to_string(),
+                    },
+                )
+                .await;
+
             let engine_for_resolve = engine.clone();
             let org_for_resolve = f.org_id.clone();
             let room_for_resolve = f.room_id.clone();
             let card_for_resolve = card_id.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(15)).await;
+                tokio::time::sleep(Duration::from_millis(40)).await;
                 {
                     let mut map = engine_for_resolve.pending_room_approvals.lock().unwrap();
                     if let Some(entry) =
@@ -15138,19 +15143,6 @@ mod tests {
                     resolution: "approved by owner".to_string(),
                 });
             });
-
-            registry
-                .handle_inbound_frame(
-                    &host_id,
-                    conn_id,
-                    TunnelFrame::TurnApprovalCancel {
-                        approval_id: "happr_deadlock_cas".to_string(),
-                        decision_card_id: Some(card_id.clone()),
-                        resolution: "timed_out".to_string(),
-                        reason: "approval timed out".to_string(),
-                    },
-                )
-                .await;
 
             // Intentionally hold all `TurnInterrupt` RPC requests unanswered until AFTER both
             // `TurnApprovalResponse` (strictly first) and `TurnApprovalCancelAck` (strictly second)
