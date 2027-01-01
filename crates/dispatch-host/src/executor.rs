@@ -798,12 +798,27 @@ impl HostRuntimeExecutor {
         }
     }
 
-    async fn remove_cached_provider_for_agent(&self, agent_id: &AgentId) {
+    async fn remove_cached_provider_for_agent(
+        &self,
+        agent_id: &AgentId,
+        expected_shutdown_epoch: u64,
+        expected_agent_epoch: u64,
+    ) -> Result<(), ResolveProviderError> {
         let removed = {
             let mut cache = self
                 .cached_providers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let current_agent_epoch = cache.agent_epochs.get(agent_id).copied().unwrap_or(0);
+            if cache.shutting_down
+                || cache.shutdown_epoch != expected_shutdown_epoch
+                || current_agent_epoch != expected_agent_epoch
+            {
+                return Err(ResolveProviderError::retryable(
+                    HostRpcErrorCode::Unavailable,
+                    "agent runtime configuration or authentication changed; retry turn",
+                ));
+            }
             let acp_mode_epoch = cache.acp_mode_epochs.entry(agent_id.clone()).or_insert(0);
             *acp_mode_epoch = acp_mode_epoch.saturating_add(1);
             cache.entries.remove(agent_id)
@@ -811,6 +826,7 @@ impl HostRuntimeExecutor {
         if let Some(entry) = removed {
             entry.provider.evict_all_sessions().await;
         }
+        Ok(())
     }
 
     fn snapshot_provider_epochs(
@@ -1023,7 +1039,12 @@ impl HostRuntimeExecutor {
                     )
                     .await;
             }
-            self.remove_cached_provider_for_agent(&req.agent_id).await;
+            self.remove_cached_provider_for_agent(
+                &req.agent_id,
+                snap_shutdown_epoch,
+                snap_agent_epoch,
+            )
+            .await?;
             self.ensure_provider_epochs_current(
                 &req.agent_id,
                 snap_shutdown_epoch,
@@ -1054,7 +1075,12 @@ impl HostRuntimeExecutor {
                     mcp_bin: self.mcp_bin.clone(),
                     ..ManagedCodexConfig::default()
                 };
-                self.remove_cached_provider_for_agent(&req.agent_id).await;
+                self.remove_cached_provider_for_agent(
+                    &req.agent_id,
+                    snap_shutdown_epoch,
+                    snap_agent_epoch,
+                )
+                .await?;
                 let (supervisor, prev) = {
                     let cache = self
                         .cached_providers
@@ -1120,7 +1146,12 @@ impl HostRuntimeExecutor {
                     .map_err(|err| {
                         ResolveProviderError::new(HostRpcErrorCode::Unavailable, err.to_string())
                     })?;
-                self.remove_cached_provider_for_agent(&req.agent_id).await;
+                self.remove_cached_provider_for_agent(
+                    &req.agent_id,
+                    snap_shutdown_epoch,
+                    snap_agent_epoch,
+                )
+                .await?;
                 self.ensure_provider_epochs_current(
                     &req.agent_id,
                     snap_shutdown_epoch,
@@ -1285,7 +1316,12 @@ impl HostRuntimeExecutor {
                     .map_err(|err| {
                         ResolveProviderError::new(HostRpcErrorCode::Unavailable, err.to_string())
                     })?;
-                self.remove_cached_provider_for_agent(&req.agent_id).await;
+                self.remove_cached_provider_for_agent(
+                    &req.agent_id,
+                    snap_shutdown_epoch,
+                    snap_agent_epoch,
+                )
+                .await?;
                 self.ensure_provider_epochs_current(
                     &req.agent_id,
                     snap_shutdown_epoch,
@@ -1361,6 +1397,23 @@ impl HostRuntimeExecutor {
             turn_cards: Arc::clone(&turn_cards),
             turn_id: turn_id.clone(),
         };
+
+        // Re-check `shutting_down` after registering `active_turns` / `active_turn_count` so a
+        // `shutdown()` that began between `resolve_provider_for_turn` and here cannot miss this
+        // turn while draining; returning early drops `_active_turn_guard` cleanly.
+        if self
+            .cached_providers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shutting_down
+        {
+            return HostRpcResult::Err {
+                code: HostRpcErrorCode::Unavailable,
+                message: "dispatch-host is shutting down".to_string(),
+                partial_text: None,
+                retryable: true,
+            };
+        }
 
         let (event_tx, mut event_rx) = mpsc::channel::<ChatTurnEvent>(64);
         let fwd_tx = outbound_tx.clone();
@@ -2601,6 +2654,48 @@ mod tests {
         assert_eq!(stale_acp_err.code, HostRpcErrorCode::Unavailable);
         assert!(stale_acp_err.retryable);
         assert!(executor.cached_providers.lock().unwrap().entries.is_empty());
+
+        // Stale epochs passed to `remove_cached_provider_for_agent` fail closed without bumping
+        // `acp_mode_epochs` or evicting a newer cached entry.
+        let (ep_s3, ep_a3, ep_m3) = executor
+            .snapshot_provider_epochs(&agent_id)
+            .expect("not shutting down");
+        let fresh_evictions = Arc::new(AtomicUsize::new(0));
+        let fresh_provider: Arc<dyn HarnessProvider> =
+            Arc::new(SpyCachedProvider::new(Arc::clone(&fresh_evictions)));
+        executor
+            .cache_agent_acp_provider(&agent_id, ep_s3, ep_a3, ep_m3, fp_a.clone(), fresh_provider)
+            .await
+            .expect("seed before stale remove check");
+        let stale_remove_err = executor
+            .remove_cached_provider_for_agent(&agent_id, ep_s3, ep_a3.saturating_sub(1))
+            .await
+            .expect_err("stale remove_cached_provider_for_agent must fail closed");
+        assert_eq!(stale_remove_err.code, HostRpcErrorCode::Unavailable);
+        assert!(stale_remove_err.retryable);
+        assert_eq!(fresh_evictions.load(Ordering::SeqCst), 0);
+        assert!(
+            executor
+                .cached_providers
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&agent_id)
+        );
+        assert_eq!(
+            executor
+                .cached_providers
+                .lock()
+                .unwrap()
+                .acp_mode_epochs
+                .get(&agent_id)
+                .copied()
+                .unwrap_or(0),
+            ep_m3,
+            "stale remove_cached_provider_for_agent must not bump acp_mode_epochs"
+        );
+        executor.evict_agent_runtime_caches(&agent_id).await;
+        assert_eq!(fresh_evictions.load(Ordering::SeqCst), 1);
 
         // 6. `shutdown()` sets sticky `shutting_down`, bumps `shutdown_epoch`, drains all entries,
         //    awaits `evict_all_sessions`, and fails closed for both pre-shutdown AND post-shutdown
