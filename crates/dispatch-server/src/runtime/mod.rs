@@ -7,6 +7,7 @@ pub mod chat_provider;
 pub mod codex;
 pub mod cursor_cloud;
 pub mod managed_codex;
+pub use dispatch_os_sandbox as os_sandbox;
 pub mod provider_auth;
 pub mod store;
 pub mod supervisor;
@@ -43,6 +44,9 @@ pub use managed_codex::{
     DEFAULT_CODEX_BINARY, DEFAULT_CODEX_SHUTDOWN_GRACE, DEFAULT_CODEX_STARTUP_TIMEOUT,
     ManagedCodexChatProvider, ManagedCodexConfig, ManagedCodexProcess, ManagedCodexSupervisor,
     ManagedCodexTransport, StdManagedCodexTransport,
+};
+pub use os_sandbox::{
+    AcpOsSandboxMode, MIN_WORKSPACE_SANDBOX_LANDLOCK_ABI, OsSandboxProbeStatus, probe_os_sandbox,
 };
 pub use provider_auth::{
     CliCommandOutput, CliCommandSpec, CliLoginSpec, DEFAULT_AUTH_SESSION_TTL,

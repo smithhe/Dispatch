@@ -660,6 +660,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dispatch-os-sandbox"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "dispatch-server"
 version = "0.1.0"
 dependencies = [
@@ -671,6 +680,7 @@ dependencies = [
  "chrono",
  "cookie",
  "dispatch-core",
+ "dispatch-os-sandbox",
  "dotenvy",
  "futures-util",
  "http",
