@@ -8790,7 +8790,7 @@ async fn chat_skills_catalog_compact_subagents_and_multi_turn_snapshot() {
         .create_chat_session(&NewChatSessionInput {
             id: sid_idle.clone(),
             org_id: h.org_a.clone(),
-            agent_id: h.agent_codex.clone(),
+            agent_id: h.agent_cursor.clone(),
             scope_kind: ChatScopeKind::Workspace,
             product_id: None,
             project_id: None,
@@ -8951,8 +8951,8 @@ async fn chat_skills_catalog_compact_subagents_and_multi_turn_snapshot() {
             &dispatch_server::owner::backend::AgentChatRuntimeHandleRecord {
                 org_id: h.org_a.clone(),
                 session_id: sid_idle.clone(),
-                runtime_kind: RuntimeKind::Codex,
-                handle_json: json!({ "thread_id": "thr_pre_compact" }),
+                runtime_kind: RuntimeKind::CursorCloud,
+                handle_json: json!({ "agent_id": "cur_pre_compact" }),
                 updated_at: chrono::Utc::now(),
             },
         )

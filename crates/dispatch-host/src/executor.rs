@@ -139,6 +139,9 @@ pub struct HostRuntimeExecutor {
     active_turns: Arc<StdMutex<HashMap<ChatTurnId, ActiveRemoteTurn>>>,
     active_turn_count: Arc<AtomicUsize>,
     turns_drained_notify: Arc<Notify>,
+    active_compaction_count: Arc<AtomicUsize>,
+    compactions_drained_notify: Arc<Notify>,
+    shutdown_notify: Arc<Notify>,
     pending_registrations: PendingRegistrationMap,
     pending_approvals: PendingApprovalMap,
     pending_cancel_acks: PendingCancelAckMap,
@@ -175,6 +178,9 @@ impl HostRuntimeExecutor {
             active_turns: Arc::new(StdMutex::new(HashMap::new())),
             active_turn_count: Arc::new(AtomicUsize::new(0)),
             turns_drained_notify: Arc::new(Notify::new()),
+            active_compaction_count: Arc::new(AtomicUsize::new(0)),
+            compactions_drained_notify: Arc::new(Notify::new()),
+            shutdown_notify: Arc::new(Notify::new()),
             pending_registrations: Arc::new(StdMutex::new(HashMap::new())),
             pending_approvals: Arc::new(StdMutex::new(HashMap::new())),
             pending_cancel_acks: Arc::new(StdMutex::new(HashMap::new())),
@@ -375,7 +381,7 @@ impl HostRuntimeExecutor {
     /// graceful daemon shutdown.
     pub async fn shutdown(&self) {
         // Latch sticky `shutting_down` and bump `shutdown_epoch` up front so no new `TurnStart`
-        // can pass `snapshot_provider_epochs` during the turn interruption grace window.
+        // or `SessionNativeCompact` can pass `snapshot_provider_epochs` during draining.
         {
             let mut cache = self
                 .cached_providers
@@ -384,6 +390,7 @@ impl HostRuntimeExecutor {
             cache.shutting_down = true;
             cache.shutdown_epoch = cache.shutdown_epoch.saturating_add(1);
         }
+        self.shutdown_notify.notify_waiters();
         self.fail_pending_approvals_on_disconnect();
         let active: Vec<(ChatTurnId, ChatSessionId, Arc<dyn HarnessProvider>)> = {
             let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
@@ -409,6 +416,20 @@ impl HostRuntimeExecutor {
                     tokio::pin!(notified);
                     notified.as_mut().enable();
                     if self.active_turn_count.load(Ordering::SeqCst) == 0 {
+                        break;
+                    }
+                    notified.await;
+                }
+            })
+            .await;
+        }
+        if self.active_compaction_count.load(Ordering::SeqCst) > 0 {
+            let _ = tokio::time::timeout(SHUTDOWN_TURN_GRACE_WINDOW, async {
+                loop {
+                    let notified = self.compactions_drained_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self.active_compaction_count.load(Ordering::SeqCst) == 0 {
                         break;
                     }
                     notified.await;
@@ -1691,6 +1712,20 @@ impl HostRuntimeExecutor {
         existing_handle: serde_json::Value,
         timeout_ms: u64,
     ) -> HostRpcResult {
+        // Register in-flight compaction BEFORE checking `shutting_down` / epochs so a concurrent
+        // `shutdown()` can never miss this compaction while draining supervisors.
+        self.active_compaction_count.fetch_add(1, Ordering::SeqCst);
+        let _active_compaction_guard = ActiveCompactionGuard {
+            active_compaction_count: Arc::clone(&self.active_compaction_count),
+            compactions_drained_notify: Arc::clone(&self.compactions_drained_notify),
+        };
+
+        let (snap_shutdown_epoch, snap_agent_epoch, _, _) =
+            match self.snapshot_provider_epochs(&agent_id) {
+                Ok(epochs) => epochs,
+                Err(err) => return err.into_rpc_result(),
+            };
+
         let Ok(synthetic_turn_id) = ChatTurnId::new("cturn_native_compact") else {
             return HostRpcResult::Err {
                 code: HostRpcErrorCode::Internal,
@@ -1765,6 +1800,21 @@ impl HostRuntimeExecutor {
                 }
             };
 
+        // Enable shutdown notification BEFORE re-checking `shutting_down` and agent epochs so a
+        // racing `shutdown()` or auth mutation is never missed, and cancel promptly on shutdown
+        // before supervisors are drained.
+        let shutdown_notified = self.shutdown_notify.notified();
+        tokio::pin!(shutdown_notified);
+        shutdown_notified.as_mut().enable();
+        if let Err(err) = self.ensure_provider_epochs_current(
+            &agent_id,
+            snap_shutdown_epoch,
+            snap_agent_epoch,
+            None,
+        ) {
+            return err.into_rpc_result();
+        }
+
         let compact_req = ChatSessionCompactRequest {
             org_id,
             session_id,
@@ -1772,7 +1822,19 @@ impl HostRuntimeExecutor {
             working_directory: Some(workspace_dir),
             timeout: Duration::from_millis(timeout_ms.max(100)),
         };
-        match provider.compact_session(compact_req).await {
+        let compact_res = tokio::select! {
+            biased;
+            _ = &mut shutdown_notified => {
+                return HostRpcResult::Err {
+                    code: HostRpcErrorCode::Unavailable,
+                    message: "dispatch-host is shutting down".to_string(),
+                    partial_text: None,
+                    retryable: true,
+                };
+            }
+            res = provider.compact_session(compact_req) => res,
+        };
+        match compact_res {
             Ok(out) => HostRpcResult::Ok {
                 payload: HostRpcResponse::SessionNativeCompacted {
                     updated_handle: out.updated_handle,
@@ -1891,6 +1953,19 @@ impl Drop for ActiveTurnGuard {
         }
         if self.active_turn_count.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.turns_drained_notify.notify_waiters();
+        }
+    }
+}
+
+struct ActiveCompactionGuard {
+    active_compaction_count: Arc<AtomicUsize>,
+    compactions_drained_notify: Arc<Notify>,
+}
+
+impl Drop for ActiveCompactionGuard {
+    fn drop(&mut self) {
+        if self.active_compaction_count.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.compactions_drained_notify.notify_waiters();
         }
     }
 }
@@ -3125,5 +3200,214 @@ mod tests {
         assert_eq!(codex_after_shutdown.code, HostRpcErrorCode::Unavailable);
         assert!(codex_after_shutdown.retryable);
         assert!(executor.managed_codex_agents.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn shutdown_fences_and_drains_in_flight_native_compaction_and_rejects_late_requests() {
+        use dispatch_server::runtime::{
+            ChatProviderTurnOutput, ChatSessionCompactOutput, HarnessCapabilities,
+            HarnessProviderDescriptor,
+        };
+
+        struct BlockingCompactProvider {
+            entered: Arc<Notify>,
+            dropped: Arc<AtomicBool>,
+            compact_calls: Arc<AtomicUsize>,
+        }
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        #[async_trait]
+        impl HarnessProvider for BlockingCompactProvider {
+            fn runtime_kind(&self) -> RuntimeKind {
+                RuntimeKind::Codex
+            }
+
+            fn descriptor(&self) -> HarnessProviderDescriptor {
+                HarnessProviderDescriptor {
+                    runtime_kind: RuntimeKind::Codex,
+                    provider_id: "blocking_compact_test".to_string(),
+                    display_name: "Blocking Compact Test".to_string(),
+                    configured: true,
+                    models: Vec::new(),
+                    capabilities: HarnessCapabilities {
+                        supports_streaming: true,
+                        supports_session_resume: true,
+                        supports_mcp: true,
+                        supports_steer: true,
+                        supports_interrupt: true,
+                        supports_worktree_edits: true,
+                        supports_native_compact: true,
+                    },
+                }
+            }
+
+            async fn run_turn(
+                &self,
+                _req: ChatProviderTurnRequest,
+                _event_tx: mpsc::Sender<ChatTurnEvent>,
+            ) -> Result<ChatProviderTurnOutput, ChatProviderError> {
+                Ok(ChatProviderTurnOutput {
+                    new_handle: None,
+                    final_text: Some("ok".to_string()),
+                    model: None,
+                    interrupted: false,
+                })
+            }
+
+            async fn steer_turn(
+                &self,
+                _session_id: &ChatSessionId,
+                _turn_id: &ChatTurnId,
+                _guidance: &str,
+            ) -> Result<(), ChatProviderError> {
+                Ok(())
+            }
+
+            async fn interrupt_turn(
+                &self,
+                _session_id: &ChatSessionId,
+                _turn_id: &ChatTurnId,
+                _reason: &str,
+            ) -> Result<(), ChatProviderError> {
+                Ok(())
+            }
+
+            async fn compact_session(
+                &self,
+                _req: ChatSessionCompactRequest,
+            ) -> Result<ChatSessionCompactOutput, ChatProviderError> {
+                self.compact_calls.fetch_add(1, Ordering::SeqCst);
+                let _drop_flag = DropFlag(Arc::clone(&self.dropped));
+                self.entered.notify_waiters();
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let entered = Arc::new(Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let compact_calls = Arc::new(AtomicUsize::new(0));
+        let provider: Arc<dyn HarnessProvider> = Arc::new(BlockingCompactProvider {
+            entered: Arc::clone(&entered),
+            dropped: Arc::clone(&dropped),
+            compact_calls: Arc::clone(&compact_calls),
+        });
+        let provider_for_factory = Arc::clone(&provider);
+
+        let executor = HostRuntimeExecutor::new(tmp.path().to_path_buf())
+            .with_custom_harness_factory(Arc::new(move |_| {
+                Some(Arc::clone(&provider_for_factory))
+            }));
+
+        let org_id = OrgId::new("org_exec_cmp_sd").unwrap();
+        let session_id = ChatSessionId::new("cses_exec_cmp_sd").unwrap();
+        let agent_id = AgentId::new("agent_exec_cmp_sd").unwrap();
+
+        let (out_tx, _out_rx) = mpsc::channel(8);
+        let exec_in_flight = executor.clone();
+        let org_in_flight = org_id.clone();
+        let sess_in_flight = session_id.clone();
+        let agent_in_flight = agent_id.clone();
+        let in_flight = tokio::spawn(async move {
+            exec_in_flight
+                .handle_rpc(
+                    HostRpcRequest::SessionNativeCompact {
+                        org_id: org_in_flight,
+                        session_id: sess_in_flight,
+                        agent_id: agent_in_flight,
+                        runtime_kind: RuntimeKind::Codex,
+                        mode: MODE_MANAGED_LOCAL.to_string(),
+                        binary_path: None,
+                        ws_url: None,
+                        api_base_url: None,
+                        api_secret: None,
+                        existing_handle: serde_json::json!({ "thread_id": "thr_sd_1" }),
+                        timeout_ms: 30_000,
+                    },
+                    out_tx,
+                )
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("compact_session must enter before shutdown");
+        assert_eq!(executor.active_compaction_count.load(Ordering::SeqCst), 1);
+
+        // Initiate shutdown: MUST cancel and drain the in-flight compaction cleanly.
+        tokio::time::timeout(Duration::from_secs(2), executor.shutdown())
+            .await
+            .expect("shutdown must drain in-flight compaction promptly");
+
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "in-flight compact_session future must be cancelled/dropped before shutdown finishes"
+        );
+        assert_eq!(
+            executor.active_compaction_count.load(Ordering::SeqCst),
+            0,
+            "active_compaction_count must return to 0 after shutdown drains"
+        );
+        match in_flight.await.expect("in-flight task joined") {
+            HostRpcResult::Err {
+                code: HostRpcErrorCode::Unavailable,
+                retryable: true,
+                message,
+                ..
+            } => {
+                assert!(
+                    message.contains("shutting down"),
+                    "unexpected shutdown message: {message}"
+                );
+            }
+            other => panic!("expected retryable Unavailable shutdown error, got {other:?}"),
+        }
+
+        // Late compaction RPC after shutdown MUST be rejected immediately without calling provider!
+        let (out_tx2, _out_rx2) = mpsc::channel(8);
+        let late_res = executor
+            .handle_rpc(
+                HostRpcRequest::SessionNativeCompact {
+                    org_id,
+                    session_id,
+                    agent_id,
+                    runtime_kind: RuntimeKind::Codex,
+                    mode: MODE_MANAGED_LOCAL.to_string(),
+                    binary_path: None,
+                    ws_url: None,
+                    api_base_url: None,
+                    api_secret: None,
+                    existing_handle: serde_json::json!({ "thread_id": "thr_sd_2" }),
+                    timeout_ms: 30_000,
+                },
+                out_tx2,
+            )
+            .await;
+        match late_res {
+            HostRpcResult::Err {
+                code: HostRpcErrorCode::Unavailable,
+                retryable: true,
+                message,
+                ..
+            } => {
+                assert!(
+                    message.contains("shutting down"),
+                    "unexpected late shutdown message: {message}"
+                );
+            }
+            other => panic!("expected late compaction to fail with Unavailable, got {other:?}"),
+        }
+        assert_eq!(
+            compact_calls.load(Ordering::SeqCst),
+            1,
+            "late compaction after shutdown must NOT invoke provider.compact_session"
+        );
     }
 }

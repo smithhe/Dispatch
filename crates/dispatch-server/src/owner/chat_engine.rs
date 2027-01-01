@@ -1695,7 +1695,10 @@ impl ChatRuntimeEngine {
             .unwrap_or(200_000);
 
         // Attempt harness-native compaction first when a live runtime handle exists and the
-        // resolved provider declares `supports_native_compact`.
+        // resolved provider declares `supports_native_compact`. If the persisted handle belongs
+        // to a native-compact-capable runtime and provider resolution fails (e.g. auth required,
+        // host offline, or unconfigured), fail closed with 503 while preserving the handle rather
+        // than silently deleting it via fallback.
         let existing_handle = owner
             .backend()
             .get_chat_runtime_handle(&org_id, session_id)
@@ -1709,19 +1712,69 @@ impl ChatRuntimeEngine {
             && handle_rec.runtime_kind == agent.runtime()
         {
             let runtime_kind = agent.runtime();
+            let native_capable_handle = crate::owner::providers::capabilities_for_mode(
+                runtime_kind,
+                crate::owner::providers::default_mode_for(runtime_kind),
+            )
+            .supports_native_compact
+                || handle_rec
+                    .handle_json
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("codex"));
+
             let resolved_provider = if let Some(ref hosts) = self.hosts {
                 match hosts
                     .resolve_harness_provider_for_agent(owner, &org_id, agent)
                     .await
                 {
                     crate::hosts::ResolvedAgentHarness::Resolved(p) => Some(p),
-                    crate::hosts::ResolvedAgentHarness::AuthRequired(_) => None,
+                    crate::hosts::ResolvedAgentHarness::AuthRequired(reason) => {
+                        if native_capable_handle {
+                            tracing::warn!(
+                                org_id = %org_id,
+                                session_id = %session_id,
+                                reason = %reason,
+                                "harness authentication/resolution failed during native compaction; preserving runtime handle"
+                            );
+                            return Err(OwnerError::ServiceUnavailable(
+                                "chat harness authentication is required for context compaction",
+                            ));
+                        }
+                        None
+                    }
                     crate::hosts::ResolvedAgentHarness::LegacyFallback => {
-                        self.configured_provider_for_org(&org_id, runtime_kind)
+                        match self.configured_provider_for_org(&org_id, runtime_kind) {
+                            Some(p) => Some(p),
+                            None if native_capable_handle => {
+                                tracing::warn!(
+                                    org_id = %org_id,
+                                    session_id = %session_id,
+                                    "native-compact-capable harness provider is not configured; preserving runtime handle"
+                                );
+                                return Err(OwnerError::ServiceUnavailable(
+                                    "chat harness provider is not configured for context compaction",
+                                ));
+                            }
+                            None => None,
+                        }
                     }
                 }
             } else {
-                self.configured_provider_for_org(&org_id, runtime_kind)
+                match self.configured_provider_for_org(&org_id, runtime_kind) {
+                    Some(p) => Some(p),
+                    None if native_capable_handle => {
+                        tracing::warn!(
+                            org_id = %org_id,
+                            session_id = %session_id,
+                            "native-compact-capable harness provider is not configured; preserving runtime handle"
+                        );
+                        return Err(OwnerError::ServiceUnavailable(
+                            "chat harness provider is not configured for context compaction",
+                        ));
+                    }
+                    None => None,
+                }
             };
 
             if let Some(provider) = resolved_provider
@@ -1837,13 +1890,14 @@ impl ChatRuntimeEngine {
             // Preserve the live runtime handle across native compaction without evicting pooled
             // sessions, refreshing `updated_at` strictly past `persisted.created_at` so the next
             // turn resumes the compacted handle instead of treating it as stale pre-compaction.
+            // Propagate any persistence error instead of returning 200 OK with a stale timestamp.
             let preserved_handle = native_out
                 .updated_handle
                 .filter(|v| v.is_object())
                 .unwrap_or(handle_rec.handle_json);
             let refreshed_at =
                 Utc::now().max(persisted.created_at + chrono::TimeDelta::milliseconds(1));
-            if let Err(err) = owner
+            owner
                 .backend()
                 .upsert_chat_runtime_handle(&AgentChatRuntimeHandleRecord {
                     org_id: org_id.clone(),
@@ -1852,15 +1906,7 @@ impl ChatRuntimeEngine {
                     handle_json: preserved_handle,
                     updated_at: refreshed_at,
                 })
-                .await
-            {
-                tracing::warn!(
-                    org_id = %org_id,
-                    session_id = %session_id,
-                    error = ?err,
-                    "failed to refresh persisted runtime handle after native context_compacted"
-                );
-            }
+                .await?;
         } else {
             // Reset the persisted runtime handle and evict any live pooled provider process so the
             // next turn begins with a fresh provider thread context seeded by the compaction summary.
@@ -9454,5 +9500,439 @@ mod tests {
             authed.expires_at,
             base + chrono::Duration::seconds(1000 + EPHEMERAL_CHAT_MCP_TOKEN_TTL_SECS)
         );
+    }
+
+    #[tokio::test]
+    async fn compact_session_preserves_native_handle_on_provider_resolution_failure() {
+        use crate::hosts::HostService;
+        use crate::owner::backend::{AgentHarnessAuthRecord, LinkedHostRecord};
+        use crate::runtime::HarnessCapabilities;
+
+        let backend = Arc::new(InMemoryOwnerBackend::new());
+        let org_id = OrgId::new("org_cmp_preserve").unwrap();
+        let team_id = TeamId::new("team_cmp_preserve").unwrap();
+        let agent_codex = AgentId::new("ag_cmp_codex").unwrap();
+        let agent_remote_codex = AgentId::new("ag_cmp_remote_codex").unwrap();
+        let agent_acp = AgentId::new("ag_cmp_acp").unwrap();
+        let remote_host_id = dispatch_core::HostId::new("host_cmp_offline").unwrap();
+
+        backend
+            .seed_organization(
+                Organization::new(org_id.clone(), "Preserve Org", "preserve-org").unwrap(),
+            )
+            .await
+            .unwrap();
+        backend
+            .seed_team(Team::new(team_id.clone(), org_id.clone(), "Core", "COR").unwrap())
+            .await
+            .unwrap();
+        backend
+            .seed_agent(
+                Agent::new(
+                    agent_codex.clone(),
+                    org_id.clone(),
+                    team_id.clone(),
+                    "Local Codex",
+                    "Engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        backend
+            .seed_linked_host(LinkedHostRecord {
+                id: remote_host_id.clone(),
+                org_id: org_id.clone(),
+                name: "Offline Worker".to_string(),
+                kind: "remote".to_string(),
+                status: "active".to_string(),
+                hostname: Some("offline-worker".to_string()),
+                os: Some("linux".to_string()),
+                arch: Some("x86_64".to_string()),
+                daemon_version: Some("0.1.0".to_string()),
+                installed_runtimes_json: json!({ "codex": true }),
+                token_hash: Some("hash_offline_worker".to_string()),
+                max_concurrent_runs: None,
+                last_seen_at: None,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            })
+            .await;
+        backend
+            .seed_agent(
+                Agent::new(
+                    agent_remote_codex.clone(),
+                    org_id.clone(),
+                    team_id.clone(),
+                    "Remote Codex",
+                    "Engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap()
+                .with_host(remote_host_id.clone()),
+            )
+            .await
+            .unwrap();
+        backend
+            .seed_agent(
+                Agent::new(
+                    agent_acp.clone(),
+                    org_id.clone(),
+                    team_id,
+                    "Local ACP",
+                    "Architect",
+                    RuntimeKind::Antigravity,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let cfg = Arc::new(ServerConfig::from_map(&HashMap::new()).unwrap());
+        let owner = OwnerService::new(Arc::clone(&backend) as Arc<dyn OwnerBackend>, cfg);
+        let hosts = HostService::in_memory_default();
+        let engine = ChatRuntimeEngine::new(
+            HarnessProviderRegistry::new(),
+            Arc::new(NoopChatWorktreeManager),
+        )
+        .with_host_service(hosts);
+
+        // 1. Unconfigured Codex provider (LegacyFallback -> None): MUST fail closed with 503
+        //    and preserve the persisted native runtime handle.
+        let sid_unconfigured = ChatSessionId::new("csess_cmp_unconf").unwrap();
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: sid_unconfigured.clone(),
+                org_id: org_id.clone(),
+                agent_id: agent_codex.clone(),
+                title: "Unconfigured Codex".into(),
+                scope_kind: ChatScopeKind::Workspace,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                repository: None,
+                base_ref: None,
+                pinned: false,
+                autonomy_override: None,
+            })
+            .await
+            .unwrap();
+        backend
+            .upsert_chat_runtime_handle(&AgentChatRuntimeHandleRecord {
+                org_id: org_id.clone(),
+                session_id: sid_unconfigured.clone(),
+                runtime_kind: RuntimeKind::Codex,
+                handle_json: json!({ "provider": "codex", "thread_id": "thr_unconf_1" }),
+                updated_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        let err_unconf = engine
+            .compact_session(&owner, Some(org_id.as_str()), &sid_unconfigured)
+            .await
+            .expect_err("unconfigured native-capable provider must fail closed");
+        assert!(
+            matches!(err_unconf, OwnerError::ServiceUnavailable(_)),
+            "expected ServiceUnavailable, got {err_unconf:?}"
+        );
+        let preserved = backend
+            .get_chat_runtime_handle(&org_id, &sid_unconfigured)
+            .await
+            .unwrap()
+            .expect("unconfigured provider must preserve persisted handle");
+        assert_eq!(preserved.handle_json["thread_id"], "thr_unconf_1");
+
+        // 2. AuthRequired on Local Host: MUST fail closed with 503 and preserve handle.
+        backend
+            .upsert_agent_harness_auth(&AgentHarnessAuthRecord {
+                org_id: org_id.clone(),
+                agent_id: agent_codex.clone(),
+                runtime_kind: RuntimeKind::Codex,
+                mode: "managed_local".to_string(),
+                config_json: json!({}),
+                encrypted_secret_blob: None,
+                secret_nonce: None,
+                last_status: Some("auth_required".to_string()),
+                account_hint: None,
+                last_verified_at: Some(Utc::now()),
+                last_error: None,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        let err_auth = engine
+            .compact_session(&owner, Some(org_id.as_str()), &sid_unconfigured)
+            .await
+            .expect_err("AuthRequired on native-capable agent must fail closed");
+        assert!(
+            matches!(err_auth, OwnerError::ServiceUnavailable(_)),
+            "expected ServiceUnavailable on AuthRequired, got {err_auth:?}"
+        );
+        let preserved = backend
+            .get_chat_runtime_handle(&org_id, &sid_unconfigured)
+            .await
+            .unwrap()
+            .expect("AuthRequired must preserve persisted handle");
+        assert_eq!(preserved.handle_json["thread_id"], "thr_unconf_1");
+
+        // 3. Offline remote host: MUST fail closed with 503 and preserve handle.
+        let sid_remote = ChatSessionId::new("csess_cmp_offline").unwrap();
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: sid_remote.clone(),
+                org_id: org_id.clone(),
+                agent_id: agent_remote_codex.clone(),
+                title: "Offline Remote Codex".into(),
+                scope_kind: ChatScopeKind::Workspace,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                repository: None,
+                base_ref: None,
+                pinned: false,
+                autonomy_override: None,
+            })
+            .await
+            .unwrap();
+        backend
+            .upsert_chat_runtime_handle(&AgentChatRuntimeHandleRecord {
+                org_id: org_id.clone(),
+                session_id: sid_remote.clone(),
+                runtime_kind: RuntimeKind::Codex,
+                handle_json: json!({ "provider": "codex", "thread_id": "thr_remote_offline_1" }),
+                updated_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        let err_offline = engine
+            .compact_session(&owner, Some(org_id.as_str()), &sid_remote)
+            .await
+            .expect_err("offline remote host must fail closed");
+        assert!(
+            matches!(err_offline, OwnerError::ServiceUnavailable(_)),
+            "expected ServiceUnavailable on offline remote host, got {err_offline:?}"
+        );
+        let preserved = backend
+            .get_chat_runtime_handle(&org_id, &sid_remote)
+            .await
+            .unwrap()
+            .expect("offline remote host must preserve persisted handle");
+        assert_eq!(preserved.handle_json["thread_id"], "thr_remote_offline_1");
+
+        // 4. Non-native runtime (Antigravity) still falls back cleanly and deletes handle even
+        //    when no provider is configured, AND a cleanly resolved provider declaring
+        //    `supports_native_compact: false` falls back cleanly and deletes handle.
+        let sid_acp = ChatSessionId::new("csess_cmp_acp_fb").unwrap();
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: sid_acp.clone(),
+                org_id: org_id.clone(),
+                agent_id: agent_acp.clone(),
+                title: "ACP Fallback".into(),
+                scope_kind: ChatScopeKind::Workspace,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                repository: None,
+                base_ref: None,
+                pinned: false,
+                autonomy_override: None,
+            })
+            .await
+            .unwrap();
+        backend
+            .upsert_chat_runtime_handle(&AgentChatRuntimeHandleRecord {
+                org_id: org_id.clone(),
+                session_id: sid_acp.clone(),
+                runtime_kind: RuntimeKind::Antigravity,
+                handle_json: json!({ "provider": "antigravity", "session_id": "acp_1" }),
+                updated_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        engine
+            .compact_session(&owner, Some(org_id.as_str()), &sid_acp)
+            .await
+            .expect("non-native runtime must fall back cleanly");
+        assert!(
+            backend
+                .get_chat_runtime_handle(&org_id, &sid_acp)
+                .await
+                .unwrap()
+                .is_none(),
+            "non-native fallback must delete persisted handle"
+        );
+
+        let mut non_native_reg = HarnessProviderRegistry::new();
+        non_native_reg.register(Arc::new(crate::runtime::MockHarnessProvider::new(
+            RuntimeKind::Codex,
+            HarnessCapabilities {
+                supports_streaming: true,
+                supports_session_resume: true,
+                supports_mcp: true,
+                supports_steer: true,
+                supports_interrupt: true,
+                supports_worktree_edits: true,
+                supports_native_compact: false,
+            },
+        )));
+        let non_native_engine =
+            ChatRuntimeEngine::new(non_native_reg, Arc::new(NoopChatWorktreeManager));
+        non_native_engine
+            .compact_session(&owner, Some(org_id.as_str()), &sid_unconfigured)
+            .await
+            .expect("resolved provider with supports_native_compact=false must fall back");
+        assert!(
+            backend
+                .get_chat_runtime_handle(&org_id, &sid_unconfigured)
+                .await
+                .unwrap()
+                .is_none(),
+            "resolved non-native provider fallback must delete persisted handle"
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_session_propagates_error_when_native_handle_refresh_fails() {
+        use crate::runtime::{
+            ChatSessionCompactOutput, HarnessCapabilities, MockCompactBehavior, MockHarnessProvider,
+        };
+
+        let backend = Arc::new(InMemoryOwnerBackend::new());
+        let org_id = OrgId::new("org_cmp_refresh_err").unwrap();
+        let team_id = TeamId::new("team_cmp_refresh_err").unwrap();
+        let agent_id = AgentId::new("ag_cmp_refresh_err").unwrap();
+        let sid = ChatSessionId::new("csess_cmp_refresh_err").unwrap();
+
+        backend
+            .seed_organization(
+                Organization::new(org_id.clone(), "Refresh Err Org", "refresh-err-org").unwrap(),
+            )
+            .await
+            .unwrap();
+        backend
+            .seed_team(Team::new(team_id.clone(), org_id.clone(), "Core", "COR").unwrap())
+            .await
+            .unwrap();
+        backend
+            .seed_agent(
+                Agent::new(
+                    agent_id.clone(),
+                    org_id.clone(),
+                    team_id,
+                    "Codex Agent",
+                    "Engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: sid.clone(),
+                org_id: org_id.clone(),
+                agent_id: agent_id.clone(),
+                title: "Refresh Failure".into(),
+                scope_kind: ChatScopeKind::Workspace,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                repository: None,
+                base_ref: None,
+                pinned: false,
+                autonomy_override: None,
+            })
+            .await
+            .unwrap();
+        let initial_updated_at = Utc::now() - chrono::Duration::seconds(10);
+        backend
+            .upsert_chat_runtime_handle(&AgentChatRuntimeHandleRecord {
+                org_id: org_id.clone(),
+                session_id: sid.clone(),
+                runtime_kind: RuntimeKind::Codex,
+                handle_json: json!({ "provider": "codex", "thread_id": "thr_refresh_1" }),
+                updated_at: initial_updated_at,
+            })
+            .await
+            .unwrap();
+
+        let mock = Arc::new(MockHarnessProvider::new(
+            RuntimeKind::Codex,
+            HarnessCapabilities {
+                supports_streaming: true,
+                supports_session_resume: true,
+                supports_mcp: true,
+                supports_steer: true,
+                supports_interrupt: true,
+                supports_worktree_edits: true,
+                supports_native_compact: true,
+            },
+        ));
+        mock.push_compact_behavior(MockCompactBehavior::Succeed(ChatSessionCompactOutput {
+            updated_handle: Some(json!({
+                "provider": "codex",
+                "thread_id": "thr_refresh_1",
+                "gen": 2
+            })),
+            used_tokens: Some(10_000),
+            max_tokens: Some(200_000),
+        }));
+        let mut reg = HarnessProviderRegistry::new();
+        reg.register(mock.clone());
+        let engine = ChatRuntimeEngine::new(reg, Arc::new(NoopChatWorktreeManager));
+        let cfg = Arc::new(ServerConfig::from_map(&HashMap::new()).unwrap());
+        let owner = OwnerService::new(Arc::clone(&backend) as Arc<dyn OwnerBackend>, cfg);
+
+        // Inject upsert failure: compact_session MUST propagate the error rather than returning Ok!
+        backend.set_fail_chat_runtime_handle_upserts(true).await;
+        let err = engine
+            .compact_session(&owner, Some(org_id.as_str()), &sid)
+            .await
+            .expect_err("failed native handle refresh must propagate error instead of 200 OK");
+        assert!(
+            matches!(err, OwnerError::Internal),
+            "expected OwnerError::Internal, got {err:?}"
+        );
+
+        // Once storage recovers, native compaction succeeds and strictly advances `updated_at`
+        // past the persisted `context_compacted` event timestamp.
+        backend.set_fail_chat_runtime_handle_upserts(false).await;
+        mock.push_compact_behavior(MockCompactBehavior::Succeed(ChatSessionCompactOutput {
+            updated_handle: Some(json!({
+                "provider": "codex",
+                "thread_id": "thr_refresh_1",
+                "gen": 3
+            })),
+            used_tokens: Some(9_000),
+            max_tokens: Some(200_000),
+        }));
+        engine
+            .compact_session(&owner, Some(org_id.as_str()), &sid)
+            .await
+            .expect("native compaction must succeed once handle upsert succeeds");
+        let events = backend
+            .list_chat_telemetry_events(&org_id, &sid)
+            .await
+            .unwrap();
+        let latest_compacted = events
+            .iter()
+            .rev()
+            .find(|e| e.event_type == "context_compacted")
+            .expect("context_compacted event");
+        let refreshed = backend
+            .get_chat_runtime_handle(&org_id, &sid)
+            .await
+            .unwrap()
+            .expect("refreshed handle");
+        assert!(
+            refreshed.updated_at > latest_compacted.created_at,
+            "refreshed handle updated_at ({}) must be strictly newer than context_compacted created_at ({})",
+            refreshed.updated_at,
+            latest_compacted.created_at
+        );
+        assert_eq!(refreshed.handle_json["gen"], 3);
     }
 }

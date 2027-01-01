@@ -21042,7 +21042,7 @@ impl HarnessProvider for CodexChatProvider {
             &secret_refs,
         )
         .await?;
-        let _ = read_codex_rpc_response(
+        let _ = read_codex_compact_rpc_response(
             &mut ws,
             1,
             remaining_step(cfg.request_timeout)?,
@@ -21061,7 +21061,8 @@ impl HarnessProvider for CodexChatProvider {
 
         // 2. Resume the thread in read-only/untrusted mode first so this WebSocket connection is
         //    subscribed to the thread's notifications. Ignore any pre-compaction token usage
-        //    notifications emitted during `thread/resume`.
+        //    notifications emitted during `thread/resume`, while explicitly rejecting any
+        //    unexpected server-to-client RPC requests so the server never stalls waiting for a reply.
         let explicit_cwd = req
             .working_directory
             .as_deref()
@@ -21106,7 +21107,7 @@ impl HarnessProvider for CodexChatProvider {
             &secret_refs,
         )
         .await?;
-        let resume_result = read_codex_rpc_response(
+        let resume_result = read_codex_compact_rpc_response(
             &mut ws,
             2,
             remaining_step(cfg.request_timeout)?,
@@ -21124,7 +21125,8 @@ impl HarnessProvider for CodexChatProvider {
             .to_string();
 
         // 3. Trigger native context compaction and stream notifications without dropping frames
-        //    that arrive before or immediately after the `id: 3` RPC response.
+        //    that arrive before or immediately after the `id: 3` RPC response, while strictly
+        //    correlating outcomes and post-compaction token usage by `compact_turn_id`.
         let compact_req = json!({
             "jsonrpc": "2.0",
             "id": 3,
@@ -21144,10 +21146,10 @@ impl HarnessProvider for CodexChatProvider {
         let mut compact_rpc_acked = false;
         let mut compact_turn_id: Option<String> = None;
         let mut saw_compaction_marker = false;
-        let mut used_tokens: Option<u64> = None;
-        let mut max_tokens: Option<u64> = None;
-        let mut matched_turn_usage = false;
-        let mut pending_completed_outcome: Option<Result<(), ChatProviderError>> = None;
+        let mut buffered_turn_outcomes: HashMap<Option<String>, Result<(), ChatProviderError>> =
+            HashMap::new();
+        let mut buffered_token_usage: HashMap<Option<String>, (u64, Option<u64>)> = HashMap::new();
+        let mut post_ack_uncorrelated_failure: Option<ChatProviderError> = None;
 
         let compact_outcome: Result<(), ChatProviderError> = loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -21159,17 +21161,32 @@ impl HarnessProvider for CodexChatProvider {
             }
             match timeout(remaining, ws.next()).await {
                 Err(_) => {
+                    if compact_rpc_acked
+                        && compact_turn_id.is_none()
+                        && let Some(err) = post_ack_uncorrelated_failure.take()
+                    {
+                        break Err(err);
+                    }
                     break Err(ChatProviderError::Unavailable {
                         reason: "codex compaction timed out".to_string(),
                         retryable: true,
                     });
                 }
                 Ok(None) | Ok(Some(Ok(Message::Close(_)))) => {
-                    if let Some(res) = pending_completed_outcome.take() {
-                        break res;
-                    }
-                    if compact_rpc_acked && saw_compaction_marker {
-                        break Ok(());
+                    if compact_rpc_acked {
+                        if let Some(ref ctid) = compact_turn_id
+                            && let Some(res) = buffered_turn_outcomes.remove(&Some(ctid.clone()))
+                        {
+                            break res;
+                        }
+                        if saw_compaction_marker {
+                            break Ok(());
+                        }
+                        if compact_turn_id.is_none()
+                            && let Some(err) = post_ack_uncorrelated_failure.take()
+                        {
+                            break Err(err);
+                        }
                     }
                     break Err(ChatProviderError::Unavailable {
                         reason: "codex compaction stream closed before completion".to_string(),
@@ -21177,6 +21194,12 @@ impl HarnessProvider for CodexChatProvider {
                     });
                 }
                 Ok(Some(Err(err))) => {
+                    if compact_rpc_acked
+                        && compact_turn_id.is_none()
+                        && let Some(post_err) = post_ack_uncorrelated_failure.take()
+                    {
+                        break Err(post_err);
+                    }
                     break Err(ChatProviderError::Unavailable {
                         reason: sanitize_provider_text(&err.to_string(), &secret_refs),
                         retryable: true,
@@ -21218,18 +21241,22 @@ impl HarnessProvider for CodexChatProvider {
                             });
                         }
                         compact_rpc_acked = true;
-                        if compact_turn_id.is_none()
-                            && let Some(rtid) = val
-                                .get("result")
-                                .and_then(|r| r.get("turn"))
-                                .and_then(|t| t.get("id"))
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
+                        let ack_turn_id = val
+                            .get("result")
+                            .and_then(|r| {
+                                r.get("turn")
+                                    .and_then(|t| t.get("id"))
+                                    .or_else(|| r.get("turnId"))
+                                    .or_else(|| r.get("turn_id"))
+                            })
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        set_compact_turn_id_once(&mut compact_turn_id, ack_turn_id);
+                        if let Some(ref ctid) = compact_turn_id
+                            && let Some(res) = buffered_turn_outcomes.remove(&Some(ctid.clone()))
                         {
-                            compact_turn_id = Some(rtid.to_string());
-                        }
-                        if let Some(res) = pending_completed_outcome.take() {
                             break res;
                         }
                         continue;
@@ -21283,76 +21310,65 @@ impl HarnessProvider for CodexChatProvider {
 
                     match method {
                         "turn/started" => {
-                            if let Some(rtid) = params
-                                .get("turn")
-                                .and_then(|t| t.get("id"))
-                                .or_else(|| params.get("turnId"))
-                                .or_else(|| params.get("turn_id"))
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
+                            if set_compact_turn_id_once(
+                                &mut compact_turn_id,
+                                extract_codex_notif_turn_id(&params),
+                            ) && compact_rpc_acked
+                                && let Some(ref ctid) = compact_turn_id
+                                && let Some(res) =
+                                    buffered_turn_outcomes.remove(&Some(ctid.clone()))
                             {
-                                compact_turn_id = Some(rtid.to_string());
+                                break res;
+                            }
+                        }
+                        "item/started" => {
+                            if is_codex_context_compaction_item(&params)
+                                && set_compact_turn_id_once(
+                                    &mut compact_turn_id,
+                                    extract_codex_notif_turn_id(&params),
+                                )
+                                && compact_rpc_acked
+                                && let Some(ref ctid) = compact_turn_id
+                                && let Some(res) =
+                                    buffered_turn_outcomes.remove(&Some(ctid.clone()))
+                            {
+                                break res;
                             }
                         }
                         "item/completed" => {
-                            if params
-                                .get("item")
-                                .and_then(|i| i.get("type"))
-                                .and_then(Value::as_str)
-                                .is_some_and(|t| {
-                                    t.eq_ignore_ascii_case("contextCompaction")
-                                        || t.eq_ignore_ascii_case("context_compaction")
-                                })
-                            {
+                            if is_codex_context_compaction_item(&params) {
                                 saw_compaction_marker = true;
+                                if set_compact_turn_id_once(
+                                    &mut compact_turn_id,
+                                    extract_codex_notif_turn_id(&params),
+                                ) && compact_rpc_acked
+                                    && let Some(ref ctid) = compact_turn_id
+                                    && let Some(res) =
+                                        buffered_turn_outcomes.remove(&Some(ctid.clone()))
+                                {
+                                    break res;
+                                }
                             }
                         }
                         "thread/compacted" => {
                             saw_compaction_marker = true;
                         }
                         "thread/tokenUsage/updated" => {
-                            let notif_turn_id = params
-                                .get("turnId")
-                                .or_else(|| params.get("turn_id"))
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty());
-                            if let (Some(ctid), Some(ntid)) =
-                                (compact_turn_id.as_deref(), notif_turn_id)
-                                && ntid != ctid
-                            {
-                                continue;
-                            }
+                            let notif_turn_id = extract_codex_notif_turn_id(&params);
                             if let Some((u, m_opt)) = extract_codex_token_usage(&params) {
-                                let is_exact_turn_match = compact_turn_id.is_some()
-                                    && notif_turn_id == compact_turn_id.as_deref();
-                                if is_exact_turn_match || !matched_turn_usage {
-                                    used_tokens = Some(u);
-                                    if let Some(m) = m_opt {
-                                        max_tokens = Some(m);
-                                    }
-                                    if is_exact_turn_match {
-                                        matched_turn_usage = true;
-                                    }
-                                }
+                                buffered_token_usage
+                                    .entry(notif_turn_id)
+                                    .and_modify(|(prev_u, prev_m)| {
+                                        *prev_u = u;
+                                        if let Some(m) = m_opt {
+                                            *prev_m = Some(m);
+                                        }
+                                    })
+                                    .or_insert((u, m_opt));
                             }
                         }
                         "turn/completed" => {
-                            let notif_turn_id = params
-                                .get("turn")
-                                .and_then(|t| t.get("id"))
-                                .or_else(|| params.get("turnId"))
-                                .or_else(|| params.get("turn_id"))
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty());
-                            if let (Some(ctid), Some(ntid)) =
-                                (compact_turn_id.as_deref(), notif_turn_id)
-                                && ntid != ctid
-                            {
-                                continue;
-                            }
+                            let notif_turn_id = extract_codex_notif_turn_id(&params);
                             let status = params
                                 .get("turn")
                                 .and_then(|t| t.get("status"))
@@ -21387,26 +21403,22 @@ impl HarnessProvider for CodexChatProvider {
                                 } else {
                                     Ok(())
                                 };
-                            if compact_rpc_acked {
-                                break outcome;
+                            if let Some(ref ctid) = compact_turn_id {
+                                if notif_turn_id.as_deref() == Some(ctid.as_str()) {
+                                    if compact_rpc_acked {
+                                        break outcome;
+                                    }
+                                    buffered_turn_outcomes.insert(notif_turn_id, outcome);
+                                }
+                            } else {
+                                if compact_rpc_acked && let Err(ref err) = outcome {
+                                    post_ack_uncorrelated_failure = Some(err.clone());
+                                }
+                                buffered_turn_outcomes.insert(notif_turn_id, outcome);
                             }
-                            pending_completed_outcome = Some(outcome);
                         }
                         "turn/failed" | "turn/interrupted" => {
-                            let notif_turn_id = params
-                                .get("turn")
-                                .and_then(|t| t.get("id"))
-                                .or_else(|| params.get("turnId"))
-                                .or_else(|| params.get("turn_id"))
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty());
-                            if let (Some(ctid), Some(ntid)) =
-                                (compact_turn_id.as_deref(), notif_turn_id)
-                                && ntid != ctid
-                            {
-                                continue;
-                            }
+                            let notif_turn_id = extract_codex_notif_turn_id(&params);
                             let msg = params
                                 .get("error")
                                 .or_else(|| params.get("reason"))
@@ -21416,10 +21428,19 @@ impl HarnessProvider for CodexChatProvider {
                                 reason: sanitize_provider_text(msg, &secret_refs),
                                 retryable: true,
                             });
-                            if compact_rpc_acked {
-                                break outcome;
+                            if let Some(ref ctid) = compact_turn_id {
+                                if notif_turn_id.as_deref() == Some(ctid.as_str()) {
+                                    if compact_rpc_acked {
+                                        break outcome;
+                                    }
+                                    buffered_turn_outcomes.insert(notif_turn_id, outcome);
+                                }
+                            } else {
+                                if compact_rpc_acked && let Err(ref err) = outcome {
+                                    post_ack_uncorrelated_failure = Some(err.clone());
+                                }
+                                buffered_turn_outcomes.insert(notif_turn_id, outcome);
                             }
-                            pending_completed_outcome = Some(outcome);
                         }
                         _ => {}
                     }
@@ -21430,6 +21451,12 @@ impl HarnessProvider for CodexChatProvider {
 
         let _ = timeout(Duration::from_secs(1), ws.close(None)).await;
         compact_outcome?;
+
+        let (used_tokens, max_tokens) = compact_turn_id
+            .as_ref()
+            .and_then(|ctid| buffered_token_usage.get(&Some(ctid.clone())).copied())
+            .map(|(u, m)| (Some(u), m))
+            .unwrap_or((None, None));
 
         let mut updated_handle = req.existing_handle;
         if let Value::Object(ref mut map) = updated_handle {
@@ -21443,22 +21470,178 @@ impl HarnessProvider for CodexChatProvider {
     }
 }
 
+fn set_compact_turn_id_once(slot: &mut Option<String>, candidate: Option<String>) -> bool {
+    if slot.is_none()
+        && let Some(id) = candidate
+    {
+        *slot = Some(id);
+        return true;
+    }
+    false
+}
+
+fn is_codex_context_compaction_item(params: &Value) -> bool {
+    params
+        .get("item")
+        .and_then(|i| i.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|t| {
+            t.eq_ignore_ascii_case("contextCompaction")
+                || t.eq_ignore_ascii_case("context_compaction")
+        })
+}
+
+fn extract_codex_notif_turn_id(params: &Value) -> Option<String> {
+    params
+        .get("turn")
+        .and_then(|t| t.get("id"))
+        .or_else(|| params.get("turnId"))
+        .or_else(|| params.get("turn_id"))
+        .or_else(|| {
+            params
+                .get("item")
+                .and_then(|i| i.get("turnId").or_else(|| i.get("turn_id")))
+        })
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 fn is_codex_handle_expired_error(err: &Value) -> bool {
-    if err.get("code").and_then(Value::as_i64) == Some(-32601) {
+    let code = err.get("code").and_then(Value::as_i64);
+    if code == Some(-32601) {
         return false;
     }
-    let Some(msg) = err.get("message").and_then(Value::as_str) else {
-        return false;
-    };
+    let msg = err
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let lower = msg.to_ascii_lowercase();
     if lower.contains("method not found") {
         return false;
     }
-    lower.contains("not found")
+    let data_str = err
+        .get("data")
+        .map(|d| d.to_string().to_ascii_lowercase())
+        .unwrap_or_default();
+    if data_str.contains("thread_not_found")
+        || data_str.contains("threadnotfound")
+        || data_str.contains("session_not_found")
+        || data_str.contains("sessionnotfound")
+    {
+        return true;
+    }
+    let has_handle_subject = lower.contains("thread")
+        || lower.contains("session")
+        || lower.contains("conversation")
+        || lower.contains("rollout");
+    if matches!(code, Some(-32002 | -32001)) && (lower.is_empty() || has_handle_subject) {
+        return true;
+    }
+    if lower.contains("no rollout found") {
+        return true;
+    }
+    let has_missing_or_expired_reason = lower.contains("not found")
         || lower.contains("expired")
-        || lower.contains("unknown thread")
-        || lower.contains("no rollout found")
-        || lower.contains("does not exist")
+        || lower.contains("unknown")
+        || lower.contains("invalid")
+        || lower.contains("missing")
+        || lower.contains("no such")
+        || lower.contains("does not exist");
+    has_handle_subject && has_missing_or_expired_reason
+}
+
+async fn read_codex_compact_rpc_response<S>(
+    ws: &mut S,
+    expected_id: u64,
+    wait: Duration,
+    secrets: &[&str],
+    allow_handle_expired: bool,
+) -> Result<Value, ChatProviderError>
+where
+    S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error>
+        + Unpin,
+{
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(ChatProviderError::Unavailable {
+                reason: "codex RPC timed out".to_string(),
+                retryable: true,
+            });
+        }
+        match timeout(remaining, ws.next()).await {
+            Err(_) => {
+                return Err(ChatProviderError::Unavailable {
+                    reason: "codex RPC timed out".to_string(),
+                    retryable: true,
+                });
+            }
+            Ok(Some(Ok(Message::Ping(payload)))) => {
+                let _ = timeout(
+                    Duration::from_secs(2).min(remaining),
+                    ws.send(Message::Pong(payload)),
+                )
+                .await;
+            }
+            Ok(Some(Ok(Message::Close(_)))) | Ok(None) => {
+                return Err(ChatProviderError::Unavailable {
+                    reason: "codex websocket closed unexpectedly".to_string(),
+                    retryable: true,
+                });
+            }
+            Ok(Some(Ok(Message::Text(text)))) => {
+                let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                if val.get("method").is_some() {
+                    // Fail closed immediately on any unexpected server-to-client RPC request
+                    // during handshake so an upstream server awaiting a reply never stalls.
+                    if let Some(rpc_req_id) = val.get("id").filter(|v| !v.is_null()) {
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc_req_id,
+                            "error": {
+                                "code": -32601,
+                                "message": "server-to-client requests are declined during context compaction"
+                            }
+                        });
+                        send_codex_json(ws, &reply, remaining, secrets).await?;
+                    }
+                    continue;
+                }
+                if val.get("id").and_then(Value::as_u64) != Some(expected_id) {
+                    continue;
+                }
+                if let Some(err) = val.get("error") {
+                    let msg = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("codex RPC error");
+                    if allow_handle_expired && is_codex_handle_expired_error(err) {
+                        return Err(ChatProviderError::HandleExpired {
+                            reason: redact_secrets(msg, secrets),
+                        });
+                    }
+                    return Err(ChatProviderError::Unavailable {
+                        reason: redact_secrets(msg, secrets),
+                        retryable: true,
+                    });
+                }
+                return Ok(val.get("result").cloned().unwrap_or_else(|| json!({})));
+            }
+            Ok(Some(Ok(_))) => continue,
+            Ok(Some(Err(err))) => {
+                return Err(ChatProviderError::Unavailable {
+                    reason: redact_secrets(&err.to_string(), secrets),
+                    retryable: true,
+                });
+            }
+        }
+    }
 }
 
 async fn read_codex_rpc_response<S>(
@@ -55422,6 +55605,547 @@ done
                 "unexpected server-to-client request must be rejected with JSON-RPC error: {reply}"
             );
             assert_eq!(out.updated_handle.unwrap()["thread_id"], "thr_req");
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_compact_session_strictly_correlates_turn_id_and_discards_stale_frames() {
+        use tokio::net::TcpListener;
+
+        // 1. Stale prior turn's `turn/completed` arriving BEFORE `thread/compact/start` ack
+        //    must NOT prematurely confirm compaction; compaction must wait for the real
+        //    compaction turn's `turn/completed` (and ignore stale token usage arriving before
+        //    `turn/started`).
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let real_turn_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let real_turn_sent_srv = Arc::clone(&real_turn_sent);
+
+            let srv = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 1, "result": {} })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 2, "result": { "thread": { "id": "thr_corr_1" } } })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+
+                // Receive `thread/compact/start`.
+                let _ = ws.next().await;
+
+                // Stale prior turn's usage + completion arrive BEFORE the id:3 ack!
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "thread/tokenUsage/updated",
+                        "params": {
+                            "threadId": "thr_corr_1",
+                            "tokenUsage": {
+                                "last": { "totalTokens": 191_000 },
+                                "modelContextWindow": 200_000
+                            }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "thread/tokenUsage/updated",
+                        "params": {
+                            "threadId": "thr_corr_1",
+                            "turnId": "turn_prior_stale",
+                            "tokenUsage": {
+                                "last": { "totalTokens": 192_000 },
+                                "modelContextWindow": 200_000
+                            }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "thr_corr_1",
+                            "turn": { "id": "turn_prior_stale", "status": "completed" }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+
+                // Now send id:3 ack without a turn id. Client must NOT complete prematurely!
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 3, "result": {} })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+
+                // Brief delay to ensure a buggy client would have returned early before real turn.
+                tokio::time::sleep(Duration::from_millis(60)).await;
+
+                // Real compaction turn starts (with contextCompaction item), emits NO token usage,
+                // receives a stray second `turn/started` for another turn (which must NOT overwrite
+                // `compact_turn_id`), and finally completes.
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/started",
+                        "params": {
+                            "threadId": "thr_corr_1",
+                            "turnId": "turn_cmp_real",
+                            "item": { "id": "ic1", "type": "contextCompaction" }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/started",
+                        "params": {
+                            "threadId": "thr_corr_1",
+                            "turn": { "id": "turn_unwanted_overwrite" }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "thr_corr_1",
+                            "turn": { "id": "turn_unwanted_overwrite", "status": "failed" }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                real_turn_sent_srv.store(true, Ordering::SeqCst);
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": "thr_corr_1",
+                            "turnId": "turn_cmp_real",
+                            "item": { "id": "ic1", "type": "contextCompaction" }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "thr_corr_1",
+                            "turn": { "id": "turn_cmp_real", "status": "completed" }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+            });
+
+            let provider = CodexChatProvider::new(
+                CodexAdapterConfig::new(format!("ws://{addr}")).with_enforce_public_ws_ip(false),
+            )
+            .unwrap();
+            let out = provider
+                .compact_session(ChatSessionCompactRequest {
+                    org_id: OrgId::new("org_corr_1").unwrap(),
+                    session_id: ChatSessionId::new("cses_corr_1").unwrap(),
+                    existing_handle: json!({ "provider": "codex", "thread_id": "thr_corr_1" }),
+                    working_directory: None,
+                    timeout: Duration::from_secs(5),
+                })
+                .await
+                .expect("compaction must wait for real compaction turn and succeed");
+            assert!(
+                real_turn_sent.load(Ordering::SeqCst),
+                "compaction returned prematurely on stale prior turn/completed!"
+            );
+            assert_eq!(
+                out.used_tokens, None,
+                "stale pre-compaction token usage must be discarded when compaction turn emits none"
+            );
+            assert_eq!(out.max_tokens, None);
+            srv.await.unwrap();
+        }
+
+        // 2. Stale pre-compaction usage arriving between `thread/resume` and `turn/started` is
+        //    discarded in favor of the compaction turn's own usage.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 1, "result": {} })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 2, "result": { "thread": { "id": "thr_corr_2" } } })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 3, "result": {} })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                // Stale usage arrives AFTER thread/compact/start ack and BEFORE turn/started.
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "thread/tokenUsage/updated",
+                        "params": {
+                            "threadId": "thr_corr_2",
+                            "tokenUsage": {
+                                "last": { "totalTokens": 188_888 },
+                                "modelContextWindow": 200_000
+                            }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/started",
+                        "params": {
+                            "threadId": "thr_corr_2",
+                            "turn": { "id": "turn_cmp_2" }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "thread/tokenUsage/updated",
+                        "params": {
+                            "threadId": "thr_corr_2",
+                            "turnId": "turn_cmp_2",
+                            "tokenUsage": {
+                                "last": { "totalTokens": 21_500 },
+                                "modelContextWindow": 258_400
+                            }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "thr_corr_2",
+                            "turn": { "id": "turn_cmp_2", "status": "completed" }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+            });
+
+            let provider = CodexChatProvider::new(
+                CodexAdapterConfig::new(format!("ws://{addr}")).with_enforce_public_ws_ip(false),
+            )
+            .unwrap();
+            let out = provider
+                .compact_session(ChatSessionCompactRequest {
+                    org_id: OrgId::new("org_corr_2").unwrap(),
+                    session_id: ChatSessionId::new("cses_corr_2").unwrap(),
+                    existing_handle: json!({ "provider": "codex", "thread_id": "thr_corr_2" }),
+                    working_directory: None,
+                    timeout: Duration::from_secs(5),
+                })
+                .await
+                .expect("compaction should use compaction turn usage");
+            srv.await.unwrap();
+            assert_eq!(out.used_tokens, Some(21_500));
+            assert_eq!(out.max_tokens, Some(258_400));
+        }
+    }
+
+    #[test]
+    fn codex_handle_expired_error_classification_requires_thread_or_session_context() {
+        // Non-thread/session errors MUST NOT map to HandleExpired!
+        assert!(!is_codex_handle_expired_error(&json!({
+            "code": -32000,
+            "message": "authentication token expired"
+        })));
+        assert!(!is_codex_handle_expired_error(&json!({
+            "code": -32000,
+            "message": "model not found: gpt-99"
+        })));
+        assert!(!is_codex_handle_expired_error(&json!({
+            "code": -32601,
+            "message": "Method not found"
+        })));
+        assert!(!is_codex_handle_expired_error(&json!({
+            "code": -32000,
+            "message": "file not found in workspace"
+        })));
+
+        // Thread/session-specific missing/expired errors MUST map to HandleExpired!
+        assert!(is_codex_handle_expired_error(&json!({
+            "code": -32000,
+            "message": "Thread not found: thr_123"
+        })));
+        assert!(is_codex_handle_expired_error(&json!({
+            "code": -32000,
+            "message": "session expired"
+        })));
+        assert!(is_codex_handle_expired_error(&json!({
+            "code": -32000,
+            "message": "unknown thread id"
+        })));
+        assert!(is_codex_handle_expired_error(&json!({
+            "code": -32000,
+            "message": "no rollout found"
+        })));
+        assert!(is_codex_handle_expired_error(&json!({
+            "code": -32000,
+            "message": "conversation does not exist"
+        })));
+    }
+
+    #[tokio::test]
+    async fn codex_compact_session_rejects_server_requests_during_handshake_and_preserves_non_thread_errors()
+     {
+        use tokio::net::TcpListener;
+
+        // 1. Server sends an unexpected server-to-client RPC request DURING `thread/resume`
+        //    and blocks waiting for the client's JSON-RPC error reply before returning the
+        //    `thread/resume` result. Client must reply immediately and complete compaction!
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handshake_reply = Arc::new(StdMutex::new(Value::Null));
+            let handshake_reply_srv = Arc::clone(&handshake_reply);
+
+            let srv = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 1, "result": {} })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await; // initialized
+                let _ = ws.next().await; // thread/resume
+
+                // Send unexpected server-to-client RPC request BEFORE responding to thread/resume!
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 77,
+                        "method": "item/commandExecution/requestApproval",
+                        "params": { "command": "echo hi" }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                // Wait for explicit JSON-RPC error reply before continuing handshake.
+                let reply_txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let reply_val: Value = serde_json::from_str(&reply_txt).unwrap();
+                *handshake_reply_srv.lock().unwrap() = reply_val;
+
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "result": { "thread": { "id": "thr_hs_req" } }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await; // thread/compact/start
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 3, "result": {} })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/started",
+                        "params": { "threadId": "thr_hs_req", "turn": { "id": "turn_hs_1" } }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "thr_hs_req",
+                            "turn": { "id": "turn_hs_1", "status": "completed" }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+            });
+
+            let provider = CodexChatProvider::new(
+                CodexAdapterConfig::new(format!("ws://{addr}")).with_enforce_public_ws_ip(false),
+            )
+            .unwrap();
+            let out = provider
+                .compact_session(ChatSessionCompactRequest {
+                    org_id: OrgId::new("org_hs_req").unwrap(),
+                    session_id: ChatSessionId::new("cses_hs_req").unwrap(),
+                    existing_handle: json!({ "provider": "codex", "thread_id": "thr_hs_req" }),
+                    working_directory: None,
+                    timeout: Duration::from_secs(5),
+                })
+                .await
+                .expect("compaction must reject handshake server request and succeed");
+            srv.await.unwrap();
+            let reply = handshake_reply.lock().unwrap().clone();
+            assert_eq!(reply["id"], 77);
+            assert!(
+                reply.get("error").is_some(),
+                "server-to-client request during thread/resume must get JSON-RPC error: {reply}"
+            );
+            assert_eq!(out.updated_handle.unwrap()["thread_id"], "thr_hs_req");
+        }
+
+        // 2. "authentication token expired" and "model not found" on thread/resume map to
+        //    Unavailable (NEVER HandleExpired!).
+        for err_msg in ["authentication token expired", "model not found"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let msg_owned = err_msg.to_string();
+            let srv = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 1, "result": {} })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "error": { "code": -32000, "message": msg_owned }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            });
+            let provider = CodexChatProvider::new(
+                CodexAdapterConfig::new(format!("ws://{addr}")).with_enforce_public_ws_ip(false),
+            )
+            .unwrap();
+            let err = provider
+                .compact_session(ChatSessionCompactRequest {
+                    org_id: OrgId::new("org_non_exp").unwrap(),
+                    session_id: ChatSessionId::new("cses_non_exp").unwrap(),
+                    existing_handle: json!({ "provider": "codex", "thread_id": "thr_keep_me" }),
+                    working_directory: None,
+                    timeout: Duration::from_secs(5),
+                })
+                .await
+                .expect_err("error should fail");
+            srv.await.unwrap();
+            assert!(
+                matches!(err, ChatProviderError::Unavailable { .. }),
+                "`{err_msg}` must map to Unavailable (not HandleExpired), got {err:?}"
+            );
         }
     }
 }

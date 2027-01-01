@@ -39,6 +39,7 @@ pub struct LiveHostMetadata {
     pub arch: Option<String>,
     pub daemon_version: Option<String>,
     pub installed_runtimes: InstalledRuntimesSummary,
+    pub supports_native_compact_rpc: bool,
     pub connected_at: DateTime<Utc>,
     pub last_seen_at: DateTime<Utc>,
 }
@@ -146,6 +147,7 @@ pub struct HostPresenceUpdate {
     pub arch: Option<String>,
     pub daemon_version: Option<String>,
     pub installed_runtimes: InstalledRuntimesSummary,
+    pub supports_native_compact_rpc: bool,
 }
 
 impl HostRegistry {
@@ -250,6 +252,16 @@ impl HostRegistry {
             .map(|c| c.metadata.clone())
     }
 
+    /// Returns whether `host_id` advertised `SessionNativeCompact` RPC support in `Hello`,
+    /// or `None` if the host is currently offline.
+    pub fn host_supports_native_compact_rpc(&self, host_id: &HostId) -> Option<bool> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(host_id)
+            .map(|c| c.metadata.supports_native_compact_rpc)
+    }
+
     /// Updates live metadata & heartbeat timestamp upon receiving a `Hello` or `Ping`/`Pong`.
     pub fn update_metadata(
         &self,
@@ -274,6 +286,7 @@ impl HostRegistry {
                 conn.metadata.daemon_version = presence.daemon_version;
             }
             conn.metadata.installed_runtimes = presence.installed_runtimes;
+            conn.metadata.supports_native_compact_rpc = presence.supports_native_compact_rpc;
             conn.metadata.last_seen_at = Utc::now();
         }
     }

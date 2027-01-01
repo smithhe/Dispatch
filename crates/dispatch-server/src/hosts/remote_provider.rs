@@ -1008,6 +1008,26 @@ impl HarnessProvider for RemoteHostHarnessProvider {
         if !self.capabilities().supports_native_compact {
             return Err(ChatProviderError::UnsupportedCapability("compact_session"));
         }
+        match self
+            .registry
+            .host_supports_native_compact_rpc(&self.config.host_id)
+        {
+            Some(true) => {}
+            Some(false) => {
+                return Err(ChatProviderError::UnsupportedCapability(
+                    "session_native_compact_rpc",
+                ));
+            }
+            None => {
+                return Err(ChatProviderError::Unavailable {
+                    reason: format!(
+                        "Assigned host `{}` is currently offline. Check Settings → Hosts to reconnect it.",
+                        self.config.host_name
+                    ),
+                    retryable: true,
+                });
+            }
+        }
         let rpc_timeout = req
             .timeout
             .saturating_add(self.rpc_timeout_grace)
@@ -1189,6 +1209,7 @@ mod tests {
                 arch: Some("x86_64".to_string()),
                 daemon_version: Some("0.1.0".to_string()),
                 installed_runtimes: InstalledRuntimesSummary::default(),
+                supports_native_compact_rpc: true,
                 connected_at: now,
                 last_seen_at: now,
             },
@@ -1419,6 +1440,7 @@ mod tests {
                 arch: Some("x86_64".to_string()),
                 daemon_version: Some("0.1.0".to_string()),
                 installed_runtimes: InstalledRuntimesSummary::default(),
+                supports_native_compact_rpc: true,
                 connected_at: now,
                 last_seen_at: now,
             },
@@ -1775,6 +1797,7 @@ mod tests {
                 arch: Some("x86_64".to_string()),
                 daemon_version: Some("0.1.0".to_string()),
                 installed_runtimes: InstalledRuntimesSummary::default(),
+                supports_native_compact_rpc: true,
                 connected_at: now,
                 last_seen_at: now,
             },
@@ -2038,6 +2061,7 @@ mod tests {
                 arch: Some("x86_64".to_string()),
                 daemon_version: Some("0.1.0".to_string()),
                 installed_runtimes: InstalledRuntimesSummary::default(),
+                supports_native_compact_rpc: true,
                 connected_at: now,
                 last_seen_at: now,
             },
@@ -2359,6 +2383,7 @@ mod tests {
                 arch: Some("x86_64".to_string()),
                 daemon_version: Some("0.1.0".to_string()),
                 installed_runtimes: InstalledRuntimesSummary::default(),
+                supports_native_compact_rpc: true,
                 connected_at: now,
                 last_seen_at: now,
             },
@@ -2586,6 +2611,7 @@ mod tests {
                 arch: Some("x86_64".to_string()),
                 daemon_version: Some("0.1.0".to_string()),
                 installed_runtimes: InstalledRuntimesSummary::default(),
+                supports_native_compact_rpc: true,
                 connected_at: now,
                 last_seen_at: now,
             },
@@ -2947,6 +2973,7 @@ mod tests {
                 arch: Some("x86_64".to_string()),
                 daemon_version: Some("0.1.0".to_string()),
                 installed_runtimes: InstalledRuntimesSummary::default(),
+                supports_native_compact_rpc: true,
                 connected_at: now,
                 last_seen_at: now,
             },
@@ -3096,5 +3123,146 @@ mod tests {
             h2.await.unwrap().unwrap_err(),
             ChatProviderError::HandleExpired { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn remote_host_compact_session_negotiates_hello_capability_and_falls_back_in_zero_ms() {
+        use crate::hosts::protocol::decode_tunnel_frame;
+        use crate::hosts::registry::HostPresenceUpdate;
+
+        let registry = HostRegistry::new();
+        let org_id = OrgId::new("org_test_hello_cap").unwrap();
+        let host_id = HostId::new("host_test_old_daemon").unwrap();
+        let now = Utc::now();
+
+        let provider = RemoteHostHarnessProvider::new(
+            RemoteHostProviderConfig {
+                host_id: host_id.clone(),
+                host_name: "Legacy Worker".to_string(),
+                agent_id: AgentId::new("agent_legacy_codex").unwrap(),
+                runtime_kind: RuntimeKind::Codex,
+                mode: "managed_local".to_string(),
+                binary_path: None,
+                ws_url: None,
+                api_base_url: None,
+                api_secret: None,
+            },
+            registry.clone(),
+        );
+
+        // 1. Offline host returns retryable Unavailable without hanging.
+        let offline_err = provider
+            .compact_session(ChatSessionCompactRequest {
+                org_id: org_id.clone(),
+                session_id: ChatSessionId::new("cses_old_offline").unwrap(),
+                existing_handle: serde_json::json!({ "thread_id": "thr_offline" }),
+                working_directory: None,
+                timeout: Duration::from_secs(60),
+            })
+            .await
+            .expect_err("offline host must return Unavailable");
+        assert!(matches!(
+            offline_err,
+            ChatProviderError::Unavailable {
+                retryable: true,
+                ..
+            }
+        ));
+
+        // 2. Simulated older `dispatch-host` sends a `Hello` JSON frame omitting
+        //    `supports_native_compact_rpc` -> defaults to `false`.
+        let legacy_hello_json = serde_json::json!({
+            "type": "hello",
+            "host_id": host_id.as_str(),
+            "hostname": "legacy-worker",
+            "os": "linux",
+            "arch": "x86_64",
+            "daemon_version": "0.1.0",
+            "installed_runtimes": { "codex": true, "antigravity": false, "cursor_cloud": false }
+        })
+        .to_string();
+        let decoded = decode_tunnel_frame(&legacy_hello_json).expect("legacy Hello must decode");
+        let (hostname, os, arch, daemon_version, installed_runtimes, supports_native_compact_rpc) =
+            match decoded {
+                TunnelFrame::Hello {
+                    hostname,
+                    os,
+                    arch,
+                    daemon_version,
+                    installed_runtimes,
+                    supports_native_compact_rpc,
+                    ..
+                } => (
+                    hostname,
+                    os,
+                    arch,
+                    daemon_version,
+                    installed_runtimes,
+                    supports_native_compact_rpc,
+                ),
+                other => panic!("expected TunnelFrame::Hello, got {other:?}"),
+            };
+        assert!(
+            !supports_native_compact_rpc,
+            "legacy Hello omitting supports_native_compact_rpc must default to false"
+        );
+
+        let mut registered = registry.register_connection(
+            host_id.clone(),
+            LiveHostMetadata {
+                org_id: org_id.clone(),
+                hostname: None,
+                os: None,
+                arch: None,
+                daemon_version: None,
+                installed_runtimes: InstalledRuntimesSummary::default(),
+                supports_native_compact_rpc: false,
+                connected_at: now,
+                last_seen_at: now,
+            },
+        );
+        registry.update_metadata(
+            &host_id,
+            registered.connection_id,
+            HostPresenceUpdate {
+                hostname,
+                os,
+                arch,
+                daemon_version,
+                installed_runtimes,
+                supports_native_compact_rpc,
+            },
+        );
+        assert_eq!(
+            registry.host_supports_native_compact_rpc(&host_id),
+            Some(false)
+        );
+
+        // 0ms immediate fallback: MUST return UnsupportedCapability("session_native_compact_rpc")
+        // without sending ANY frame or waiting for the 60s timeout!
+        let started = std::time::Instant::now();
+        let err = provider
+            .compact_session(ChatSessionCompactRequest {
+                org_id,
+                session_id: ChatSessionId::new("cses_old_daemon").unwrap(),
+                existing_handle: serde_json::json!({ "thread_id": "thr_old_1" }),
+                working_directory: None,
+                timeout: Duration::from_secs(60),
+            })
+            .await
+            .expect_err("legacy daemon must immediately fail with UnsupportedCapability");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "legacy daemon fallback must be immediate, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            err,
+            ChatProviderError::UnsupportedCapability("session_native_compact_rpc")
+        );
+        assert!(
+            registered.outbound_rx.try_recv().is_err(),
+            "must not send SessionNativeCompact frame to older daemon"
+        );
     }
 }

@@ -617,6 +617,7 @@ where
         arch: Some(std::env::consts::ARCH.to_string()),
         daemon_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         installed_runtimes: executor.detect_installed_runtimes(),
+        supports_native_compact_rpc: true,
     };
     if let Ok(text) = encode_tunnel_frame(&hello)
         && ws_tx.send(WsMessage::Text(text.into())).await.is_err()

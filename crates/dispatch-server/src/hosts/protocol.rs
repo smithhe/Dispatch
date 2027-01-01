@@ -116,6 +116,8 @@ pub enum TunnelFrame {
         daemon_version: Option<String>,
         #[serde(default)]
         installed_runtimes: InstalledRuntimesSummary,
+        #[serde(default)]
+        supports_native_compact_rpc: bool,
     },
     HelloAck {
         server_version: String,
@@ -187,6 +189,7 @@ impl fmt::Debug for TunnelFrame {
                 arch,
                 daemon_version,
                 installed_runtimes,
+                supports_native_compact_rpc,
             } => f
                 .debug_struct("TunnelFrame::Hello")
                 .field("host_id", host_id)
@@ -195,6 +198,7 @@ impl fmt::Debug for TunnelFrame {
                 .field("arch", arch)
                 .field("daemon_version", daemon_version)
                 .field("installed_runtimes", installed_runtimes)
+                .field("supports_native_compact_rpc", supports_native_compact_rpc)
                 .finish(),
             Self::HelloAck {
                 server_version,
