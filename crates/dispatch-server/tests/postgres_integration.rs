@@ -2490,7 +2490,54 @@ async fn postgres_session_and_worker_token_stores_persist_revoke_and_purge_out_o
             .unwrap()
             .is_some()
     );
+    // Monotonically extend active worker token expiry via GREATEST(expires_at, $2).
+    let extended_exp = now + ChronoDuration::hours(8);
+    assert!(
+        worker_tokens
+            .extend_expiry(&tok_live_id, extended_exp)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        worker_tokens
+            .find_by_id(&tok_live_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .expires_at,
+        extended_exp
+    );
+    // An earlier timestamp must NEVER shorten `expires_at`.
+    assert!(
+        worker_tokens
+            .extend_expiry(&tok_live_id, now + ChronoDuration::hours(1))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        worker_tokens
+            .find_by_id(&tok_live_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .expires_at,
+        extended_exp
+    );
     assert!(worker_tokens.revoke(&tok_live_id, now).await.unwrap());
+    // Extending a revoked token MUST return false and NEVER revive or mutate it.
+    assert!(
+        !worker_tokens
+            .extend_expiry(&tok_live_id, now + ChronoDuration::hours(12))
+            .await
+            .unwrap()
+    );
+    let revoked_after_extend = worker_tokens
+        .find_by_id(&tok_live_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(revoked_after_extend.revoked_at.is_some());
+    assert_eq!(revoked_after_extend.expires_at, extended_exp);
     assert!(
         worker_tokens
             .find_by_token_hash(&tok_live_hash)

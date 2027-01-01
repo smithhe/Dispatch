@@ -466,6 +466,28 @@ impl WorkerTokenStore for PostgresWorkerTokenStore {
         Ok(result.rows_affected() > 0)
     }
 
+    async fn extend_expiry(
+        &self,
+        token_id: &CredentialId,
+        new_expires_at: DateTime<Utc>,
+    ) -> Result<bool, AuthStoreError> {
+        let result = sqlx::query(
+            r#"
+            UPDATE worker_tokens
+            SET expires_at = GREATEST(expires_at, $2)
+            WHERE token_id = $1
+              AND revoked_at IS NULL
+            "#,
+        )
+        .bind(token_id.as_str())
+        .bind(new_expires_at)
+        .execute(&self.pool)
+        .await
+        .map_err(storage_err)?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
     async fn revoke_for_agent(
         &self,
         org_id: &OrgId,

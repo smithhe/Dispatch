@@ -6123,6 +6123,7 @@ impl CommsRuntimeEngine {
         let approval_bridge: Arc<dyn ChatApprovalBridge> = Arc::new(CommsRoomApprovalBridge {
             engine: self.clone(),
             backend: Arc::clone(backend),
+            auth: auth.clone(),
             ai_service: ai_service.clone(),
             org_id: org_id.clone(),
             room: room.clone(),
@@ -6131,6 +6132,7 @@ impl CommsRuntimeEngine {
             approval_timeout: self.approval_timeout,
             interrupt_flag: Arc::clone(&interrupt_flag),
             interrupt_reason: Arc::clone(&interrupt_reason),
+            token_id_slot: Arc::clone(&token_id_slot),
         });
         let provider_req = ChatProviderTurnRequest {
             org_id: org_id.clone(),
@@ -7045,6 +7047,7 @@ fn extract_comms_approval_decision_from_card(
 struct CommsRoomApprovalBridge {
     engine: CommsRuntimeEngine,
     backend: Arc<dyn OwnerBackend>,
+    auth: AuthService,
     ai_service: WorkspaceAiService,
     org_id: OrgId,
     room: CommsRoomRecord,
@@ -7053,6 +7056,7 @@ struct CommsRoomApprovalBridge {
     approval_timeout: Option<Duration>,
     interrupt_flag: Arc<AtomicBool>,
     interrupt_reason: Arc<StdMutex<Option<String>>>,
+    token_id_slot: Arc<StdMutex<Option<CredentialId>>>,
 }
 
 impl CommsRoomApprovalBridge {
@@ -7078,6 +7082,20 @@ impl CommsRoomApprovalBridge {
             .unwrap_or_else(|| "approval cancelled because turn was interrupted".to_string())
     }
 
+    async fn renew_active_worker_token(&self) {
+        let token_id = self
+            .token_id_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(tid) = token_id {
+            let _ = self
+                .auth
+                .extend_worker_token_expiry(&tid, EPHEMERAL_COMMS_MCP_TOKEN_TTL_SECS)
+                .await;
+        }
+    }
+
     /// Performs the initial lease renewal before registering an approval wait.
     /// Returns `Ok(false)` when the turn is no longer `running` / lease was lost, and immediately
     /// triggers turn interruption scoped strictly to `self.turn_id` so the caller fails closed.
@@ -7094,7 +7112,10 @@ impl CommsRoomApprovalBridge {
             )
             .await
         {
-            Ok(true) => true,
+            Ok(true) => {
+                self.renew_active_worker_token().await;
+                true
+            }
             Ok(false) => {
                 tracing::warn!(
                     org_id = %self.org_id,
@@ -7143,6 +7164,8 @@ impl CommsRoomApprovalBridge {
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         let engine = self.engine.clone();
         let backend = Arc::clone(&self.backend);
+        let auth = self.auth.clone();
+        let token_id_slot = Arc::clone(&self.token_id_slot);
         let org_id = self.org_id.clone();
         let room_id = self.room.id.clone();
         let turn_id = self.turn_id.clone();
@@ -7188,7 +7211,22 @@ impl CommsRoomApprovalBridge {
                             break;
                         }
                         match renew_res {
-                            Ok(true) => {}
+                            Ok(true) => {
+                                let token_id = token_id_slot
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone();
+                                if let Some(tid) = token_id {
+                                    let _ = tokio::select! {
+                                        biased;
+                                        _ = &mut stop_rx => break,
+                                        res = auth.extend_worker_token_expiry(
+                                            &tid,
+                                            EPHEMERAL_COMMS_MCP_TOKEN_TTL_SECS,
+                                        ) => res,
+                                    };
+                                }
+                            }
                             Ok(false) => {
                                 tracing::warn!(
                                     org_id = %org_id,
@@ -7725,7 +7763,13 @@ impl ChatApprovalBridge for CommsRoomApprovalBridge {
             )
             .await
         {
-            Ok(true) => !self.interrupt_flag.load(Ordering::SeqCst),
+            Ok(true) => {
+                if self.interrupt_flag.load(Ordering::SeqCst) {
+                    return false;
+                }
+                self.renew_active_worker_token().await;
+                !self.interrupt_flag.load(Ordering::SeqCst)
+            }
             Ok(false) => {
                 tracing::warn!(
                     org_id = %self.org_id,
@@ -10850,6 +10894,7 @@ mod tests {
         let bridge = CommsRoomApprovalBridge {
             engine: engine.clone(),
             backend: Arc::clone(&fixture.backend) as Arc<dyn OwnerBackend>,
+            auth: fixture.auth.clone(),
             ai_service: fixture.ai_service.clone(),
             org_id: fixture.org_id.clone(),
             room,
@@ -10858,6 +10903,7 @@ mod tests {
             approval_timeout: Some(Duration::from_secs(10)),
             interrupt_flag: Arc::new(AtomicBool::new(false)),
             interrupt_reason: Arc::new(StdMutex::new(None)),
+            token_id_slot: Arc::new(StdMutex::new(None)),
         };
         let expected_ext = ChronoDuration::from_std(
             engine
@@ -11093,6 +11139,7 @@ mod tests {
         let bridge = CommsRoomApprovalBridge {
             engine: engine.clone(),
             backend: Arc::clone(&f.backend) as Arc<dyn OwnerBackend>,
+            auth: f.auth.clone(),
             ai_service: f.ai_service.clone(),
             org_id: f.org_id.clone(),
             room,
@@ -11101,6 +11148,7 @@ mod tests {
             approval_timeout: Some(Duration::from_secs(10)),
             interrupt_flag: Arc::new(AtomicBool::new(false)),
             interrupt_reason: Arc::new(StdMutex::new(None)),
+            token_id_slot: Arc::new(StdMutex::new(None)),
         };
         assert!(
             !bridge.on_approval_wait_finished().await,
@@ -11256,6 +11304,7 @@ mod tests {
             let bridge = CommsRoomApprovalBridge {
                 engine: engine.clone(),
                 backend: Arc::clone(&f.backend) as Arc<dyn OwnerBackend>,
+                auth: f.auth.clone(),
                 ai_service: f.ai_service.clone(),
                 org_id: f.org_id.clone(),
                 room,
@@ -11264,6 +11313,7 @@ mod tests {
                 approval_timeout: Some(Duration::from_secs(10)),
                 interrupt_flag: Arc::new(AtomicBool::new(false)),
                 interrupt_reason: Arc::new(StdMutex::new(None)),
+                token_id_slot: Arc::new(StdMutex::new(None)),
             };
             assert!(
                 !bridge.on_approval_wait_finished().await,
@@ -11506,6 +11556,7 @@ mod tests {
         let bridge = CommsRoomApprovalBridge {
             engine: engine.clone(),
             backend: Arc::clone(&f.backend) as Arc<dyn OwnerBackend>,
+            auth: f.auth.clone(),
             ai_service: f.ai_service.clone(),
             org_id: f.org_id.clone(),
             room: room.clone(),
@@ -11514,6 +11565,7 @@ mod tests {
             approval_timeout: Some(Duration::from_secs(10)),
             interrupt_flag: Arc::new(AtomicBool::new(false)),
             interrupt_reason: Arc::new(StdMutex::new(None)),
+            token_id_slot: Arc::new(StdMutex::new(None)),
         };
         assert!(
             bridge.on_approval_wait_finished().await,
@@ -12200,6 +12252,7 @@ mod tests {
         let bridge = CommsRoomApprovalBridge {
             engine: engine.clone(),
             backend: Arc::clone(&f.backend) as Arc<dyn OwnerBackend>,
+            auth: f.auth.clone(),
             ai_service: f.ai_service.clone(),
             org_id: f.org_id.clone(),
             room: room.clone(),
@@ -12208,6 +12261,7 @@ mod tests {
             approval_timeout: Some(Duration::from_millis(200)),
             interrupt_flag: Arc::new(AtomicBool::new(false)),
             interrupt_reason: Arc::new(StdMutex::new(None)),
+            token_id_slot: Arc::new(StdMutex::new(None)),
         };
         *engine.test_fail_renew_lease_remaining.lock().unwrap() = 5;
         let stop2 = bridge.spawn_lease_and_reconcile_heartbeat(Some(card_rec_err_id.clone()));
@@ -12474,6 +12528,7 @@ mod tests {
         let bridge = CommsRoomApprovalBridge {
             engine: owner_engine.clone(),
             backend: Arc::clone(&f.backend) as Arc<dyn OwnerBackend>,
+            auth: f.auth.clone(),
             ai_service: f.ai_service.clone(),
             org_id: f.org_id.clone(),
             room,
@@ -12482,6 +12537,7 @@ mod tests {
             approval_timeout: Some(Duration::from_millis(200)),
             interrupt_flag: Arc::new(AtomicBool::new(false)),
             interrupt_reason: Arc::new(StdMutex::new(None)),
+            token_id_slot: Arc::new(StdMutex::new(None)),
         };
         *owner_engine.test_fail_renew_lease_remaining.lock().unwrap() = 5;
         let stop = bridge.spawn_lease_and_reconcile_heartbeat(Some(card_id.clone()));
@@ -12678,6 +12734,7 @@ mod tests {
         let bridge = CommsRoomApprovalBridge {
             engine: engine.clone(),
             backend: Arc::clone(&f.backend) as Arc<dyn OwnerBackend>,
+            auth: f.auth.clone(),
             ai_service: f.ai_service.clone(),
             org_id: f.org_id.clone(),
             room,
@@ -12686,6 +12743,7 @@ mod tests {
             approval_timeout: Some(Duration::from_millis(200)),
             interrupt_flag: Arc::clone(&interrupt_flag),
             interrupt_reason,
+            token_id_slot: Arc::new(StdMutex::new(None)),
         };
         *engine.test_fail_renew_lease_remaining.lock().unwrap() = 5;
         let stop = bridge.spawn_lease_and_reconcile_heartbeat(Some(card_id.clone()));
@@ -12967,6 +13025,7 @@ mod tests {
         let bridge = CommsRoomApprovalBridge {
             engine: engine.clone(),
             backend: Arc::clone(&f.backend) as Arc<dyn OwnerBackend>,
+            auth: f.auth.clone(),
             ai_service: f.ai_service.clone(),
             org_id: f.org_id.clone(),
             room,
@@ -12975,6 +13034,7 @@ mod tests {
             approval_timeout: Some(Duration::from_secs(30)),
             interrupt_flag: Arc::new(AtomicBool::new(false)),
             interrupt_reason: Arc::new(StdMutex::new(None)),
+            token_id_slot: Arc::new(StdMutex::new(None)),
         };
 
         let pending = bridge
@@ -14179,5 +14239,114 @@ mod tests {
             assert!(!latest_ev.approved);
             assert_eq!(latest_ev.resolution, "cancelled");
         }
+    }
+
+    #[tokio::test]
+    async fn comms_room_approval_bridge_renews_worker_token_during_wait_and_on_resume_without_reviving_revoked()
+     {
+        let f = setup_wake_test_fixture(true).await;
+        let base = Utc::now();
+        let clock_now = Arc::new(StdMutex::new(base));
+        let clock_ref = Arc::clone(&clock_now);
+        let clock: crate::auth::Clock = Arc::new(move || *clock_ref.lock().unwrap());
+        let cfg = Arc::new(ServerConfig::from_map(&HashMap::new()).unwrap());
+        let auth = AuthService::new(
+            cfg,
+            Arc::new(crate::auth::InMemorySessionStore::new()),
+            Arc::new(crate::auth::InMemoryWorkerTokenStore::new()),
+            crate::auth::AuthPolicy::default(),
+            clock,
+        );
+
+        let agent_a = AgentId::new("ag_a").unwrap();
+        let issued = auth
+            .issue_comms_turn_worker_token(
+                f.org_id.clone(),
+                agent_a.clone(),
+                f.room_id.clone(),
+                f.remote_turn_id.clone(),
+                Some("comms-approval-renew".to_string()),
+                Some(EPHEMERAL_COMMS_MCP_TOKEN_TTL_SECS),
+            )
+            .await
+            .expect("issue comms worker token");
+        let initial_expires_at = issued.record.expires_at;
+        let token_id = issued.record.token_id.clone();
+
+        let room = f
+            .backend
+            .get_comms_room(&f.org_id, &f.room_id)
+            .await
+            .unwrap()
+            .expect("room exists");
+        let engine = CommsRuntimeEngine::new();
+        let token_id_slot = Arc::new(StdMutex::new(Some(token_id.clone())));
+        let bridge = CommsRoomApprovalBridge {
+            engine: engine.clone(),
+            backend: Arc::clone(&f.backend) as Arc<dyn OwnerBackend>,
+            auth: auth.clone(),
+            ai_service: f.ai_service.clone(),
+            org_id: f.org_id.clone(),
+            room,
+            turn_id: f.remote_turn_id.clone(),
+            target_agent_id: agent_a,
+            approval_timeout: Some(Duration::from_millis(120)),
+            interrupt_flag: Arc::new(AtomicBool::new(false)),
+            interrupt_reason: Arc::new(StdMutex::new(None)),
+            token_id_slot: Arc::clone(&token_id_slot),
+        };
+
+        // 1. Advance clock into the approval wait and verify the heartbeat tick extends the token.
+        *clock_now.lock().unwrap() = base + ChronoDuration::seconds(600);
+        let stop_tx = bridge.spawn_lease_and_reconcile_heartbeat(None);
+        let mut extended_by_heartbeat = false;
+        for _ in 0..40 {
+            if let Some(rec) = auth.worker_tokens().find_by_id(&token_id).await.unwrap()
+                && rec.expires_at > initial_expires_at
+            {
+                extended_by_heartbeat = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = stop_tx.send(());
+        assert!(
+            extended_by_heartbeat,
+            "CommsRoomApprovalBridge heartbeat must extend active worker token expiry while awaiting approval"
+        );
+
+        // 2. Advance clock past the initial 900s TTL (+1000s) and verify `on_approval_wait_finished`
+        //    renews the token again and the bearer token still authenticates cleanly!
+        *clock_now.lock().unwrap() = base + ChronoDuration::seconds(1000);
+        assert!(
+            bridge.on_approval_wait_finished().await,
+            "on_approval_wait_finished should succeed on active turn"
+        );
+        let authed = auth
+            .authenticate_worker_token(issued.bearer_token.expose())
+            .await
+            .expect("worker token must remain valid past initial TTL after approval wait renewal");
+        assert_eq!(authed.token_id, token_id);
+        assert_eq!(
+            authed.expires_at,
+            base + ChronoDuration::seconds(1000 + EPHEMERAL_COMMS_MCP_TOKEN_TTL_SECS)
+        );
+
+        // 3. Revoke the token (e.g. turn interrupted/completed) and verify renewal NEVER revives it.
+        assert!(auth.revoke_worker_token(&token_id).await.unwrap());
+        *clock_now.lock().unwrap() = base + ChronoDuration::seconds(1200);
+        assert!(bridge.on_approval_wait_finished().await);
+        let after_revoke = auth
+            .worker_tokens()
+            .find_by_id(&token_id)
+            .await
+            .unwrap()
+            .expect("revoked record retained");
+        assert!(after_revoke.revoked_at.is_some());
+        assert!(matches!(
+            auth.authenticate_worker_token(issued.bearer_token.expose())
+                .await,
+            Err(crate::auth::AuthError::Unauthorized)
+        ));
     }
 }
