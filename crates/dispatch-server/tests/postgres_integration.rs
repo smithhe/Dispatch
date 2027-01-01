@@ -2504,8 +2504,9 @@ async fn postgres_session_and_worker_token_stores_persist_revoke_and_purge_out_o
             .await
             .unwrap()
             .unwrap()
-            .expires_at,
-        extended_exp
+            .expires_at
+            .timestamp_micros(),
+        extended_exp.timestamp_micros()
     );
     // An earlier timestamp must NEVER shorten `expires_at`.
     assert!(
@@ -2520,8 +2521,9 @@ async fn postgres_session_and_worker_token_stores_persist_revoke_and_purge_out_o
             .await
             .unwrap()
             .unwrap()
-            .expires_at,
-        extended_exp
+            .expires_at
+            .timestamp_micros(),
+        extended_exp.timestamp_micros()
     );
     assert!(worker_tokens.revoke(&tok_live_id, now).await.unwrap());
     // Extending a revoked token MUST return false and NEVER revive or mutate it.
