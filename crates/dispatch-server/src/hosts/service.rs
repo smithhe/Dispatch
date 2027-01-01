@@ -320,6 +320,7 @@ struct LocalAcpProviderCache {
     entries: HashMap<(OrgId, AgentId), CachedLocalAcpProvider>,
     agent_epochs: HashMap<AgentId, u64>,
     global_epoch: u64,
+    shutting_down: bool,
 }
 
 /// Coordinates linked remote hosts, live WebSocket tunnels, per-agent single-harness auth
@@ -484,6 +485,7 @@ impl HostService {
                 .local_acp_providers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            cache.shutting_down = true;
             cache.global_epoch = cache.global_epoch.saturating_add(1);
             cache.entries.drain().map(|(_, p)| p).collect()
         };
@@ -2532,7 +2534,10 @@ impl HostService {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let current_agent_epoch = cache.agent_epochs.get(&cache_key.1).copied().unwrap_or(0);
-            if cache.global_epoch != expected_epochs.0 || current_agent_epoch != expected_epochs.1 {
+            if cache.shutting_down
+                || cache.global_epoch != expected_epochs.0
+                || current_agent_epoch != expected_epochs.1
+            {
                 // Auth or runtime state changed concurrently (e.g. sign-out, failed auth probe,
                 // config update, cleanup, or shutdown); skip caching and fail closed.
                 (None, None)
@@ -2542,7 +2547,7 @@ impl HostService {
                 (Some(Arc::clone(&existing.provider)), None)
             } else {
                 let prev = cache.entries.insert(
-                    cache_key,
+                    cache_key.clone(),
                     CachedLocalAcpProvider {
                         fingerprint,
                         provider: Arc::clone(&candidate),
@@ -2553,6 +2558,17 @@ impl HostService {
         };
         if let Some(old_provider) = displaced {
             old_provider.evict_all_sessions().await;
+            let cache = self
+                .local_acp_providers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let current_agent_epoch = cache.agent_epochs.get(&cache_key.1).copied().unwrap_or(0);
+            if cache.shutting_down
+                || cache.global_epoch != expected_epochs.0
+                || current_agent_epoch != expected_epochs.1
+            {
+                return None;
+            }
         }
         resolved
     }
@@ -2734,7 +2750,9 @@ impl HostService {
                         .unwrap_or_else(|e| e.into_inner());
                     let current_agent_epoch =
                         cache.agent_epochs.get(agent.id()).copied().unwrap_or(0);
-                    if cache.global_epoch != cache_epochs.0 || current_agent_epoch != cache_epochs.1
+                    if cache.shutting_down
+                        || cache.global_epoch != cache_epochs.0
+                        || current_agent_epoch != cache_epochs.1
                     {
                         return ResolvedAgentHarness::AuthRequired(
                             "Agent authentication or runtime state changed; retry the request."
@@ -2812,7 +2830,9 @@ impl HostService {
                         .unwrap_or_else(|e| e.into_inner());
                     let current_agent_epoch =
                         cache.agent_epochs.get(agent.id()).copied().unwrap_or(0);
-                    if cache.global_epoch != cache_epochs.0 || current_agent_epoch != cache_epochs.1
+                    if cache.shutting_down
+                        || cache.global_epoch != cache_epochs.0
+                        || current_agent_epoch != cache_epochs.1
                     {
                         return ResolvedAgentHarness::AuthRequired(
                             "Agent authentication or runtime state changed; retry the request."
@@ -4193,6 +4213,7 @@ mod tests {
             runtime_kind: RuntimeKind,
             evicted: Arc<StdMutex<Vec<(OrgId, ChatSessionId)>>>,
             evict_all_calls: Arc<std::sync::atomic::AtomicUsize>,
+            on_evict_all: Option<Arc<dyn Fn() + Send + Sync>>,
         }
 
         #[async_trait::async_trait]
@@ -4248,6 +4269,9 @@ mod tests {
             async fn evict_all_sessions(&self) {
                 self.evict_all_calls
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(ref hook) = self.on_evict_all {
+                    hook();
+                }
             }
         }
 
@@ -4266,11 +4290,11 @@ mod tests {
 
         let cfg = Arc::new(ServerConfig::from_map(&HashMap::new()).unwrap());
         let owner = OwnerService::new(backend.clone(), cfg);
-        let hosts = HostService::in_memory_default()
-            .with_data_dir(tmp.path().to_path_buf())
-            .with_allow_custom_binaries(true);
 
         for runtime in [RuntimeKind::Antigravity, RuntimeKind::CursorCloud] {
+            let hosts = HostService::in_memory_default()
+                .with_data_dir(tmp.path().to_path_buf())
+                .with_allow_custom_binaries(true);
             let agent_id = AgentId::new(format!("agent_local_{}", runtime.as_str())).unwrap();
             let agent = Agent::new(
                 agent_id.clone(),
@@ -4444,6 +4468,7 @@ mod tests {
                 runtime_kind: runtime,
                 evicted: Arc::clone(&evicted_log),
                 evict_all_calls: Arc::clone(&evict_all_calls),
+                on_evict_all: None,
             });
             let fp_a = LocalAcpProviderFingerprint {
                 runtime_kind: runtime,
@@ -4476,6 +4501,7 @@ mod tests {
                 runtime_kind: runtime,
                 evicted: Arc::new(StdMutex::new(Vec::new())),
                 evict_all_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                on_evict_all: None,
             });
             let reused = hosts
                 .cache_local_acp_provider(
@@ -4500,6 +4526,7 @@ mod tests {
                 runtime_kind: runtime,
                 evicted: Arc::new(StdMutex::new(Vec::new())),
                 evict_all_calls: Arc::clone(&replacement_evict_all),
+                on_evict_all: None,
             });
             let replaced = hosts
                 .cache_local_acp_provider(
@@ -4530,6 +4557,7 @@ mod tests {
                 runtime_kind: runtime,
                 evicted: Arc::new(StdMutex::new(Vec::new())),
                 evict_all_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                on_evict_all: None,
             });
             let after_evict = hosts
                 .cache_local_acp_provider(
@@ -4589,20 +4617,73 @@ mod tests {
                     .contains_key(&(org_id.clone(), agent_id.clone()))
             );
 
-            // `shutdown_all` bumps `global_epoch` so any concurrent stale resolve fails closed.
+            // Epoch bump while awaiting a displaced provider's `evict_all_sessions` must fail
+            // closed (`None`) instead of returning an invalidated replacement.
+            let race_epochs = hosts.snapshot_local_acp_cache_epochs(&agent_id);
+            let cache_for_race = Arc::clone(&hosts.local_acp_providers);
+            let aid_for_race = agent_id.clone();
+            let race_old: Arc<dyn HarnessProvider> = Arc::new(SpyLocalAcpProvider {
+                runtime_kind: runtime,
+                evicted: Arc::new(StdMutex::new(Vec::new())),
+                evict_all_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                on_evict_all: Some(Arc::new(move || {
+                    let mut cache = cache_for_race.lock().unwrap();
+                    let ep = cache.agent_epochs.entry(aid_for_race.clone()).or_insert(0);
+                    *ep = ep.saturating_add(1);
+                })),
+            });
+            assert!(
+                hosts
+                    .cache_local_acp_provider(
+                        (org_id.clone(), agent_id.clone()),
+                        race_epochs,
+                        fp_a.clone(),
+                        race_old,
+                    )
+                    .await
+                    .is_some()
+            );
+            assert!(
+                hosts
+                    .cache_local_acp_provider(
+                        (org_id.clone(), agent_id.clone()),
+                        race_epochs,
+                        fp_b,
+                        Arc::clone(&stale_candidate),
+                    )
+                    .await
+                    .is_none(),
+                "epoch change during displacement teardown must fail closed"
+            );
+
+            // `shutdown_all` sets sticky `shutting_down` & bumps `global_epoch` so both stale and
+            // fresh post-shutdown calls fail closed (`None` / `AuthRequired`).
             let pre_shutdown_epochs = hosts.snapshot_local_acp_cache_epochs(&agent_id);
             hosts.shutdown_all().await;
             let after_shutdown = hosts
                 .cache_local_acp_provider(
                     (org_id.clone(), agent_id.clone()),
                     pre_shutdown_epochs,
-                    fp_a,
-                    stale_candidate,
+                    fp_a.clone(),
+                    Arc::clone(&stale_candidate),
                 )
                 .await;
             assert!(
                 after_shutdown.is_none(),
                 "shutdown_all global_epoch bump must fail closed (return None)"
+            );
+            let post_shutdown_epochs = hosts.snapshot_local_acp_cache_epochs(&agent_id);
+            let after_shutdown_fresh = hosts
+                .cache_local_acp_provider(
+                    (org_id.clone(), agent_id.clone()),
+                    post_shutdown_epochs,
+                    fp_a,
+                    stale_candidate,
+                )
+                .await;
+            assert!(
+                after_shutdown_fresh.is_none(),
+                "sticky shutting_down must fail closed even with fresh post-shutdown epochs"
             );
             assert!(
                 !hosts
@@ -4611,7 +4692,20 @@ mod tests {
                     .unwrap()
                     .entries
                     .contains_key(&(org_id.clone(), agent_id.clone())),
-                "stale epoch after shutdown_all must not populate cache"
+                "post-shutdown calls must not populate cache"
+            );
+            backend
+                .upsert_agent_harness_auth(&connected_record(None))
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    hosts
+                        .resolve_harness_provider_for_agent(&owner, &org_id, &agent)
+                        .await,
+                    ResolvedAgentHarness::AuthRequired(_)
+                ),
+                "lookup during/after shutdown_all must fail closed"
             );
         }
     }

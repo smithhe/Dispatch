@@ -14943,6 +14943,7 @@ pub struct AcpChatProvider {
     active_steers: ActiveAcpSteers,
     live_sessions: LiveAcpSessionPool,
     pool_epoch: Arc<AtomicU64>,
+    pool_closed: AtomicBool,
     sweep_task_active: Arc<AtomicBool>,
     sweep_shutdown: Arc<tokio::sync::Notify>,
     sweep_teardown_lock: Arc<tokio::sync::Mutex<()>>,
@@ -15025,6 +15026,7 @@ impl AcpChatProvider {
             active_steers: Arc::new(StdMutex::new(HashMap::new())),
             live_sessions: Arc::new(StdMutex::new(HashMap::new())),
             pool_epoch: Arc::new(AtomicU64::new(0)),
+            pool_closed: AtomicBool::new(false),
             sweep_task_active: Arc::new(AtomicBool::new(false)),
             sweep_shutdown: Arc::new(tokio::sync::Notify::new()),
             sweep_teardown_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -15079,6 +15081,7 @@ impl AcpChatProvider {
             active_steers: Arc::new(StdMutex::new(HashMap::new())),
             live_sessions: Arc::new(StdMutex::new(HashMap::new())),
             pool_epoch: Arc::new(AtomicU64::new(0)),
+            pool_closed: AtomicBool::new(false),
             sweep_task_active: Arc::new(AtomicBool::new(false)),
             sweep_shutdown: Arc::new(tokio::sync::Notify::new()),
             sweep_teardown_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -15277,9 +15280,9 @@ impl AcpChatProvider {
     }
 
     /// Inserts a healthy [`LiveAcpSession`] into the bounded pool, evicting expired,
-    /// dead, replaced, or LRU entries outside the lock. If [`Self::evict_all_sessions`] ran since
-    /// `expected_pool_epoch` was captured, terminates `session` without re-pooling or re-arming
-    /// the idle sweeper.
+    /// dead, replaced, or LRU entries outside the lock. If [`Self::evict_all_sessions`] closed
+    /// the pool or ran since `expected_pool_epoch` was captured, terminates `session` without
+    /// re-pooling or re-arming the idle sweeper.
     async fn return_to_pool(
         &self,
         key: (OrgId, ChatSessionId),
@@ -15290,7 +15293,9 @@ impl AcpChatProvider {
         let now = session.last_used;
         let (repooled, evicted) = {
             let mut pool = self.live_sessions.lock().unwrap_or_else(|e| e.into_inner());
-            if self.pool_epoch.load(Ordering::Acquire) != expected_pool_epoch {
+            if self.pool_closed.load(Ordering::Acquire)
+                || self.pool_epoch.load(Ordering::Acquire) != expected_pool_epoch
+            {
                 (false, vec![session])
             } else {
                 let mut to_terminate = Vec::new();
@@ -15368,6 +15373,7 @@ impl HarnessProvider for AcpChatProvider {
         req: ChatProviderTurnRequest,
         event_tx: mpsc::Sender<ChatTurnEvent>,
     ) -> Result<ChatProviderTurnOutput, ChatProviderError> {
+        let turn_pool_epoch = self.pool_epoch.load(Ordering::Acquire);
         let (Some(config), Some(transport)) = (self.config.clone(), self.transport.clone()) else {
             return Err(ChatProviderError::Unconfigured);
         };
@@ -15466,7 +15472,6 @@ impl HarnessProvider for AcpChatProvider {
             (cwd_matches && mcp_matches && autonomy_matches).then(|| sid.to_string())
         });
 
-        let turn_pool_epoch = self.pool_epoch.load(Ordering::Acquire);
         let session_pool_key = (req.org_id.clone(), req.session_id.clone());
         let pooled = self.take_pooled_and_sweep(&session_pool_key).await;
 
@@ -18431,6 +18436,7 @@ impl HarnessProvider for AcpChatProvider {
     async fn evict_all_sessions(&self) {
         let evicted: Vec<LiveAcpSession> = {
             let mut pool = self.live_sessions.lock().unwrap_or_else(|e| e.into_inner());
+            self.pool_closed.store(true, Ordering::Release);
             self.pool_epoch.fetch_add(1, Ordering::AcqRel);
             pool.drain().map(|(_, s)| s).collect()
         };
@@ -52437,8 +52443,8 @@ done
         let out = turn_handle.await.unwrap().expect("in-flight turn ok");
         assert_eq!(out.final_text.as_deref(), Some("completed after eviction"));
 
-        // Because `pool_epoch` advanced during the turn, the session must be terminated and NOT
-        // re-pooled.
+        // Because `pool_closed` is set and `pool_epoch` advanced during the turn, the session must
+        // be terminated and NOT re-pooled.
         assert_eq!(
             transport.terminated_flags(),
             vec![true],
@@ -52447,6 +52453,51 @@ done
         assert!(
             provider.live_sessions.lock().unwrap().is_empty(),
             "in-flight session must NOT be re-pooled after evict_all_sessions"
+        );
+
+        // Even a subsequent turn started AFTER `evict_all_sessions()` must not re-pool because
+        // `pool_closed` is permanently latched.
+        transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.unwrap();
+            tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
+                .await
+                .unwrap();
+            let snew = rx.recv().await.unwrap();
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": snew["id"],
+                "result": { "sessionId": "acp_post_close" }
+            }))
+            .await
+            .unwrap();
+            let prompt = rx.recv().await.unwrap();
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn", "text": "post close" }
+            }))
+            .await
+            .unwrap();
+            let _ = rx.recv().await;
+        });
+        let req2 = sample_turn_request("t_post_close", 2, ChatAutonomyMode::ApprovalRequired);
+        let (tx2, _rx2) = mpsc::channel(8);
+        provider
+            .run_turn(req2, tx2)
+            .await
+            .expect("post-close turn ok");
+        assert_eq!(
+            transport.terminated_flags(),
+            vec![true, true],
+            "retired provider must terminate session instead of re-pooling after pool_closed"
+        );
+        assert!(
+            provider.live_sessions.lock().unwrap().is_empty(),
+            "retired provider must remain empty after pool_closed"
+        );
+        assert!(
+            !provider.sweep_task_active.load(Ordering::Acquire),
+            "retired provider must not re-arm idle sweeper after pool_closed"
         );
     }
 
