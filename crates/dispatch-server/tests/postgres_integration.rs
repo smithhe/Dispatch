@@ -2539,7 +2539,10 @@ async fn postgres_session_and_worker_token_stores_persist_revoke_and_purge_out_o
         .unwrap()
         .unwrap();
     assert!(revoked_after_extend.revoked_at.is_some());
-    assert_eq!(revoked_after_extend.expires_at, extended_exp);
+    assert_eq!(
+        revoked_after_extend.expires_at.timestamp_micros(),
+        extended_exp.timestamp_micros()
+    );
     assert!(
         worker_tokens
             .find_by_token_hash(&tok_live_hash)
