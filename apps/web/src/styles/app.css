@@ -7271,7 +7271,7 @@ a {
   align-items: center;
   gap: 8px;
   min-height: 42px;
-  padding: 4px 14px;
+  padding: 4px var(--chat-gutter);
   border-bottom: 1px solid var(--border-subtle);
   box-sizing: border-box;
   flex-shrink: 0;
@@ -7355,7 +7355,18 @@ a {
 }
 
 .agent-chat-inline-alert {
-  margin: 10px 18px 0;
+  margin: 10px var(--chat-gutter) 0;
+}
+
+/* Side inset shared by a chat's transcript and composer; the workspace widens it. */
+:root {
+  --chat-gutter: 22px;
+}
+
+@media (max-width: 900px) {
+  :root {
+    --chat-gutter: 12px;
+  }
 }
 
 .agent-chat-transcript-wrap {
@@ -7370,7 +7381,7 @@ a {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 16px 22px;
+  padding: 16px var(--chat-gutter);
   background: var(--chat-canvas);
   display: flex;
   flex-direction: column;
@@ -7524,18 +7535,22 @@ a {
 }
 
 .agent-chat-bubble.is-owner {
-  align-self: flex-end;
-  max-width: min(76%, 58ch);
-  border-radius: 14px 14px 4px 14px;
+  align-self: stretch;
+  width: 100%;
+  max-width: 100%;
+  padding: 12px 16px;
+  border-radius: 10px;
   background: var(--accent-primary-surface);
   border-color: var(--accent-primary-border);
+  border-left: 3px solid var(--comms-speaker-owner);
+  box-sizing: border-box;
 }
 
 .agent-chat-bubble.is-agent {
   align-self: stretch;
   width: 100%;
   max-width: 100%;
-  padding: 16px 20px;
+  padding: 16px;
   border-radius: 10px;
   background: var(--chat-agent-surface);
   border: 1px solid var(--chat-agent-border);
@@ -7675,20 +7690,20 @@ a {
   gap: 8px;
 }
 
-/* Composer plus session actions. The outer columns keep the composer centered at reading
-   width; the actions use the right one, which only takes from the composer when it must. */
+/* Composer plus session actions, spanning the same edges as the transcript above. */
 .agent-chat-dock {
   position: relative;
   flex-shrink: 0;
   display: grid;
-  grid-template-columns: minmax(18px, 1fr) minmax(0, 1080px) minmax(50px, 1fr);
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: end;
-  padding: 12px 0 16px;
+  column-gap: 8px;
+  padding: 12px var(--chat-gutter) 16px;
   border-top: 1px solid var(--border-subtle);
 }
 
 .agent-chat-dock > .agent-chat-composer-wrap {
-  grid-column: 2;
+  grid-column: 1;
   padding: 0;
   border-top: none;
 }
@@ -7719,12 +7734,10 @@ a {
 /* Four buttons stack to the height of an empty composer. */
 .agent-chat-dock-actions {
   position: relative;
-  grid-column: 3;
-  justify-self: start;
+  grid-column: 2;
   display: flex;
   flex-direction: column;
   gap: 1px;
-  margin-left: 8px;
 }
 
 .agent-chat-dock-btn {
@@ -7776,7 +7789,7 @@ a {
   .agent-chat-dock {
     grid-template-columns: minmax(0, 1fr);
     gap: 4px;
-    padding: 10px 12px 6px;
+    padding-block: 10px 6px;
   }
 
   .agent-chat-dock > .agent-chat-composer-wrap,
@@ -7788,7 +7801,6 @@ a {
     flex-direction: row;
     gap: 2px;
     max-width: 100%;
-    margin-left: 0;
   }
 
   .agent-chat-dock-btn {
@@ -9166,7 +9178,7 @@ a {
 }
 
 .agent-chat-provider-callout {
-  margin: 10px 18px 0;
+  margin: 10px var(--chat-gutter) 0;
   padding: 8px 12px;
   border-radius: 8px;
   background: var(--status-blocked-surface);
@@ -9978,22 +9990,32 @@ a {
   border-radius: 0;
 }
 
-/* Wide screens keep the transcript and composer at one centered reading width. */
+/* Headers, transcripts, banners and composers share one pair of edges across the pane. */
+@media (min-width: 901px) {
+  .chat-workspace {
+    --chat-gutter: clamp(18px, 2.2vw, 32px);
+  }
+}
+
 .chat-workspace :is(
-    .agent-chat-transcript,
+    .comms-room-header,
+    .comms-participant-strip,
     .comms-transcript,
     .comms-bottom-dock > .agent-chat-composer-wrap
   ) {
-  padding-inline: max(18px, calc(50% - 540px));
+  padding-inline: var(--chat-gutter);
 }
 
-.chat-workspace .comms-pause-banner {
-  margin-inline: max(18px, calc(50% - 540px));
+.chat-workspace :is(
+    .comms-pause-banner,
+    .comms-action-error
+  ) {
+  margin-inline: var(--chat-gutter);
 }
 
 .comms-bottom-dock .chat-slash-palette {
-  right: max(18px, calc(50% - 540px));
-  left: max(18px, calc(50% - 540px));
+  right: var(--chat-gutter);
+  left: var(--chat-gutter);
 }
 
 .chat-escape-row {
@@ -12108,7 +12130,6 @@ a {
 
 .chat-bridge-note .md-root {
   margin-top: 8px;
-  max-width: 76ch;
 }
 
 @media (max-width: 640px) {
