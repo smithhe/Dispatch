@@ -320,6 +320,7 @@ struct LocalAcpProviderCache {
     entries: HashMap<(OrgId, AgentId), CachedLocalAcpProvider>,
     agent_epochs: HashMap<AgentId, u64>,
     acp_mode_epochs: HashMap<AgentId, u64>,
+    codex_mode_epochs: HashMap<AgentId, u64>,
     global_epoch: u64,
     shutting_down: bool,
 }
@@ -2495,6 +2496,8 @@ impl HostService {
         {
             return None;
         }
+        let was_connected = existing.as_ref().and_then(|r| r.last_status.as_deref())
+            == Some(AgentHarnessAuthStatus::Connected.as_str());
         let now = Utc::now();
         let effective_cfg_json = existing
             .as_ref()
@@ -2541,7 +2544,7 @@ impl HostService {
         self.bump_agent_auth_probe_epoch(agent_id);
         if status != AgentHarnessAuthStatus::Connected {
             self.evict_local_runtime_caches_for_agent(agent_id).await;
-        } else {
+        } else if !was_connected || probe_ctx.is_oauth_completion {
             let mut cache = self
                 .local_acp_providers
                 .lock()
@@ -2556,7 +2559,7 @@ impl HostService {
     // Live Chat Runtime Resolution & Remote Operations
     // -----------------------------------------------------------------------
 
-    fn snapshot_local_acp_cache_epochs(&self, agent_id: &AgentId) -> Option<(u64, u64, u64)> {
+    fn snapshot_local_acp_cache_epochs(&self, agent_id: &AgentId) -> Option<(u64, u64, u64, u64)> {
         let cache = self
             .local_acp_providers
             .lock()
@@ -2566,7 +2569,13 @@ impl HostService {
         }
         let agent_epoch = cache.agent_epochs.get(agent_id).copied().unwrap_or(0);
         let acp_mode_epoch = cache.acp_mode_epochs.get(agent_id).copied().unwrap_or(0);
-        Some((cache.global_epoch, agent_epoch, acp_mode_epoch))
+        let codex_mode_epoch = cache.codex_mode_epochs.get(agent_id).copied().unwrap_or(0);
+        Some((
+            cache.global_epoch,
+            agent_epoch,
+            acp_mode_epoch,
+            codex_mode_epoch,
+        ))
     }
 
     fn ensure_local_cache_epochs_current(
@@ -2574,48 +2583,140 @@ impl HostService {
         agent_id: &AgentId,
         expected_global: u64,
         expected_agent: u64,
+        expected_codex_mode: Option<u64>,
     ) -> bool {
         let cache = self
             .local_acp_providers
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let current_agent_epoch = cache.agent_epochs.get(agent_id).copied().unwrap_or(0);
+        let current_codex_mode_epoch = cache.codex_mode_epochs.get(agent_id).copied().unwrap_or(0);
         !cache.shutting_down
             && cache.global_epoch == expected_global
             && current_agent_epoch == expected_agent
+            && expected_codex_mode.is_none_or(|exp| current_codex_mode_epoch == exp)
     }
 
-    /// Evicts any cached local ACP provider for `(org_id, agent_id)` when transitioning to a
-    /// non-ACP mode, bumping `acp_mode_epochs` so racing ACP resolutions cannot repopulate the
-    /// cache. Fails closed (`false`) without mutating cache state if `shutting_down` is latched
-    /// or `(global_epoch, agent_epoch)` has already changed since the snapshot.
+    /// Evicts any cached local ACP provider (and, when `evict_managed_codex` is set, any managed
+    /// Codex supervisor) for `(org_id, agent_id)` when transitioning to a non-ACP mode, bumping
+    /// `acp_mode_epochs` (and `codex_mode_epochs` when `evict_managed_codex` is set) so racing
+    /// resolutions cannot repopulate stale entries. Fails closed (`false`) without mutating cache
+    /// state if `shutting_down` is latched or the checked epochs have already changed.
     async fn evict_local_acp_for_mode_switch(
         &self,
         org_id: &OrgId,
         agent_id: &AgentId,
         expected_global: u64,
         expected_agent: u64,
+        expected_codex_mode: Option<u64>,
+        evict_managed_codex: bool,
     ) -> bool {
-        let removed = {
+        let (removed, removed_codex) = {
             let mut cache = self
                 .local_acp_providers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let current_agent_epoch = cache.agent_epochs.get(agent_id).copied().unwrap_or(0);
+            let current_codex_mode_epoch =
+                cache.codex_mode_epochs.get(agent_id).copied().unwrap_or(0);
             if cache.shutting_down
                 || cache.global_epoch != expected_global
                 || current_agent_epoch != expected_agent
+                || expected_codex_mode.is_some_and(|exp| current_codex_mode_epoch != exp)
             {
                 return false;
             }
             let acp_mode_epoch = cache.acp_mode_epochs.entry(agent_id.clone()).or_insert(0);
             *acp_mode_epoch = acp_mode_epoch.saturating_add(1);
-            cache.entries.remove(&(org_id.clone(), agent_id.clone()))
+            let removed = cache.entries.remove(&(org_id.clone(), agent_id.clone()));
+            let removed_codex = if evict_managed_codex {
+                let codex_mode_epoch = cache.codex_mode_epochs.entry(agent_id.clone()).or_insert(0);
+                *codex_mode_epoch = codex_mode_epoch.saturating_add(1);
+                self.managed_codex_agents
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(agent_id)
+            } else {
+                None
+            };
+            (removed, removed_codex)
         };
         if let Some(entry) = removed {
             entry.provider.evict_all_sessions().await;
         }
+        if let Some(sup) = removed_codex {
+            sup.shutdown().await;
+        }
         true
+    }
+
+    async fn lookup_cached_local_acp_provider(
+        &self,
+        cache_key: &(OrgId, AgentId),
+        expected_epochs: (u64, u64, u64),
+        fingerprint: &LocalAcpProviderFingerprint,
+    ) -> Result<Option<Arc<dyn HarnessProvider>>, ()> {
+        let hit = {
+            let mut cache = self
+                .local_acp_providers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let current_agent_epoch = cache.agent_epochs.get(&cache_key.1).copied().unwrap_or(0);
+            let current_acp_mode_epoch = cache
+                .acp_mode_epochs
+                .get(&cache_key.1)
+                .copied()
+                .unwrap_or(0);
+            if cache.shutting_down
+                || cache.global_epoch != expected_epochs.0
+                || current_agent_epoch != expected_epochs.1
+                || current_acp_mode_epoch != expected_epochs.2
+            {
+                return Err(());
+            }
+            let matched = cache
+                .entries
+                .get(cache_key)
+                .filter(|entry| &entry.fingerprint == fingerprint)
+                .map(|entry| Arc::clone(&entry.provider));
+            matched.map(|provider| {
+                let codex_mode_epoch = cache
+                    .codex_mode_epochs
+                    .entry(cache_key.1.clone())
+                    .or_insert(0);
+                *codex_mode_epoch = codex_mode_epoch.saturating_add(1);
+                let stale_codex = self
+                    .managed_codex_agents
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&cache_key.1);
+                (provider, stale_codex)
+            })
+        };
+        let Some((cached, stale_codex)) = hit else {
+            return Ok(None);
+        };
+        if let Some(sup) = stale_codex {
+            sup.shutdown().await;
+            let cache = self
+                .local_acp_providers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let current_agent_epoch = cache.agent_epochs.get(&cache_key.1).copied().unwrap_or(0);
+            let current_acp_mode_epoch = cache
+                .acp_mode_epochs
+                .get(&cache_key.1)
+                .copied()
+                .unwrap_or(0);
+            if cache.shutting_down
+                || cache.global_epoch != expected_epochs.0
+                || current_agent_epoch != expected_epochs.1
+                || current_acp_mode_epoch != expected_epochs.2
+            {
+                return Err(());
+            }
+        }
+        Ok(Some(cached))
     }
 
     /// Resolves the live [`HarnessProvider`] for an agent based on its assigned host & per-agent
@@ -2634,7 +2735,7 @@ impl HostService {
         fingerprint: LocalAcpProviderFingerprint,
         candidate: Arc<dyn HarnessProvider>,
     ) -> Option<Arc<dyn HarnessProvider>> {
-        let (resolved, displaced) = {
+        let (resolved, displaced, displaced_codex) = {
             let mut cache = self
                 .local_acp_providers
                 .lock()
@@ -2652,24 +2753,45 @@ impl HostService {
             {
                 // Auth or runtime state changed concurrently (e.g. sign-out, failed auth probe,
                 // config update, mode switch, cleanup, or shutdown); skip caching and fail closed.
-                (None, None)
-            } else if let Some(existing) = cache.entries.get(&cache_key)
-                && existing.fingerprint == fingerprint
-            {
-                (Some(Arc::clone(&existing.provider)), None)
+                (None, None, None)
             } else {
-                let prev = cache.entries.insert(
-                    cache_key.clone(),
-                    CachedLocalAcpProvider {
-                        fingerprint,
-                        provider: Arc::clone(&candidate),
-                    },
-                );
-                (Some(candidate), prev.map(|entry| entry.provider))
+                let codex_mode_epoch = cache
+                    .codex_mode_epochs
+                    .entry(cache_key.1.clone())
+                    .or_insert(0);
+                *codex_mode_epoch = codex_mode_epoch.saturating_add(1);
+                let displaced_codex = self
+                    .managed_codex_agents
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&cache_key.1);
+                if let Some(existing) = cache.entries.get(&cache_key)
+                    && existing.fingerprint == fingerprint
+                {
+                    (Some(Arc::clone(&existing.provider)), None, displaced_codex)
+                } else {
+                    let prev = cache.entries.insert(
+                        cache_key.clone(),
+                        CachedLocalAcpProvider {
+                            fingerprint,
+                            provider: Arc::clone(&candidate),
+                        },
+                    );
+                    (
+                        Some(candidate),
+                        prev.map(|entry| entry.provider),
+                        displaced_codex,
+                    )
+                }
             }
         };
-        if let Some(old_provider) = displaced {
-            old_provider.evict_all_sessions().await;
+        if displaced.is_some() || displaced_codex.is_some() {
+            if let Some(old_provider) = displaced {
+                old_provider.evict_all_sessions().await;
+            }
+            if let Some(old_codex) = displaced_codex {
+                old_codex.shutdown().await;
+            }
             let cache = self
                 .local_acp_providers
                 .lock()
@@ -2820,6 +2942,8 @@ impl HostService {
                         agent.id(),
                         cache_epochs.0,
                         cache_epochs.1,
+                        Some(cache_epochs.3),
+                        false,
                     )
                     .await
                 {
@@ -2835,9 +2959,15 @@ impl HostService {
                         .unwrap_or_else(|e| e.into_inner());
                     let current_agent_epoch =
                         cache.agent_epochs.get(agent.id()).copied().unwrap_or(0);
+                    let current_codex_mode_epoch = cache
+                        .codex_mode_epochs
+                        .get(agent.id())
+                        .copied()
+                        .unwrap_or(0);
                     if cache.shutting_down
                         || cache.global_epoch != cache_epochs.0
                         || current_agent_epoch != cache_epochs.1
+                        || current_codex_mode_epoch != cache_epochs.3
                     {
                         return ResolvedAgentHarness::AuthRequired(
                             "Agent authentication or runtime state changed; retry the request."
@@ -2870,6 +3000,7 @@ impl HostService {
                         agent.id(),
                         cache_epochs.0,
                         cache_epochs.1,
+                        Some(cache_epochs.3),
                     ) {
                         return ResolvedAgentHarness::AuthRequired(
                             "Agent authentication or runtime state changed; retry the request."
@@ -2906,12 +3037,15 @@ impl HostService {
                         agent.id(),
                         cache_epochs.0,
                         cache_epochs.1,
+                        None,
+                        true,
                     )
                     .await
                     || !self.ensure_local_cache_epochs_current(
                         agent.id(),
                         cache_epochs.0,
                         cache_epochs.1,
+                        None,
                     )
                 {
                     return ResolvedAgentHarness::AuthRequired(
@@ -2944,32 +3078,18 @@ impl HostService {
                     mcp_bin: self.mcp_bin.clone(),
                 };
                 let cache_key = (org_id.clone(), agent.id().clone());
+                let acp_epochs = (cache_epochs.0, cache_epochs.1, cache_epochs.2);
+                match self
+                    .lookup_cached_local_acp_provider(&cache_key, acp_epochs, &fingerprint)
+                    .await
                 {
-                    let cache = self
-                        .local_acp_providers
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let current_agent_epoch =
-                        cache.agent_epochs.get(agent.id()).copied().unwrap_or(0);
-                    let current_acp_mode_epoch =
-                        cache.acp_mode_epochs.get(agent.id()).copied().unwrap_or(0);
-                    if cache.shutting_down
-                        || cache.global_epoch != cache_epochs.0
-                        || current_agent_epoch != cache_epochs.1
-                        || current_acp_mode_epoch != cache_epochs.2
-                    {
+                    Ok(Some(cached)) => return ResolvedAgentHarness::Resolved(cached),
+                    Ok(None) => {}
+                    Err(()) => {
                         return ResolvedAgentHarness::AuthRequired(
                             "Agent authentication or runtime state changed; retry the request."
                                 .to_string(),
                         );
-                    }
-                    if let Some(cached) = cache
-                        .entries
-                        .get(&cache_key)
-                        .filter(|entry| entry.fingerprint == fingerprint)
-                        .map(|entry| Arc::clone(&entry.provider))
-                    {
-                        return ResolvedAgentHarness::Resolved(cached);
                     }
                 }
                 let acp_cfg = AcpHarnessConfig {
@@ -2985,12 +3105,7 @@ impl HostService {
                         let candidate: Arc<dyn HarnessProvider> =
                             Arc::new(p.with_mcp_bin(&self.mcp_bin));
                         match self
-                            .cache_local_acp_provider(
-                                cache_key,
-                                cache_epochs,
-                                fingerprint,
-                                candidate,
-                            )
+                            .cache_local_acp_provider(cache_key, acp_epochs, fingerprint, candidate)
                             .await
                         {
                             Some(provider) => ResolvedAgentHarness::Resolved(provider),
@@ -3037,32 +3152,18 @@ impl HostService {
                     mcp_bin: self.mcp_bin.clone(),
                 };
                 let cache_key = (org_id.clone(), agent.id().clone());
+                let acp_epochs = (cache_epochs.0, cache_epochs.1, cache_epochs.2);
+                match self
+                    .lookup_cached_local_acp_provider(&cache_key, acp_epochs, &fingerprint)
+                    .await
                 {
-                    let cache = self
-                        .local_acp_providers
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let current_agent_epoch =
-                        cache.agent_epochs.get(agent.id()).copied().unwrap_or(0);
-                    let current_acp_mode_epoch =
-                        cache.acp_mode_epochs.get(agent.id()).copied().unwrap_or(0);
-                    if cache.shutting_down
-                        || cache.global_epoch != cache_epochs.0
-                        || current_agent_epoch != cache_epochs.1
-                        || current_acp_mode_epoch != cache_epochs.2
-                    {
+                    Ok(Some(cached)) => return ResolvedAgentHarness::Resolved(cached),
+                    Ok(None) => {}
+                    Err(()) => {
                         return ResolvedAgentHarness::AuthRequired(
                             "Agent authentication or runtime state changed; retry the request."
                                 .to_string(),
                         );
-                    }
-                    if let Some(cached) = cache
-                        .entries
-                        .get(&cache_key)
-                        .filter(|entry| entry.fingerprint == fingerprint)
-                        .map(|entry| Arc::clone(&entry.provider))
-                    {
-                        return ResolvedAgentHarness::Resolved(cached);
                     }
                 }
                 let acp_cfg = AcpHarnessConfig {
@@ -3078,12 +3179,7 @@ impl HostService {
                         let candidate: Arc<dyn HarnessProvider> =
                             Arc::new(p.with_mcp_bin(&self.mcp_bin));
                         match self
-                            .cache_local_acp_provider(
-                                cache_key,
-                                cache_epochs,
-                                fingerprint,
-                                candidate,
-                            )
+                            .cache_local_acp_provider(cache_key, acp_epochs, fingerprint, candidate)
                             .await
                         {
                             Some(provider) => ResolvedAgentHarness::Resolved(provider),
@@ -3132,12 +3228,15 @@ impl HostService {
                         agent.id(),
                         cache_epochs.0,
                         cache_epochs.1,
+                        None,
+                        true,
                     )
                     .await
                     || !self.ensure_local_cache_epochs_current(
                         agent.id(),
                         cache_epochs.0,
                         cache_epochs.1,
+                        None,
                     )
                 {
                     return ResolvedAgentHarness::AuthRequired(
@@ -4744,9 +4843,10 @@ mod tests {
             );
 
             // Concurrent insert with identical fingerprint reuses existing entry without evicting.
-            let epochs = hosts
+            let (ep_g, ep_a, ep_m, _) = hosts
                 .snapshot_local_acp_cache_epochs(&agent_id)
                 .expect("not shutting down");
+            let epochs = (ep_g, ep_a, ep_m);
             let candidate_same: Arc<dyn HarnessProvider> = Arc::new(SpyLocalAcpProvider {
                 runtime_kind: runtime,
                 evicted: Arc::new(StdMutex::new(Vec::new())),
@@ -4796,9 +4896,10 @@ mod tests {
 
             // Explicit eviction awaits `evict_all_sessions` AND bumps the agent cache epoch so a
             // concurrent stale resolve fails closed (`None`) instead of caching/returning stale.
-            let pre_evict_epochs = hosts
+            let (pe_g, pe_a, pe_m, _) = hosts
                 .snapshot_local_acp_cache_epochs(&agent_id)
                 .expect("not shutting down");
+            let pre_evict_epochs = (pe_g, pe_a, pe_m);
             hosts.evict_local_acp_provider(&org_id, &agent_id).await;
             assert_eq!(
                 replacement_evict_all.load(std::sync::atomic::Ordering::SeqCst),
@@ -4842,9 +4943,10 @@ mod tests {
             let _ = hosts
                 .resolve_harness_provider_for_agent(&owner, &org_id, &agent)
                 .await;
-            let pre_test_auth_epochs = hosts
+            let (pt_g, pt_a, pt_m, _) = hosts
                 .snapshot_local_acp_cache_epochs(&agent_id)
                 .expect("not shutting down");
+            let pre_test_auth_epochs = (pt_g, pt_a, pt_m);
             let test_item = hosts
                 .test_agent_auth(&owner, Some(org_id.as_str()), &agent_id)
                 .await
@@ -4873,9 +4975,10 @@ mod tests {
 
             // Epoch bump while awaiting a displaced provider's `evict_all_sessions` must fail
             // closed (`None`) instead of returning an invalidated replacement.
-            let race_epochs = hosts
+            let (r_g, r_a, r_m, _) = hosts
                 .snapshot_local_acp_cache_epochs(&agent_id)
                 .expect("not shutting down");
+            let race_epochs = (r_g, r_a, r_m);
             let cache_for_race = Arc::clone(&hosts.local_acp_providers);
             let aid_for_race = agent_id.clone();
             let race_old: Arc<dyn HarnessProvider> = Arc::new(SpyLocalAcpProvider {
@@ -4914,9 +5017,10 @@ mod tests {
 
             // `shutdown_all` sets sticky `shutting_down` & bumps `global_epoch` so both stale and
             // fresh post-shutdown calls fail closed (`None` / `AuthRequired`).
-            let pre_shutdown_epochs = hosts
+            let (ps_g, ps_a, ps_m, _) = hosts
                 .snapshot_local_acp_cache_epochs(&agent_id)
                 .expect("not shutting down");
+            let pre_shutdown_epochs = (ps_g, ps_a, ps_m);
             hosts.shutdown_all().await;
             assert!(
                 hosts.snapshot_local_acp_cache_epochs(&agent_id).is_none(),
@@ -5144,9 +5248,13 @@ mod tests {
             codex_race_hosts
                 .cache_local_acp_provider(
                     (org_id.clone(), codex_race_agent_id.clone()),
-                    pre_switch_acp_epochs,
-                    race_acp_fp,
-                    stale_acp_spy,
+                    (
+                        pre_switch_acp_epochs.0,
+                        pre_switch_acp_epochs.1,
+                        pre_switch_acp_epochs.2,
+                    ),
+                    race_acp_fp.clone(),
+                    Arc::clone(&stale_acp_spy),
                 )
                 .await
                 .is_none(),
@@ -5167,6 +5275,8 @@ mod tests {
                     &codex_race_agent_id,
                     pre_switch_acp_epochs.0,
                     pre_switch_acp_epochs.1,
+                    None,
+                    true,
                 )
                 .await,
             "stale evict_local_acp_for_mode_switch must fail closed"
@@ -5183,9 +5293,14 @@ mod tests {
             acp_mode_epoch_before,
             "stale evict_local_acp_for_mode_switch must not mutate acp_mode_epochs"
         );
-        // `persist_agent_auth_probe_status(Connected)` bumps `agent_epochs` without evicting,
+        // `persist_agent_auth_probe_status(Connected)` bumps `agent_epochs` only on transitions
+        // to `Connected` or OAuth completion (never on no-op `Connected` -> `Connected` probes),
         // preventing a stale pre-OAuth `evict_local_runtime_caches_if_epochs_match` from tearing
         // down newly authenticated runtimes, while a non-Connected persist evicts under the lock.
+        let pre_same_mode_codex_ep = codex_race_hosts
+            .snapshot_local_acp_cache_epochs(&codex_race_agent_id)
+            .expect("not shutting down")
+            .3;
         assert!(
             matches!(
                 codex_race_hosts
@@ -5195,13 +5310,64 @@ mod tests {
             ),
             "fresh Codex MODE_MANAGED_LOCAL resolution must succeed"
         );
-        assert!(
+        let pooled_sup = Arc::clone(
             codex_race_hosts
                 .managed_codex_agents
                 .lock()
                 .unwrap()
-                .contains_key(&codex_race_agent_id)
+                .get(&codex_race_agent_id)
+                .expect("managed Codex supervisor pooled"),
         );
+        assert_eq!(
+            codex_race_hosts
+                .snapshot_local_acp_cache_epochs(&codex_race_agent_id)
+                .expect("not shutting down")
+                .3,
+            pre_same_mode_codex_ep,
+            "MODE_MANAGED_LOCAL resolution must not bump codex_mode_epochs"
+        );
+        // Non-OAuth no-op `Connected` -> `Connected` probe must NOT bump `agent_epochs`.
+        let pre_noop_epochs = codex_race_hosts
+            .snapshot_local_acp_cache_epochs(&codex_race_agent_id)
+            .expect("not shutting down");
+        let existing_codex_auth = owner
+            .backend()
+            .get_agent_harness_auth(&org_id, &codex_race_agent_id)
+            .await
+            .unwrap();
+        let noop_connected_ctx = AgentAuthProbeContext::from_snapshot(
+            HostId::local(),
+            MODE_MANAGED_LOCAL,
+            &StoredAgentHarnessConfigJson::default(),
+            existing_codex_auth.as_ref(),
+            codex_race_hosts.agent_auth_mutation_epoch(&codex_race_agent_id),
+            codex_race_hosts.agent_auth_probe_epoch(&codex_race_agent_id),
+            false,
+        );
+        assert!(
+            codex_race_hosts
+                .persist_agent_auth_probe_status(
+                    &owner,
+                    &org_id,
+                    &codex_race_agent_id,
+                    RuntimeKind::Codex,
+                    &noop_connected_ctx,
+                    AgentHarnessAuthStatus::Connected,
+                    Some("noop@example.test".to_string()),
+                    None,
+                )
+                .await
+                .is_some()
+        );
+        assert_eq!(
+            codex_race_hosts
+                .snapshot_local_acp_cache_epochs(&codex_race_agent_id)
+                .expect("not shutting down")
+                .1,
+            pre_noop_epochs.1,
+            "no-op Connected -> Connected non-OAuth probe must not bump agent_epochs"
+        );
+        // OAuth completion `Connected` -> `Connected` probe MUST bump `agent_epochs`.
         let pre_oauth_epochs = codex_race_hosts
             .snapshot_local_acp_cache_epochs(&codex_race_agent_id)
             .expect("not shutting down");
@@ -5240,7 +5406,7 @@ mod tests {
         assert_eq!(
             post_oauth_epochs.1,
             pre_oauth_epochs.1 + 1,
-            "Connected probe persistence must bump agent_epochs without evicting"
+            "OAuth Connected probe persistence must bump agent_epochs without evicting"
         );
         assert!(
             codex_race_hosts
@@ -5250,6 +5416,147 @@ mod tests {
                 .contains_key(&codex_race_agent_id),
             "Connected probe persistence must not evict existing runtime caches"
         );
+        // Non-Codex mode switch (`evict_managed_codex = true`), ACP insert/hit, and ACP lookup hit
+        // all evict stale `managed_codex_agents` and bump `codex_mode_epochs`.
+        assert!(
+            codex_race_hosts
+                .evict_local_acp_for_mode_switch(
+                    &org_id,
+                    &codex_race_agent_id,
+                    post_oauth_epochs.0,
+                    post_oauth_epochs.1,
+                    None,
+                    true,
+                )
+                .await
+        );
+        assert!(
+            codex_race_hosts
+                .managed_codex_agents
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "non-Codex evict_local_acp_for_mode_switch must evict managed_codex_agents"
+        );
+        let after_non_codex_ep = codex_race_hosts
+            .snapshot_local_acp_cache_epochs(&codex_race_agent_id)
+            .expect("not shutting down");
+        assert_eq!(
+            after_non_codex_ep.3,
+            post_oauth_epochs.3 + 1,
+            "non-Codex evict_local_acp_for_mode_switch must bump codex_mode_epochs"
+        );
+        assert!(
+            !codex_race_hosts
+                .evict_local_acp_for_mode_switch(
+                    &org_id,
+                    &codex_race_agent_id,
+                    post_oauth_epochs.0,
+                    post_oauth_epochs.1,
+                    Some(post_oauth_epochs.3),
+                    false,
+                )
+                .await,
+            "stale codex_mode_epoch must fail closed on MODE_MANAGED_LOCAL evict"
+        );
+        assert_eq!(
+            codex_race_hosts
+                .snapshot_local_acp_cache_epochs(&codex_race_agent_id)
+                .expect("not shutting down")
+                .2,
+            after_non_codex_ep.2,
+            "stale codex_mode_epoch must not bump acp_mode_epochs"
+        );
+        codex_race_hosts
+            .managed_codex_agents
+            .lock()
+            .unwrap()
+            .insert(codex_race_agent_id.clone(), Arc::clone(&pooled_sup));
+        let acp_ep = (
+            after_non_codex_ep.0,
+            after_non_codex_ep.1,
+            after_non_codex_ep.2,
+        );
+        assert!(
+            codex_race_hosts
+                .cache_local_acp_provider(
+                    (org_id.clone(), codex_race_agent_id.clone()),
+                    acp_ep,
+                    race_acp_fp.clone(),
+                    Arc::clone(&stale_acp_spy),
+                )
+                .await
+                .is_some()
+        );
+        assert!(
+            codex_race_hosts
+                .managed_codex_agents
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "cache_local_acp_provider insert must evict stale managed_codex_agents"
+        );
+        codex_race_hosts
+            .managed_codex_agents
+            .lock()
+            .unwrap()
+            .insert(codex_race_agent_id.clone(), Arc::clone(&pooled_sup));
+        assert!(
+            codex_race_hosts
+                .cache_local_acp_provider(
+                    (org_id.clone(), codex_race_agent_id.clone()),
+                    acp_ep,
+                    race_acp_fp.clone(),
+                    Arc::clone(&stale_acp_spy),
+                )
+                .await
+                .is_some()
+        );
+        assert!(
+            codex_race_hosts
+                .managed_codex_agents
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "cache_local_acp_provider hit must evict stale managed_codex_agents"
+        );
+        codex_race_hosts
+            .managed_codex_agents
+            .lock()
+            .unwrap()
+            .insert(codex_race_agent_id.clone(), Arc::clone(&pooled_sup));
+        assert!(
+            codex_race_hosts
+                .lookup_cached_local_acp_provider(
+                    &(org_id.clone(), codex_race_agent_id.clone()),
+                    acp_ep,
+                    &race_acp_fp,
+                )
+                .await
+                .expect("ACP lookup hit succeeds")
+                .is_some()
+        );
+        assert!(
+            codex_race_hosts
+                .managed_codex_agents
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "lookup_cached_local_acp_provider hit must evict stale managed_codex_agents"
+        );
+        assert_eq!(
+            codex_race_hosts
+                .snapshot_local_acp_cache_epochs(&codex_race_agent_id)
+                .expect("not shutting down")
+                .3,
+            after_non_codex_ep.3 + 3,
+            "ACP insert, hit, and lookup hit must each bump codex_mode_epochs"
+        );
+        codex_race_hosts
+            .managed_codex_agents
+            .lock()
+            .unwrap()
+            .insert(codex_race_agent_id.clone(), pooled_sup);
         codex_race_hosts
             .evict_local_runtime_caches_if_epochs_match(
                 &codex_race_agent_id,
@@ -5340,6 +5647,47 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "non-Connected persist_agent_auth_probe_status must evict managed Codex supervisor under lock"
+        );
+        // Non-OAuth `AuthRequired` -> `Connected` transition MUST bump `agent_epochs`.
+        let pre_transition_epochs = codex_race_hosts
+            .snapshot_local_acp_cache_epochs(&codex_race_agent_id)
+            .expect("not shutting down");
+        let transition_ctx = AgentAuthProbeContext::from_snapshot(
+            HostId::local(),
+            MODE_MANAGED_LOCAL,
+            &StoredAgentHarnessConfigJson::default(),
+            owner
+                .backend()
+                .get_agent_harness_auth(&org_id, &codex_race_agent_id)
+                .await
+                .unwrap()
+                .as_ref(),
+            codex_race_hosts.agent_auth_mutation_epoch(&codex_race_agent_id),
+            codex_race_hosts.agent_auth_probe_epoch(&codex_race_agent_id),
+            false,
+        );
+        assert!(
+            codex_race_hosts
+                .persist_agent_auth_probe_status(
+                    &owner,
+                    &org_id,
+                    &codex_race_agent_id,
+                    RuntimeKind::Codex,
+                    &transition_ctx,
+                    AgentHarnessAuthStatus::Connected,
+                    Some("reconnected@example.test".to_string()),
+                    None,
+                )
+                .await
+                .is_some()
+        );
+        assert_eq!(
+            codex_race_hosts
+                .snapshot_local_acp_cache_epochs(&codex_race_agent_id)
+                .expect("not shutting down")
+                .1,
+            pre_transition_epochs.1 + 1,
+            "AuthRequired -> Connected non-OAuth transition must bump agent_epochs"
         );
 
         assert!(
