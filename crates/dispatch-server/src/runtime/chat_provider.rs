@@ -373,7 +373,8 @@ pub struct ChatProviderTurnRequest {
     pub timeout: Duration,
     /// Optional live mid-turn approval bridge wired by `ChatRuntimeEngine`.
     pub approval_bridge: Option<Arc<dyn ChatApprovalBridge>>,
-    /// Optional bounded timeout per mid-turn approval pause (clamped to remaining turn deadline).
+    /// Optional bounded timeout per mid-turn approval pause. When `None`, waits indefinitely
+    /// until the owner decides, the turn is interrupted, or the harness disconnects.
     pub approval_timeout: Option<Duration>,
 }
 
@@ -15798,7 +15799,7 @@ impl HarnessProvider for AcpChatProvider {
         let mut buffered_acp_frames: VecDeque<(Value, usize)> = VecDeque::new();
         let mut buffered_acp_bytes: usize = 0;
         let cancel_grace = config.cancel_grace;
-        let approval_timeout = req.approval_timeout.unwrap_or(req.timeout);
+        let approval_timeout = req.approval_timeout;
 
         // Helper closure-free async cancel drain: sends `session/cancel`, drains for up to
         // `cancel_grace`, terminates process group cleanly, and returns `Interrupted`.
@@ -16276,17 +16277,11 @@ impl HarnessProvider for AcpChatProvider {
                                         waited_on_approval_bridge = true;
                                         let card_id = pending.decision_card_id().clone();
                                         approval_bridge_card_id = Some(card_id.clone());
-                                        let appr_deadline = if is_comms_room_scoped_mcp {
-                                            let remaining_turn_budget = deadline
-                                                .saturating_duration_since(
-                                                    tokio::time::Instant::now(),
-                                                );
-                                            suspended_turn_budget = Some(remaining_turn_budget);
-                                            tokio::time::Instant::now() + approval_timeout
-                                        } else {
-                                            (tokio::time::Instant::now() + approval_timeout)
-                                                .min(deadline)
-                                        };
+                                        let remaining_turn_budget = deadline
+                                            .saturating_duration_since(tokio::time::Instant::now());
+                                        suspended_turn_budget = Some(remaining_turn_budget);
+                                        let appr_deadline = approval_timeout
+                                            .map(|d| tokio::time::Instant::now() + d);
                                         enum AcpApprovalWaitOutcome {
                                             Decided(bool),
                                             TimedOut,
@@ -16294,12 +16289,20 @@ impl HarnessProvider for AcpChatProvider {
                                             TransportClosed(ChatProviderError),
                                         }
                                         let wait_outcome = loop {
-                                            let wait = appr_deadline.saturating_duration_since(
-                                                tokio::time::Instant::now(),
-                                            );
-                                            if wait.is_zero() {
+                                            if let Some(reason) = cancel_rx.borrow().clone() {
+                                                break AcpApprovalWaitOutcome::Interrupted(reason);
+                                            }
+                                            if appr_deadline
+                                                .is_some_and(|dl| tokio::time::Instant::now() >= dl)
+                                            {
                                                 break AcpApprovalWaitOutcome::TimedOut;
                                             }
+                                            let approval_sleep = async {
+                                                match appr_deadline {
+                                                    Some(dl) => tokio::time::sleep_until(dl).await,
+                                                    None => std::future::pending::<()>().await,
+                                                }
+                                            };
                                             tokio::select! {
                                                 _ = cancel_rx.changed() => {
                                                     let reason = cancel_rx
@@ -16308,17 +16311,19 @@ impl HarnessProvider for AcpChatProvider {
                                                         .unwrap_or_else(|| "interrupted by owner".to_string());
                                                     break AcpApprovalWaitOutcome::Interrupted(reason);
                                                 }
-                                                res = timeout(wait, pending.receiver_mut()) => {
+                                                res = pending.receiver_mut() => {
                                                     match res {
-                                                        Ok(Ok(ChatApprovalDecision::Approved { .. })) => {
+                                                        Ok(ChatApprovalDecision::Approved { .. }) => {
                                                             break AcpApprovalWaitOutcome::Decided(true);
                                                         }
-                                                        Ok(Ok(ChatApprovalDecision::Rejected { .. }))
-                                                        | Ok(Err(_)) => {
+                                                        Ok(ChatApprovalDecision::Rejected { .. })
+                                                        | Err(_) => {
                                                             break AcpApprovalWaitOutcome::Decided(false);
                                                         }
-                                                        Err(_) => break AcpApprovalWaitOutcome::TimedOut,
                                                     }
+                                                }
+                                                _ = approval_sleep => {
+                                                    break AcpApprovalWaitOutcome::TimedOut;
                                                 }
                                                 child_res = live.conn.recv_frame() => {
                                                     match child_res {
@@ -17821,7 +17826,7 @@ impl HarnessProvider for CodexChatProvider {
         let mut final_model = executed_model;
         let mut interrupted_reason: Option<String> = None;
         let mut deadline = tokio::time::Instant::now() + req.timeout;
-        let approval_timeout = req.approval_timeout.unwrap_or(req.timeout);
+        let approval_timeout = req.approval_timeout;
 
         let dispatch_control =
             |cmd: CodexControlCmd,
@@ -18320,17 +18325,13 @@ impl HarnessProvider for CodexChatProvider {
                                         Some(mut pending) => {
                                             waited_on_approval_bridge = true;
                                             let card_id = pending.decision_card_id().clone();
-                                            let appr_deadline = if is_comms_room_scoped_mcp {
-                                                let remaining_turn_budget = deadline
-                                                    .saturating_duration_since(
-                                                        tokio::time::Instant::now(),
-                                                    );
-                                                suspended_turn_budget = Some(remaining_turn_budget);
-                                                tokio::time::Instant::now() + approval_timeout
-                                            } else {
-                                                (tokio::time::Instant::now() + approval_timeout)
-                                                    .min(deadline)
-                                            };
+                                            let remaining_turn_budget = deadline
+                                                .saturating_duration_since(
+                                                    tokio::time::Instant::now(),
+                                                );
+                                            suspended_turn_budget = Some(remaining_turn_budget);
+                                            let appr_deadline = approval_timeout
+                                                .map(|d| tokio::time::Instant::now() + d);
                                             enum CodexApprovalWaitOutcome {
                                                 Decided(&'static str),
                                                 TimedOut,
@@ -18338,26 +18339,33 @@ impl HarnessProvider for CodexChatProvider {
                                                 WsClosed(ChatProviderError),
                                             }
                                             let wait_outcome = loop {
-                                                let wait = appr_deadline.saturating_duration_since(
-                                                    tokio::time::Instant::now(),
-                                                );
-                                                if wait.is_zero() {
+                                                if appr_deadline.is_some_and(|dl| {
+                                                    tokio::time::Instant::now() >= dl
+                                                }) {
                                                     break CodexApprovalWaitOutcome::TimedOut;
                                                 }
+                                                let approval_sleep = async {
+                                                    match appr_deadline {
+                                                        Some(dl) => {
+                                                            tokio::time::sleep_until(dl).await
+                                                        }
+                                                        None => std::future::pending::<()>().await,
+                                                    }
+                                                };
                                                 tokio::select! {
-                                                    res = timeout(wait, pending.receiver_mut()) => {
+                                                    res = pending.receiver_mut() => {
                                                         match res {
-                                                            Ok(Ok(ChatApprovalDecision::Approved { .. })) => {
+                                                            Ok(ChatApprovalDecision::Approved { .. }) => {
                                                                 break CodexApprovalWaitOutcome::Decided("accept");
                                                             }
-                                                            Ok(Ok(ChatApprovalDecision::Rejected { .. }))
-                                                            | Ok(Err(_)) => {
+                                                            Ok(ChatApprovalDecision::Rejected { .. })
+                                                            | Err(_) => {
                                                                 break CodexApprovalWaitOutcome::Decided("decline");
                                                             }
-                                                            Err(_) => {
-                                                                break CodexApprovalWaitOutcome::TimedOut;
-                                                            }
                                                         }
+                                                    }
+                                                    _ = approval_sleep => {
+                                                        break CodexApprovalWaitOutcome::TimedOut;
                                                     }
                                                     Some(cmd) = ctrl_rx.recv() => {
                                                         match cmd {
@@ -36229,8 +36237,9 @@ done
                 .contains("codex resumed after approval")
         );
 
-        // 3. Ordinary `/chat` turns (non-comms-room-scoped) must NOT suspend or extend the turn
-        // deadline during an approval wait: approval wait stays capped by `req.timeout`.
+        // 3. Ordinary `/chat` turns (non-comms-room-scoped) ALSO suspend the turn execution
+        // deadline during approval waits, and `approval_timeout: None` waits past `req.timeout`
+        // until the owner approves or rejects.
         let chat_acp_transport = Arc::new(ScriptedAcpTransport::new());
         chat_acp_transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
             let init = rx.recv().await.unwrap();
@@ -36238,10 +36247,11 @@ done
                 .await
                 .unwrap();
             let snew = rx.recv().await.unwrap();
-            tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "acp_chat_cap" } }))
+            tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "acp_chat_indef" } }))
                 .await
                 .unwrap();
-            let _prompt = rx.recv().await.unwrap();
+            let prompt = rx.recv().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(80)).await;
             tx.send(json!({
                 "jsonrpc": "2.0",
                 "id": 9102,
@@ -36260,32 +36270,42 @@ done
             }))
             .await
             .unwrap();
-            let _ = rx.recv().await;
+            let reply = rx.recv().await.unwrap();
+            assert_eq!(
+                reply["result"]["outcome"],
+                json!({ "outcome": "selected", "optionId": "allow" })
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn", "text": "chat acp completed after indefinite approval" }
+            }))
+            .await
+            .unwrap();
         });
         let chat_acp = AcpChatProvider::cursor_local_with_transport(
             AcpHarnessConfig::default(),
             Arc::clone(&chat_acp_transport) as Arc<dyn AcpChatTransport>,
         );
         let mut chat_acp_req =
-            sample_turn_request("t_chat_cap_acp", 1, ChatAutonomyMode::ApprovalRequired);
-        chat_acp_req.timeout = Duration::from_millis(120);
-        chat_acp_req.approval_timeout = Some(Duration::from_secs(5));
+            sample_turn_request("t_chat_indef_acp", 1, ChatAutonomyMode::ApprovalRequired);
+        chat_acp_req.timeout = Duration::from_millis(220);
+        chat_acp_req.approval_timeout = None;
         chat_acp_req.approval_bridge = Some(Arc::new(DelayedApproveBridge {
-            delay: Duration::from_secs(2),
+            delay: Duration::from_millis(320),
         }));
         let (chat_ev_tx, _chat_ev_rx) = mpsc::channel(16);
-        let chat_acp_started = Instant::now();
-        let chat_acp_err = chat_acp
+        let chat_acp_out = chat_acp
             .run_turn(chat_acp_req, chat_ev_tx)
             .await
-            .expect_err("ordinary /chat ACP turn must time out at turn deadline");
+            .expect("ordinary /chat ACP turn must suspend turn budget and wait past req.timeout when approval_timeout is None");
         assert!(
-            chat_acp_started.elapsed() < Duration::from_secs(1),
-            "ordinary /chat ACP approval wait must remain bounded by turn deadline"
-        );
-        assert!(
-            matches!(chat_acp_err, ChatProviderError::Unavailable { .. }),
-            "unexpected ordinary /chat ACP timeout error: {chat_acp_err:?}"
+            chat_acp_out
+                .final_text
+                .as_deref()
+                .unwrap_or("")
+                .contains("chat acp completed after indefinite approval")
         );
 
         let chat_codex_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -36310,7 +36330,7 @@ done
                     }
                     "thread/start" => {
                         ws.send(Message::Text(
-                            json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": { "id": "thr_chat_cap" } } })
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": { "id": "thr_chat_indef" } } })
                                 .to_string()
                                 .into(),
                         ))
@@ -36319,12 +36339,13 @@ done
                     }
                     "turn/start" => {
                         ws.send(Message::Text(
-                            json!({ "jsonrpc": "2.0", "id": id, "result": { "turn": { "id": "turn_chat_cap" } } })
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "turn": { "id": "turn_chat_indef" } } })
                                 .to_string()
                                 .into(),
                         ))
                         .await
                         .unwrap();
+                        tokio::time::sleep(Duration::from_millis(80)).await;
                         ws.send(Message::Text(
                             json!({
                                 "jsonrpc": "2.0",
@@ -36343,6 +36364,29 @@ done
                                 chat_codex_decisions_c.lock().unwrap().push(d.to_string());
                             }
                         }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "item/agentMessage/delta",
+                                "params": { "delta": "chat codex resumed after indefinite approval" }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "turn": { "id": "turn_chat_indef", "status": "completed" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
                         break;
                     }
                     _ => {}
@@ -36353,28 +36397,239 @@ done
             CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{chat_codex_addr}")))
                 .expect("codex chat provider");
         let mut chat_codex_req =
-            sample_turn_request("t_chat_cap_codex", 1, ChatAutonomyMode::ApprovalRequired);
-        chat_codex_req.timeout = Duration::from_millis(120);
-        chat_codex_req.approval_timeout = Some(Duration::from_secs(5));
+            sample_turn_request("t_chat_indef_codex", 1, ChatAutonomyMode::ApprovalRequired);
+        chat_codex_req.timeout = Duration::from_millis(220);
+        chat_codex_req.approval_timeout = None;
         chat_codex_req.approval_bridge = Some(Arc::new(DelayedApproveBridge {
-            delay: Duration::from_secs(2),
+            delay: Duration::from_millis(320),
         }));
         let (chat_codex_ev_tx, _chat_codex_ev_rx) = mpsc::channel(16);
-        let chat_codex_started = Instant::now();
-        let chat_codex_err = chat_codex
+        let chat_codex_out = chat_codex
             .run_turn(chat_codex_req, chat_codex_ev_tx)
             .await
-            .expect_err("ordinary /chat Codex turn must time out at turn deadline");
+            .expect("ordinary /chat Codex turn must suspend turn budget and wait past req.timeout when approval_timeout is None");
         chat_codex_server.await.unwrap();
+        assert_eq!(*chat_codex_decisions.lock().unwrap(), vec!["accept"]);
         assert!(
-            chat_codex_started.elapsed() < Duration::from_secs(1),
-            "ordinary /chat Codex approval wait must remain bounded by turn deadline"
+            chat_codex_out
+                .final_text
+                .as_deref()
+                .unwrap_or("")
+                .contains("chat codex resumed after indefinite approval")
         );
-        assert!(
-            matches!(chat_codex_err, ChatProviderError::Unavailable { .. }),
-            "unexpected ordinary /chat Codex timeout error: {chat_codex_err:?}"
+
+        // 4. Indefinite wait (`approval_timeout: None`) still cancels immediately on
+        // `interrupt_turn` for both ACP and Codex even after waiting past `req.timeout`.
+        struct HoldApprovalBridge {
+            requested: Arc<tokio::sync::Notify>,
+            cancelled: Arc<AtomicBool>,
+            _hold_tx: StdMutex<Option<oneshot::Sender<ChatApprovalDecision>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for HoldApprovalBridge {
+            async fn request_approval(
+                &self,
+                _req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                let card_id = DecisionCardId::new("card_indef_interrupt").unwrap();
+                let (tx, rx) = oneshot::channel();
+                *self._hold_tx.lock().unwrap() = Some(tx);
+                self.requested.notify_one();
+                Some(PendingChatApproval::new(card_id, rx, || true))
+            }
+
+            async fn cancel_approval(
+                &self,
+                _decision_card_id: &DecisionCardId,
+                _resolution: &str,
+                _reason: &str,
+            ) -> CancelApprovalOutcome {
+                self.cancelled.store(true, Ordering::SeqCst);
+                CancelApprovalOutcome::Cancelled
+            }
+        }
+
+        // 4a. ACP indefinite wait + interrupt_turn
+        let int_acp_transport = Arc::new(ScriptedAcpTransport::new());
+        int_acp_transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.unwrap();
+            tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                .await
+                .unwrap();
+            let snew = rx.recv().await.unwrap();
+            tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "acp_indef_int" } }))
+                .await
+                .unwrap();
+            let _prompt = rx.recv().await.unwrap();
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": 9103,
+                "method": "session/request_permission",
+                "params": {
+                    "toolCall": {
+                        "kind": "edit",
+                        "title": "Edit src/lib.rs",
+                        "rawInput": { "path": "src/lib.rs", "content": "fn int() {}" }
+                    },
+                    "options": [
+                        { "optionId": "allow", "kind": "allow_once" },
+                        { "optionId": "reject", "kind": "reject_once" }
+                    ]
+                }
+            }))
+            .await
+            .unwrap();
+            let _ = rx.recv().await;
+            let _ = rx.recv().await;
+        });
+        let int_acp = Arc::new(AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig {
+                cancel_grace: Duration::from_millis(100),
+                ..AcpHarnessConfig::default()
+            },
+            Arc::clone(&int_acp_transport) as Arc<dyn AcpChatTransport>,
+        ));
+        let acp_int_requested = Arc::new(tokio::sync::Notify::new());
+        let acp_int_cancelled = Arc::new(AtomicBool::new(false));
+        let mut int_acp_req =
+            sample_turn_request("t_indef_int_acp", 1, ChatAutonomyMode::ApprovalRequired);
+        int_acp_req.timeout = Duration::from_millis(100);
+        int_acp_req.approval_timeout = None;
+        int_acp_req.approval_bridge = Some(Arc::new(HoldApprovalBridge {
+            requested: Arc::clone(&acp_int_requested),
+            cancelled: Arc::clone(&acp_int_cancelled),
+            _hold_tx: StdMutex::new(None),
+        }));
+        let acp_sid = int_acp_req.session_id.clone();
+        let acp_tid = int_acp_req.turn_id.clone();
+        let (int_acp_tx, _int_acp_rx) = mpsc::channel(16);
+        let int_acp_run = Arc::clone(&int_acp);
+        let acp_task =
+            tokio::spawn(async move { int_acp_run.run_turn(int_acp_req, int_acp_tx).await });
+        acp_int_requested.notified().await;
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        int_acp
+            .interrupt_turn(&acp_sid, &acp_tid, "owner stopped turn")
+            .await
+            .expect("interrupt_turn must succeed while ACP awaits indefinite approval");
+        let acp_int_err = acp_task
+            .await
+            .unwrap()
+            .expect_err("ACP turn must terminate with Interrupted");
+        assert!(matches!(acp_int_err, ChatProviderError::Interrupted { .. }));
+        assert!(acp_int_cancelled.load(Ordering::SeqCst));
+
+        // 4b. Codex indefinite wait + interrupt_turn
+        let int_codex_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let int_codex_addr = int_codex_listener.local_addr().unwrap();
+        let int_codex_server = tokio::spawn(async move {
+            let (stream, _) = int_codex_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                let id = v.get("id").cloned();
+                match v.get("method").and_then(Value::as_str).unwrap_or("") {
+                    "initialize" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "capabilities": {} } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "thread/start" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": { "id": "thr_indef_int" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "turn/start" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "turn": { "id": "turn_indef_int" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 9203,
+                                "method": "item/fileChange/requestApproval",
+                                "params": { "changes": [{ "path": "src/lib.rs" }] }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "turn/interrupt" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "turn": { "id": "turn_indef_int", "status": "interrupted" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let int_codex = Arc::new(
+            CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{int_codex_addr}")))
+                .expect("codex interrupt provider"),
         );
-        assert_eq!(*chat_codex_decisions.lock().unwrap(), vec!["decline"]);
+        let codex_int_requested = Arc::new(tokio::sync::Notify::new());
+        let codex_int_cancelled = Arc::new(AtomicBool::new(false));
+        let mut int_codex_req =
+            sample_turn_request("t_indef_int_codex", 1, ChatAutonomyMode::ApprovalRequired);
+        int_codex_req.timeout = Duration::from_millis(100);
+        int_codex_req.approval_timeout = None;
+        int_codex_req.approval_bridge = Some(Arc::new(HoldApprovalBridge {
+            requested: Arc::clone(&codex_int_requested),
+            cancelled: Arc::clone(&codex_int_cancelled),
+            _hold_tx: StdMutex::new(None),
+        }));
+        let codex_sid = int_codex_req.session_id.clone();
+        let codex_tid = int_codex_req.turn_id.clone();
+        let (int_codex_tx, _int_codex_rx) = mpsc::channel(16);
+        let int_codex_run = Arc::clone(&int_codex);
+        let codex_task =
+            tokio::spawn(async move { int_codex_run.run_turn(int_codex_req, int_codex_tx).await });
+        codex_int_requested.notified().await;
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        int_codex
+            .interrupt_turn(&codex_sid, &codex_tid, "owner stopped codex turn")
+            .await
+            .expect("interrupt_turn must succeed while Codex awaits indefinite approval");
+        let codex_int_err = codex_task
+            .await
+            .unwrap()
+            .expect_err("Codex turn must terminate with Interrupted");
+        int_codex_server.await.unwrap();
+        assert!(matches!(
+            codex_int_err,
+            ChatProviderError::Interrupted { .. }
+        ));
+        assert!(codex_int_cancelled.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

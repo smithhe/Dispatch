@@ -2626,6 +2626,11 @@ export interface components {
             parent_chat_session_id?: components["schemas"]["ChatSessionId"];
             participants: components["schemas"]["CommsParticipantSummary"][];
             pause_reason?: string;
+            /**
+             * Format: int32
+             * @description Number of unresolved mid-turn approval requests currently waiting for owner action in this room.
+             */
+            pending_approval_count?: number;
             /** Format: int32 */
             pending_question_count?: number;
             product_id?: components["schemas"]["ProductId"];

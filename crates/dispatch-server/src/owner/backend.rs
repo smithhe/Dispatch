@@ -1132,6 +1132,21 @@ pub trait OwnerBackend: Send + Sync {
         card_id: &DecisionCardId,
     ) -> Result<Option<CommsEventRecord>, OwnerError>;
 
+    /// Returns the number of currently unresolved mid-turn approval requests per comms room for an
+    /// organization, excluding closed rooms and non-active turns.
+    async fn list_pending_comms_approval_counts_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<HashMap<RoomId, u32>, OwnerError>;
+
+    /// Returns the number of currently unresolved mid-turn approval requests for a single comms
+    /// room, excluding closed rooms and non-active turns.
+    async fn count_pending_comms_approvals_for_room(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<u32, OwnerError>;
+
     /// Checks whether a specific turn persisted a room-level action event
     /// (`participant_invited`, `room_escalated`, or `room_closed`) without loading or cloning
     /// streamed `delta_text` rows.

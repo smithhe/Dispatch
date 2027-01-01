@@ -74,7 +74,6 @@ use super::types::{InboxResolutionAction, ResolveInboxCardRequest};
 const COMMS_ORG_BUS_CAPACITY: usize = 2048;
 const DEFAULT_MAX_COMMS_STREAMS: usize = 256;
 const DEFAULT_ROOM_TURN_TIMEOUT: Duration = Duration::from_secs(300);
-const DEFAULT_ROOM_APPROVAL_TIMEOUT: Duration = Duration::from_secs(180);
 const ROOM_APPROVAL_LEASE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const ROOM_APPROVAL_RECONCILE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_TRACKED_ROOM_APPROVALS: usize = 256;
@@ -425,7 +424,7 @@ pub struct CommsRuntimeEngine {
     shutting_down: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
     turn_timeout: Duration,
-    approval_timeout: Duration,
+    approval_timeout: Option<Duration>,
     orphan_running_grace: Duration,
     lease_wake_retry_base_delay: Duration,
     #[cfg(test)]
@@ -493,7 +492,7 @@ impl CommsRuntimeEngine {
             shutting_down: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(Notify::new()),
             turn_timeout: DEFAULT_ROOM_TURN_TIMEOUT,
-            approval_timeout: DEFAULT_ROOM_APPROVAL_TIMEOUT,
+            approval_timeout: None,
             orphan_running_grace: ORPHAN_RUNNING_TURN_GRACE,
             lease_wake_retry_base_delay: DEFAULT_LEASE_WAKE_RETRY_BASE_DELAY,
             #[cfg(test)]
@@ -533,7 +532,7 @@ impl CommsRuntimeEngine {
     }
 
     pub fn with_approval_timeout(mut self, timeout: Duration) -> Self {
-        self.approval_timeout = timeout.max(Duration::from_millis(25));
+        self.approval_timeout = Some(timeout.max(Duration::from_millis(25)));
         self
     }
 
@@ -4939,13 +4938,12 @@ impl CommsRuntimeEngine {
         }
         let stale_deadline = self.effective_turn_lease_deadline(running);
         let remaining = (stale_deadline - now).to_std().unwrap_or(Duration::ZERO);
-        let max_delay = self
-            .lease_duration()
-            .max(
-                self.approval_timeout
-                    .saturating_add(self.orphan_running_grace),
-            )
-            .saturating_add(LEASE_WAKE_SAFETY_BUFFER);
+        let lease_dur = self.lease_duration();
+        let max_delay = match self.approval_timeout {
+            Some(t) => lease_dur.max(t.min(lease_dur).saturating_add(self.orphan_running_grace)),
+            None => lease_dur,
+        }
+        .saturating_add(LEASE_WAKE_SAFETY_BUFFER);
         Some(
             remaining
                 .saturating_add(LEASE_WAKE_SAFETY_BUFFER)
@@ -6155,7 +6153,7 @@ impl CommsRuntimeEngine {
             mcp_bridge,
             timeout: self.turn_timeout,
             approval_bridge: Some(approval_bridge),
-            approval_timeout: Some(self.approval_timeout),
+            approval_timeout: self.approval_timeout,
         };
 
         // Arm `cancel_notify` BEFORE checking `interrupt_flag` so no Pause/Close notification
@@ -6787,6 +6785,9 @@ impl CommsRuntimeEngine {
                 .count(),
         )
         .unwrap_or(u32::MAX);
+        let pending_approval_count = backend
+            .count_pending_comms_approvals_for_room(org_id, room_id)
+            .await?;
 
         let active_turn_count = turns_raw.iter().filter(|t| t.status.is_active()).count() as u64;
         let latest = messages_raw.last();
@@ -6799,6 +6800,7 @@ impl CommsRuntimeEngine {
             messages_raw.len() as u64,
             active_turn_count,
             pending_question_count,
+            pending_approval_count,
         );
 
         let participants = participants_raw
@@ -6857,6 +6859,9 @@ impl CommsRuntimeEngine {
                 .count(),
         )
         .unwrap_or(u32::MAX);
+        let pending_approval_count = backend
+            .count_pending_comms_approvals_for_room(org_id, &room.id)
+            .await?;
         let active_turn_count = turns.iter().filter(|t| t.status.is_active()).count() as u64;
         Ok(assemble_room_summary(
             room,
@@ -6867,6 +6872,7 @@ impl CommsRuntimeEngine {
             messages.len() as u64,
             active_turn_count,
             pending_question_count,
+            pending_approval_count,
         ))
     }
 
@@ -6885,6 +6891,9 @@ impl CommsRuntimeEngine {
         let latest_by_room = backend.list_latest_comms_messages_for_org(org_id).await?;
         let active_turns = backend.list_active_comms_turns().await?;
         let pending_questions = backend.list_pending_agent_questions_for_org(org_id).await?;
+        let pending_approvals_by_room = backend
+            .list_pending_comms_approval_counts_for_org(org_id)
+            .await?;
 
         let mut participants_by_room: HashMap<&RoomId, Vec<&CommsParticipantRecord>> =
             HashMap::new();
@@ -6920,6 +6929,10 @@ impl CommsRuntimeEngine {
                 .get(&room.id)
                 .copied()
                 .unwrap_or(0);
+            let pending_a_count = pending_approvals_by_room
+                .get(&room.id)
+                .copied()
+                .unwrap_or(0);
             out.push(assemble_room_summary(
                 room,
                 &parts,
@@ -6929,6 +6942,7 @@ impl CommsRuntimeEngine {
                 msg_count,
                 active_count,
                 pending_q_count,
+                pending_a_count,
             ));
         }
         Ok(out)
@@ -7036,21 +7050,22 @@ struct CommsRoomApprovalBridge {
     room: CommsRoomRecord,
     turn_id: RoomTurnId,
     target_agent_id: AgentId,
-    approval_timeout: Duration,
+    approval_timeout: Option<Duration>,
     interrupt_flag: Arc<AtomicBool>,
     interrupt_reason: Arc<StdMutex<Option<String>>>,
 }
 
 impl CommsRoomApprovalBridge {
     fn lease_extension_chrono(&self) -> ChronoDuration {
-        let lease_extension = self
-            .engine
-            .lease_duration()
-            .max(
-                self.approval_timeout
+        let lease_dur = self.engine.lease_duration();
+        let base_extension = match self.approval_timeout {
+            Some(t) => lease_dur.max(
+                t.min(lease_dur)
                     .saturating_add(self.engine.orphan_running_grace),
-            )
-            .saturating_add(ROOM_APPROVAL_LEASE_HEARTBEAT_INTERVAL);
+            ),
+            None => lease_dur,
+        };
+        let lease_extension = base_extension.saturating_add(ROOM_APPROVAL_LEASE_HEARTBEAT_INTERVAL);
         ChronoDuration::from_std(lease_extension).unwrap_or_else(|_| ChronoDuration::seconds(390))
     }
 
@@ -7131,12 +7146,18 @@ impl CommsRoomApprovalBridge {
         let org_id = self.org_id.clone();
         let room_id = self.room.id.clone();
         let turn_id = self.turn_id.clone();
-        let lease_interval = ROOM_APPROVAL_LEASE_HEARTBEAT_INTERVAL
-            .min(self.approval_timeout / 2)
-            .max(Duration::from_millis(50));
-        let poll_interval = ROOM_APPROVAL_RECONCILE_POLL_INTERVAL
-            .min(self.approval_timeout / 4)
-            .max(Duration::from_millis(25));
+        let lease_interval = match self.approval_timeout {
+            Some(t) => ROOM_APPROVAL_LEASE_HEARTBEAT_INTERVAL
+                .min(t / 2)
+                .max(Duration::from_millis(50)),
+            None => ROOM_APPROVAL_LEASE_HEARTBEAT_INTERVAL,
+        };
+        let poll_interval = match self.approval_timeout {
+            Some(t) => ROOM_APPROVAL_RECONCILE_POLL_INTERVAL
+                .min(t / 4)
+                .max(Duration::from_millis(25)),
+            None => ROOM_APPROVAL_RECONCILE_POLL_INTERVAL,
+        };
 
         tokio::spawn(async move {
             let mut lease_tick = tokio::time::interval(lease_interval);
@@ -8342,6 +8363,7 @@ fn assemble_room_summary(
     message_count: u64,
     active_turn_count: u64,
     pending_question_count: u32,
+    pending_approval_count: u32,
 ) -> CommsRoomSummary {
     let agent_by_id: HashMap<&AgentId, &Agent> = agents.iter().map(|a| (a.id(), a)).collect();
     let team_by_id: HashMap<&TeamId, &Team> = teams.iter().map(|t| (t.id(), t)).collect();
@@ -8412,6 +8434,7 @@ fn assemble_room_summary(
         message_count,
         active_turn_count,
         pending_question_count,
+        pending_approval_count,
         created_at: room.created_at,
         updated_at: room.updated_at,
         closed_at: room.closed_at,
@@ -10832,7 +10855,7 @@ mod tests {
             room,
             turn_id: turn_1.clone(),
             target_agent_id: agent_id,
-            approval_timeout: Duration::from_secs(10),
+            approval_timeout: Some(Duration::from_secs(10)),
             interrupt_flag: Arc::new(AtomicBool::new(false)),
             interrupt_reason: Arc::new(StdMutex::new(None)),
         };
@@ -10843,6 +10866,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bridge.lease_extension_chrono(), expected_ext);
+
+        // Indefinite approval waits (`approval_timeout: None`) must keep lease extensions bounded
+        // cleanly to `lease_duration + heartbeat_interval` rather than inflating DB lease expiry.
+        let indefinite_bridge = CommsRoomApprovalBridge {
+            approval_timeout: None,
+            ..bridge
+        };
+        assert_eq!(indefinite_bridge.lease_extension_chrono(), expected_ext);
 
         // Finding 6: register active turn `T2`, then invoke scoped interrupt for stale `T1`.
         // `T2` MUST NOT be interrupted!
@@ -11067,7 +11098,7 @@ mod tests {
             room,
             turn_id: f.remote_turn_id.clone(),
             target_agent_id: agent_a,
-            approval_timeout: Duration::from_secs(10),
+            approval_timeout: Some(Duration::from_secs(10)),
             interrupt_flag: Arc::new(AtomicBool::new(false)),
             interrupt_reason: Arc::new(StdMutex::new(None)),
         };
@@ -11230,7 +11261,7 @@ mod tests {
                 room,
                 turn_id: f.remote_turn_id.clone(),
                 target_agent_id: agent_a,
-                approval_timeout: Duration::from_secs(10),
+                approval_timeout: Some(Duration::from_secs(10)),
                 interrupt_flag: Arc::new(AtomicBool::new(false)),
                 interrupt_reason: Arc::new(StdMutex::new(None)),
             };
@@ -11480,7 +11511,7 @@ mod tests {
             room: room.clone(),
             turn_id: f.remote_turn_id.clone(),
             target_agent_id: agent_a.clone(),
-            approval_timeout: Duration::from_secs(10),
+            approval_timeout: Some(Duration::from_secs(10)),
             interrupt_flag: Arc::new(AtomicBool::new(false)),
             interrupt_reason: Arc::new(StdMutex::new(None)),
         };
@@ -12174,7 +12205,7 @@ mod tests {
             room: room.clone(),
             turn_id: f.remote_turn_id.clone(),
             target_agent_id: agent_a.clone(),
-            approval_timeout: Duration::from_millis(200),
+            approval_timeout: Some(Duration::from_millis(200)),
             interrupt_flag: Arc::new(AtomicBool::new(false)),
             interrupt_reason: Arc::new(StdMutex::new(None)),
         };
@@ -12448,7 +12479,7 @@ mod tests {
             room,
             turn_id: f.remote_turn_id.clone(),
             target_agent_id: agent_a,
-            approval_timeout: Duration::from_millis(200),
+            approval_timeout: Some(Duration::from_millis(200)),
             interrupt_flag: Arc::new(AtomicBool::new(false)),
             interrupt_reason: Arc::new(StdMutex::new(None)),
         };
@@ -12652,7 +12683,7 @@ mod tests {
             room,
             turn_id: f.remote_turn_id.clone(),
             target_agent_id: agent_a,
-            approval_timeout: Duration::from_millis(200),
+            approval_timeout: Some(Duration::from_millis(200)),
             interrupt_flag: Arc::clone(&interrupt_flag),
             interrupt_reason,
         };
@@ -12941,7 +12972,7 @@ mod tests {
             room,
             turn_id: f.remote_turn_id.clone(),
             target_agent_id: agent_a,
-            approval_timeout: Duration::from_secs(30),
+            approval_timeout: Some(Duration::from_secs(30)),
             interrupt_flag: Arc::new(AtomicBool::new(false)),
             interrupt_reason: Arc::new(StdMutex::new(None)),
         };

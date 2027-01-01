@@ -4849,6 +4849,35 @@ impl OwnerBackend for InMemoryOwnerBackend {
             }))
     }
 
+    async fn list_pending_comms_approval_counts_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<HashMap<RoomId, u32>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut counts = HashMap::new();
+        for (key_org_id, room_id) in guard.comms_rooms.keys() {
+            if key_org_id != org_id {
+                continue;
+            }
+            let count = count_pending_comms_approvals_for_room_locked(&guard, org_id, room_id);
+            if count > 0 {
+                counts.insert(room_id.clone(), count);
+            }
+        }
+        Ok(counts)
+    }
+
+    async fn count_pending_comms_approvals_for_room(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<u32, OwnerError> {
+        let guard = self.inner.read().await;
+        Ok(count_pending_comms_approvals_for_room_locked(
+            &guard, org_id, room_id,
+        ))
+    }
+
     async fn has_comms_turn_room_action_event(
         &self,
         org_id: &OrgId,
@@ -5562,4 +5591,58 @@ fn count_pending_chat_questions(
         })
         .count();
     u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+fn count_pending_comms_approvals_for_room_locked(
+    state: &MemoryOwnerState,
+    org_id: &OrgId,
+    room_id: &RoomId,
+) -> u32 {
+    let key = (org_id.clone(), room_id.clone());
+    let Some(room) = state.comms_rooms.get(&key) else {
+        return 0;
+    };
+    if room.status == CommsRoomStatus::Closed {
+        return 0;
+    }
+    let Some(events) = state.comms_events.get(&key) else {
+        return 0;
+    };
+    let turns = state.comms_turns.get(&key);
+    let resolved_cards: HashSet<&str> = events
+        .iter()
+        .filter(|ev| ev.event_type == "approval_resolved")
+        .filter_map(|ev| {
+            ev.payload_json
+                .get("decision_card_id")
+                .and_then(Value::as_str)
+        })
+        .collect();
+
+    let mut pending_cards: HashSet<&str> = HashSet::new();
+    for ev in events {
+        if ev.event_type != "approval_requested" {
+            continue;
+        }
+        let Some(card_id) = ev
+            .payload_json
+            .get("decision_card_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        if resolved_cards.contains(card_id) {
+            continue;
+        }
+        if let Some(ref tid) = ev.turn_id {
+            let turn_active =
+                turns.is_some_and(|list| list.iter().any(|t| &t.id == tid && t.status.is_active()));
+            if !turn_active {
+                continue;
+            }
+        }
+        pending_cards.insert(card_id);
+    }
+    u32::try_from(pending_cards.len()).unwrap_or(u32::MAX)
 }

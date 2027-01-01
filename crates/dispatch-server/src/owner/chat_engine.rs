@@ -58,7 +58,6 @@ const SESSION_BUS_CAPACITY: usize = 256;
 const ORG_BUS_CAPACITY: usize = 512;
 const DEFAULT_MAX_CONCURRENT_STREAMS: usize = 256;
 const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(120);
-const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(90);
 const EPHEMERAL_CHAT_MCP_TOKEN_TTL_SECS: i64 = 900;
 const MAX_CHAT_HISTORY_TURNS: usize = 20;
 const MAX_CHAT_HISTORY_TURN_BYTES: usize = 4096;
@@ -371,7 +370,7 @@ pub struct ChatRuntimeEngine {
     pending_approvals: PendingApprovalsMap,
     pending_session_approvals: PendingSessionApprovalsMap,
     turn_timeout: Duration,
-    approval_timeout: Duration,
+    approval_timeout: Option<Duration>,
 }
 
 impl fmt::Debug for ChatRuntimeEngine {
@@ -434,7 +433,7 @@ impl ChatRuntimeEngine {
             pending_approvals: Arc::new(StdMutex::new(HashMap::new())),
             pending_session_approvals: Arc::new(StdMutex::new(HashMap::new())),
             turn_timeout: DEFAULT_TURN_TIMEOUT,
-            approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
+            approval_timeout: None,
         }
     }
 
@@ -498,7 +497,7 @@ impl ChatRuntimeEngine {
 
     /// Overrides the bounded wait timeout for live mid-turn approval pauses.
     pub fn with_approval_timeout(mut self, timeout: Duration) -> Self {
-        self.approval_timeout = timeout.max(Duration::from_millis(25));
+        self.approval_timeout = Some(timeout.max(Duration::from_millis(25)));
         self
     }
 
@@ -4374,7 +4373,7 @@ impl ChatRuntimeEngine {
                     mcp_bridge: mcp_bridge.clone(),
                     timeout: self.turn_timeout,
                     approval_bridge: Some(approval_bridge),
-                    approval_timeout: Some(self.approval_timeout),
+                    approval_timeout: self.approval_timeout,
                 };
 
                 let run_res = provider.run_turn(provider_req, ev_tx).await;
