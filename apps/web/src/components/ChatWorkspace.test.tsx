@@ -9,6 +9,7 @@ import type {
   GlobalChatStreamOptions,
 } from "../api/client";
 import { App } from "../App";
+import { roomNeedsAttention } from "../lib/commsRooms";
 import { resolveChatMode, returnTargetFor } from "../lib/chatWorkspace";
 import { makeQuestion } from "../test/agentQuestionFixture";
 import type {
@@ -235,6 +236,48 @@ function renderWorkspace(path: string) {
           unread_count: 2,
           timestamp: "2026-12-27T18:05:00Z",
         } as OrgChatStreamEvent),
+      );
+    },
+    /** Changes a session's pending approvals, announced over the live stream alone. */
+    emitChatApproval(
+      kind: "approval_requested" | "approval_resolved",
+      pending: number,
+    ) {
+      act(() =>
+        chatStreams.at(-1)!.onEvent({
+          org_id: ORG_ID,
+          session_id: "chat_2",
+          kind,
+          needs_attention: pending > 0,
+          pending_approval_count: pending,
+          last_read_seq: 1,
+          latest_event_seq: 1,
+          unread_count: 0,
+          timestamp:
+            kind === "approval_requested"
+              ? "2026-12-27T18:05:00Z"
+              : "2026-12-27T18:06:00Z",
+        } as OrgChatStreamEvent),
+      );
+    },
+    /** Changes what the server reports for room_2, without telling the page. */
+    updateRoom(changes: Partial<CommsRoomSummary>) {
+      state.rooms = state.rooms.map((room) =>
+        room.id === "room_2" ? { ...room, ...changes } : room,
+      );
+    },
+    emitRoomApproval(
+      event_type: "approval_requested" | "approval_resolved",
+      payload: Record<string, unknown>,
+    ) {
+      act(() =>
+        commsStreams.at(-1)!.onEvent({
+          org_id: ORG_ID,
+          room_id: "room_2",
+          event_type,
+          payload_json: payload,
+          created_at: "2026-12-27T18:05:00Z",
+        }),
       );
     },
     /** Escalates a room and adds an Inbox item, announced over the live stream. */
@@ -627,6 +670,135 @@ describe("Full-page Chat workspace", () => {
     );
     await waitFor(() => expect(visiblePane()).toBe("list"));
     expect(history.location.search).toBe("?status=active");
+  });
+});
+
+describe("Pending approvals", () => {
+  // Under the 20s poll, so only the stream can explain a change.
+  const live = { timeout: 3_000 };
+  const chatLink = () =>
+    within(primaryNav()!).getByRole("link", { name: /^Chat/ });
+  const roomRow = () =>
+    screen
+      .getByRole("button", { name: /^Incident review/ })
+      .closest<HTMLElement>(".chat-hub-row")!;
+
+  it("counts an active room as needing attention, but never a closed one", () => {
+    const room = makeRoom("room_1", "Release sync");
+    expect(roomNeedsAttention(room)).toBe(false);
+    expect(roomNeedsAttention({ ...room, pending_approval_count: 1 })).toBe(true);
+    expect(
+      roomNeedsAttention({ ...room, status: "closed", pending_approval_count: 1 }),
+    ).toBe(false);
+  });
+
+  it("lights and clears the sidebar Chat badge for a room, counting the room once", async () => {
+    const shell = renderWorkspace("/dashboard");
+    await shell.streamsOpen();
+    expect(chatLink()).toHaveTextContent(/^Chat$/);
+
+    shell.updateRoom({ pending_approval_count: 2, pending_question_count: 1 });
+    shell.emitRoomApproval("approval_requested", { decision_card_id: "card_1" });
+    await waitFor(() => expect(chatLink()).toHaveTextContent(/^Chat1$/), live);
+    expect(
+      within(chatLink()).getByLabelText(/1 in Rooms/),
+    ).toBeInTheDocument();
+
+    shell.updateRoom({ pending_approval_count: 0, pending_question_count: 0 });
+    shell.emitRoomApproval("approval_resolved", {
+      decision_card_id: "card_1",
+      approved: true,
+    });
+    await waitFor(() => expect(chatLink()).toHaveTextContent(/^Chat$/), live);
+  });
+
+  it("marks a background room in Needs Input and the Rooms tab until its approval is resolved", async () => {
+    const user = userEvent.setup();
+    const shell = renderWorkspace("/comms?room=room_1");
+    await shell.streamsOpen();
+    await screen.findByRole("heading", { name: "Release sync" });
+    expect(roomRow()).not.toHaveClass("is-attention");
+
+    shell.updateRoom({ pending_approval_count: 1 });
+    shell.emitRoomApproval("approval_requested", { decision_card_id: "card_1" });
+    await waitFor(() => {
+      expect(sectionTab("Rooms")).toHaveTextContent(/^Rooms1$/);
+      expect(within(roomRow()).getByText("Needs approval")).toBeInTheDocument();
+    }, live);
+    expect(roomRow()).toHaveClass("is-attention");
+
+    await user.click(
+      screen.getByRole("button", { name: /needs input/i }),
+    );
+    expect(roomRow()).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Release sync/ })).toBeNull();
+
+    // A question on top of the approval does not add a second pill.
+    shell.updateRoom({ pending_question_count: 1 });
+    shell.emitRoomApproval("approval_requested", { decision_card_id: "card_2" });
+    await waitFor(
+      () =>
+        expect(within(roomRow()).getByText("Needs approval")).toHaveAttribute(
+          "title",
+          "An approval and a question are waiting for you",
+        ),
+      live,
+    );
+    expect(within(roomRow()).queryByText("Needs input")).toBeNull();
+    expect(sectionTab("Rooms")).toHaveTextContent(/^Rooms1$/);
+
+    shell.updateRoom({ pending_approval_count: 0, pending_question_count: 0 });
+    shell.emitRoomApproval("approval_resolved", {
+      decision_card_id: "card_1",
+      approved: true,
+    });
+    await waitFor(() => {
+      expect(sectionTab("Rooms")).toHaveTextContent(/^Rooms$/);
+      expect(screen.queryByText("Needs approval")).toBeNull();
+    }, live);
+  });
+
+  it("ignores silent auto-approvals, which have no card", async () => {
+    const shell = renderWorkspace("/comms?room=room_1");
+    await shell.streamsOpen();
+    await screen.findByRole("heading", { name: "Release sync" });
+    const { mock } = vi.mocked(shell.client.listCommsRooms);
+    // Let the refreshes scheduled at boot finish.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 400)));
+    const before = mock.calls.length;
+
+    shell.emitRoomApproval("approval_resolved", { approved: true });
+    shell.emitRoomApproval("approval_resolved", {
+      approved: true,
+      decision_card_id: "",
+    });
+    // Longer than the 250ms the refresh is coalesced over.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 400)));
+    expect(mock.calls.length).toBe(before);
+    expect(sectionTab("Rooms")).toHaveTextContent(/^Rooms$/);
+    expect(screen.queryByText("Needs approval")).toBeNull();
+  });
+
+  it("lights and clears the Direct tab for a chat", async () => {
+    const shell = renderWorkspace("/chat?session=chat_1");
+    await shell.streamsOpen();
+    shell.emitChatApproval("approval_requested", 1);
+    await waitFor(() =>
+      expect(sectionTab("Direct")).toHaveTextContent(/^Direct1$/),
+    );
+    shell.emitChatApproval("approval_resolved", 0);
+    await waitFor(() =>
+      expect(sectionTab("Direct")).toHaveTextContent(/^Direct$/),
+    );
+  });
+
+  it("lights and clears the sidebar Chat badge for a chat", async () => {
+    const shell = renderWorkspace("/dashboard");
+    await shell.streamsOpen();
+    shell.emitChatApproval("approval_requested", 1);
+    await waitFor(() => expect(chatLink()).toHaveTextContent(/^Chat1$/));
+    shell.emitChatApproval("approval_resolved", 0);
+    await waitFor(() => expect(chatLink()).toHaveTextContent(/^Chat$/));
   });
 });
 

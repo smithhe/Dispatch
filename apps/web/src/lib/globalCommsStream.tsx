@@ -42,22 +42,36 @@ export function snapshotRoom(event: CommsStreamEvent): CommsRoomSummary | null {
 }
 
 /**
+ * Whether an approval event names the card the owner decides on. Silent auto-approvals
+ * name none, and change nothing the owner has to act on.
+ */
+export function approvalHasDecisionCard(
+  event: Pick<CommsStreamEvent, "event_type" | "payload_json">,
+): boolean {
+  if (
+    event.event_type !== "approval_requested" &&
+    event.event_type !== "approval_resolved"
+  ) {
+    return false;
+  }
+  const cardId = (event.payload_json as { decision_card_id?: unknown } | null)
+    ?.decision_card_id;
+  return typeof cardId === "string" && cardId.trim().length > 0;
+}
+
+/**
  * Whether an approval event adds or settles an Inbox card. A resolution does not say
  * whether a card backed it, so any resolution naming one counts.
  */
 export function approvalAffectsInbox(event: CommsStreamEvent): boolean {
-  const payload = event.payload_json as {
-    backed_by_inbox?: unknown;
-    decision_card_id?: unknown;
-  } | null;
   switch (event.event_type) {
     case "approval_requested":
-      return payload?.backed_by_inbox === true;
-    case "approval_resolved":
       return (
-        typeof payload?.decision_card_id === "string" &&
-        payload.decision_card_id.length > 0
+        (event.payload_json as { backed_by_inbox?: unknown } | null)
+          ?.backed_by_inbox === true
       );
+    case "approval_resolved":
+      return approvalHasDecisionCard(event);
     default:
       return false;
   }
