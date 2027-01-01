@@ -970,7 +970,10 @@ pub async fn update_agent_config(
     } else if dispatch_core::AgentStatus::from(response.status)
         == dispatch_core::AgentStatus::Disabled
     {
-        state.hosts.evict_local_acp_providers_for_agent(&agent_id);
+        state
+            .hosts
+            .evict_local_acp_providers_for_agent(&agent_id)
+            .await;
     }
     drop(_agent_lock_guard);
     let org_id = response.org_id.clone();

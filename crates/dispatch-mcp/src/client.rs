@@ -258,11 +258,21 @@ impl DispatchWorkerClient {
             .await
     }
 
-    fn resolve_request_token(&self) -> Result<Zeroizing<String>, WorkerClientError> {
+    async fn resolve_request_token(&self) -> Result<Zeroizing<String>, WorkerClientError> {
         match &self.token_source {
             WorkerTokenSource::Static(token) => Ok(token.clone()),
             WorkerTokenSource::File(path) => {
-                read_and_validate_token_file(path).map_err(|_| WorkerClientError::Api {
+                let path = path.clone();
+                let read_result =
+                    tokio::task::spawn_blocking(move || read_and_validate_token_file(&path))
+                        .await
+                        .map_err(|_| WorkerClientError::Api {
+                            status: StatusCode::UNAUTHORIZED.as_u16(),
+                            code: "unauthorized".to_string(),
+                            message: "worker authentication token is unavailable (no active turn)"
+                                .to_string(),
+                        })?;
+                read_result.map_err(|_| WorkerClientError::Api {
                     status: StatusCode::UNAUTHORIZED.as_u16(),
                     code: "unauthorized".to_string(),
                     message: "worker authentication token is unavailable (no active turn)"
@@ -284,7 +294,7 @@ impl DispatchWorkerClient {
         R: DeserializeOwned,
     {
         let request_token = if authenticate {
-            Some(self.resolve_request_token()?)
+            Some(self.resolve_request_token().await?)
         } else {
             None
         };

@@ -472,6 +472,10 @@ pub trait HarnessProvider: Send + Sync {
     /// Terminates and evicts any pooled live process/connection associated with
     /// `(org_id, session_id)` (e.g., on session archive or checkpoint rollback).
     async fn evict_session(&self, _org_id: &OrgId, _session_id: &ChatSessionId) {}
+
+    /// Terminates and evicts all pooled live processes/connections owned by this provider
+    /// (e.g., on shutdown, provider replacement, auth mutation, or logout).
+    async fn evict_all_sessions(&self) {}
 }
 
 /// Default local Cursor ACP binary (`cursor-agent`).
@@ -3300,7 +3304,7 @@ fn resolve_mcp_executable_path(mcp_bin: &str) -> Option<PathBuf> {
     if path.components().count() > 1 {
         return path.is_file().then(|| path.to_path_buf());
     }
-    let path_var = std::env::var_os("PATH")?;
+    let path_var = super::sanitized_absolute_path_env()?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(bin);
         if candidate.is_file() {
@@ -3368,7 +3372,7 @@ fn probe_mcp_dynamic_token_file_blocking(mcp_bin: &str) -> bool {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .env_clear();
-    if let Some(path_env) = std::env::var_os("PATH") {
+    if let Some(path_env) = super::sanitized_absolute_path_env() {
         cmd.env("PATH", path_env);
     }
     #[cfg(unix)]
@@ -3377,15 +3381,17 @@ fn probe_mcp_dynamic_token_file_blocking(mcp_bin: &str) -> bool {
         cmd.process_group(0);
     }
 
-    let supported = match cmd.spawn() {
+    let (supported, deterministic) = match cmd.spawn() {
         Ok(mut child) => {
             let pgid = child.id();
-            let stdout_handle = child.stdout.take().map(|stdout| {
+            let stdout_rx = child.stdout.take().map(|stdout| {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
                 std::thread::spawn(move || {
                     let mut buf = Vec::new();
                     let _ = stdout.take(4096).read_to_end(&mut buf);
-                    buf
-                })
+                    let _ = tx.send(buf);
+                });
+                rx
             });
             let deadline = Instant::now() + Duration::from_secs(2);
             let exit_status = loop {
@@ -3408,22 +3414,42 @@ fn probe_mcp_dynamic_token_file_blocking(mcp_bin: &str) -> bool {
                     }
                 }
             };
-            if exit_status.is_some_and(|s| s.success()) {
-                let stdout_buf = stdout_handle
-                    .and_then(|h| h.join().ok())
-                    .unwrap_or_default();
-                serde_json::from_slice::<Value>(&stdout_buf)
-                    .ok()
-                    .and_then(|v| v.get("dynamic_token_file").and_then(Value::as_bool))
-                    .unwrap_or(false)
-            } else {
-                false
+            // Kill the probe process group on every exit path (normal exit, non-zero exit, or
+            // timeout) so no descendant holding stdout open can outlive the probe or block EOF.
+            let _ = signal_acp_process_group(pgid, "KILL");
+            match exit_status {
+                Some(status) if status.success() => match stdout_rx {
+                    Some(rx) => {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        match rx.recv_timeout(remaining) {
+                            Ok(stdout_buf) => {
+                                let ok = serde_json::from_slice::<Value>(&stdout_buf)
+                                    .ok()
+                                    .and_then(|v| {
+                                        v.get("dynamic_token_file").and_then(Value::as_bool)
+                                    })
+                                    .unwrap_or(false);
+                                (ok, true)
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => (false, true),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (false, false),
+                        }
+                    }
+                    None => (false, true),
+                },
+                Some(_) => {
+                    if let Some(rx) = stdout_rx {
+                        let _ = rx.recv_timeout(Duration::ZERO);
+                    }
+                    (false, true)
+                }
+                None => (false, false),
             }
         }
-        Err(_) => false,
+        Err(_) => (false, false),
     };
 
-    if let Some(key) = cache_key {
+    if deterministic && let Some(key) = cache_key {
         let mut map = CACHE
             .get_or_init(|| StdMutex::new(HashMap::new()))
             .lock()
@@ -18354,6 +18380,17 @@ impl HarnessProvider for AcpChatProvider {
             live.conn.terminate().await;
         }
     }
+
+    async fn evict_all_sessions(&self) {
+        let evicted: Vec<LiveAcpSession> = {
+            let mut pool = self.live_sessions.lock().unwrap_or_else(|e| e.into_inner());
+            pool.drain().map(|(_, s)| s).collect()
+        };
+        self.sweep_shutdown.notify_one();
+        for mut live in evicted {
+            live.conn.terminate().await;
+        }
+    }
 }
 
 impl Drop for AcpChatProvider {
@@ -18363,7 +18400,7 @@ impl Drop for AcpChatProvider {
             pool.drain().map(|(_, s)| s).collect()
         };
         drop(sessions);
-        self.sweep_shutdown.notify_waiters();
+        self.sweep_shutdown.notify_one();
     }
 }
 
@@ -18441,6 +18478,10 @@ impl HarnessProvider for AntigravityChatProvider {
 
     async fn evict_session(&self, org_id: &OrgId, session_id: &ChatSessionId) {
         self.0.evict_session(org_id, session_id).await;
+    }
+
+    async fn evict_all_sessions(&self) {
+        self.0.evict_all_sessions().await;
     }
 }
 
@@ -52151,5 +52192,140 @@ done
             "capable mcp_bin session must stay warm-pooled"
         );
         assert_eq!(modern_provider.live_sessions.lock().unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acp_mcp_capability_probe_kills_stdout_holding_descendant_and_respects_deadline() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let bin_dir = tempfile::tempdir().expect("tempdir for descendant probe scripts");
+
+        // Wrapper exits 0 after printing capability JSON while leaving a sleeping descendant
+        // process holding stdout open in the same process group.
+        let descendant_bin = bin_dir.path().join("dispatch-mcp-descendant-stdout");
+        std::fs::write(
+            &descendant_bin,
+            "#!/bin/sh\nsleep 30 &\nprintf '{\"dynamic_token_file\":true}\\n'\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&descendant_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let started = Instant::now();
+        let supported = probe_mcp_dynamic_token_file_blocking(&descendant_bin.to_string_lossy());
+        let elapsed = started.elapsed();
+        assert!(
+            supported,
+            "probe must parse capability JSON after killing descendant holding stdout open"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "probe must not hang waiting on sleeping descendant holding stdout open (took {elapsed:?})"
+        );
+
+        // Wrapper hangs indefinitely with a sleeping child: must abort promptly at the 2s deadline.
+        let hanging_bin = bin_dir.path().join("dispatch-mcp-hanging");
+        std::fs::write(&hanging_bin, "#!/bin/sh\nsleep 30 &\nwait\n").unwrap();
+        std::fs::set_permissions(&hanging_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let hang_started = Instant::now();
+        let hang_supported = probe_mcp_dynamic_token_file_blocking(&hanging_bin.to_string_lossy());
+        let hang_elapsed = hang_started.elapsed();
+        assert!(!hang_supported, "hanging probe must return false");
+        assert!(
+            hang_elapsed < Duration::from_secs(4),
+            "hanging probe must terminate promptly near the 2s deadline (took {hang_elapsed:?})"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acp_mcp_capability_probe_timeout_does_not_poison_cache() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let bin_dir = tempfile::tempdir().expect("tempdir for timeout cache test");
+        let marker = bin_dir.path().join("fast-path-enabled");
+        let flaky_bin = bin_dir.path().join("dispatch-mcp-flaky-timeout");
+        std::fs::write(
+            &flaky_bin,
+            format!(
+                "#!/bin/sh\nif [ -f '{}' ]; then\n  printf '{{\"dynamic_token_file\":true}}\\n'\n  exit 0\nfi\nsleep 10\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&flaky_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let meta_before = std::fs::metadata(&flaky_bin).unwrap();
+        let bin_str = flaky_bin.to_string_lossy().to_string();
+
+        // First probe times out (>2s) -> must return false and NOT cache the transient timeout.
+        assert!(
+            !probe_mcp_dynamic_token_file_blocking(&bin_str),
+            "timed-out probe must return false"
+        );
+
+        // Enable the fast path via external marker file without touching `flaky_bin` so its
+        // canonical path, mtime, and byte length remain identical.
+        std::fs::write(&marker, "ready").unwrap();
+        let meta_after = std::fs::metadata(&flaky_bin).unwrap();
+        assert_eq!(meta_before.modified().ok(), meta_after.modified().ok());
+        assert_eq!(meta_before.len(), meta_after.len());
+
+        // Second probe of the exact same binary must re-run and succeed.
+        assert!(
+            probe_mcp_dynamic_token_file_blocking(&bin_str),
+            "transient timeout must not poison capability cache for subsequent probes"
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_evict_all_sessions_terminates_all_pooled_processes() {
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        for idx in 0..2 {
+            transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+                let init = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
+                    .await
+                    .unwrap();
+                let snew = rx.recv().await.unwrap();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": snew["id"],
+                    "result": { "sessionId": format!("acp_evict_all_{idx}") }
+                }))
+                .await
+                .unwrap();
+                let prompt = rx.recv().await.unwrap();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn", "text": "ok" }
+                }))
+                .await
+                .unwrap();
+                let _ = rx.recv().await;
+            });
+        }
+
+        let provider = AntigravityChatProvider::with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        );
+
+        let mut req1 = sample_turn_request("t_ea_1", 1, ChatAutonomyMode::ApprovalRequired);
+        req1.session_id = ChatSessionId::new("chat_ea_1").unwrap();
+        let (tx1, _rx1) = mpsc::channel(8);
+        provider.run_turn(req1, tx1).await.expect("turn 1 ok");
+
+        let mut req2 = sample_turn_request("t_ea_2", 1, ChatAutonomyMode::ApprovalRequired);
+        req2.session_id = ChatSessionId::new("chat_ea_2").unwrap();
+        let (tx2, _rx2) = mpsc::channel(8);
+        provider.run_turn(req2, tx2).await.expect("turn 2 ok");
+
+        assert_eq!(transport.terminated_flags(), vec![false, false]);
+        provider.evict_all_sessions().await;
+        assert_eq!(transport.terminated_flags(), vec![true, true]);
+        assert!(provider.0.live_sessions.lock().unwrap().is_empty());
     }
 }

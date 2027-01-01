@@ -378,7 +378,7 @@ impl HostRuntimeExecutor {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        // Drain cached providers so pooled ACP subprocesses terminate synchronously on drop.
+        // Drain cached providers and await async teardown of all pooled ACP sessions.
         let providers: Vec<Arc<dyn HarnessProvider>> = {
             let mut cache = self
                 .cached_providers
@@ -386,7 +386,9 @@ impl HostRuntimeExecutor {
                 .unwrap_or_else(|e| e.into_inner());
             cache.drain().map(|(_, p)| p).collect()
         };
-        drop(providers);
+        for provider in providers {
+            provider.evict_all_sessions().await;
+        }
         let supervisors: Vec<Arc<ManagedCodexSupervisor>> = {
             let mut map = self
                 .managed_codex_agents
@@ -740,12 +742,20 @@ impl HostRuntimeExecutor {
                 sup.shutdown().await;
             }
         }
-        {
+        let evicted_providers: Vec<Arc<dyn HarnessProvider>> = {
             let mut cache = self
                 .cached_providers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            cache.retain(|(aid, _, _), _| aid != agent_id);
+            let keys: Vec<_> = cache
+                .keys()
+                .filter(|(aid, _, _)| aid == agent_id)
+                .cloned()
+                .collect();
+            keys.into_iter().filter_map(|k| cache.remove(&k)).collect()
+        };
+        for provider in evicted_providers {
+            provider.evict_all_sessions().await;
         }
 
         let binary = match self.resolve_binary(runtime_kind, binary_path.as_deref()) {

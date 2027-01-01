@@ -390,7 +390,7 @@ fn read_bounded_token_file(path: &Path) -> Result<Zeroizing<String>, McpConfigEr
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts
         .open(path)
