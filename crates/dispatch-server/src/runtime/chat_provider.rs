@@ -17267,8 +17267,10 @@ impl HarnessProvider for AcpChatProvider {
                                     effective_handle_cwd
                                         .as_ref()
                                         .map(|_| live.resolved_cwd.as_str()),
-                                ) =>
+                                )
+                                && select_acp_allow_once_option(&params).is_some() =>
                         {
+                            forced_allow_option_id = select_acp_allow_once_option(&params);
                             let _ = event_tx
                                 .send(ChatTurnEvent::ApprovalResolved {
                                     decision_card_id: None,
@@ -53551,6 +53553,150 @@ done
                 "AutoApprove file edit must not auto-approve allow_always when allow_once is absent"
             );
             assert_eq!(bridge_requests.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_auto_edit_file_edit_requires_allow_once_and_never_auto_approves_allow_always() {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        let ws_str = ws.path().to_str().unwrap().to_string();
+
+        // Case 1: Bound AutoEdit file edit offering ONLY `allow_always` (no `allow_once`)
+        // must fall through to the approval bridge instead of auto-approving `allow_always`.
+        {
+            let outcomes = Arc::new(StdMutex::new(Vec::<String>::new()));
+            let outcomes_c = Arc::clone(&outcomes);
+            let transport = Arc::new(ScriptedAcpTransport::new());
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let outcomes = Arc::clone(&outcomes_c);
+                async move {
+                    let init = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
+                        .await
+                        .unwrap();
+                    let snew = rx.recv().await.unwrap();
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": snew["id"],
+                        "result": { "sessionId": "acp_auto_edit_sess" }
+                    }))
+                    .await
+                    .unwrap();
+                    let prompt = rx.recv().await.unwrap();
+                    tx.send(make_acp_edit_permission_frame_with_cwd_and_options(
+                        341,
+                        "src/lib.rs",
+                        None,
+                        json!([
+                            { "optionId": "allow_always", "kind": "allow_always", "name": "Allow always" },
+                            { "optionId": "reject_once", "kind": "reject_once", "name": "Reject" }
+                        ]),
+                    ))
+                    .await
+                    .unwrap();
+                    let resp = rx.recv().await.unwrap();
+                    outcomes.lock().unwrap().push(
+                        resp.pointer("/result/outcome/optionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                    );
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn", "text": "done" }
+                    }))
+                    .await
+                    .unwrap();
+                    let _ = rx.recv().await;
+                }
+            });
+
+            let provider =
+                AcpChatProvider::antigravity_with_transport(AcpHarnessConfig::default(), transport);
+            let (bridge, bridge_requests) = RecordingRejectApprovalBridge::new();
+            let mut req = sample_turn_request("t_ae_edit_no_once", 1, ChatAutonomyMode::AutoEdit);
+            req.working_directory = Some(ws_str.clone());
+            req.approval_bridge = Some(Arc::new(bridge));
+            let (ev_tx, _ev_rx) = mpsc::channel(32);
+            provider.run_turn(req, ev_tx).await.expect("turn ok");
+
+            assert_eq!(
+                *outcomes.lock().unwrap(),
+                vec!["reject_once"],
+                "AutoEdit file edit must not auto-approve allow_always when allow_once is absent"
+            );
+            assert_eq!(bridge_requests.lock().unwrap().len(), 1);
+        }
+
+        // Case 2: Bound AutoEdit file edit offering `allow_always` BEFORE `allow_once` must
+        // auto-approve strictly with `allow_once`, never selecting `allow_always`.
+        {
+            let outcomes = Arc::new(StdMutex::new(Vec::<String>::new()));
+            let outcomes_c = Arc::clone(&outcomes);
+            let transport = Arc::new(ScriptedAcpTransport::new());
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let outcomes = Arc::clone(&outcomes_c);
+                async move {
+                    let init = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
+                        .await
+                        .unwrap();
+                    let snew = rx.recv().await.unwrap();
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": snew["id"],
+                        "result": { "sessionId": "acp_auto_edit_sess_2" }
+                    }))
+                    .await
+                    .unwrap();
+                    let prompt = rx.recv().await.unwrap();
+                    tx.send(make_acp_edit_permission_frame_with_cwd_and_options(
+                        342,
+                        "src/lib.rs",
+                        None,
+                        json!([
+                            { "optionId": "allow_always", "kind": "allow_always", "name": "Allow always" },
+                            { "optionId": "allow_once", "kind": "allow_once", "name": "Allow once" },
+                            { "optionId": "reject_once", "kind": "reject_once", "name": "Reject" }
+                        ]),
+                    ))
+                    .await
+                    .unwrap();
+                    let resp = rx.recv().await.unwrap();
+                    outcomes.lock().unwrap().push(
+                        resp.pointer("/result/outcome/optionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                    );
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn", "text": "done" }
+                    }))
+                    .await
+                    .unwrap();
+                    let _ = rx.recv().await;
+                }
+            });
+
+            let provider =
+                AcpChatProvider::antigravity_with_transport(AcpHarnessConfig::default(), transport);
+            let (bridge, bridge_requests) = RecordingRejectApprovalBridge::new();
+            let mut req =
+                sample_turn_request("t_ae_edit_prefers_once", 1, ChatAutonomyMode::AutoEdit);
+            req.working_directory = Some(ws_str);
+            req.approval_bridge = Some(Arc::new(bridge));
+            let (ev_tx, _ev_rx) = mpsc::channel(32);
+            provider.run_turn(req, ev_tx).await.expect("turn ok");
+
+            assert_eq!(
+                *outcomes.lock().unwrap(),
+                vec!["allow_once"],
+                "AutoEdit file edit must select allow_once even when allow_always precedes it"
+            );
+            assert_eq!(bridge_requests.lock().unwrap().len(), 0);
         }
     }
 

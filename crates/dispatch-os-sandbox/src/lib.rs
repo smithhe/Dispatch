@@ -92,7 +92,7 @@ mod linux {
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::process::CommandExt as _;
-    use std::path::{Path, PathBuf};
+    use std::path::{Component, Path, PathBuf};
     use std::process::Command;
     use std::sync::Arc;
 
@@ -252,13 +252,60 @@ mod linux {
         open_o_path_with_flags(path, libc::O_PATH | libc::O_CLOEXEC)
     }
 
-    /// Opens directory `path` with `O_PATH | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW` so a
-    /// symlink-swap TOCTOU after canonicalization cannot redirect a Landlock directory rule.
+    /// Opens canonical directory `path` by walking every component from `/` using
+    /// `openat(..., O_PATH | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)` so a symlink-swap TOCTOU on
+    /// either the final component or any intermediate ancestor after canonicalization cannot
+    /// redirect a Landlock directory rule.
     pub(super) fn open_o_path_dir_nofollow(path: &Path) -> io::Result<OwnedFd> {
-        open_o_path_with_flags(
-            path,
-            libc::O_PATH | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
-        )
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("expected absolute directory path: {}", path.display()),
+            ));
+        }
+        for component in path.components() {
+            match component {
+                Component::RootDir | Component::CurDir | Component::Normal(_) => {}
+                Component::ParentDir | Component::Prefix(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing non-canonical directory path: {}", path.display()),
+                    ));
+                }
+            }
+        }
+
+        let mut cur = open_o_path_with_flags(
+            Path::new("/"),
+            libc::O_PATH | libc::O_CLOEXEC | libc::O_DIRECTORY,
+        )?;
+        let step_flags = libc::O_PATH | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+
+        for component in path.components() {
+            let Component::Normal(seg) = component else {
+                continue;
+            };
+            let c_seg = CString::new(seg.as_bytes()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("path contains interior NUL byte: {}", path.display()),
+                )
+            })?;
+            #[allow(unsafe_code)]
+            // SAFETY: `cur` is a live open directory FD and `c_seg` is a valid NUL-terminated
+            // single path component; `openat` returns `-1` on error or a freshly owned FD.
+            let next_fd = unsafe { libc::openat(cur.as_raw_fd(), c_seg.as_ptr(), step_flags) };
+            if next_fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            #[allow(unsafe_code)]
+            // SAFETY: `next_fd >= 0` was just returned by `libc::openat` and is uniquely owned
+            // here; assigning to `cur` automatically closes the previous intermediate descriptor.
+            let next = unsafe { OwnedFd::from_raw_fd(next_fd) };
+            cur = next;
+        }
+
+        Ok(cur)
     }
 
     fn fstat_file_type(fd: &OwnedFd) -> io::Result<libc::mode_t> {
@@ -542,16 +589,10 @@ mod linux {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use std::io;
-    use std::os::unix::fs::symlink;
-    use std::path::PathBuf;
-    use std::process::Command;
-
+#[cfg(test)]
+mod unit_tests {
     use super::{
-        MIN_WORKSPACE_SANDBOX_LANDLOCK_ABI, OsSandboxProbeStatus, linux::open_o_path_dir_nofollow,
-        prepare_linux_landlock_workspace_sandbox, probe_os_sandbox, probe_status_for_landlock_abi,
+        MIN_WORKSPACE_SANDBOX_LANDLOCK_ABI, OsSandboxProbeStatus, probe_status_for_landlock_abi,
     };
 
     #[test]
@@ -582,6 +623,19 @@ mod tests {
             OsSandboxProbeStatus::Supported { abi_version: 5 }
         );
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::io;
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use super::{
+        MIN_WORKSPACE_SANDBOX_LANDLOCK_ABI, OsSandboxProbeStatus, linux::open_o_path_dir_nofollow,
+        prepare_linux_landlock_workspace_sandbox, probe_os_sandbox,
+    };
 
     #[test]
     fn landlock_rejects_root_as_writable_dir() {
@@ -597,10 +651,13 @@ mod tests {
     #[test]
     fn open_o_path_dir_nofollow_rejects_symlinks_and_files() {
         let root = tempfile::tempdir().expect("tempdir");
-        let real_dir = root.path().join("real_dir");
-        let link_dir = root.path().join("link_dir");
-        let reg_file = root.path().join("reg_file");
-        std::fs::create_dir(&real_dir).expect("create real_dir");
+        let base = std::fs::canonicalize(root.path()).expect("canonicalize tempdir");
+        let real_dir = base.join("real_dir");
+        let real_child = real_dir.join("real_child");
+        let link_dir = base.join("link_dir");
+        let via_link_child = link_dir.join("real_child");
+        let reg_file = base.join("reg_file");
+        std::fs::create_dir_all(&real_child).expect("create real_dir/real_child");
         symlink(&real_dir, &link_dir).expect("create symlink");
         std::fs::write(&reg_file, "hello").expect("write file");
 
@@ -608,18 +665,42 @@ mod tests {
             open_o_path_dir_nofollow(&real_dir).is_ok(),
             "real directory must open with O_DIRECTORY | O_NOFOLLOW"
         );
-        let sym_err = open_o_path_dir_nofollow(&link_dir)
-            .expect_err("symlinked directory must fail O_DIRECTORY | O_NOFOLLOW");
+        assert!(
+            open_o_path_dir_nofollow(&real_child).is_ok(),
+            "nested real directory must open when every component is a real directory"
+        );
+
+        let final_sym_err = open_o_path_dir_nofollow(&link_dir)
+            .expect_err("final-component symlink must fail O_DIRECTORY | O_NOFOLLOW");
         assert!(
             matches!(
-                sym_err.raw_os_error(),
+                final_sym_err.raw_os_error(),
                 Some(libc::ELOOP) | Some(libc::ENOTDIR)
             ),
-            "expected ELOOP or ENOTDIR for symlink under O_PATH | O_DIRECTORY | O_NOFOLLOW, got {sym_err:?}"
+            "expected ELOOP or ENOTDIR for final-component symlink, got {final_sym_err:?}"
         );
+
+        let ancestor_sym_err = open_o_path_dir_nofollow(&via_link_child)
+            .expect_err("intermediate ancestor symlink must fail component-wise openat");
+        assert!(
+            matches!(
+                ancestor_sym_err.raw_os_error(),
+                Some(libc::ELOOP) | Some(libc::ENOTDIR)
+            ),
+            "expected ELOOP or ENOTDIR for intermediate ancestor symlink, got {ancestor_sym_err:?}"
+        );
+
         let file_err =
             open_o_path_dir_nofollow(&reg_file).expect_err("regular file must fail O_DIRECTORY");
         assert_eq!(file_err.raw_os_error(), Some(libc::ENOTDIR));
+
+        let rel_err = open_o_path_dir_nofollow(Path::new("relative/dir"))
+            .expect_err("relative path must be rejected");
+        assert_eq!(rel_err.kind(), io::ErrorKind::InvalidInput);
+
+        let parent_err = open_o_path_dir_nofollow(&real_dir.join("../real_dir"))
+            .expect_err("path containing `..` must be rejected");
+        assert_eq!(parent_err.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]
