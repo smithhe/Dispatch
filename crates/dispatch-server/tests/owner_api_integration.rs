@@ -5239,7 +5239,7 @@ async fn live_chat_autonomy_attenuation_providers_and_auth_csrf_guards() {
     assert_eq!(agy_desc["capabilities"]["supports_streaming"], true);
     assert_eq!(agy_desc["capabilities"]["supports_session_resume"], true);
     assert_eq!(agy_desc["capabilities"]["supports_mcp"], true);
-    assert_eq!(agy_desc["capabilities"]["supports_steer"], false);
+    assert_eq!(agy_desc["capabilities"]["supports_steer"], true);
     assert_eq!(agy_desc["capabilities"]["supports_interrupt"], true);
     assert_eq!(agy_desc["capabilities"]["supports_worktree_edits"], true);
 
@@ -11179,4 +11179,296 @@ async fn unified_live_presence_excludes_queued_turns_in_paused_rooms_and_archive
     assert_eq!(chat_run_acts.len(), 1);
     assert_eq!(chat_run_acts[0]["id"], chat_turn_id.as_str());
     assert_eq!(chat_run_acts[0]["status"], "running");
+}
+
+#[tokio::test]
+async fn antigravity_acp_mid_turn_steer_endpoint_delivers_and_records_event() {
+    use async_trait::async_trait;
+    use dispatch_server::runtime::{
+        AcpChatConnection, AcpChatTransport, AntigravityChatProvider, ChatProviderError,
+        HarnessProviderRegistry,
+    };
+    use dispatch_server::writing::AcpHarnessConfig;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+
+    struct SingleScriptedAcpConn {
+        to_srv: mpsc::Sender<Value>,
+        from_srv: mpsc::Receiver<Value>,
+        alive: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl AcpChatConnection for SingleScriptedAcpConn {
+        async fn send_frame(&mut self, frame: Value) -> Result<(), ChatProviderError> {
+            self.to_srv
+                .send(frame)
+                .await
+                .map_err(|_| ChatProviderError::Unavailable {
+                    reason: "scripted ACP transport closed".to_string(),
+                    retryable: true,
+                })
+        }
+
+        async fn recv_frame(&mut self) -> Result<Option<Value>, ChatProviderError> {
+            Ok(self.from_srv.recv().await)
+        }
+
+        fn is_alive(&self) -> bool {
+            self.alive.load(Ordering::SeqCst)
+        }
+
+        async fn terminate(&mut self) {
+            self.alive.store(false, Ordering::SeqCst);
+        }
+    }
+
+    struct SteerAcpTransport {
+        prompt_started: Arc<tokio::sync::Notify>,
+        steered_prompt: Arc<std::sync::Mutex<Option<String>>>,
+    }
+
+    #[async_trait]
+    impl AcpChatTransport for SteerAcpTransport {
+        async fn connect(
+            &self,
+            working_directory: Option<&Path>,
+            _isolate_git_config: bool,
+        ) -> Result<(Box<dyn AcpChatConnection>, PathBuf), ChatProviderError> {
+            let (to_srv_tx, mut to_srv_rx) = mpsc::channel::<Value>(32);
+            let (from_srv_tx, from_srv_rx) = mpsc::channel::<Value>(32);
+            let alive = Arc::new(AtomicBool::new(true));
+            let prompt_started = Arc::clone(&self.prompt_started);
+            let steered_prompt = Arc::clone(&self.steered_prompt);
+
+            tokio::spawn(async move {
+                let init = to_srv_rx.recv().await.unwrap();
+                from_srv_tx
+                    .send(json!({
+                        "jsonrpc": "2.0",
+                        "id": init["id"],
+                        "result": { "protocolVersion": 1 }
+                    }))
+                    .await
+                    .unwrap();
+
+                let snew = to_srv_rx.recv().await.unwrap();
+                from_srv_tx
+                    .send(json!({
+                        "jsonrpc": "2.0",
+                        "id": snew["id"],
+                        "result": { "sessionId": "acp_e2e_steer_sess" }
+                    }))
+                    .await
+                    .unwrap();
+
+                let prompt1 = to_srv_rx.recv().await.unwrap();
+                from_srv_tx
+                    .send(json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "acp_e2e_steer_sess",
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": "Initial analysis." }
+                            }
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                prompt_started.notify_one();
+
+                let cancel = to_srv_rx.recv().await.unwrap();
+                assert_eq!(cancel["method"], "session/cancel");
+                from_srv_tx
+                    .send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt1["id"],
+                        "result": { "stopReason": "cancelled" }
+                    }))
+                    .await
+                    .unwrap();
+
+                let prompt2 = to_srv_rx.recv().await.unwrap();
+                assert_eq!(prompt2["method"], "session/prompt");
+                *steered_prompt.lock().unwrap() = prompt2["params"]["prompt"][0]["text"]
+                    .as_str()
+                    .map(str::to_string);
+                from_srv_tx
+                    .send(json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "acp_e2e_steer_sess",
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": "Refined after steer." }
+                            }
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                from_srv_tx
+                    .send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt2["id"],
+                        "result": { "stopReason": "end_turn" }
+                    }))
+                    .await
+                    .unwrap();
+            });
+
+            let cwd = working_directory
+                .map(Path::to_path_buf)
+                .unwrap_or_else(std::env::temp_dir);
+            Ok((
+                Box::new(SingleScriptedAcpConn {
+                    to_srv: to_srv_tx,
+                    from_srv: from_srv_rx,
+                    alive,
+                }),
+                cwd,
+            ))
+        }
+    }
+
+    let h = setup_harness().await;
+    let prompt_started = Arc::new(tokio::sync::Notify::new());
+    let steered_prompt = Arc::new(std::sync::Mutex::new(None::<String>));
+    let agy_provider = Arc::new(AntigravityChatProvider::with_transport(
+        AcpHarnessConfig {
+            cancel_grace: Duration::from_secs(2),
+            ..AcpHarnessConfig::default()
+        },
+        Arc::new(SteerAcpTransport {
+            prompt_started: Arc::clone(&prompt_started),
+            steered_prompt: Arc::clone(&steered_prompt),
+        }),
+    ));
+
+    let mut registry = HarnessProviderRegistry::new();
+    registry.register(agy_provider);
+
+    let state = h.state.clone().with_chat_provider_registry(registry);
+    let mut org_events = state.chat_runtime.subscribe_org();
+    let app = build_router(state).expect("build router");
+
+    let (sess_status, sess_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": h.agent_antigravity.as_str(),
+        })),
+    )
+    .await;
+    assert_eq!(sess_status, StatusCode::CREATED);
+    let session_id = sess_body["session"]["id"].as_str().unwrap().to_string();
+
+    let (turn_status, turn_body) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{session_id}/turns?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Analyze the architecture" })),
+    )
+    .await;
+    assert_eq!(turn_status, StatusCode::ACCEPTED);
+    let turn_id = turn_body["turn"]["id"].as_str().unwrap().to_string();
+
+    prompt_started.notified().await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    let (steer_status, steer_body) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{session_id}/turns/{turn_id}/steer?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Focus on Rust backend tests" })),
+    )
+    .await;
+    assert_eq!(steer_status, StatusCode::OK);
+    assert_eq!(steer_body["delivered"], true);
+    assert_eq!(steer_body["target_turn_id"], turn_id);
+    assert_eq!(steer_body["steer_turn"]["mode"], "steer");
+    assert_eq!(
+        steer_body["owner_message"]["content"],
+        "Focus on Rust backend tests"
+    );
+
+    // Wait for the steered turn to finish cleanly.
+    let mut completed = false;
+    for _ in 0..100 {
+        let (st, body) = send_json(
+            &app,
+            Method::GET,
+            &format!(
+                "/api/v1/chat/sessions/{session_id}/turns?org_id={}",
+                h.org_a
+            ),
+            Some(&h.owner_bearer),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        if body["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == turn_id && t["status"] == "completed")
+        {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(completed, "steered Antigravity ACP turn must complete");
+    assert_eq!(
+        steered_prompt.lock().unwrap().as_deref(),
+        Some("Focus on Rust backend tests")
+    );
+
+    // Verify `turn_steered` org event was published.
+    let mut saw_turn_steered = false;
+    while let Ok(ev) = org_events.try_recv() {
+        if ev.session_id.as_str() == session_id && ev.kind == "turn_steered" {
+            saw_turn_steered = true;
+        }
+    }
+    assert!(saw_turn_steered, "must emit `turn_steered` org event");
+
+    // Verify persisted messages include the steer owner message and combined assistant output.
+    let (msg_st, msg_body) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chat/sessions/{session_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(msg_st, StatusCode::OK);
+    let msgs = msg_body["messages"].as_array().unwrap();
+    assert!(
+        msgs.iter()
+            .any(|m| m["role"] == "owner" && m["content"] == "Focus on Rust backend tests"),
+        "persisted messages must include steer owner message"
+    );
+    assert!(
+        msgs.iter().any(|m| m["role"] == "agent"
+            && m["content"].as_str().is_some_and(
+                |c| c.contains("Initial analysis.") && c.contains("Refined after steer.")
+            )),
+        "persisted agent message must include both pre-steer and post-steer output: {msgs:?}"
+    );
 }
