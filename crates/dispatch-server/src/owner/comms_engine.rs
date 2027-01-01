@@ -7082,6 +7082,38 @@ impl CommsRoomApprovalBridge {
             .unwrap_or_else(|| "approval cancelled because turn was interrupted".to_string())
     }
 
+    fn mark_interrupted_and_spawn_interrupt(&self, reason: &'static str) {
+        self.interrupt_flag.store(true, Ordering::SeqCst);
+        if let Ok(mut r) = self.interrupt_reason.lock() {
+            *r = Some(reason.to_string());
+        }
+        let matching_ctrl = {
+            let map = self
+                .engine
+                .active_turns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.get(&(self.org_id.clone(), self.room.id.clone()))
+                .filter(|ctrl| ctrl.turn_id == self.turn_id)
+                .cloned()
+        };
+        if let Some(ctrl) = matching_ctrl {
+            ctrl.interrupt_flag.store(true, Ordering::SeqCst);
+            if let Ok(mut r) = ctrl.interrupt_reason.lock() {
+                *r = Some(reason.to_string());
+            }
+        }
+        let engine = self.engine.clone();
+        let org_id = self.org_id.clone();
+        let room_id = self.room.id.clone();
+        let turn_id = self.turn_id.clone();
+        tokio::spawn(async move {
+            let _ = engine
+                .interrupt_room_turn_if_active_turn_matches(&org_id, &room_id, &turn_id, reason)
+                .await;
+        });
+    }
+
     async fn renew_active_worker_token(&self) {
         let token_id = self
             .token_id_slot
@@ -7809,15 +7841,13 @@ impl ChatApprovalBridge for CommsRoomApprovalBridge {
                     turn_id = %self.turn_id,
                     "comms turn lease lost upon approval wait completion; interrupting turn"
                 );
-                let _ = self
-                    .engine
-                    .interrupt_room_turn_if_active_turn_matches(
-                        &self.org_id,
-                        &self.room.id,
-                        &self.turn_id,
-                        "Turn lease lost when resuming after approval",
-                    )
-                    .await;
+                // Mark locally interrupted immediately and spawn remote/turn teardown
+                // asynchronously so callers on remote tunnel approval tasks never deadlock
+                // awaiting `TurnInterrupt` before sending `TurnApprovalResponse` /
+                // `TurnApprovalCancelAck`.
+                self.mark_interrupted_and_spawn_interrupt(
+                    "Turn lease lost when resuming after approval",
+                );
                 false
             }
             Err(err) => {
@@ -7828,15 +7858,9 @@ impl ChatApprovalBridge for CommsRoomApprovalBridge {
                     error = ?err,
                     "failed to confirm comms turn lease after retries upon approval wait completion; failing closed"
                 );
-                let _ = self
-                    .engine
-                    .interrupt_room_turn_if_active_turn_matches(
-                        &self.org_id,
-                        &self.room.id,
-                        &self.turn_id,
-                        "Unable to confirm turn lease when resuming after approval",
-                    )
-                    .await;
+                self.mark_interrupted_and_spawn_interrupt(
+                    "Unable to confirm turn lease when resuming after approval",
+                );
                 false
             }
         }
@@ -14557,5 +14581,702 @@ mod tests {
             authed.expires_at,
             base + ChronoDuration::seconds(1000 + EPHEMERAL_COMMS_MCP_TOKEN_TTL_SECS)
         );
+    }
+
+    #[tokio::test]
+    async fn remote_comms_approval_lease_loss_delivers_response_and_cancel_ack_without_deadlocking_on_interrupt()
+     {
+        use crate::hosts::protocol::{
+            HostRpcRequest, HostRpcResponse, HostRpcResult, InstalledRuntimesSummary,
+            RemoteCancelApprovalOutcome, RemoteTurnOutput, TunnelFrame,
+        };
+        use crate::hosts::registry::{HostRegistry, LiveHostMetadata};
+        use crate::hosts::remote_provider::{RemoteHostHarnessProvider, RemoteHostProviderConfig};
+        use dispatch_core::HostId;
+
+        // Scenario A: Normal owner approval resolution while turn lease is lost on a remote comms
+        // turn. Even when the remote host does NOT answer `TurnInterrupt` RPCs until after
+        // receiving `TurnApprovalResponse`, the downgraded `TurnApprovalResponse` must arrive
+        // immediately without blocking on the 15s `TurnInterrupt` RPC timeout.
+        {
+            let f = setup_wake_test_fixture(true).await;
+            let engine = CommsRuntimeEngine::new()
+                .with_turn_timeout(Duration::from_secs(30))
+                .with_approval_timeout(Duration::from_secs(10));
+            let registry = HostRegistry::new();
+            let host_id = HostId::new("host_comms_lease_loss_normal").unwrap();
+            let now = Utc::now();
+            let mut registered = registry.register_connection(
+                host_id.clone(),
+                LiveHostMetadata {
+                    org_id: f.org_id.clone(),
+                    hostname: Some("worker-normal".to_string()),
+                    os: Some("linux".to_string()),
+                    arch: Some("x86_64".to_string()),
+                    daemon_version: Some("0.1.0".to_string()),
+                    installed_runtimes: InstalledRuntimesSummary::default(),
+                    connected_at: now,
+                    last_seen_at: now,
+                },
+            );
+            let conn_id = registered.connection_id;
+
+            let provider = RemoteHostHarnessProvider::new(
+                RemoteHostProviderConfig {
+                    host_id: host_id.clone(),
+                    host_name: "Worker Normal".to_string(),
+                    runtime_kind: RuntimeKind::Codex,
+                    mode: "managed_local".to_string(),
+                    binary_path: None,
+                    ws_url: None,
+                    api_base_url: None,
+                    api_secret: None,
+                },
+                registry.clone(),
+            );
+
+            let agent_a = AgentId::new("agent_wake_a").unwrap();
+            let room = f
+                .backend
+                .get_comms_room(&f.org_id, &f.room_id)
+                .await
+                .unwrap()
+                .expect("room exists");
+            let interrupt_flag = Arc::new(AtomicBool::new(false));
+            let interrupt_reason = Arc::new(StdMutex::new(None));
+            let cancel_notify = Arc::new(Notify::new());
+            let wait_notify = Arc::new(Notify::new());
+            let token_id_slot = Arc::new(StdMutex::new(None));
+
+            let provider_arc: Arc<dyn HarnessProvider> = Arc::new(provider.clone());
+            engine.active_turns.lock().unwrap().insert(
+                (f.org_id.clone(), f.room_id.clone()),
+                ActiveRoomTurnControl {
+                    turn_id: f.remote_turn_id.clone(),
+                    interrupt_flag: Arc::clone(&interrupt_flag),
+                    interrupt_reason: Arc::clone(&interrupt_reason),
+                    cancel_notify: Arc::clone(&cancel_notify),
+                    wait_notify,
+                    token_id: Arc::clone(&token_id_slot),
+                    auth: f.auth.clone(),
+                    provider: Some(Arc::clone(&provider_arc)),
+                    backend: Arc::clone(&f.backend) as Arc<dyn OwnerBackend>,
+                    ai_service: f.ai_service.clone(),
+                    performed_room_action: Arc::new(AtomicBool::new(false)),
+                },
+            );
+
+            let bridge: Arc<dyn ChatApprovalBridge> = Arc::new(CommsRoomApprovalBridge {
+                engine: engine.clone(),
+                backend: Arc::clone(&f.backend) as Arc<dyn OwnerBackend>,
+                auth: f.auth.clone(),
+                ai_service: f.ai_service.clone(),
+                org_id: f.org_id.clone(),
+                room,
+                turn_id: f.remote_turn_id.clone(),
+                target_agent_id: agent_a.clone(),
+                approval_timeout: Some(Duration::from_secs(10)),
+                interrupt_flag: Arc::clone(&interrupt_flag),
+                interrupt_reason: Arc::clone(&interrupt_reason),
+                token_id_slot,
+            });
+
+            let chat_sid = ChatSessionId::new(f.room_id.as_str()).unwrap();
+            let chat_tid = ChatTurnId::new(f.remote_turn_id.as_str()).unwrap();
+            let (event_tx, _event_rx) = mpsc::channel(16);
+            let turn_req = ChatProviderTurnRequest {
+                org_id: f.org_id.clone(),
+                session_id: chat_sid.clone(),
+                turn_id: chat_tid.clone(),
+                turn_seq: 1,
+                agent_id: agent_a,
+                agent_name: "Agent A".to_string(),
+                agent_role: "Lead".to_string(),
+                model: None,
+                profile: None,
+                prompt: "run guarded tool".to_string(),
+                workspace_context: String::new(),
+                history: Vec::new(),
+                effective_autonomy: ChatAutonomyMode::ApprovalRequired,
+                working_directory: None,
+                repository: None,
+                base_ref: None,
+                existing_handle: None,
+                mcp_bridge: None,
+                timeout: Duration::from_secs(30),
+                approval_bridge: Some(bridge),
+                approval_timeout: Some(Duration::from_secs(10)),
+            };
+
+            let cancel_for_turn = Arc::clone(&cancel_notify);
+            let reason_for_turn = Arc::clone(&interrupt_reason);
+            let provider_for_turn = Arc::clone(&provider_arc);
+            let turn_handle = tokio::spawn(async move {
+                let cancelled = cancel_for_turn.notified();
+                tokio::pin!(cancelled);
+                cancelled.as_mut().enable();
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => {
+                        let reason = reason_for_turn
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(|| "Interrupted".to_string());
+                        let _ = provider_for_turn
+                            .interrupt_turn(&chat_sid, &chat_tid, &reason)
+                            .await;
+                    }
+                    _ = provider_for_turn.run_turn(turn_req, event_tx) => {}
+                }
+            });
+
+            let turn_start_req_id =
+                match tokio::time::timeout(Duration::from_secs(2), registered.outbound_rx.recv())
+                    .await
+                    .expect("expected TurnStart")
+                    .expect("outbound open")
+                {
+                    TunnelFrame::RpcRequest { request_id, .. } => request_id,
+                    other => panic!("expected RpcRequest(TurnStart), got {other:?}"),
+                };
+
+            registry
+                .handle_inbound_frame(
+                    &host_id,
+                    conn_id,
+                    TunnelFrame::TurnApprovalRequest {
+                        turn_id: ChatTurnId::new(f.remote_turn_id.as_str()).unwrap(),
+                        approval_id: "happr_deadlock_normal".to_string(),
+                        action: ActionType::RunTests,
+                        summary: "Run tests".to_string(),
+                        repository: None,
+                    },
+                )
+                .await;
+
+            let card_id =
+                match tokio::time::timeout(Duration::from_secs(2), registered.outbound_rx.recv())
+                    .await
+                    .expect("expected TurnApprovalRegistered")
+                    .expect("outbound open")
+                {
+                    TunnelFrame::TurnApprovalRegistered {
+                        approval_id,
+                        decision_card_id,
+                    } => {
+                        assert_eq!(approval_id, "happr_deadlock_normal");
+                        decision_card_id.expect("registered card_id")
+                    }
+                    other => panic!("expected TurnApprovalRegistered, got {other:?}"),
+                };
+
+            // Simulate lease loss right before the owner's decision wakes the waiter.
+            f.backend
+                .complete_comms_turn(&CompleteCommsTurnInput {
+                    org_id: f.org_id.clone(),
+                    room_id: f.room_id.clone(),
+                    turn_id: f.remote_turn_id.clone(),
+                    status: CommsTurnStatus::Failed,
+                    error_message: Some("lease expired on remote turn".to_string()),
+                })
+                .await
+                .unwrap();
+
+            let tx = {
+                let mut map = engine.pending_room_approvals.lock().unwrap();
+                let entry = map
+                    .get_mut(&(f.org_id.clone(), f.room_id.clone(), card_id.clone()))
+                    .expect("room approval entry registered");
+                entry.waiter_claimed_by_owner = true;
+                match std::mem::replace(&mut entry.state, RoomApprovalState::Resolved) {
+                    RoomApprovalState::Pending { tx } => tx,
+                    _ => panic!("expected Pending room approval"),
+                }
+            };
+            let _ = tx.send(ChatApprovalDecision::Approved {
+                decision_card_id: card_id.clone(),
+                resolution: "approved".to_string(),
+            });
+
+            // Intentionally hold all `TurnInterrupt` RPC requests unanswered until AFTER the
+            // downgraded `TurnApprovalResponse` is received.
+            let mut saw_downgraded_response = false;
+            let mut interrupt_req_ids = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !saw_downgraded_response || interrupt_req_ids.is_empty() {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "timed out waiting for downgraded TurnApprovalResponse + TurnInterrupt \
+                     (saw_downgraded_response={saw_downgraded_response}, interrupts={})",
+                    interrupt_req_ids.len()
+                );
+                let frame = tokio::time::timeout(remaining, registered.outbound_rx.recv())
+                    .await
+                    .expect("must not deadlock awaiting TurnInterrupt")
+                    .expect("outbound open");
+                match frame {
+                    TunnelFrame::TurnApprovalResponse {
+                        approval_id,
+                        approved,
+                        decision_card_id,
+                        resolution,
+                        ..
+                    } => {
+                        assert_eq!(approval_id, "happr_deadlock_normal");
+                        assert!(!approved, "lease loss must downgrade Approved to cancelled");
+                        assert_eq!(decision_card_id, Some(card_id.clone()));
+                        assert_eq!(resolution, "cancelled");
+                        saw_downgraded_response = true;
+                    }
+                    TunnelFrame::RpcRequest {
+                        request_id,
+                        payload: HostRpcRequest::TurnInterrupt { .. },
+                    } => {
+                        interrupt_req_ids.push(request_id);
+                    }
+                    other => panic!("unexpected frame during normal lease-loss test: {other:?}"),
+                }
+            }
+            assert!(
+                interrupt_flag.load(Ordering::SeqCst),
+                "interrupt_flag must be set synchronously on lease loss"
+            );
+
+            // Cleanly reply to held RPCs (and any second TurnInterrupt from select! cancel arm)
+            // so spawned tasks finish promptly.
+            for req_id in interrupt_req_ids {
+                registry
+                    .handle_inbound_frame(
+                        &host_id,
+                        conn_id,
+                        TunnelFrame::RpcResponse {
+                            request_id: req_id,
+                            result: HostRpcResult::Ok {
+                                payload: HostRpcResponse::Ack,
+                            },
+                        },
+                    )
+                    .await;
+            }
+            registry
+                .handle_inbound_frame(
+                    &host_id,
+                    conn_id,
+                    TunnelFrame::RpcResponse {
+                        request_id: turn_start_req_id,
+                        result: HostRpcResult::Ok {
+                            payload: HostRpcResponse::TurnCompleted {
+                                output: RemoteTurnOutput {
+                                    new_handle: None,
+                                    final_text: None,
+                                    model: None,
+                                    interrupted: true,
+                                },
+                            },
+                        },
+                    },
+                )
+                .await;
+            tokio::pin!(turn_handle);
+            let teardown_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let remaining =
+                    teardown_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                tokio::select! {
+                    _ = &mut turn_handle => break,
+                    maybe_frame = tokio::time::timeout(remaining, registered.outbound_rx.recv()) => {
+                        if let Ok(Some(TunnelFrame::RpcRequest { request_id, payload: HostRpcRequest::TurnInterrupt { .. } })) = maybe_frame {
+                            registry
+                                .handle_inbound_frame(
+                                    &host_id,
+                                    conn_id,
+                                    TunnelFrame::RpcResponse {
+                                        request_id,
+                                        result: HostRpcResult::Ok {
+                                            payload: HostRpcResponse::Ack,
+                                        },
+                                    },
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Scenario B: Post-cancel CAS race (`TurnApprovalCancel(timed_out)` racing with a winning
+        // owner approval) while turn lease is lost on a remote comms turn. Both the downgraded
+        // `TurnApprovalResponse` (strictly first) and `TurnApprovalCancelAck(AlreadyResolved)`
+        // (strictly second) must arrive immediately even while `TurnInterrupt` RPCs remain
+        // unanswered.
+        {
+            let f = setup_wake_test_fixture(true).await;
+            let engine = CommsRuntimeEngine::new()
+                .with_turn_timeout(Duration::from_secs(30))
+                .with_approval_timeout(Duration::from_secs(10));
+            let registry = HostRegistry::new();
+            let host_id = HostId::new("host_comms_lease_loss_cas").unwrap();
+            let now = Utc::now();
+            let mut registered = registry.register_connection(
+                host_id.clone(),
+                LiveHostMetadata {
+                    org_id: f.org_id.clone(),
+                    hostname: Some("worker-cas".to_string()),
+                    os: Some("linux".to_string()),
+                    arch: Some("x86_64".to_string()),
+                    daemon_version: Some("0.1.0".to_string()),
+                    installed_runtimes: InstalledRuntimesSummary::default(),
+                    connected_at: now,
+                    last_seen_at: now,
+                },
+            );
+            let conn_id = registered.connection_id;
+
+            let provider = RemoteHostHarnessProvider::new(
+                RemoteHostProviderConfig {
+                    host_id: host_id.clone(),
+                    host_name: "Worker CAS".to_string(),
+                    runtime_kind: RuntimeKind::Codex,
+                    mode: "managed_local".to_string(),
+                    binary_path: None,
+                    ws_url: None,
+                    api_base_url: None,
+                    api_secret: None,
+                },
+                registry.clone(),
+            );
+
+            let agent_a = AgentId::new("agent_wake_a").unwrap();
+            let room = f
+                .backend
+                .get_comms_room(&f.org_id, &f.room_id)
+                .await
+                .unwrap()
+                .expect("room exists");
+            let interrupt_flag = Arc::new(AtomicBool::new(false));
+            let interrupt_reason = Arc::new(StdMutex::new(None));
+            let cancel_notify = Arc::new(Notify::new());
+            let wait_notify = Arc::new(Notify::new());
+            let token_id_slot = Arc::new(StdMutex::new(None));
+
+            let provider_arc: Arc<dyn HarnessProvider> = Arc::new(provider.clone());
+            engine.active_turns.lock().unwrap().insert(
+                (f.org_id.clone(), f.room_id.clone()),
+                ActiveRoomTurnControl {
+                    turn_id: f.remote_turn_id.clone(),
+                    interrupt_flag: Arc::clone(&interrupt_flag),
+                    interrupt_reason: Arc::clone(&interrupt_reason),
+                    cancel_notify: Arc::clone(&cancel_notify),
+                    wait_notify,
+                    token_id: Arc::clone(&token_id_slot),
+                    auth: f.auth.clone(),
+                    provider: Some(Arc::clone(&provider_arc)),
+                    backend: Arc::clone(&f.backend) as Arc<dyn OwnerBackend>,
+                    ai_service: f.ai_service.clone(),
+                    performed_room_action: Arc::new(AtomicBool::new(false)),
+                },
+            );
+
+            let bridge: Arc<dyn ChatApprovalBridge> = Arc::new(CommsRoomApprovalBridge {
+                engine: engine.clone(),
+                backend: Arc::clone(&f.backend) as Arc<dyn OwnerBackend>,
+                auth: f.auth.clone(),
+                ai_service: f.ai_service.clone(),
+                org_id: f.org_id.clone(),
+                room,
+                turn_id: f.remote_turn_id.clone(),
+                target_agent_id: agent_a.clone(),
+                approval_timeout: Some(Duration::from_secs(10)),
+                interrupt_flag: Arc::clone(&interrupt_flag),
+                interrupt_reason: Arc::clone(&interrupt_reason),
+                token_id_slot,
+            });
+
+            let chat_sid = ChatSessionId::new(f.room_id.as_str()).unwrap();
+            let chat_tid = ChatTurnId::new(f.remote_turn_id.as_str()).unwrap();
+            let (event_tx, _event_rx) = mpsc::channel(16);
+            let turn_req = ChatProviderTurnRequest {
+                org_id: f.org_id.clone(),
+                session_id: chat_sid.clone(),
+                turn_id: chat_tid.clone(),
+                turn_seq: 1,
+                agent_id: agent_a,
+                agent_name: "Agent A".to_string(),
+                agent_role: "Lead".to_string(),
+                model: None,
+                profile: None,
+                prompt: "run guarded tool".to_string(),
+                workspace_context: String::new(),
+                history: Vec::new(),
+                effective_autonomy: ChatAutonomyMode::ApprovalRequired,
+                working_directory: None,
+                repository: None,
+                base_ref: None,
+                existing_handle: None,
+                mcp_bridge: None,
+                timeout: Duration::from_secs(30),
+                approval_bridge: Some(bridge),
+                approval_timeout: Some(Duration::from_secs(10)),
+            };
+
+            let cancel_for_turn = Arc::clone(&cancel_notify);
+            let reason_for_turn = Arc::clone(&interrupt_reason);
+            let provider_for_turn = Arc::clone(&provider_arc);
+            let turn_handle = tokio::spawn(async move {
+                let cancelled = cancel_for_turn.notified();
+                tokio::pin!(cancelled);
+                cancelled.as_mut().enable();
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => {
+                        let reason = reason_for_turn
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(|| "Interrupted".to_string());
+                        let _ = provider_for_turn
+                            .interrupt_turn(&chat_sid, &chat_tid, &reason)
+                            .await;
+                    }
+                    _ = provider_for_turn.run_turn(turn_req, event_tx) => {}
+                }
+            });
+
+            let turn_start_req_id =
+                match tokio::time::timeout(Duration::from_secs(2), registered.outbound_rx.recv())
+                    .await
+                    .expect("expected TurnStart")
+                    .expect("outbound open")
+                {
+                    TunnelFrame::RpcRequest { request_id, .. } => request_id,
+                    other => panic!("expected RpcRequest(TurnStart), got {other:?}"),
+                };
+
+            registry
+                .handle_inbound_frame(
+                    &host_id,
+                    conn_id,
+                    TunnelFrame::TurnApprovalRequest {
+                        turn_id: ChatTurnId::new(f.remote_turn_id.as_str()).unwrap(),
+                        approval_id: "happr_deadlock_cas".to_string(),
+                        action: ActionType::RunTests,
+                        summary: "Run tests".to_string(),
+                        repository: None,
+                    },
+                )
+                .await;
+
+            let card_id =
+                match tokio::time::timeout(Duration::from_secs(2), registered.outbound_rx.recv())
+                    .await
+                    .expect("expected TurnApprovalRegistered")
+                    .expect("outbound open")
+                {
+                    TunnelFrame::TurnApprovalRegistered {
+                        approval_id,
+                        decision_card_id,
+                    } => {
+                        assert_eq!(approval_id, "happr_deadlock_cas");
+                        decision_card_id.expect("registered card_id")
+                    }
+                    other => panic!("expected TurnApprovalRegistered, got {other:?}"),
+                };
+
+            // Simulate lease loss AND an in-flight owner approval that wins CAS right as the
+            // remote host sends `TurnApprovalCancel(timed_out)`.
+            f.backend
+                .complete_comms_turn(&CompleteCommsTurnInput {
+                    org_id: f.org_id.clone(),
+                    room_id: f.room_id.clone(),
+                    turn_id: f.remote_turn_id.clone(),
+                    status: CommsTurnStatus::Failed,
+                    error_message: Some("lease expired during CAS race".to_string()),
+                })
+                .await
+                .unwrap();
+
+            let resolving_done = Arc::new(Notify::new());
+            let tx = {
+                let mut map = engine.pending_room_approvals.lock().unwrap();
+                let entry = map
+                    .get_mut(&(f.org_id.clone(), f.room_id.clone(), card_id.clone()))
+                    .expect("room approval entry registered");
+                entry.waiter_claimed_by_owner = true;
+                match std::mem::replace(
+                    &mut entry.state,
+                    RoomApprovalState::Resolving {
+                        done: Arc::clone(&resolving_done),
+                    },
+                ) {
+                    RoomApprovalState::Pending { tx } => tx,
+                    _ => panic!("expected Pending room approval"),
+                }
+            };
+
+            let engine_for_resolve = engine.clone();
+            let org_for_resolve = f.org_id.clone();
+            let room_for_resolve = f.room_id.clone();
+            let card_for_resolve = card_id.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                {
+                    let mut map = engine_for_resolve.pending_room_approvals.lock().unwrap();
+                    if let Some(entry) =
+                        map.get_mut(&(org_for_resolve, room_for_resolve, card_for_resolve.clone()))
+                    {
+                        entry.state = RoomApprovalState::Resolved;
+                    }
+                }
+                resolving_done.notify_waiters();
+                let _ = tx.send(ChatApprovalDecision::Approved {
+                    decision_card_id: card_for_resolve,
+                    resolution: "approved by owner".to_string(),
+                });
+            });
+
+            registry
+                .handle_inbound_frame(
+                    &host_id,
+                    conn_id,
+                    TunnelFrame::TurnApprovalCancel {
+                        approval_id: "happr_deadlock_cas".to_string(),
+                        decision_card_id: Some(card_id.clone()),
+                        resolution: "timed_out".to_string(),
+                        reason: "approval timed out".to_string(),
+                    },
+                )
+                .await;
+
+            // Intentionally hold all `TurnInterrupt` RPC requests unanswered until AFTER both
+            // `TurnApprovalResponse` (strictly first) and `TurnApprovalCancelAck` (strictly second)
+            // are received.
+            let mut saw_downgraded_response = false;
+            let mut saw_cancel_ack = false;
+            let mut interrupt_req_ids = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !saw_downgraded_response || !saw_cancel_ack || interrupt_req_ids.is_empty() {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "timed out waiting for downgraded TurnApprovalResponse + TurnApprovalCancelAck \
+                     + TurnInterrupt (response={saw_downgraded_response}, ack={saw_cancel_ack}, \
+                     interrupts={})",
+                    interrupt_req_ids.len()
+                );
+                let frame = tokio::time::timeout(remaining, registered.outbound_rx.recv())
+                    .await
+                    .expect("must not deadlock awaiting TurnInterrupt")
+                    .expect("outbound open");
+                match frame {
+                    TunnelFrame::TurnApprovalResponse {
+                        approval_id,
+                        approved,
+                        decision_card_id,
+                        resolution,
+                        ..
+                    } => {
+                        assert!(
+                            !saw_cancel_ack,
+                            "TurnApprovalResponse must arrive strictly BEFORE TurnApprovalCancelAck"
+                        );
+                        assert_eq!(approval_id, "happr_deadlock_cas");
+                        assert!(!approved, "lease loss must downgrade Approved to cancelled");
+                        assert_eq!(decision_card_id, Some(card_id.clone()));
+                        assert_eq!(resolution, "cancelled");
+                        saw_downgraded_response = true;
+                    }
+                    TunnelFrame::TurnApprovalCancelAck {
+                        approval_id,
+                        outcome,
+                    } => {
+                        assert!(
+                            saw_downgraded_response,
+                            "TurnApprovalCancelAck must arrive strictly AFTER TurnApprovalResponse"
+                        );
+                        assert_eq!(approval_id, "happr_deadlock_cas");
+                        assert_eq!(outcome, RemoteCancelApprovalOutcome::AlreadyResolved);
+                        saw_cancel_ack = true;
+                    }
+                    TunnelFrame::RpcRequest {
+                        request_id,
+                        payload: HostRpcRequest::TurnInterrupt { .. },
+                    } => {
+                        interrupt_req_ids.push(request_id);
+                    }
+                    other => panic!("unexpected frame during CAS lease-loss test: {other:?}"),
+                }
+            }
+            assert!(
+                interrupt_flag.load(Ordering::SeqCst),
+                "interrupt_flag must be set synchronously on lease loss"
+            );
+
+            for req_id in interrupt_req_ids {
+                registry
+                    .handle_inbound_frame(
+                        &host_id,
+                        conn_id,
+                        TunnelFrame::RpcResponse {
+                            request_id: req_id,
+                            result: HostRpcResult::Ok {
+                                payload: HostRpcResponse::Ack,
+                            },
+                        },
+                    )
+                    .await;
+            }
+            registry
+                .handle_inbound_frame(
+                    &host_id,
+                    conn_id,
+                    TunnelFrame::RpcResponse {
+                        request_id: turn_start_req_id,
+                        result: HostRpcResult::Ok {
+                            payload: HostRpcResponse::TurnCompleted {
+                                output: RemoteTurnOutput {
+                                    new_handle: None,
+                                    final_text: None,
+                                    model: None,
+                                    interrupted: true,
+                                },
+                            },
+                        },
+                    },
+                )
+                .await;
+            tokio::pin!(turn_handle);
+            let teardown_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let remaining =
+                    teardown_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                tokio::select! {
+                    _ = &mut turn_handle => break,
+                    maybe_frame = tokio::time::timeout(remaining, registered.outbound_rx.recv()) => {
+                        if let Ok(Some(TunnelFrame::RpcRequest { request_id, payload: HostRpcRequest::TurnInterrupt { .. } })) = maybe_frame {
+                            registry
+                                .handle_inbound_frame(
+                                    &host_id,
+                                    conn_id,
+                                    TunnelFrame::RpcResponse {
+                                        request_id,
+                                        result: HostRpcResult::Ok {
+                                            payload: HostRpcResponse::Ack,
+                                        },
+                                    },
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
