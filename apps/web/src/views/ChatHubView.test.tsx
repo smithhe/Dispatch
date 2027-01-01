@@ -9,6 +9,8 @@ import type {
 } from "../api/client";
 import { App } from "../App";
 import { formatLocalDatetimeInputValue } from "../lib/chatRuntime";
+import { createFakeWorkspace, makeChatSession, NOW } from "../test/fakeClient";
+import { renderApp } from "../test/renderWithClient";
 import type {
   AgentChatEventItem,
   AgentChatMessageItem,
@@ -2754,5 +2756,53 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
 
     const editCard = within(transcript).getByTestId("tool-card-edit_1");
     expect(within(editCard).getByText("File Edit")).toBeInTheDocument();
+  });
+});
+
+describe("accessible names", () => {
+  it("names each message after its speaker, and the thread filters", async () => {
+    const session = makeChatSession({ agent_name: "Ada Builder" });
+    const message = (
+      seq: number,
+      role: AgentChatMessageItem["role"],
+      content: string,
+    ): AgentChatMessageItem => ({
+      id: `msg_${seq}`,
+      session_id: session.id,
+      seq,
+      role,
+      content,
+      status: "completed",
+      created_at: NOW,
+    });
+    const { client } = createFakeWorkspace(
+      { chatSessions: [session] },
+      {
+        getChatSession: async () => ({
+          session,
+          messages: [
+            message(1, "owner", "Is it ready?"),
+            message(2, "agent", "It is."),
+            message(3, "system", "The chat was compacted."),
+          ],
+        }),
+      },
+    );
+    const { user } = renderApp(`/chat?session=${session.id}`, client);
+
+    for (const [name, content] of [
+      ["You message", "Is it ready?"],
+      ["Ada Builder message", "It is."],
+      ["System message", "The chat was compacted."],
+    ] as const) {
+      expect(
+        within(await screen.findByRole("article", { name })).getByText(content),
+      ).toBeVisible();
+    }
+
+    await user.click(screen.getByRole("button", { name: "Filter threads" }));
+    expect(
+      screen.getByRole("region", { name: "Active thread filters" }),
+    ).toBeVisible();
   });
 });

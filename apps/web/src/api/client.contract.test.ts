@@ -1,0 +1,426 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createSseByteStream } from "../test/fakeClient";
+import {
+  ApiError,
+  createApiClient,
+  type ApiClientOptions,
+  type ChatSessionStreamOptions,
+  type ChatStreamState,
+  type DispatchApiClient,
+} from "./client";
+
+const BASE_URL = "https://dispatch.example.test";
+const CSRF_HEADER = "X-Dispatch-Csrf";
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+/** A client whose requests `respond` answers, and every request it sent. */
+function createTestClient(
+  respond: (path: string) => Response | Promise<Response>,
+  options: Omit<ApiClientOptions, "baseUrl" | "fetchImpl"> = {},
+) {
+  const requests: {
+    method: string;
+    path: string;
+    headers: Headers;
+    credentials?: RequestCredentials;
+    body: unknown;
+  }[] = [];
+  const client = createApiClient({
+    ...options,
+    baseUrl: BASE_URL,
+    fetchImpl: async (input, init) => {
+      const path = String(input).slice(BASE_URL.length);
+      requests.push({
+        method: init?.method ?? "GET",
+        path,
+        headers: new Headers(init?.headers),
+        credentials: init?.credentials,
+        body:
+          typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
+      });
+      return respond(path);
+    },
+  });
+  return { client, requests };
+}
+
+const MUTATIONS: {
+  method: string;
+  path: string;
+  body?: unknown;
+  send: (client: DispatchApiClient) => Promise<unknown>;
+}[] = [
+  {
+    method: "POST",
+    path: "/api/v1/tickets",
+    body: { product_id: "prod_1", project_id: "proj_1", title: "Ship it" },
+    send: (client) =>
+      client.createTicket({
+        product_id: "prod_1",
+        project_id: "proj_1",
+        title: "Ship it",
+      }),
+  },
+  {
+    method: "PATCH",
+    path: "/api/v1/tickets/tkt_1",
+    body: { title: "Ship it today" },
+    send: (client) => client.updateTicket("tkt_1", { title: "Ship it today" }),
+  },
+  {
+    method: "PUT",
+    path: "/api/v1/settings/model-policy",
+    body: { runtime_kind: "codex", allowed_models: ["model-a"] },
+    send: (client) =>
+      client.updateModelPolicy({
+        runtime_kind: "codex",
+        allowed_models: ["model-a"],
+      }),
+  },
+  {
+    method: "DELETE",
+    path: "/api/v1/projects/proj_1/stop",
+    send: (client) => client.resumeProject("proj_1"),
+  },
+];
+
+describe("mutation authentication", () => {
+  it.each(MUTATIONS)(
+    "sends a fetched CSRF token with a cookie-authenticated $method",
+    async ({ method, path, body, send }) => {
+      const { client, requests } = createTestClient((requested) =>
+        jsonResponse(
+          requested === "/api/v1/auth/csrf" ? { csrf_token: "csrf-1" } : {},
+        ),
+      );
+
+      await send(client);
+
+      expect(requests).toHaveLength(2);
+      const [csrfRequest, mutation] = requests;
+      expect(csrfRequest).toMatchObject({
+        method: "GET",
+        path: "/api/v1/auth/csrf",
+        credentials: "include",
+      });
+      expect(mutation).toMatchObject({ method, path, credentials: "include" });
+      expect(mutation?.body).toEqual(body);
+      expect(mutation?.headers.get(CSRF_HEADER)).toBe("csrf-1");
+      expect(mutation?.headers.has("Authorization")).toBe(false);
+    },
+  );
+
+  it.each(MUTATIONS)(
+    "sends a bearer $method without cookies or a CSRF token",
+    async ({ method, path, body, send }) => {
+      const { client, requests } = createTestClient(() => jsonResponse({}), {
+        getBearerToken: () => "token-1",
+      });
+
+      await send(client);
+
+      expect(requests).toHaveLength(1);
+      const [mutation] = requests;
+      expect(mutation).toMatchObject({ method, path, credentials: "omit" });
+      expect(mutation?.body).toEqual(body);
+      expect(mutation?.headers.get("Authorization")).toBe("Bearer token-1");
+      expect(mutation?.headers.has(CSRF_HEADER)).toBe(false);
+    },
+  );
+
+  it("does not fetch a CSRF token for a read", async () => {
+    const { client, requests } = createTestClient(() =>
+      jsonResponse({ org_id: "org_1", products: [] }),
+    );
+
+    await client.listProducts();
+
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.headers.has(CSRF_HEADER)).toBe(false);
+  });
+
+  it("does not send the mutation when the CSRF token is refused", async () => {
+    const { client, requests } = createTestClient(() =>
+      jsonResponse({ error: "unauthorized", message: "Sign in first." }, 401),
+    );
+
+    await expect(
+      client.updateTicket("tkt_1", { title: "Ship it" }),
+    ).rejects.toMatchObject({ status: 401, code: "unauthorized" });
+    expect(requests.map(({ path }) => path)).toEqual(["/api/v1/auth/csrf"]);
+  });
+});
+
+describe("API errors", () => {
+  it.each([
+    { status: 401, error: "unauthorized", message: "Sign in first." },
+    { status: 404, error: "not_found", message: "No such ticket." },
+    { status: 409, error: "conflict", message: "The ticket is stopped." },
+    { status: 422, error: "invalid_stage", message: "Add a blocker reason." },
+    { status: 503, error: "unavailable", message: "The store is offline." },
+  ])(
+    "keeps the status, code, and message of a $status",
+    async ({ status, error, message }) => {
+      const { client } = createTestClient(() =>
+        jsonResponse({ error, message }, status),
+      );
+
+      const failure = await client
+        .getTicketDetail("tkt_1")
+        .catch((caught: unknown) => caught);
+
+      expect(failure).toBeInstanceOf(ApiError);
+      expect(failure).toMatchObject({ status, code: error, message });
+    },
+  );
+
+  it("reports the status of an error that is not JSON", async () => {
+    const { client } = createTestClient(
+      () => new Response("<h1>Bad gateway</h1>", { status: 502 }),
+    );
+
+    await expect(client.getTicketDetail("tkt_1")).rejects.toMatchObject({
+      status: 502,
+      code: "http_error",
+      message: expect.stringContaining("502"),
+    });
+  });
+});
+
+describe("chat session stream", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    // The middle of the jitter range leaves every retry delay as it is.
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  /** Lets pending reads and responses settle without reaching the next retry. */
+  const settle = () => vi.advanceTimersByTimeAsync(0);
+
+  function frame(seq: number, delta = `part ${seq}`, newline = "\n"): string {
+    const event = {
+      org_id: "org_1",
+      session_id: "chat_1",
+      seq,
+      event_type: "delta_text",
+      payload: { event_type: "delta_text", delta },
+      created_at: "2026-12-27T18:00:00Z",
+    };
+    return [
+      `id: ${seq}`,
+      "event: delta_text",
+      `data: ${JSON.stringify(event)}`,
+      "",
+      "",
+    ].join(newline);
+  }
+
+  /** Opens a stream whose connections are answered in turn by `respond`. */
+  function openStream(
+    respond: (attempt: number) => Response | Promise<Response>,
+    options: Partial<ChatSessionStreamOptions> = {},
+  ) {
+    let attempts = 0;
+    const { client, requests } = createTestClient(() => respond(++attempts));
+    const received: { seq: number; delta?: string }[] = [];
+    const states: ChatStreamState[] = [];
+    const errors: unknown[] = [];
+    const subscription = client.openChatSessionStream("chat_1", {
+      initialRetryMs: 1_000,
+      maxRetryMs: 15_000,
+      ...options,
+      onEvent: (event) =>
+        received.push({
+          seq: event.seq,
+          delta: (event.payload as { delta?: string }).delta,
+        }),
+      onStateChange: (state) => states.push(state),
+      onError: (error) => errors.push(error),
+    });
+    return { subscription, requests, received, states, errors };
+  }
+
+  it("reassembles CRLF frames and multi-byte text split at every byte", async () => {
+    const stream = createSseByteStream();
+    const { subscription, received, states } = openStream(
+      () => stream.response,
+    );
+    await settle();
+
+    const bytes = new TextEncoder().encode(
+      `: keepalive\r\n\r\n${frame(1, "Café 🚀", "\r\n")}${frame(2, "done", "\r\n")}`,
+    );
+    for (const byte of bytes) stream.push(Uint8Array.of(byte));
+    await settle();
+
+    expect(received).toEqual([
+      { seq: 1, delta: "Café 🚀" },
+      { seq: 2, delta: "done" },
+    ]);
+    expect(states).toEqual(["connecting", "open"]);
+    subscription.close();
+  });
+
+  it("resumes after the last event when the server ends the stream", async () => {
+    const first = createSseByteStream();
+    const second = createSseByteStream();
+    const { subscription, requests, received, states } = openStream(
+      (attempt) => (attempt === 1 ? first.response : second.response),
+      { orgId: "org_1" },
+    );
+    await settle();
+    first.push(frame(6) + frame(7));
+    first.end();
+    await settle();
+    expect(states).toEqual(["connecting", "open", "reconnecting"]);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(requests.map(({ path }) => path)).toEqual([
+      "/api/v1/chat/sessions/chat_1/stream?org_id=org_1",
+      "/api/v1/chat/sessions/chat_1/stream?org_id=org_1&since_seq=7",
+    ]);
+
+    second.push(frame(8));
+    await settle();
+    expect(received.map(({ seq }) => seq)).toEqual([6, 7, 8]);
+    expect(states.at(-1)).toBe("open");
+    subscription.close();
+  });
+
+  it("starts from the sequence the caller already has", async () => {
+    const stream = createSseByteStream();
+    const { subscription, requests, received } = openStream(
+      () => stream.response,
+      { sinceSeq: 4 },
+    );
+    await settle();
+    stream.push(frame(4) + frame(5));
+    await settle();
+
+    expect(requests[0]?.path).toBe(
+      "/api/v1/chat/sessions/chat_1/stream?since_seq=4",
+    );
+    expect(received.map(({ seq }) => seq)).toEqual([5]);
+    subscription.close();
+  });
+
+  it("drops events it has already delivered", async () => {
+    const first = createSseByteStream();
+    const second = createSseByteStream();
+    const { subscription, received } = openStream((attempt) =>
+      attempt === 1 ? first.response : second.response,
+    );
+    await settle();
+    first.push(frame(1) + frame(2) + frame(2) + frame(1));
+    first.end();
+    await vi.advanceTimersByTimeAsync(1_000);
+    second.push(frame(1) + frame(2) + frame(3));
+    await settle();
+
+    expect(received.map(({ seq }) => seq)).toEqual([1, 2, 3]);
+    subscription.close();
+  });
+
+  it("doubles the wait between failed attempts up to the cap", async () => {
+    const { subscription, requests } = openStream(
+      () => jsonResponse({ error: "unavailable", message: "Offline." }, 503),
+      { initialRetryMs: 1_000, maxRetryMs: 5_000 },
+    );
+    await settle();
+    expect(requests).toHaveLength(1);
+
+    let attempts = 1;
+    for (const delay of [1_000, 2_000, 4_000, 5_000, 5_000]) {
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(requests).toHaveLength(attempts);
+      await vi.advanceTimersByTimeAsync(1);
+      attempts += 1;
+      expect(requests).toHaveLength(attempts);
+    }
+    subscription.close();
+  });
+
+  it("starts the backoff again once an event arrives", async () => {
+    const recovered = createSseByteStream();
+    const { subscription, requests } = openStream((attempt) =>
+      attempt === 3
+        ? recovered.response
+        : jsonResponse({ error: "unavailable", message: "Offline." }, 503),
+    );
+    // Two failures, which wait 1 and then 2 seconds.
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(requests).toHaveLength(3);
+    recovered.push(frame(1));
+    recovered.end();
+    await settle();
+
+    await vi.advanceTimersByTimeAsync(999);
+    expect(requests).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(requests).toHaveLength(4);
+    subscription.close();
+  });
+
+  it("gives up at once when access is denied", async () => {
+    const { requests, states, errors } = openStream(() =>
+      jsonResponse({ error: "forbidden", message: "Not your chat." }, 403),
+    );
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(requests).toHaveLength(1);
+    expect(states).toEqual(["connecting", "error"]);
+    expect(errors).toEqual([
+      expect.objectContaining({
+        status: 403,
+        code: "forbidden",
+        message: "Not your chat.",
+      }),
+    ]);
+  });
+
+  it("stops retrying when aborted between attempts", async () => {
+    const controller = new AbortController();
+    const { requests, states } = openStream(
+      () => jsonResponse({ error: "unavailable", message: "Offline." }, 503),
+      { signal: controller.signal },
+    );
+    await settle();
+    expect(states.at(-1)).toBe("reconnecting");
+
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(requests).toHaveLength(1);
+    expect(states.at(-1)).toBe("closed");
+  });
+
+  it("delivers nothing more once aborted while open", async () => {
+    const controller = new AbortController();
+    const stream = createSseByteStream();
+    const { requests, received, states, errors } = openStream(
+      () => stream.response,
+      { signal: controller.signal },
+    );
+    await settle();
+    stream.push(frame(1));
+    await settle();
+
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(received.map(({ seq }) => seq)).toEqual([1]);
+    expect(requests).toHaveLength(1);
+    expect(states).toEqual(["connecting", "open", "closed"]);
+    expect(errors).toEqual([]);
+  });
+});

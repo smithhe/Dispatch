@@ -583,7 +583,7 @@ export function BoardView({ initialSearch }: BoardViewProps) {
   }
 
   function handleColumnDrop(
-    event: DragEvent<HTMLDivElement>,
+    event: DragEvent<HTMLElement>,
     targetStage: TicketStage,
   ) {
     event.preventDefault();
@@ -1009,9 +1009,10 @@ export function BoardView({ initialSearch }: BoardViewProps) {
             const colTickets = tickets.filter((t) => t.stage === col.id);
             const isOver = dragOverStage === col.id;
             return (
-              <div
+              <section
                 key={col.id}
                 data-stage={col.id}
+                aria-label={`${col.label} column`}
                 className={`kanban-col${col.highlighted ? " blocked" : ""}${isOver ? " drag-over" : ""}`}
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -1051,6 +1052,7 @@ export function BoardView({ initialSearch }: BoardViewProps) {
                       return (
                         <article
                           key={ticket.id}
+                          aria-label={`Ticket ${ticket.title}`}
                           draggable={ticket.stage !== "done"}
                           onDragStart={(e) => handleDragStart(e, ticket.id)}
                           onDragEnd={() => {
@@ -1239,7 +1241,7 @@ export function BoardView({ initialSearch }: BoardViewProps) {
                     })}
                   </div>
                 )}
-              </div>
+              </section>
             );
           })}
         </section>
