@@ -21566,7 +21566,11 @@ impl CodexCompactTracker {
                 } = &mut self.state
                 {
                     if replaying_pre_ack {
-                        *pre_ack_turn = Some(id);
+                        if !*untagged_active {
+                            *pre_ack_turn = Some(id);
+                            *legacy_completed = false;
+                            *legacy_turn_id = None;
+                        }
                     } else if active_turn.is_none() && !*untagged_active {
                         *active_turn = Some(id);
                         *pre_ack_turn = None;
@@ -21653,13 +21657,21 @@ impl CodexCompactTracker {
                         } else if let Some(tid) = pre_ack_turn.clone() {
                             match self.turns.get(&tid).and_then(|c| c.outcome.as_ref()) {
                                 None => {
+                                    let pending_untagged_err = if completed {
+                                        match idle_post_ack_err.take() {
+                                            Some((true, err)) => Some(err),
+                                            _ => None,
+                                        }
+                                    } else {
+                                        None
+                                    };
                                     let saw_marker = completed
                                         || self.turns.get(&tid).is_some_and(|c| c.saw_marker);
                                     self.state = CompactState::Pinned {
                                         turn_id: tid,
                                         saw_marker,
                                     };
-                                    None
+                                    pending_untagged_err.map(Err)
                                 }
                                 Some(Err(_)) if completed => {
                                     self.turns.get_mut(&tid).and_then(|c| c.outcome.take())
@@ -21841,7 +21853,10 @@ impl CodexCompactTracker {
             CompactState::Unpinned {
                 active_turn: Some(tid),
                 ..
-            } => self.turns.get(tid).is_some_and(|c| c.saw_marker),
+            } => self
+                .turns
+                .get(tid)
+                .is_some_and(|c| c.saw_marker || matches!(c.outcome, Some(Err(_)))),
             CompactState::Unpinned {
                 active_turn: None,
                 untagged_active: false,
@@ -56987,6 +57002,7 @@ done
             outcome: Err(mk_err("ooo exit err")),
         });
         ooo_exit.on_event(CompactEvent::TurnStarted("t1".to_string()));
+        assert!(ooo_exit.should_arm_grace());
         assert!(matches!(
             ooo_exit.resolve_on_exit(false, mk_err("timeout")),
             Err(ChatProviderError::Unavailable { ref reason, .. })
@@ -57033,5 +57049,61 @@ done
             Some(Err(ChatProviderError::Unavailable { ref reason, .. }))
                 if reason == "untagged"
         ));
+
+        // 5. Pinning pre_ack_turn on completed untagged item preserves pending untagged error.
+        let mut pre_ack_untagged_err = CodexCompactTracker::default();
+        pre_ack_untagged_err.on_event(CompactEvent::TurnStarted("t1".to_string()));
+        assert!(pre_ack_untagged_err.on_compact_ack(None).is_none());
+        assert!(
+            pre_ack_untagged_err
+                .on_event(CompactEvent::TurnOutcome {
+                    turn_id: None,
+                    outcome: Err(mk_err("post-ack untagged err")),
+                })
+                .is_none()
+        );
+        assert!(matches!(
+            pre_ack_untagged_err.on_event(CompactEvent::CompactionItem {
+                turn_id: None,
+                completed: true,
+            }),
+            Some(Err(ChatProviderError::Unavailable { ref reason, .. }))
+                if reason == "post-ack untagged err"
+        ));
+
+        // 6. Pre-ack TurnStarted clears stale legacy marker and does not interrupt untagged compaction.
+        let mut clear_stale_legacy = CodexCompactTracker::default();
+        clear_stale_legacy.on_event(CompactEvent::TurnStarted("old".to_string()));
+        clear_stale_legacy.on_event(CompactEvent::ThreadCompacted(None));
+        clear_stale_legacy.on_event(CompactEvent::TurnStarted("real".to_string()));
+        clear_stale_legacy.on_event(CompactEvent::TurnOutcome {
+            turn_id: Some("real".to_string()),
+            outcome: Err(mk_err("real failed")),
+        });
+        assert!(clear_stale_legacy.on_compact_ack(None).is_none());
+        assert!(!clear_stale_legacy.should_arm_grace());
+        assert!(matches!(
+            clear_stale_legacy.resolve_on_exit(false, mk_err("timeout")),
+            Err(ChatProviderError::Unavailable { ref reason, .. })
+                if reason == "timeout"
+        ));
+
+        let mut untagged_ignores_pre_ack_turn = CodexCompactTracker::default();
+        untagged_ignores_pre_ack_turn.on_event(CompactEvent::CompactionItem {
+            turn_id: None,
+            completed: false,
+        });
+        untagged_ignores_pre_ack_turn.on_event(CompactEvent::TurnStarted("other".to_string()));
+        untagged_ignores_pre_ack_turn.on_event(CompactEvent::CompactionItem {
+            turn_id: None,
+            completed: true,
+        });
+        assert!(untagged_ignores_pre_ack_turn.on_compact_ack(None).is_none());
+        assert!(untagged_ignores_pre_ack_turn.should_arm_grace());
+        assert!(
+            untagged_ignores_pre_ack_turn
+                .resolve_on_exit(false, mk_err("timeout"))
+                .is_ok()
+        );
     }
 }
