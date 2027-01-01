@@ -1336,7 +1336,7 @@ async fn full_loopback_dispatch_host_tunnel_e2e_lifecycle() {
         "remote workspace turn with blocked DeployProduction must settle cleanly"
     );
 
-    // 8. Test remote `interrupt` on Antigravity (steer returns 409 for ACP stdio) AND remote `steer` on Codex!
+    // 8. Test remote `steer` and `interrupt` on Antigravity ACP AND remote `steer` on Codex!
     let wait_turn: Value = http
         .post(format!(
             "{base_url}/api/v1/chat/sessions/{session_id}/turns"
@@ -1363,17 +1363,21 @@ async fn full_loopback_dispatch_host_tunnel_e2e_lifecycle() {
         "Antigravity remote turn must be actively running before steer/interrupt"
     );
 
-    // Antigravity ACP stdio reports `supports_steer: false`, so steer returns 409 Conflict.
+    // Antigravity ACP stdio reports `supports_steer: true`, so remote steer succeeds (`200 OK`).
     let agy_steer_res = http
         .post(format!(
             "{base_url}/api/v1/chat/sessions/{session_id}/turns/{wait_turn_id}/steer"
         ))
         .bearer_auth(&owner_token)
-        .json(&json!({ "content": "Focus on edge cases" }))
+        .json(&json!({ "content": "Focus on Antigravity ACP edge cases" }))
         .send()
         .await
         .unwrap();
-    assert_eq!(agy_steer_res.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(agy_steer_res.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        scripted_harness.steered_messages.lock().unwrap().as_slice(),
+        &["Focus on Antigravity ACP edge cases"]
+    );
 
     let int_res = http
         .post(format!(
@@ -1491,7 +1495,7 @@ async fn full_loopback_dispatch_host_tunnel_e2e_lifecycle() {
     assert_eq!(steer_res.status(), reqwest::StatusCode::OK);
     assert_eq!(
         scripted_harness.steered_messages.lock().unwrap().as_slice(),
-        &["Focus on edge cases"]
+        &["Focus on Antigravity ACP edge cases", "Focus on edge cases"]
     );
 
     let codex_int_res = http

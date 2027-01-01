@@ -3095,7 +3095,7 @@ pub const fn capabilities_for_mode(
             supports_streaming: true,
             supports_session_resume: true,
             supports_mcp: true,
-            supports_steer: false,
+            supports_steer: true,
             supports_interrupt: true,
             supports_worktree_edits: true,
             supports_live_approvals: true,
@@ -3113,7 +3113,7 @@ pub const fn capabilities_for_mode(
             supports_streaming: true,
             supports_session_resume: true,
             supports_mcp: true,
-            supports_steer: false,
+            supports_steer: true,
             supports_interrupt: true,
             supports_worktree_edits: true,
             supports_live_approvals: true,
@@ -3425,5 +3425,14 @@ mod tests {
             "must skip empty, relative, and non-executable PATH entries"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn capabilities_for_mode_reports_steer_for_acp_and_false_for_legacy_cursor_cloud_api() {
+        assert!(capabilities_for_mode(RuntimeKind::Codex, MODE_MANAGED_LOCAL).supports_steer);
+        assert!(capabilities_for_mode(RuntimeKind::Codex, MODE_EXTERNAL_WS).supports_steer);
+        assert!(capabilities_for_mode(RuntimeKind::Antigravity, MODE_LOCAL_ACP).supports_steer);
+        assert!(capabilities_for_mode(RuntimeKind::CursorCloud, MODE_LOCAL_ACP).supports_steer);
+        assert!(!capabilities_for_mode(RuntimeKind::CursorCloud, MODE_CLOUD_API).supports_steer);
     }
 }
