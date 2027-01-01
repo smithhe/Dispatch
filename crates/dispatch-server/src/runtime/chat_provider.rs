@@ -3118,12 +3118,12 @@ impl AcpChatTransport for StdAcpChatTransport {
                             None
                         }
                         Err(err) => {
-                            tracing::warn!(
-                                provider = diagnostic_label,
-                                error = %err,
-                                "failed to prepare Linux Landlock workspace sandbox; spawning ACP subprocess without OS sandbox (failing closed to static verifier)"
-                            );
-                            None
+                            return Err(ChatProviderError::Unavailable {
+                                reason: format!(
+                                    "failed preparing {diagnostic_label} Linux Landlock workspace sandbox: {err}"
+                                ),
+                                retryable: false,
+                            });
                         }
                     }
                 } else {
@@ -17950,7 +17950,12 @@ impl HarnessProvider for AcpChatProvider {
                     let mut effective_allow = allow && !lease_lost_on_resume;
                     if effective_allow
                         && waited_on_approval_bridge
-                        && req.effective_autonomy == ChatAutonomyMode::ApprovalRequired
+                        && matches!(
+                            req.effective_autonomy,
+                            ChatAutonomyMode::ApprovalRequired
+                                | ChatAutonomyMode::AutoEdit
+                                | ChatAutonomyMode::AutoApprove
+                        )
                     {
                         if let Some(opt_id) = select_acp_allow_once_option(&params) {
                             forced_allow_option_id = Some(opt_id);
@@ -17961,10 +17966,10 @@ impl HarnessProvider for AcpChatProvider {
                                     decision_card_id: approval_bridge_card_id,
                                     approved: false,
                                     resolution: "declined_missing_allow_once".to_string(),
-                                    reason: Some(
-                                        "persistent allow_always grants are not permitted for single-action approvals under approval_required autonomy"
-                                            .to_string(),
-                                    ),
+                                    reason: Some(format!(
+                                        "persistent allow_always grants are not permitted for single-action approvals under {} autonomy",
+                                        req.effective_autonomy.as_str()
+                                    )),
                                 })
                                 .await;
                         }
@@ -53099,6 +53104,47 @@ done
         conn_inherit.terminate().await;
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn std_acp_chat_transport_connect_with_sandbox_fails_closed_on_landlock_prepare_error() {
+        let cfg_confined = AcpHarnessConfig {
+            binary: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "sleep 30".to_string()],
+            inherit_user_home: false,
+            ..AcpHarnessConfig::default()
+        };
+        let transport_confined = StdAcpChatTransport::new(cfg_confined);
+        let err = match transport_confined
+            .connect_with_sandbox(
+                Some(Path::new("/")),
+                false,
+                AcpOsSandboxMode::WorkspaceWrite,
+            )
+            .await
+        {
+            Ok((mut conn, _)) => {
+                conn.terminate().await;
+                panic!(
+                    "WorkspaceWrite sandbox preparation with `/` must fail closed and refuse to spawn"
+                );
+            }
+            Err(err) => err,
+        };
+        match err {
+            ChatProviderError::Unavailable { reason, retryable } => {
+                assert!(
+                    !retryable,
+                    "sandbox preparation failure must not be retryable"
+                );
+                assert!(
+                    reason.contains("Linux Landlock workspace sandbox"),
+                    "unexpected failure reason: {reason}"
+                );
+            }
+            other => panic!("expected ChatProviderError::Unavailable, got {other:?}"),
+        }
+    }
+
     fn make_acp_edit_permission_frame_with_cwd_and_options(
         req_id: u64,
         path: &str,
@@ -53940,5 +53986,162 @@ done
 
         let expected_modes: Vec<AcpOsSandboxMode> = cases.iter().map(|(_, m)| *m).collect();
         assert_eq!(transport.connect_sandbox_modes(), expected_modes);
+    }
+
+    #[tokio::test]
+    async fn auto_edit_and_auto_approve_post_bridge_enforce_allow_once_only() {
+        struct RecordingApproveBridge {
+            requests: Arc<StdMutex<Vec<String>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for RecordingApproveBridge {
+            async fn request_approval(
+                &self,
+                req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.requests.lock().unwrap().push(req.summary);
+                let card_id = DecisionCardId::new("card_post_bridge_allow_once").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Approved {
+                    decision_card_id: card_id.clone(),
+                    resolution: "approved".to_string(),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+        }
+
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        let ws_str = ws.path().to_str().unwrap().to_string();
+
+        for (autonomy, turn_tag) in [
+            (ChatAutonomyMode::AutoEdit, "t_ae_post_bridge_allow_once"),
+            (ChatAutonomyMode::AutoApprove, "t_aa_post_bridge_allow_once"),
+        ] {
+            let outcomes = Arc::new(StdMutex::new(Vec::<String>::new()));
+            let outcomes_c = Arc::clone(&outcomes);
+            let transport = Arc::new(ScriptedAcpTransport::new().with_os_sandbox_active(true));
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let outcomes = Arc::clone(&outcomes_c);
+                async move {
+                    let init = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
+                        .await
+                        .unwrap();
+                    let snew = rx.recv().await.unwrap();
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": snew["id"],
+                        "result": { "sessionId": "acp_post_bridge_sess" }
+                    }))
+                    .await
+                    .unwrap();
+                    let prompt = rx.recv().await.unwrap();
+
+                    // 1. Permission request offering ONLY `allow_always` + `reject_once`:
+                    //    escalates to approving bridge, bridge approves -> MUST fail closed,
+                    //    emit `declined_missing_allow_once`, and send `reject_once`.
+                    tx.send(make_acp_edit_permission_frame_with_cwd_and_options(
+                        501,
+                        "src/lib.rs",
+                        None,
+                        json!([
+                            { "optionId": "allow_always_1", "kind": "allow_always", "name": "Allow always" },
+                            { "optionId": "reject_once_1", "kind": "reject_once", "name": "Reject" }
+                        ]),
+                    ))
+                    .await
+                    .unwrap();
+                    let r1 = rx.recv().await.unwrap();
+                    outcomes.lock().unwrap().push(
+                        r1.pointer("/result/outcome/optionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                    );
+
+                    // 2. Escalated out-of-workspace edit offering `allow_always` BEFORE
+                    //    `allow_once`: approving bridge approves -> MUST strictly select
+                    //    `allow_once` and never send `allow_always`.
+                    tx.send(make_acp_edit_permission_frame_with_cwd_and_options(
+                        502,
+                        "/etc/hosts",
+                        None,
+                        json!([
+                            { "optionId": "allow_always_2", "kind": "allow_always", "name": "Allow always" },
+                            { "optionId": "allow_once_2", "kind": "allow_once", "name": "Allow once" },
+                            { "optionId": "reject_once_2", "kind": "reject_once", "name": "Reject" }
+                        ]),
+                    ))
+                    .await
+                    .unwrap();
+                    let r2 = rx.recv().await.unwrap();
+                    outcomes.lock().unwrap().push(
+                        r2.pointer("/result/outcome/optionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                    );
+
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn", "text": "done" }
+                    }))
+                    .await
+                    .unwrap();
+                    let _ = rx.recv().await;
+                }
+            });
+
+            let provider =
+                AcpChatProvider::antigravity_with_transport(AcpHarnessConfig::default(), transport);
+            let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+            let mut req = sample_turn_request(turn_tag, 1, autonomy);
+            req.working_directory = Some(ws_str.clone());
+            req.approval_bridge = Some(Arc::new(RecordingApproveBridge {
+                requests: Arc::clone(&bridge_reqs),
+            }));
+            let (ev_tx, mut ev_rx) = mpsc::channel(32);
+            provider.run_turn(req, ev_tx).await.expect("turn ok");
+
+            assert_eq!(
+                bridge_reqs.lock().unwrap().len(),
+                2,
+                "{autonomy:?}: both requests must escalate to approval_bridge"
+            );
+            assert_eq!(
+                *outcomes.lock().unwrap(),
+                vec!["reject_once_1", "allow_once_2"],
+                "{autonomy:?}: approving bridge must decline allow_always-only and strictly pick allow_once"
+            );
+            let mut declined_reasons = Vec::new();
+            while let Ok(ev) = ev_rx.try_recv() {
+                if let ChatTurnEvent::ApprovalResolved {
+                    approved: false,
+                    resolution,
+                    reason,
+                    ..
+                } = ev
+                    && resolution == "declined_missing_allow_once"
+                {
+                    declined_reasons.push(reason.unwrap_or_default());
+                }
+            }
+            assert_eq!(
+                declined_reasons.len(),
+                1,
+                "{autonomy:?}: allow_always-only owner approval must emit declined_missing_allow_once"
+            );
+            assert!(
+                declined_reasons[0].contains("allow_always"),
+                "{autonomy:?}: decline reason must mention allow_always: {:?}",
+                declined_reasons[0]
+            );
+            assert!(
+                declined_reasons[0].contains(autonomy.as_str()),
+                "{autonomy:?}: decline reason must mention autonomy mode: {:?}",
+                declined_reasons[0]
+            );
+        }
     }
 }
