@@ -21488,6 +21488,7 @@ impl CodexCompactTracker {
                     rec.outcome_post_ack = false;
                 }
             }
+            self.untagged_compaction_completed = false;
             self.target = Some(CompactTarget::TentativeFromTurnStarted(id));
         }
     }
@@ -21504,23 +21505,12 @@ impl CodexCompactTracker {
             }
             if !matches!(self.target, Some(CompactTarget::Authoritative(_))) {
                 self.target = Some(CompactTarget::Authoritative(id.clone()));
+                self.untagged_compaction_completed = false;
             }
             if self.ack_received
                 && matches!(self.target, Some(CompactTarget::Authoritative(ref t)) if t == &id)
             {
                 return self.turns.get_mut(&id).and_then(|r| r.outcome.take());
-            }
-            return None;
-        }
-
-        if !self.ack_received {
-            if let Some(CompactTarget::Authoritative(auth_id)) = self.target.as_ref()
-                && is_completed
-            {
-                self.turns
-                    .entry(auth_id.clone())
-                    .or_default()
-                    .saw_compaction_item_completed = true;
             }
             return None;
         }
@@ -21541,6 +21531,7 @@ impl CodexCompactTracker {
                 match self.turns.get(&tid).and_then(|r| r.outcome.as_ref()) {
                     None => {
                         self.target = Some(CompactTarget::InferredFromUntaggedItem(tid.clone()));
+                        self.untagged_compaction_completed = false;
                         if is_completed {
                             self.turns
                                 .entry(tid)
@@ -21550,27 +21541,22 @@ impl CodexCompactTracker {
                     }
                     Some(Ok(())) => {
                         self.target = None;
-                        if is_completed {
-                            self.untagged_compaction_completed = true;
-                        }
+                        self.untagged_compaction_completed = is_completed;
                     }
                     Some(Err(_)) => {
                         if !is_completed {
                             self.target = None;
+                            self.untagged_compaction_completed = false;
                         }
                     }
                 }
             }
             Some(CompactTarget::LegacyCompactedMarker(_)) => {
                 self.target = None;
-                if is_completed {
-                    self.untagged_compaction_completed = true;
-                }
+                self.untagged_compaction_completed = is_completed;
             }
             None => {
-                if is_completed {
-                    self.untagged_compaction_completed = true;
-                }
+                self.untagged_compaction_completed = is_completed;
             }
         }
         None
@@ -21582,9 +21568,6 @@ impl CodexCompactTracker {
                 .entry(id.clone())
                 .or_default()
                 .saw_thread_compacted = true;
-            if !self.ack_received {
-                return;
-            }
             let should_bind_legacy = match &self.target {
                 None | Some(CompactTarget::LegacyCompactedMarker(_)) => true,
                 Some(CompactTarget::TentativeFromTurnStarted(old)) => self
@@ -21597,6 +21580,7 @@ impl CodexCompactTracker {
             };
             if should_bind_legacy {
                 self.target = Some(CompactTarget::LegacyCompactedMarker(id));
+                self.untagged_compaction_completed = false;
             }
             return;
         }
@@ -21609,7 +21593,7 @@ impl CodexCompactTracker {
                         .or_default()
                         .saw_thread_compacted = true;
                 }
-                None if self.turns.is_empty() => {
+                None => {
                     self.untagged_compaction_completed = true;
                 }
                 _ => {}
@@ -21782,7 +21766,8 @@ impl CodexCompactTracker {
                 Err(fallback_err)
             }
             Some(CompactTarget::TentativeFromTurnStarted(tid)) => {
-                if let Some(Err(err)) = self.turns.get_mut(&tid).and_then(|r| r.outcome.take()) {
+                let tentative_outcome = self.turns.get_mut(&tid).and_then(|r| r.outcome.take());
+                if let Some(Err(err)) = tentative_outcome {
                     return Err(err);
                 }
                 if let Some(err) = self.untagged_failure.take() {
@@ -21793,7 +21778,9 @@ impl CodexCompactTracker {
                 {
                     return Ok(());
                 }
-                if let Some(err) = self.take_unstarted_post_ack_error(Some(&tid)) {
+                if matches!(tentative_outcome, Some(Ok(())))
+                    && let Some(err) = self.take_unstarted_post_ack_error(Some(&tid))
+                {
                     return Err(err);
                 }
                 Err(fallback_err)
@@ -21829,25 +21816,33 @@ impl CodexCompactTracker {
         if !self.ack_received {
             return transport_err;
         }
-        if let Some(target) = self.target.as_ref()
-            && let Some(Err(err)) = self
-                .turns
-                .get_mut(target.turn_id())
-                .and_then(|r| r.outcome.take())
-        {
+        let target_outcome = self
+            .target
+            .as_ref()
+            .and_then(|target| self.turns.get_mut(target.turn_id()))
+            .and_then(|r| r.outcome.take());
+        if let Some(Err(err)) = target_outcome {
             return err;
         }
         if let Some(err) = self.untagged_failure.take() {
             return err;
         }
-        if matches!(
-            self.target,
-            None | Some(CompactTarget::TentativeFromTurnStarted(_))
-        ) {
-            let exclude_tid = self.target.as_ref().map(|t| t.turn_id().to_string());
-            if let Some(err) = self.take_unstarted_post_ack_error(exclude_tid.as_deref()) {
-                return err;
+        match self.target.clone() {
+            None => {
+                if let Some(err) = self.take_unstarted_post_ack_error(None) {
+                    return err;
+                }
             }
+            Some(CompactTarget::TentativeFromTurnStarted(tid))
+                if matches!(target_outcome, Some(Ok(())))
+                    && !(self.turns.get(&tid).is_some_and(|r| r.saw_thread_compacted)
+                        || self.untagged_compaction_completed) =>
+            {
+                if let Some(err) = self.take_unstarted_post_ack_error(Some(&tid)) {
+                    return err;
+                }
+            }
+            _ => {}
         }
         transport_err
     }
@@ -59406,5 +59401,269 @@ done
         assert_eq!(out.used_tokens, Some(13_300));
         assert_eq!(out.max_tokens, Some(258_400));
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn codex_compact_tracker_pre_ack_tagged_thread_compacted_resolves_after_empty_ack() {
+        let fallback = || ChatProviderError::Unavailable {
+            reason: "codex compaction timed out".to_string(),
+            retryable: true,
+        };
+
+        // Pre-ack tagged `thread/compacted` binds LegacyCompactedMarker without resolving early;
+        // once an empty id:3 ack arrives, grace arms and exit resolves Ok(()) with its usage.
+        let mut tracker = CodexCompactTracker::default();
+        tracker.on_token_usage(Some("cmp_pre".to_string()), (14_200, Some(200_000)));
+        tracker.on_thread_compacted(Some("cmp_pre".to_string()));
+        assert!(!tracker.should_arm_grace());
+        assert!(tracker.resolve_on_exit(false, fallback()).is_err());
+
+        assert!(tracker.on_compact_ack(None).is_none());
+        assert!(tracker.should_arm_grace());
+        assert!(tracker.resolve_on_exit(false, fallback()).is_ok());
+        assert_eq!(tracker.resolved_usage(), (Some(14_200), Some(200_000)));
+
+        // Explicit ack turnId, post-ack turn/started, tagged compaction items, and post-ack
+        // untagged item/started still cleanly override a pre-ack LegacyCompactedMarker.
+        let mut ack_override = CodexCompactTracker::default();
+        ack_override.on_thread_compacted(Some("old_pre".to_string()));
+        assert!(
+            ack_override
+                .on_compact_ack(Some("real_ack".to_string()))
+                .is_none()
+        );
+        assert!(!ack_override.should_arm_grace());
+        assert!(ack_override.resolve_on_exit(false, fallback()).is_err());
+
+        let mut turn_override = CodexCompactTracker::default();
+        turn_override.on_thread_compacted(Some("old_pre".to_string()));
+        assert!(turn_override.on_compact_ack(None).is_none());
+        assert!(turn_override.should_arm_grace());
+        turn_override.on_turn_started("real_post".to_string());
+        assert!(!turn_override.should_arm_grace());
+        assert!(turn_override.resolve_on_exit(false, fallback()).is_err());
+
+        let mut item_override = CodexCompactTracker::default();
+        item_override.on_thread_compacted(Some("old_pre".to_string()));
+        assert!(item_override.on_compact_ack(None).is_none());
+        assert!(
+            item_override
+                .on_compaction_item(false, Some("real_item".to_string()))
+                .is_none()
+        );
+        assert!(!item_override.should_arm_grace());
+
+        let mut untagged_start_override = CodexCompactTracker::default();
+        untagged_start_override.on_thread_compacted(Some("old_pre".to_string()));
+        assert!(untagged_start_override.on_compact_ack(None).is_none());
+        assert!(untagged_start_override.should_arm_grace());
+        assert!(
+            untagged_start_override
+                .on_compaction_item(false, None)
+                .is_none()
+        );
+        assert!(!untagged_start_override.should_arm_grace());
+        assert!(
+            untagged_start_override
+                .resolve_on_exit(false, fallback())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn codex_compact_tracker_pre_ack_untagged_markers_resolve_after_empty_ack() {
+        let fallback = || ChatProviderError::Unavailable {
+            reason: "codex compaction timed out".to_string(),
+            retryable: true,
+        };
+
+        // 1. Pre-ack untagged item/completed(contextCompaction) followed by empty ack -> Ok(()).
+        let mut item_tracker = CodexCompactTracker::default();
+        assert!(item_tracker.on_compaction_item(true, None).is_none());
+        assert!(!item_tracker.should_arm_grace());
+        assert!(item_tracker.on_compact_ack(None).is_none());
+        assert!(item_tracker.should_arm_grace());
+        assert!(item_tracker.resolve_on_exit(false, fallback()).is_ok());
+
+        // 2. Pre-ack untagged thread/compacted even when self.turns already has prior turn state.
+        let mut compacted_tracker = CodexCompactTracker::default();
+        compacted_tracker.on_token_usage(Some("prior".to_string()), (185_000, Some(200_000)));
+        assert!(
+            compacted_tracker
+                .on_turn_outcome(Some("prior".to_string()), Ok(()))
+                .is_none()
+        );
+        compacted_tracker.on_thread_compacted(None);
+        assert!(!compacted_tracker.should_arm_grace());
+        assert!(compacted_tracker.on_compact_ack(None).is_none());
+        assert!(compacted_tracker.should_arm_grace());
+        assert!(compacted_tracker.resolve_on_exit(false, fallback()).is_ok());
+        assert_eq!(compacted_tracker.resolved_usage(), (None, None));
+    }
+
+    #[test]
+    fn codex_compact_tracker_stale_untagged_completion_reset_by_new_turn_or_item_started() {
+        let timeout_err = || ChatProviderError::Unavailable {
+            reason: "codex compaction timed out".to_string(),
+            retryable: true,
+        };
+
+        // 1. Stale untagged thread/compacted followed by post-ack turn/started("real") resets
+        //    untagged_compaction_completed, disarms grace, and preserves "real"'s failure.
+        let mut fail_tracker = CodexCompactTracker::default();
+        assert!(fail_tracker.on_compact_ack(None).is_none());
+        fail_tracker.on_thread_compacted(None);
+        assert!(fail_tracker.should_arm_grace());
+
+        fail_tracker.on_turn_started("real".to_string());
+        assert!(!fail_tracker.should_arm_grace());
+        assert!(matches!(
+            fail_tracker.resolve_on_exit(false, timeout_err()),
+            Err(ChatProviderError::Unavailable { ref reason, .. }) if reason.contains("timed out")
+        ));
+
+        assert!(
+            fail_tracker
+                .on_turn_outcome(
+                    Some("real".to_string()),
+                    Err(ChatProviderError::Unavailable {
+                        reason: "real compaction turn failed".to_string(),
+                        retryable: true,
+                    }),
+                )
+                .is_none()
+        );
+        assert!(fail_tracker.should_arm_grace());
+        assert!(matches!(
+            fail_tracker.resolve_on_exit(false, timeout_err()),
+            Err(ChatProviderError::Unavailable { ref reason, .. })
+                if reason.contains("real compaction turn failed")
+        ));
+
+        // 2. Stale untagged item/completed followed by post-ack turn/started("real") waits for
+        //    "real" and preserves its token usage.
+        let mut ok_tracker = CodexCompactTracker::default();
+        assert!(ok_tracker.on_compact_ack(None).is_none());
+        assert!(ok_tracker.on_compaction_item(true, None).is_none());
+        assert!(ok_tracker.should_arm_grace());
+
+        ok_tracker.on_turn_started("real".to_string());
+        assert!(!ok_tracker.should_arm_grace());
+        ok_tracker.on_token_usage(Some("real".to_string()), (11_500, Some(258_400)));
+        assert!(ok_tracker.on_compaction_item(true, None).is_none());
+        assert!(matches!(
+            ok_tracker.on_turn_outcome(Some("real".to_string()), Ok(())),
+            Some(Ok(()))
+        ));
+        assert_eq!(ok_tracker.resolved_usage(), (Some(11_500), Some(258_400)));
+
+        // 3. Stale untagged thread/compacted followed by untagged item/started(contextCompaction)
+        //    resets untagged_compaction_completed and disarms grace.
+        let mut item_start_tracker = CodexCompactTracker::default();
+        assert!(item_start_tracker.on_compact_ack(None).is_none());
+        item_start_tracker.on_thread_compacted(None);
+        assert!(item_start_tracker.should_arm_grace());
+
+        assert!(item_start_tracker.on_compaction_item(false, None).is_none());
+        assert!(!item_start_tracker.should_arm_grace());
+        assert!(matches!(
+            item_start_tracker.resolve_on_exit(false, timeout_err()),
+            Err(ChatProviderError::Unavailable { ref reason, .. }) if reason.contains("timed out")
+        ));
+    }
+
+    #[test]
+    fn codex_compact_tracker_inflight_tentative_turn_not_masked_by_unstarted_post_ack_error() {
+        let make_live_with_unrelated_err = || {
+            let mut tracker = CodexCompactTracker::default();
+            assert!(tracker.on_compact_ack(None).is_none());
+            tracker.on_turn_started("live".to_string());
+            assert!(
+                tracker
+                    .on_turn_outcome(
+                        Some("other".to_string()),
+                        Err(ChatProviderError::Unavailable {
+                            reason: "unrelated unstarted turn failed".to_string(),
+                            retryable: true,
+                        }),
+                    )
+                    .is_none()
+            );
+            assert!(!tracker.should_arm_grace());
+            tracker
+        };
+
+        // 1. Live in-flight tentative turn (outcome == None): resolve_on_exit returns real timeout/close.
+        let mut exit_tracker = make_live_with_unrelated_err();
+        let exit_err = exit_tracker
+            .resolve_on_exit(
+                true,
+                ChatProviderError::Unavailable {
+                    reason: "codex compaction stream closed before completion".to_string(),
+                    retryable: true,
+                },
+            )
+            .expect_err("in-flight tentative turn must return close fallback error");
+        assert!(matches!(
+            exit_err,
+            ChatProviderError::Unavailable { ref reason, .. }
+                if reason.contains("closed before completion")
+        ));
+
+        // 2. Live in-flight tentative turn (outcome == None): resolve_on_transport_error returns real transport error.
+        let mut transport_tracker = make_live_with_unrelated_err();
+        let transport_err =
+            transport_tracker.resolve_on_transport_error(ChatProviderError::Unavailable {
+                reason: "ws connection reset".to_string(),
+                retryable: true,
+            });
+        assert!(matches!(
+            transport_err,
+            ChatProviderError::Unavailable { ref reason, .. }
+                if reason.contains("ws connection reset")
+        ));
+
+        // 3. Finished markerless tentative turn (outcome == Some(Ok(()))): still surfaces the
+        //    unstarted post-ack failure on both exit and transport error.
+        let mut finished_exit = make_live_with_unrelated_err();
+        assert!(
+            finished_exit
+                .on_turn_outcome(Some("live".to_string()), Ok(()))
+                .is_none()
+        );
+        assert!(finished_exit.should_arm_grace());
+        let surfaced_exit = finished_exit
+            .resolve_on_exit(
+                false,
+                ChatProviderError::Unavailable {
+                    reason: "codex compaction timed out".to_string(),
+                    retryable: true,
+                },
+            )
+            .expect_err(
+                "finished markerless tentative turn must surface unstarted post-ack failure",
+            );
+        assert!(matches!(
+            surfaced_exit,
+            ChatProviderError::Unavailable { ref reason, .. }
+                if reason.contains("unrelated unstarted turn failed")
+        ));
+
+        let mut finished_transport = make_live_with_unrelated_err();
+        assert!(
+            finished_transport
+                .on_turn_outcome(Some("live".to_string()), Ok(()))
+                .is_none()
+        );
+        let surfaced_transport =
+            finished_transport.resolve_on_transport_error(ChatProviderError::Unavailable {
+                reason: "ws connection reset".to_string(),
+                retryable: true,
+            });
+        assert!(matches!(
+            surfaced_transport,
+            ChatProviderError::Unavailable { ref reason, .. }
+                if reason.contains("unrelated unstarted turn failed")
+        ));
     }
 }
