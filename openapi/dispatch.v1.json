@@ -3272,6 +3272,9 @@
           "supports_mcp": {
             "type": "boolean"
           },
+          "supports_native_compact": {
+            "type": "boolean"
+          },
           "supports_session_resume": {
             "type": "boolean"
           },
@@ -5858,6 +5861,9 @@
             "type": "boolean"
           },
           "supports_mcp": {
+            "type": "boolean"
+          },
+          "supports_native_compact": {
             "type": "boolean"
           },
           "supports_session_resume": {

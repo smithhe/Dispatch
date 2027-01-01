@@ -2996,6 +2996,7 @@ export interface components {
         HarnessCapabilities: {
             supports_interrupt: boolean;
             supports_mcp: boolean;
+            supports_native_compact?: boolean;
             supports_session_resume: boolean;
             supports_steer: boolean;
             supports_streaming: boolean;
@@ -3836,6 +3837,7 @@ export interface components {
             supports_interrupt: boolean;
             supports_live_approvals: boolean;
             supports_mcp: boolean;
+            supports_native_compact?: boolean;
             supports_session_resume: boolean;
             supports_steer: boolean;
             supports_streaming: boolean;

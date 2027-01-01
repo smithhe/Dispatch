@@ -103,6 +103,8 @@ pub struct RuntimeProviderCapabilities {
     pub supports_interrupt: bool,
     pub supports_worktree_edits: bool,
     pub supports_live_approvals: bool,
+    #[serde(default)]
+    pub supports_native_compact: bool,
 }
 
 /// Secret-free runtime provider status & configuration summary returned by `/api/v1/providers*`.
@@ -3090,6 +3092,7 @@ pub const fn capabilities_for_mode(
             supports_interrupt: true,
             supports_worktree_edits: true,
             supports_live_approvals: true,
+            supports_native_compact: true,
         },
         (RuntimeKind::Antigravity, _) => RuntimeProviderCapabilities {
             supports_streaming: true,
@@ -3099,6 +3102,7 @@ pub const fn capabilities_for_mode(
             supports_interrupt: true,
             supports_worktree_edits: true,
             supports_live_approvals: true,
+            supports_native_compact: false,
         },
         (RuntimeKind::CursorCloud, b"cloud_api") => RuntimeProviderCapabilities {
             supports_streaming: false,
@@ -3108,6 +3112,7 @@ pub const fn capabilities_for_mode(
             supports_interrupt: true,
             supports_worktree_edits: false,
             supports_live_approvals: false,
+            supports_native_compact: false,
         },
         (RuntimeKind::CursorCloud, _) => RuntimeProviderCapabilities {
             supports_streaming: true,
@@ -3117,6 +3122,7 @@ pub const fn capabilities_for_mode(
             supports_interrupt: true,
             supports_worktree_edits: true,
             supports_live_approvals: true,
+            supports_native_compact: false,
         },
     }
 }
@@ -3434,5 +3440,24 @@ mod tests {
         assert!(capabilities_for_mode(RuntimeKind::Antigravity, MODE_LOCAL_ACP).supports_steer);
         assert!(capabilities_for_mode(RuntimeKind::CursorCloud, MODE_LOCAL_ACP).supports_steer);
         assert!(!capabilities_for_mode(RuntimeKind::CursorCloud, MODE_CLOUD_API).supports_steer);
+
+        assert!(
+            capabilities_for_mode(RuntimeKind::Codex, MODE_MANAGED_LOCAL).supports_native_compact
+        );
+        assert!(
+            capabilities_for_mode(RuntimeKind::Codex, MODE_EXTERNAL_WS).supports_native_compact
+        );
+        assert!(
+            !capabilities_for_mode(RuntimeKind::Antigravity, MODE_LOCAL_ACP)
+                .supports_native_compact
+        );
+        assert!(
+            !capabilities_for_mode(RuntimeKind::CursorCloud, MODE_LOCAL_ACP)
+                .supports_native_compact
+        );
+        assert!(
+            !capabilities_for_mode(RuntimeKind::CursorCloud, MODE_CLOUD_API)
+                .supports_native_compact
+        );
     }
 }

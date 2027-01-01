@@ -31,8 +31,9 @@ use zeroize::Zeroizing;
 use crate::storage::Redactor;
 
 use super::chat_provider::{
-    ChatProviderError, ChatProviderTurnOutput, ChatProviderTurnRequest, ChatTurnEvent,
-    CodexChatProvider, HarnessCapabilities, HarnessProvider, HarnessProviderDescriptor,
+    ChatProviderError, ChatProviderTurnOutput, ChatProviderTurnRequest, ChatSessionCompactOutput,
+    ChatSessionCompactRequest, ChatTurnEvent, CodexChatProvider, HarnessCapabilities,
+    HarnessProvider, HarnessProviderDescriptor,
 };
 use super::codex::CodexAdapterConfig;
 use super::types::RuntimeSecret;
@@ -921,6 +922,7 @@ impl HarnessProvider for ManagedCodexChatProvider {
                 supports_steer: true,
                 supports_interrupt: true,
                 supports_worktree_edits: true,
+                supports_native_compact: true,
             },
         }
     }
@@ -956,6 +958,14 @@ impl HarnessProvider for ManagedCodexChatProvider {
             return Err(ChatProviderError::TurnNotRunning);
         };
         provider.interrupt_turn(session_id, turn_id, reason).await
+    }
+
+    async fn compact_session(
+        &self,
+        req: ChatSessionCompactRequest,
+    ) -> Result<ChatSessionCompactOutput, ChatProviderError> {
+        let provider = self.supervisor.ensure_provider().await?;
+        provider.compact_session(req).await
     }
 
     async fn evict_session(&self, org_id: &OrgId, session_id: &ChatSessionId) {

@@ -85,6 +85,7 @@ struct MemoryOwnerState {
     agent_harness_auth: HashMap<(OrgId, AgentId), AgentHarnessAuthRecord>,
     org_runtime_model_policies: HashMap<(OrgId, RuntimeKind), OrgRuntimeModelPolicyRecord>,
     fail_org_runtime_model_policy_reads: bool,
+    fail_chat_runtime_handle_upserts: bool,
     comms_rooms: HashMap<(OrgId, RoomId), CommsRoomRecord>,
     comms_participants: HashMap<(OrgId, RoomId), Vec<CommsParticipantRecord>>,
     comms_messages: HashMap<(OrgId, RoomId), Vec<CommsMessageRecord>>,
@@ -115,6 +116,12 @@ impl InMemoryOwnerBackend {
     pub async fn set_fail_org_runtime_model_policy_reads(&self, fail: bool) {
         let mut guard = self.inner.write().await;
         guard.fail_org_runtime_model_policy_reads = fail;
+    }
+
+    /// Fault-injection hook for tests verifying error propagation when handle refresh fails.
+    pub async fn set_fail_chat_runtime_handle_upserts(&self, fail: bool) {
+        let mut guard = self.inner.write().await;
+        guard.fail_chat_runtime_handle_upserts = fail;
     }
 
     pub async fn seed_organization(&self, org: Organization) -> Result<(), RosterError> {
@@ -3046,6 +3053,9 @@ impl OwnerBackend for InMemoryOwnerBackend {
             ));
         }
         let mut guard = self.inner.write().await;
+        if guard.fail_chat_runtime_handle_upserts {
+            return Err(OwnerError::Internal);
+        }
         let key = (record.org_id.clone(), record.session_id.clone());
         if !guard.chat_sessions.contains_key(&key) {
             return Err(OwnerError::NotFound("chat session not found"));

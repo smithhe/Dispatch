@@ -605,7 +605,8 @@ where
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<TunnelFrame>(256);
     // Dedicated semaphores prevent full concurrency of long-running `TurnStart` RPCs from
-    // starving lightweight control RPCs (`TurnInterrupt`, `TurnSteer`, `SessionCompact`, `Auth*`, `SkillsList`).
+    // starving control RPCs (`TurnInterrupt`, `TurnSteer`, `SessionCompact`,
+    // `SessionNativeCompact`, `Auth*`, `SkillsList`, `ModelsList`).
     let turn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_HOST_TURNS));
     let control_rpc_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_HOST_CONTROL_RPCS));
 
@@ -616,6 +617,7 @@ where
         arch: Some(std::env::consts::ARCH.to_string()),
         daemon_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         installed_runtimes: executor.detect_installed_runtimes(),
+        supports_native_compact_rpc: true,
     };
     if let Ok(text) = encode_tunnel_frame(&hello)
         && ws_tx.send(WsMessage::Text(text.into())).await.is_err()

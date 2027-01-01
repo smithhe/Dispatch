@@ -14607,6 +14607,7 @@ mod tests {
                     arch: Some("x86_64".to_string()),
                     daemon_version: Some("0.1.0".to_string()),
                     installed_runtimes: InstalledRuntimesSummary::default(),
+                    supports_native_compact_rpc: Some(true),
                     connected_at: now,
                     last_seen_at: now,
                 },
@@ -14617,6 +14618,7 @@ mod tests {
                 RemoteHostProviderConfig {
                     host_id: host_id.clone(),
                     host_name: "Worker Normal".to_string(),
+                    agent_id: AgentId::new("agent_worker_normal").unwrap(),
                     runtime_kind: RuntimeKind::Codex,
                     mode: "managed_local".to_string(),
                     binary_path: None,
@@ -14923,6 +14925,7 @@ mod tests {
                     arch: Some("x86_64".to_string()),
                     daemon_version: Some("0.1.0".to_string()),
                     installed_runtimes: InstalledRuntimesSummary::default(),
+                    supports_native_compact_rpc: Some(true),
                     connected_at: now,
                     last_seen_at: now,
                 },
@@ -14933,6 +14936,7 @@ mod tests {
                 RemoteHostProviderConfig {
                     host_id: host_id.clone(),
                     host_name: "Worker CAS".to_string(),
+                    agent_id: AgentId::new("agent_worker_cas").unwrap(),
                     runtime_kind: RuntimeKind::Codex,
                     mode: "managed_local".to_string(),
                     binary_path: None,
