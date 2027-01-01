@@ -74,7 +74,6 @@ use super::types::{InboxResolutionAction, ResolveInboxCardRequest};
 const COMMS_ORG_BUS_CAPACITY: usize = 2048;
 const DEFAULT_MAX_COMMS_STREAMS: usize = 256;
 const DEFAULT_ROOM_TURN_TIMEOUT: Duration = Duration::from_secs(300);
-const DEFAULT_ROOM_APPROVAL_TIMEOUT: Duration = Duration::from_secs(180);
 const ROOM_APPROVAL_LEASE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const ROOM_APPROVAL_RECONCILE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_TRACKED_ROOM_APPROVALS: usize = 256;
@@ -425,7 +424,7 @@ pub struct CommsRuntimeEngine {
     shutting_down: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
     turn_timeout: Duration,
-    approval_timeout: Duration,
+    approval_timeout: Option<Duration>,
     orphan_running_grace: Duration,
     lease_wake_retry_base_delay: Duration,
     #[cfg(test)]
@@ -493,7 +492,7 @@ impl CommsRuntimeEngine {
             shutting_down: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(Notify::new()),
             turn_timeout: DEFAULT_ROOM_TURN_TIMEOUT,
-            approval_timeout: DEFAULT_ROOM_APPROVAL_TIMEOUT,
+            approval_timeout: None,
             orphan_running_grace: ORPHAN_RUNNING_TURN_GRACE,
             lease_wake_retry_base_delay: DEFAULT_LEASE_WAKE_RETRY_BASE_DELAY,
             #[cfg(test)]
@@ -533,7 +532,7 @@ impl CommsRuntimeEngine {
     }
 
     pub fn with_approval_timeout(mut self, timeout: Duration) -> Self {
-        self.approval_timeout = timeout.max(Duration::from_millis(25));
+        self.approval_timeout = Some(timeout.max(Duration::from_millis(25)));
         self
     }
 
@@ -4939,13 +4938,12 @@ impl CommsRuntimeEngine {
         }
         let stale_deadline = self.effective_turn_lease_deadline(running);
         let remaining = (stale_deadline - now).to_std().unwrap_or(Duration::ZERO);
-        let max_delay = self
-            .lease_duration()
-            .max(
-                self.approval_timeout
-                    .saturating_add(self.orphan_running_grace),
-            )
-            .saturating_add(LEASE_WAKE_SAFETY_BUFFER);
+        let lease_dur = self.lease_duration();
+        let max_delay = match self.approval_timeout {
+            Some(t) => lease_dur.max(t.min(lease_dur).saturating_add(self.orphan_running_grace)),
+            None => lease_dur,
+        }
+        .saturating_add(LEASE_WAKE_SAFETY_BUFFER);
         Some(
             remaining
                 .saturating_add(LEASE_WAKE_SAFETY_BUFFER)
@@ -6125,6 +6123,7 @@ impl CommsRuntimeEngine {
         let approval_bridge: Arc<dyn ChatApprovalBridge> = Arc::new(CommsRoomApprovalBridge {
             engine: self.clone(),
             backend: Arc::clone(backend),
+            auth: auth.clone(),
             ai_service: ai_service.clone(),
             org_id: org_id.clone(),
             room: room.clone(),
@@ -6133,6 +6132,7 @@ impl CommsRuntimeEngine {
             approval_timeout: self.approval_timeout,
             interrupt_flag: Arc::clone(&interrupt_flag),
             interrupt_reason: Arc::clone(&interrupt_reason),
+            token_id_slot: Arc::clone(&token_id_slot),
         });
         let provider_req = ChatProviderTurnRequest {
             org_id: org_id.clone(),
@@ -6155,7 +6155,7 @@ impl CommsRuntimeEngine {
             mcp_bridge,
             timeout: self.turn_timeout,
             approval_bridge: Some(approval_bridge),
-            approval_timeout: Some(self.approval_timeout),
+            approval_timeout: self.approval_timeout,
         };
 
         // Arm `cancel_notify` BEFORE checking `interrupt_flag` so no Pause/Close notification
@@ -6787,6 +6787,9 @@ impl CommsRuntimeEngine {
                 .count(),
         )
         .unwrap_or(u32::MAX);
+        let pending_approval_count = backend
+            .count_pending_comms_approvals_for_room(org_id, room_id)
+            .await?;
 
         let active_turn_count = turns_raw.iter().filter(|t| t.status.is_active()).count() as u64;
         let latest = messages_raw.last();
@@ -6799,6 +6802,7 @@ impl CommsRuntimeEngine {
             messages_raw.len() as u64,
             active_turn_count,
             pending_question_count,
+            pending_approval_count,
         );
 
         let participants = participants_raw
@@ -6857,6 +6861,9 @@ impl CommsRuntimeEngine {
                 .count(),
         )
         .unwrap_or(u32::MAX);
+        let pending_approval_count = backend
+            .count_pending_comms_approvals_for_room(org_id, &room.id)
+            .await?;
         let active_turn_count = turns.iter().filter(|t| t.status.is_active()).count() as u64;
         Ok(assemble_room_summary(
             room,
@@ -6867,6 +6874,7 @@ impl CommsRuntimeEngine {
             messages.len() as u64,
             active_turn_count,
             pending_question_count,
+            pending_approval_count,
         ))
     }
 
@@ -6885,6 +6893,9 @@ impl CommsRuntimeEngine {
         let latest_by_room = backend.list_latest_comms_messages_for_org(org_id).await?;
         let active_turns = backend.list_active_comms_turns().await?;
         let pending_questions = backend.list_pending_agent_questions_for_org(org_id).await?;
+        let pending_approvals_by_room = backend
+            .list_pending_comms_approval_counts_for_org(org_id)
+            .await?;
 
         let mut participants_by_room: HashMap<&RoomId, Vec<&CommsParticipantRecord>> =
             HashMap::new();
@@ -6920,6 +6931,10 @@ impl CommsRuntimeEngine {
                 .get(&room.id)
                 .copied()
                 .unwrap_or(0);
+            let pending_a_count = pending_approvals_by_room
+                .get(&room.id)
+                .copied()
+                .unwrap_or(0);
             out.push(assemble_room_summary(
                 room,
                 &parts,
@@ -6929,6 +6944,7 @@ impl CommsRuntimeEngine {
                 msg_count,
                 active_count,
                 pending_q_count,
+                pending_a_count,
             ));
         }
         Ok(out)
@@ -7031,26 +7047,29 @@ fn extract_comms_approval_decision_from_card(
 struct CommsRoomApprovalBridge {
     engine: CommsRuntimeEngine,
     backend: Arc<dyn OwnerBackend>,
+    auth: AuthService,
     ai_service: WorkspaceAiService,
     org_id: OrgId,
     room: CommsRoomRecord,
     turn_id: RoomTurnId,
     target_agent_id: AgentId,
-    approval_timeout: Duration,
+    approval_timeout: Option<Duration>,
     interrupt_flag: Arc<AtomicBool>,
     interrupt_reason: Arc<StdMutex<Option<String>>>,
+    token_id_slot: Arc<StdMutex<Option<CredentialId>>>,
 }
 
 impl CommsRoomApprovalBridge {
     fn lease_extension_chrono(&self) -> ChronoDuration {
-        let lease_extension = self
-            .engine
-            .lease_duration()
-            .max(
-                self.approval_timeout
+        let lease_dur = self.engine.lease_duration();
+        let base_extension = match self.approval_timeout {
+            Some(t) => lease_dur.max(
+                t.min(lease_dur)
                     .saturating_add(self.engine.orphan_running_grace),
-            )
-            .saturating_add(ROOM_APPROVAL_LEASE_HEARTBEAT_INTERVAL);
+            ),
+            None => lease_dur,
+        };
+        let lease_extension = base_extension.saturating_add(ROOM_APPROVAL_LEASE_HEARTBEAT_INTERVAL);
         ChronoDuration::from_std(lease_extension).unwrap_or_else(|_| ChronoDuration::seconds(390))
     }
 
@@ -7061,6 +7080,80 @@ impl CommsRoomApprovalBridge {
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "approval cancelled because turn was interrupted".to_string())
+    }
+
+    fn mark_interrupted_and_spawn_interrupt(&self, reason: &'static str) {
+        if self.interrupt_flag.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Ok(mut r) = self.interrupt_reason.lock()
+            && r.is_none()
+        {
+            *r = Some(reason.to_string());
+        }
+        let matching_ctrl = {
+            let map = self
+                .engine
+                .active_turns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.get(&(self.org_id.clone(), self.room.id.clone()))
+                .filter(|ctrl| ctrl.turn_id == self.turn_id)
+                .cloned()
+        };
+        if let Some(ctrl) = matching_ctrl {
+            ctrl.interrupt_flag.store(true, Ordering::SeqCst);
+            if let Ok(mut r) = ctrl.interrupt_reason.lock()
+                && r.is_none()
+            {
+                *r = Some(reason.to_string());
+            }
+        }
+        let engine = self.engine.clone();
+        let org_id = self.org_id.clone();
+        let room_id = self.room.id.clone();
+        let turn_id = self.turn_id.clone();
+        tokio::spawn(async move {
+            let _ = engine
+                .interrupt_room_turn_if_active_turn_matches(&org_id, &room_id, &turn_id, reason)
+                .await;
+        });
+    }
+
+    async fn renew_active_worker_token(&self) {
+        let token_id = self
+            .token_id_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(tid) = token_id else {
+            return;
+        };
+        const RETRY_BACKOFFS_MS: [Option<u64>; 3] = [Some(50), Some(100), None];
+        for (attempt, backoff_ms) in RETRY_BACKOFFS_MS.into_iter().enumerate() {
+            match self
+                .auth
+                .extend_worker_token_expiry(&tid, EPHEMERAL_COMMS_MCP_TOKEN_TTL_SECS)
+                .await
+            {
+                Ok(_) => return,
+                Err(err) => {
+                    tracing::warn!(
+                        org_id = %self.org_id,
+                        room_id = %self.room.id,
+                        turn_id = %self.turn_id,
+                        token_id = %tid,
+                        attempt = attempt + 1,
+                        error = ?err,
+                        "failed to renew ephemeral comms worker token expiry"
+                    );
+                    let Some(delay_ms) = backoff_ms else {
+                        return;
+                    };
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+            }
+        }
     }
 
     /// Performs the initial lease renewal before registering an approval wait.
@@ -7079,7 +7172,10 @@ impl CommsRoomApprovalBridge {
             )
             .await
         {
-            Ok(true) => true,
+            Ok(true) => {
+                self.renew_active_worker_token().await;
+                true
+            }
             Ok(false) => {
                 tracing::warn!(
                     org_id = %self.org_id,
@@ -7087,15 +7183,7 @@ impl CommsRoomApprovalBridge {
                     turn_id = %self.turn_id,
                     "initial comms turn lease renewal returned false; interrupting turn"
                 );
-                let _ = self
-                    .engine
-                    .interrupt_room_turn_if_active_turn_matches(
-                        &self.org_id,
-                        &self.room.id,
-                        &self.turn_id,
-                        "Turn lease lost before approval wait",
-                    )
-                    .await;
+                self.mark_interrupted_and_spawn_interrupt("Turn lease lost before approval wait");
                 false
             }
             Err(err) => {
@@ -7106,15 +7194,9 @@ impl CommsRoomApprovalBridge {
                     error = ?err,
                     "failed to confirm initial comms turn lease after retries; failing closed"
                 );
-                let _ = self
-                    .engine
-                    .interrupt_room_turn_if_active_turn_matches(
-                        &self.org_id,
-                        &self.room.id,
-                        &self.turn_id,
-                        "Unable to confirm turn lease before approval wait",
-                    )
-                    .await;
+                self.mark_interrupted_and_spawn_interrupt(
+                    "Unable to confirm turn lease before approval wait",
+                );
                 false
             }
         }
@@ -7128,15 +7210,23 @@ impl CommsRoomApprovalBridge {
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         let engine = self.engine.clone();
         let backend = Arc::clone(&self.backend);
+        let auth = self.auth.clone();
+        let token_id_slot = Arc::clone(&self.token_id_slot);
         let org_id = self.org_id.clone();
         let room_id = self.room.id.clone();
         let turn_id = self.turn_id.clone();
-        let lease_interval = ROOM_APPROVAL_LEASE_HEARTBEAT_INTERVAL
-            .min(self.approval_timeout / 2)
-            .max(Duration::from_millis(50));
-        let poll_interval = ROOM_APPROVAL_RECONCILE_POLL_INTERVAL
-            .min(self.approval_timeout / 4)
-            .max(Duration::from_millis(25));
+        let lease_interval = match self.approval_timeout {
+            Some(t) => ROOM_APPROVAL_LEASE_HEARTBEAT_INTERVAL
+                .min(t / 2)
+                .max(Duration::from_millis(50)),
+            None => ROOM_APPROVAL_LEASE_HEARTBEAT_INTERVAL,
+        };
+        let poll_interval = match self.approval_timeout {
+            Some(t) => ROOM_APPROVAL_RECONCILE_POLL_INTERVAL
+                .min(t / 4)
+                .max(Duration::from_millis(25)),
+            None => ROOM_APPROVAL_RECONCILE_POLL_INTERVAL,
+        };
 
         tokio::spawn(async move {
             let mut lease_tick = tokio::time::interval(lease_interval);
@@ -7167,7 +7257,32 @@ impl CommsRoomApprovalBridge {
                             break;
                         }
                         match renew_res {
-                            Ok(true) => {}
+                            Ok(true) => {
+                                let token_id = token_id_slot
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone();
+                                if let Some(tid) = token_id {
+                                    let tok_res = tokio::select! {
+                                        biased;
+                                        _ = &mut stop_rx => break,
+                                        res = auth.extend_worker_token_expiry(
+                                            &tid,
+                                            EPHEMERAL_COMMS_MCP_TOKEN_TTL_SECS,
+                                        ) => res,
+                                    };
+                                    if let Err(err) = tok_res {
+                                        tracing::warn!(
+                                            org_id = %org_id,
+                                            room_id = %room_id,
+                                            turn_id = %turn_id,
+                                            token_id = %tid,
+                                            error = ?err,
+                                            "failed to renew ephemeral comms worker token expiry on heartbeat"
+                                        );
+                                    }
+                                }
+                            }
                             Ok(false) => {
                                 tracing::warn!(
                                     org_id = %org_id,
@@ -7704,7 +7819,13 @@ impl ChatApprovalBridge for CommsRoomApprovalBridge {
             )
             .await
         {
-            Ok(true) => !self.interrupt_flag.load(Ordering::SeqCst),
+            Ok(true) => {
+                if self.interrupt_flag.load(Ordering::SeqCst) {
+                    return false;
+                }
+                self.renew_active_worker_token().await;
+                !self.interrupt_flag.load(Ordering::SeqCst)
+            }
             Ok(false) => {
                 tracing::warn!(
                     org_id = %self.org_id,
@@ -7712,15 +7833,13 @@ impl ChatApprovalBridge for CommsRoomApprovalBridge {
                     turn_id = %self.turn_id,
                     "comms turn lease lost upon approval wait completion; interrupting turn"
                 );
-                let _ = self
-                    .engine
-                    .interrupt_room_turn_if_active_turn_matches(
-                        &self.org_id,
-                        &self.room.id,
-                        &self.turn_id,
-                        "Turn lease lost when resuming after approval",
-                    )
-                    .await;
+                // Mark locally interrupted immediately and spawn remote/turn teardown
+                // asynchronously so callers on remote tunnel approval tasks never deadlock
+                // awaiting `TurnInterrupt` before sending `TurnApprovalResponse` /
+                // `TurnApprovalCancelAck`.
+                self.mark_interrupted_and_spawn_interrupt(
+                    "Turn lease lost when resuming after approval",
+                );
                 false
             }
             Err(err) => {
@@ -7731,15 +7850,9 @@ impl ChatApprovalBridge for CommsRoomApprovalBridge {
                     error = ?err,
                     "failed to confirm comms turn lease after retries upon approval wait completion; failing closed"
                 );
-                let _ = self
-                    .engine
-                    .interrupt_room_turn_if_active_turn_matches(
-                        &self.org_id,
-                        &self.room.id,
-                        &self.turn_id,
-                        "Unable to confirm turn lease when resuming after approval",
-                    )
-                    .await;
+                self.mark_interrupted_and_spawn_interrupt(
+                    "Unable to confirm turn lease when resuming after approval",
+                );
                 false
             }
         }
@@ -8342,6 +8455,7 @@ fn assemble_room_summary(
     message_count: u64,
     active_turn_count: u64,
     pending_question_count: u32,
+    pending_approval_count: u32,
 ) -> CommsRoomSummary {
     let agent_by_id: HashMap<&AgentId, &Agent> = agents.iter().map(|a| (a.id(), a)).collect();
     let team_by_id: HashMap<&TeamId, &Team> = teams.iter().map(|t| (t.id(), t)).collect();
@@ -8412,6 +8526,7 @@ fn assemble_room_summary(
         message_count,
         active_turn_count,
         pending_question_count,
+        pending_approval_count,
         created_at: room.created_at,
         updated_at: room.updated_at,
         closed_at: room.closed_at,
@@ -10827,14 +10942,16 @@ mod tests {
         let bridge = CommsRoomApprovalBridge {
             engine: engine.clone(),
             backend: Arc::clone(&fixture.backend) as Arc<dyn OwnerBackend>,
+            auth: fixture.auth.clone(),
             ai_service: fixture.ai_service.clone(),
             org_id: fixture.org_id.clone(),
             room,
             turn_id: turn_1.clone(),
             target_agent_id: agent_id,
-            approval_timeout: Duration::from_secs(10),
+            approval_timeout: Some(Duration::from_secs(10)),
             interrupt_flag: Arc::new(AtomicBool::new(false)),
             interrupt_reason: Arc::new(StdMutex::new(None)),
+            token_id_slot: Arc::new(StdMutex::new(None)),
         };
         let expected_ext = ChronoDuration::from_std(
             engine
@@ -10843,6 +10960,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bridge.lease_extension_chrono(), expected_ext);
+
+        // Indefinite approval waits (`approval_timeout: None`) must keep lease extensions bounded
+        // cleanly to `lease_duration + heartbeat_interval` rather than inflating DB lease expiry.
+        let indefinite_bridge = CommsRoomApprovalBridge {
+            approval_timeout: None,
+            ..bridge
+        };
+        assert_eq!(indefinite_bridge.lease_extension_chrono(), expected_ext);
 
         // Finding 6: register active turn `T2`, then invoke scoped interrupt for stale `T1`.
         // `T2` MUST NOT be interrupted!
@@ -11062,14 +11187,16 @@ mod tests {
         let bridge = CommsRoomApprovalBridge {
             engine: engine.clone(),
             backend: Arc::clone(&f.backend) as Arc<dyn OwnerBackend>,
+            auth: f.auth.clone(),
             ai_service: f.ai_service.clone(),
             org_id: f.org_id.clone(),
             room,
             turn_id: f.remote_turn_id.clone(),
             target_agent_id: agent_a,
-            approval_timeout: Duration::from_secs(10),
+            approval_timeout: Some(Duration::from_secs(10)),
             interrupt_flag: Arc::new(AtomicBool::new(false)),
             interrupt_reason: Arc::new(StdMutex::new(None)),
+            token_id_slot: Arc::new(StdMutex::new(None)),
         };
         assert!(
             !bridge.on_approval_wait_finished().await,
@@ -11225,14 +11352,16 @@ mod tests {
             let bridge = CommsRoomApprovalBridge {
                 engine: engine.clone(),
                 backend: Arc::clone(&f.backend) as Arc<dyn OwnerBackend>,
+                auth: f.auth.clone(),
                 ai_service: f.ai_service.clone(),
                 org_id: f.org_id.clone(),
                 room,
                 turn_id: f.remote_turn_id.clone(),
                 target_agent_id: agent_a,
-                approval_timeout: Duration::from_secs(10),
+                approval_timeout: Some(Duration::from_secs(10)),
                 interrupt_flag: Arc::new(AtomicBool::new(false)),
                 interrupt_reason: Arc::new(StdMutex::new(None)),
+                token_id_slot: Arc::new(StdMutex::new(None)),
             };
             assert!(
                 !bridge.on_approval_wait_finished().await,
@@ -11475,14 +11604,16 @@ mod tests {
         let bridge = CommsRoomApprovalBridge {
             engine: engine.clone(),
             backend: Arc::clone(&f.backend) as Arc<dyn OwnerBackend>,
+            auth: f.auth.clone(),
             ai_service: f.ai_service.clone(),
             org_id: f.org_id.clone(),
             room: room.clone(),
             turn_id: f.remote_turn_id.clone(),
             target_agent_id: agent_a.clone(),
-            approval_timeout: Duration::from_secs(10),
+            approval_timeout: Some(Duration::from_secs(10)),
             interrupt_flag: Arc::new(AtomicBool::new(false)),
             interrupt_reason: Arc::new(StdMutex::new(None)),
+            token_id_slot: Arc::new(StdMutex::new(None)),
         };
         assert!(
             bridge.on_approval_wait_finished().await,
@@ -12169,14 +12300,16 @@ mod tests {
         let bridge = CommsRoomApprovalBridge {
             engine: engine.clone(),
             backend: Arc::clone(&f.backend) as Arc<dyn OwnerBackend>,
+            auth: f.auth.clone(),
             ai_service: f.ai_service.clone(),
             org_id: f.org_id.clone(),
             room: room.clone(),
             turn_id: f.remote_turn_id.clone(),
             target_agent_id: agent_a.clone(),
-            approval_timeout: Duration::from_millis(200),
+            approval_timeout: Some(Duration::from_millis(200)),
             interrupt_flag: Arc::new(AtomicBool::new(false)),
             interrupt_reason: Arc::new(StdMutex::new(None)),
+            token_id_slot: Arc::new(StdMutex::new(None)),
         };
         *engine.test_fail_renew_lease_remaining.lock().unwrap() = 5;
         let stop2 = bridge.spawn_lease_and_reconcile_heartbeat(Some(card_rec_err_id.clone()));
@@ -12443,14 +12576,16 @@ mod tests {
         let bridge = CommsRoomApprovalBridge {
             engine: owner_engine.clone(),
             backend: Arc::clone(&f.backend) as Arc<dyn OwnerBackend>,
+            auth: f.auth.clone(),
             ai_service: f.ai_service.clone(),
             org_id: f.org_id.clone(),
             room,
             turn_id: f.remote_turn_id.clone(),
             target_agent_id: agent_a,
-            approval_timeout: Duration::from_millis(200),
+            approval_timeout: Some(Duration::from_millis(200)),
             interrupt_flag: Arc::new(AtomicBool::new(false)),
             interrupt_reason: Arc::new(StdMutex::new(None)),
+            token_id_slot: Arc::new(StdMutex::new(None)),
         };
         *owner_engine.test_fail_renew_lease_remaining.lock().unwrap() = 5;
         let stop = bridge.spawn_lease_and_reconcile_heartbeat(Some(card_id.clone()));
@@ -12647,14 +12782,16 @@ mod tests {
         let bridge = CommsRoomApprovalBridge {
             engine: engine.clone(),
             backend: Arc::clone(&f.backend) as Arc<dyn OwnerBackend>,
+            auth: f.auth.clone(),
             ai_service: f.ai_service.clone(),
             org_id: f.org_id.clone(),
             room,
             turn_id: f.remote_turn_id.clone(),
             target_agent_id: agent_a,
-            approval_timeout: Duration::from_millis(200),
+            approval_timeout: Some(Duration::from_millis(200)),
             interrupt_flag: Arc::clone(&interrupt_flag),
             interrupt_reason,
+            token_id_slot: Arc::new(StdMutex::new(None)),
         };
         *engine.test_fail_renew_lease_remaining.lock().unwrap() = 5;
         let stop = bridge.spawn_lease_and_reconcile_heartbeat(Some(card_id.clone()));
@@ -12936,14 +13073,16 @@ mod tests {
         let bridge = CommsRoomApprovalBridge {
             engine: engine.clone(),
             backend: Arc::clone(&f.backend) as Arc<dyn OwnerBackend>,
+            auth: f.auth.clone(),
             ai_service: f.ai_service.clone(),
             org_id: f.org_id.clone(),
             room,
             turn_id: f.remote_turn_id.clone(),
             target_agent_id: agent_a,
-            approval_timeout: Duration::from_secs(30),
+            approval_timeout: Some(Duration::from_secs(30)),
             interrupt_flag: Arc::new(AtomicBool::new(false)),
             interrupt_reason: Arc::new(StdMutex::new(None)),
+            token_id_slot: Arc::new(StdMutex::new(None)),
         };
 
         let pending = bridge
@@ -14147,6 +14286,989 @@ mod tests {
                 .expect("cancelled approval_resolved event must be recorded");
             assert!(!latest_ev.approved);
             assert_eq!(latest_ev.resolution, "cancelled");
+        }
+    }
+
+    #[tokio::test]
+    async fn comms_room_approval_bridge_renews_worker_token_during_wait_and_on_resume_without_reviving_revoked()
+     {
+        let f = setup_wake_test_fixture(true).await;
+        let base = Utc::now();
+        let clock_now = Arc::new(StdMutex::new(base));
+        let clock_ref = Arc::clone(&clock_now);
+        let clock: crate::auth::Clock = Arc::new(move || *clock_ref.lock().unwrap());
+        let cfg = Arc::new(ServerConfig::from_map(&HashMap::new()).unwrap());
+        let auth = AuthService::new(
+            cfg,
+            Arc::new(crate::auth::InMemorySessionStore::new()),
+            Arc::new(crate::auth::InMemoryWorkerTokenStore::new()),
+            crate::auth::AuthPolicy::default(),
+            clock,
+        );
+
+        let agent_a = AgentId::new("ag_a").unwrap();
+        let issued = auth
+            .issue_comms_turn_worker_token(
+                f.org_id.clone(),
+                agent_a.clone(),
+                f.room_id.clone(),
+                f.remote_turn_id.clone(),
+                Some("comms-approval-renew".to_string()),
+                Some(EPHEMERAL_COMMS_MCP_TOKEN_TTL_SECS),
+            )
+            .await
+            .expect("issue comms worker token");
+        let initial_expires_at = issued.record.expires_at;
+        let token_id = issued.record.token_id.clone();
+
+        let room = f
+            .backend
+            .get_comms_room(&f.org_id, &f.room_id)
+            .await
+            .unwrap()
+            .expect("room exists");
+        let engine = CommsRuntimeEngine::new();
+        let token_id_slot = Arc::new(StdMutex::new(Some(token_id.clone())));
+        let bridge = CommsRoomApprovalBridge {
+            engine: engine.clone(),
+            backend: Arc::clone(&f.backend) as Arc<dyn OwnerBackend>,
+            auth: auth.clone(),
+            ai_service: f.ai_service.clone(),
+            org_id: f.org_id.clone(),
+            room,
+            turn_id: f.remote_turn_id.clone(),
+            target_agent_id: agent_a,
+            approval_timeout: Some(Duration::from_millis(120)),
+            interrupt_flag: Arc::new(AtomicBool::new(false)),
+            interrupt_reason: Arc::new(StdMutex::new(None)),
+            token_id_slot: Arc::clone(&token_id_slot),
+        };
+
+        // 1. Advance clock into the approval wait and verify the heartbeat tick extends the token.
+        *clock_now.lock().unwrap() = base + ChronoDuration::seconds(600);
+        let stop_tx = bridge.spawn_lease_and_reconcile_heartbeat(None);
+        let mut extended_by_heartbeat = false;
+        for _ in 0..40 {
+            if let Some(rec) = auth.worker_tokens().find_by_id(&token_id).await.unwrap()
+                && rec.expires_at > initial_expires_at
+            {
+                extended_by_heartbeat = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = stop_tx.send(());
+        assert!(
+            extended_by_heartbeat,
+            "CommsRoomApprovalBridge heartbeat must extend active worker token expiry while awaiting approval"
+        );
+
+        // 2. Advance clock past the initial 900s TTL (+1000s) and verify `on_approval_wait_finished`
+        //    renews the token again and the bearer token still authenticates cleanly!
+        *clock_now.lock().unwrap() = base + ChronoDuration::seconds(1000);
+        assert!(
+            bridge.on_approval_wait_finished().await,
+            "on_approval_wait_finished should succeed on active turn"
+        );
+        let authed = auth
+            .authenticate_worker_token(issued.bearer_token.expose())
+            .await
+            .expect("worker token must remain valid past initial TTL after approval wait renewal");
+        assert_eq!(authed.token_id, token_id);
+        assert_eq!(
+            authed.expires_at,
+            base + ChronoDuration::seconds(1000 + EPHEMERAL_COMMS_MCP_TOKEN_TTL_SECS)
+        );
+
+        // 3. Revoke the token (e.g. turn interrupted/completed) and verify renewal NEVER revives it.
+        assert!(auth.revoke_worker_token(&token_id).await.unwrap());
+        *clock_now.lock().unwrap() = base + ChronoDuration::seconds(1200);
+        assert!(bridge.on_approval_wait_finished().await);
+        let after_revoke = auth
+            .worker_tokens()
+            .find_by_id(&token_id)
+            .await
+            .unwrap()
+            .expect("revoked record retained");
+        assert!(after_revoke.revoked_at.is_some());
+        assert!(matches!(
+            auth.authenticate_worker_token(issued.bearer_token.expose())
+                .await,
+            Err(crate::auth::AuthError::Unauthorized)
+        ));
+    }
+
+    #[tokio::test]
+    async fn comms_room_approval_bridge_retries_worker_token_renewal_on_transient_errors() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct FlakyExtendWorkerTokenStore {
+            inner: crate::auth::InMemoryWorkerTokenStore,
+            fail_remaining: StdMutex<usize>,
+            extend_calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::auth::WorkerTokenStore for FlakyExtendWorkerTokenStore {
+            async fn insert(
+                &self,
+                record: crate::auth::WorkerTokenRecord,
+            ) -> Result<(), crate::auth::AuthStoreError> {
+                self.inner.insert(record).await
+            }
+
+            async fn find_by_token_hash(
+                &self,
+                token_hash: &[u8; 32],
+            ) -> Result<Option<crate::auth::WorkerTokenRecord>, crate::auth::AuthStoreError>
+            {
+                self.inner.find_by_token_hash(token_hash).await
+            }
+
+            async fn find_by_id(
+                &self,
+                token_id: &CredentialId,
+            ) -> Result<Option<crate::auth::WorkerTokenRecord>, crate::auth::AuthStoreError>
+            {
+                self.inner.find_by_id(token_id).await
+            }
+
+            async fn revoke(
+                &self,
+                token_id: &CredentialId,
+                revoked_at: chrono::DateTime<Utc>,
+            ) -> Result<bool, crate::auth::AuthStoreError> {
+                self.inner.revoke(token_id, revoked_at).await
+            }
+
+            async fn extend_expiry(
+                &self,
+                token_id: &CredentialId,
+                new_expires_at: chrono::DateTime<Utc>,
+            ) -> Result<bool, crate::auth::AuthStoreError> {
+                self.extend_calls.fetch_add(1, Ordering::SeqCst);
+                let should_fail = {
+                    let mut rem = self.fail_remaining.lock().unwrap();
+                    if *rem > 0 {
+                        *rem -= 1;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_fail {
+                    return Err(crate::auth::AuthStoreError::Storage(
+                        "transient db failure".to_string(),
+                    ));
+                }
+                self.inner.extend_expiry(token_id, new_expires_at).await
+            }
+
+            async fn revoke_for_agent(
+                &self,
+                org_id: &OrgId,
+                agent_id: &AgentId,
+                revoked_at: chrono::DateTime<Utc>,
+            ) -> Result<u64, crate::auth::AuthStoreError> {
+                self.inner
+                    .revoke_for_agent(org_id, agent_id, revoked_at)
+                    .await
+            }
+
+            async fn rotate_for_agent(
+                &self,
+                org_id: &OrgId,
+                agent_id: &AgentId,
+                replacement: crate::auth::WorkerTokenRecord,
+                revoked_at: chrono::DateTime<Utc>,
+            ) -> Result<u64, crate::auth::AuthStoreError> {
+                self.inner
+                    .rotate_for_agent(org_id, agent_id, replacement, revoked_at)
+                    .await
+            }
+
+            async fn list_for_agent(
+                &self,
+                org_id: &OrgId,
+                agent_id: &AgentId,
+            ) -> Result<Vec<crate::auth::WorkerTokenRecord>, crate::auth::AuthStoreError>
+            {
+                self.inner.list_for_agent(org_id, agent_id).await
+            }
+
+            async fn purge_expired(
+                &self,
+                now: chrono::DateTime<Utc>,
+            ) -> Result<u64, crate::auth::AuthStoreError> {
+                self.inner.purge_expired(now).await
+            }
+        }
+
+        let f = setup_wake_test_fixture(true).await;
+        let base = Utc::now();
+        let clock_now = Arc::new(StdMutex::new(base));
+        let clock_ref = Arc::clone(&clock_now);
+        let clock: crate::auth::Clock = Arc::new(move || *clock_ref.lock().unwrap());
+        let store = Arc::new(FlakyExtendWorkerTokenStore {
+            inner: crate::auth::InMemoryWorkerTokenStore::new(),
+            fail_remaining: StdMutex::new(2),
+            extend_calls: AtomicUsize::new(0),
+        });
+        let cfg = Arc::new(ServerConfig::from_map(&HashMap::new()).unwrap());
+        let auth = AuthService::new(
+            cfg,
+            Arc::new(crate::auth::InMemorySessionStore::new()),
+            store.clone(),
+            crate::auth::AuthPolicy::default(),
+            clock,
+        );
+
+        let agent_a = AgentId::new("ag_a").unwrap();
+        let issued = auth
+            .issue_comms_turn_worker_token(
+                f.org_id.clone(),
+                agent_a.clone(),
+                f.room_id.clone(),
+                f.remote_turn_id.clone(),
+                Some("comms-approval-retry".to_string()),
+                Some(EPHEMERAL_COMMS_MCP_TOKEN_TTL_SECS),
+            )
+            .await
+            .unwrap();
+        let token_id = issued.record.token_id.clone();
+
+        let room = f
+            .backend
+            .get_comms_room(&f.org_id, &f.room_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let bridge = CommsRoomApprovalBridge {
+            engine: CommsRuntimeEngine::new(),
+            backend: Arc::clone(&f.backend) as Arc<dyn OwnerBackend>,
+            auth: auth.clone(),
+            ai_service: f.ai_service.clone(),
+            org_id: f.org_id.clone(),
+            room,
+            turn_id: f.remote_turn_id.clone(),
+            target_agent_id: agent_a,
+            approval_timeout: Some(Duration::from_millis(120)),
+            interrupt_flag: Arc::new(AtomicBool::new(false)),
+            interrupt_reason: Arc::new(StdMutex::new(None)),
+            token_id_slot: Arc::new(StdMutex::new(Some(token_id))),
+        };
+
+        *clock_now.lock().unwrap() = base + ChronoDuration::seconds(1000);
+        assert!(bridge.on_approval_wait_finished().await);
+        assert_eq!(
+            store.extend_calls.load(Ordering::SeqCst),
+            3,
+            "renew_active_worker_token must retry transient failures up to 3 attempts"
+        );
+        let authed = auth
+            .authenticate_worker_token(issued.bearer_token.expose())
+            .await
+            .expect("comms worker token must be renewed once 3rd retry succeeds");
+        assert_eq!(
+            authed.expires_at,
+            base + ChronoDuration::seconds(1000 + EPHEMERAL_COMMS_MCP_TOKEN_TTL_SECS)
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_comms_approval_lease_loss_delivers_response_and_cancel_ack_without_deadlocking_on_interrupt()
+     {
+        use crate::hosts::protocol::{
+            HostRpcRequest, HostRpcResponse, HostRpcResult, InstalledRuntimesSummary,
+            RemoteCancelApprovalOutcome, RemoteTurnOutput, TunnelFrame,
+        };
+        use crate::hosts::registry::{HostRegistry, LiveHostMetadata};
+        use crate::hosts::remote_provider::{RemoteHostHarnessProvider, RemoteHostProviderConfig};
+        use dispatch_core::HostId;
+
+        // Scenario A: Normal owner approval resolution while turn lease is lost on a remote comms
+        // turn. Even when the remote host does NOT answer `TurnInterrupt` RPCs until after
+        // receiving `TurnApprovalResponse`, the downgraded `TurnApprovalResponse` must arrive
+        // immediately without blocking on the 15s `TurnInterrupt` RPC timeout.
+        {
+            let f = setup_wake_test_fixture(true).await;
+            let engine = CommsRuntimeEngine::new()
+                .with_turn_timeout(Duration::from_secs(30))
+                .with_approval_timeout(Duration::from_secs(10));
+            let registry = HostRegistry::new();
+            let host_id = HostId::new("host_comms_lease_loss_normal").unwrap();
+            let now = Utc::now();
+            let mut registered = registry.register_connection(
+                host_id.clone(),
+                LiveHostMetadata {
+                    org_id: f.org_id.clone(),
+                    hostname: Some("worker-normal".to_string()),
+                    os: Some("linux".to_string()),
+                    arch: Some("x86_64".to_string()),
+                    daemon_version: Some("0.1.0".to_string()),
+                    installed_runtimes: InstalledRuntimesSummary::default(),
+                    connected_at: now,
+                    last_seen_at: now,
+                },
+            );
+            let conn_id = registered.connection_id;
+
+            let provider = RemoteHostHarnessProvider::new(
+                RemoteHostProviderConfig {
+                    host_id: host_id.clone(),
+                    host_name: "Worker Normal".to_string(),
+                    runtime_kind: RuntimeKind::Codex,
+                    mode: "managed_local".to_string(),
+                    binary_path: None,
+                    ws_url: None,
+                    api_base_url: None,
+                    api_secret: None,
+                },
+                registry.clone(),
+            );
+
+            let agent_a = AgentId::new("agent_wake_a").unwrap();
+            let room = f
+                .backend
+                .get_comms_room(&f.org_id, &f.room_id)
+                .await
+                .unwrap()
+                .expect("room exists");
+            let interrupt_flag = Arc::new(AtomicBool::new(false));
+            let interrupt_reason = Arc::new(StdMutex::new(None));
+            let cancel_notify = Arc::new(Notify::new());
+            let wait_notify = Arc::new(Notify::new());
+            let token_id_slot = Arc::new(StdMutex::new(None));
+
+            let provider_arc: Arc<dyn HarnessProvider> = Arc::new(provider.clone());
+            engine.active_turns.lock().unwrap().insert(
+                (f.org_id.clone(), f.room_id.clone()),
+                ActiveRoomTurnControl {
+                    turn_id: f.remote_turn_id.clone(),
+                    interrupt_flag: Arc::clone(&interrupt_flag),
+                    interrupt_reason: Arc::clone(&interrupt_reason),
+                    cancel_notify: Arc::clone(&cancel_notify),
+                    wait_notify,
+                    token_id: Arc::clone(&token_id_slot),
+                    auth: f.auth.clone(),
+                    provider: Some(Arc::clone(&provider_arc)),
+                    backend: Arc::clone(&f.backend) as Arc<dyn OwnerBackend>,
+                    ai_service: f.ai_service.clone(),
+                    performed_room_action: Arc::new(AtomicBool::new(false)),
+                },
+            );
+
+            let bridge: Arc<dyn ChatApprovalBridge> = Arc::new(CommsRoomApprovalBridge {
+                engine: engine.clone(),
+                backend: Arc::clone(&f.backend) as Arc<dyn OwnerBackend>,
+                auth: f.auth.clone(),
+                ai_service: f.ai_service.clone(),
+                org_id: f.org_id.clone(),
+                room,
+                turn_id: f.remote_turn_id.clone(),
+                target_agent_id: agent_a.clone(),
+                approval_timeout: Some(Duration::from_secs(10)),
+                interrupt_flag: Arc::clone(&interrupt_flag),
+                interrupt_reason: Arc::clone(&interrupt_reason),
+                token_id_slot,
+            });
+
+            let chat_sid = ChatSessionId::new(f.room_id.as_str()).unwrap();
+            let chat_tid = ChatTurnId::new(f.remote_turn_id.as_str()).unwrap();
+            let (event_tx, _event_rx) = mpsc::channel(16);
+            let turn_req = ChatProviderTurnRequest {
+                org_id: f.org_id.clone(),
+                session_id: chat_sid.clone(),
+                turn_id: chat_tid.clone(),
+                turn_seq: 1,
+                agent_id: agent_a,
+                agent_name: "Agent A".to_string(),
+                agent_role: "Lead".to_string(),
+                model: None,
+                profile: None,
+                prompt: "run guarded tool".to_string(),
+                workspace_context: String::new(),
+                history: Vec::new(),
+                effective_autonomy: ChatAutonomyMode::ApprovalRequired,
+                working_directory: None,
+                repository: None,
+                base_ref: None,
+                existing_handle: None,
+                mcp_bridge: None,
+                timeout: Duration::from_secs(30),
+                approval_bridge: Some(bridge),
+                approval_timeout: Some(Duration::from_secs(10)),
+            };
+
+            let cancel_for_turn = Arc::clone(&cancel_notify);
+            let reason_for_turn = Arc::clone(&interrupt_reason);
+            let provider_for_turn = Arc::clone(&provider_arc);
+            let turn_handle = tokio::spawn(async move {
+                let cancelled = cancel_for_turn.notified();
+                tokio::pin!(cancelled);
+                cancelled.as_mut().enable();
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => {
+                        let reason = reason_for_turn
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(|| "Interrupted".to_string());
+                        let _ = provider_for_turn
+                            .interrupt_turn(&chat_sid, &chat_tid, &reason)
+                            .await;
+                    }
+                    _ = provider_for_turn.run_turn(turn_req, event_tx) => {}
+                }
+            });
+
+            let turn_start_req_id =
+                match tokio::time::timeout(Duration::from_secs(2), registered.outbound_rx.recv())
+                    .await
+                    .expect("expected TurnStart")
+                    .expect("outbound open")
+                {
+                    TunnelFrame::RpcRequest { request_id, .. } => request_id,
+                    other => panic!("expected RpcRequest(TurnStart), got {other:?}"),
+                };
+
+            registry
+                .handle_inbound_frame(
+                    &host_id,
+                    conn_id,
+                    TunnelFrame::TurnApprovalRequest {
+                        turn_id: ChatTurnId::new(f.remote_turn_id.as_str()).unwrap(),
+                        approval_id: "happr_deadlock_normal".to_string(),
+                        action: ActionType::RunTests,
+                        summary: "Run tests".to_string(),
+                        repository: None,
+                    },
+                )
+                .await;
+
+            let card_id =
+                match tokio::time::timeout(Duration::from_secs(2), registered.outbound_rx.recv())
+                    .await
+                    .expect("expected TurnApprovalRegistered")
+                    .expect("outbound open")
+                {
+                    TunnelFrame::TurnApprovalRegistered {
+                        approval_id,
+                        decision_card_id,
+                    } => {
+                        assert_eq!(approval_id, "happr_deadlock_normal");
+                        decision_card_id.expect("registered card_id")
+                    }
+                    other => panic!("expected TurnApprovalRegistered, got {other:?}"),
+                };
+
+            // Simulate lease loss right before the owner's decision wakes the waiter.
+            f.backend
+                .complete_comms_turn(&CompleteCommsTurnInput {
+                    org_id: f.org_id.clone(),
+                    room_id: f.room_id.clone(),
+                    turn_id: f.remote_turn_id.clone(),
+                    status: CommsTurnStatus::Failed,
+                    error_message: Some("lease expired on remote turn".to_string()),
+                })
+                .await
+                .unwrap();
+
+            let tx = {
+                let mut map = engine.pending_room_approvals.lock().unwrap();
+                let entry = map
+                    .get_mut(&(f.org_id.clone(), f.room_id.clone(), card_id.clone()))
+                    .expect("room approval entry registered");
+                entry.waiter_claimed_by_owner = true;
+                match std::mem::replace(&mut entry.state, RoomApprovalState::Resolved) {
+                    RoomApprovalState::Pending { tx } => tx,
+                    _ => panic!("expected Pending room approval"),
+                }
+            };
+            let _ = tx.send(ChatApprovalDecision::Approved {
+                decision_card_id: card_id.clone(),
+                resolution: "approved".to_string(),
+            });
+
+            // Intentionally hold all `TurnInterrupt` RPC requests unanswered until AFTER the
+            // downgraded `TurnApprovalResponse` is received.
+            let mut saw_downgraded_response = false;
+            let mut interrupt_req_ids = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !saw_downgraded_response || interrupt_req_ids.is_empty() {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "timed out waiting for downgraded TurnApprovalResponse + TurnInterrupt \
+                     (saw_downgraded_response={saw_downgraded_response}, interrupts={})",
+                    interrupt_req_ids.len()
+                );
+                let frame = tokio::time::timeout(remaining, registered.outbound_rx.recv())
+                    .await
+                    .expect("must not deadlock awaiting TurnInterrupt")
+                    .expect("outbound open");
+                match frame {
+                    TunnelFrame::TurnApprovalResponse {
+                        approval_id,
+                        approved,
+                        decision_card_id,
+                        resolution,
+                        ..
+                    } => {
+                        assert_eq!(approval_id, "happr_deadlock_normal");
+                        assert!(!approved, "lease loss must downgrade Approved to cancelled");
+                        assert_eq!(decision_card_id, Some(card_id.clone()));
+                        assert_eq!(resolution, "cancelled");
+                        saw_downgraded_response = true;
+                    }
+                    TunnelFrame::RpcRequest {
+                        request_id,
+                        payload: HostRpcRequest::TurnInterrupt { .. },
+                    } => {
+                        interrupt_req_ids.push(request_id);
+                    }
+                    other => panic!("unexpected frame during normal lease-loss test: {other:?}"),
+                }
+            }
+            assert!(
+                interrupt_flag.load(Ordering::SeqCst),
+                "interrupt_flag must be set synchronously on lease loss"
+            );
+
+            // Cleanly reply to held RPCs (and any second TurnInterrupt from select! cancel arm)
+            // so spawned tasks finish promptly.
+            for req_id in interrupt_req_ids {
+                registry
+                    .handle_inbound_frame(
+                        &host_id,
+                        conn_id,
+                        TunnelFrame::RpcResponse {
+                            request_id: req_id,
+                            result: HostRpcResult::Ok {
+                                payload: HostRpcResponse::Ack,
+                            },
+                        },
+                    )
+                    .await;
+            }
+            registry
+                .handle_inbound_frame(
+                    &host_id,
+                    conn_id,
+                    TunnelFrame::RpcResponse {
+                        request_id: turn_start_req_id,
+                        result: HostRpcResult::Ok {
+                            payload: HostRpcResponse::TurnCompleted {
+                                output: RemoteTurnOutput {
+                                    new_handle: None,
+                                    final_text: None,
+                                    model: None,
+                                    interrupted: true,
+                                },
+                            },
+                        },
+                    },
+                )
+                .await;
+            tokio::pin!(turn_handle);
+            let teardown_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let remaining =
+                    teardown_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                tokio::select! {
+                    _ = &mut turn_handle => break,
+                    maybe_frame = tokio::time::timeout(remaining, registered.outbound_rx.recv()) => {
+                        if let Ok(Some(TunnelFrame::RpcRequest { request_id, payload: HostRpcRequest::TurnInterrupt { .. } })) = maybe_frame {
+                            registry
+                                .handle_inbound_frame(
+                                    &host_id,
+                                    conn_id,
+                                    TunnelFrame::RpcResponse {
+                                        request_id,
+                                        result: HostRpcResult::Ok {
+                                            payload: HostRpcResponse::Ack,
+                                        },
+                                    },
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Scenario B: Post-cancel CAS race (`TurnApprovalCancel(timed_out)` racing with a winning
+        // owner approval) while turn lease is lost on a remote comms turn. Both the downgraded
+        // `TurnApprovalResponse` (strictly first) and `TurnApprovalCancelAck(AlreadyResolved)`
+        // (strictly second) must arrive immediately even while `TurnInterrupt` RPCs remain
+        // unanswered.
+        {
+            let f = setup_wake_test_fixture(true).await;
+            let engine = CommsRuntimeEngine::new()
+                .with_turn_timeout(Duration::from_secs(30))
+                .with_approval_timeout(Duration::from_secs(10));
+            let registry = HostRegistry::new();
+            let host_id = HostId::new("host_comms_lease_loss_cas").unwrap();
+            let now = Utc::now();
+            let mut registered = registry.register_connection(
+                host_id.clone(),
+                LiveHostMetadata {
+                    org_id: f.org_id.clone(),
+                    hostname: Some("worker-cas".to_string()),
+                    os: Some("linux".to_string()),
+                    arch: Some("x86_64".to_string()),
+                    daemon_version: Some("0.1.0".to_string()),
+                    installed_runtimes: InstalledRuntimesSummary::default(),
+                    connected_at: now,
+                    last_seen_at: now,
+                },
+            );
+            let conn_id = registered.connection_id;
+
+            let provider = RemoteHostHarnessProvider::new(
+                RemoteHostProviderConfig {
+                    host_id: host_id.clone(),
+                    host_name: "Worker CAS".to_string(),
+                    runtime_kind: RuntimeKind::Codex,
+                    mode: "managed_local".to_string(),
+                    binary_path: None,
+                    ws_url: None,
+                    api_base_url: None,
+                    api_secret: None,
+                },
+                registry.clone(),
+            );
+
+            let agent_a = AgentId::new("agent_wake_a").unwrap();
+            let room = f
+                .backend
+                .get_comms_room(&f.org_id, &f.room_id)
+                .await
+                .unwrap()
+                .expect("room exists");
+            let interrupt_flag = Arc::new(AtomicBool::new(false));
+            let interrupt_reason = Arc::new(StdMutex::new(None));
+            let cancel_notify = Arc::new(Notify::new());
+            let wait_notify = Arc::new(Notify::new());
+            let token_id_slot = Arc::new(StdMutex::new(None));
+
+            let provider_arc: Arc<dyn HarnessProvider> = Arc::new(provider.clone());
+            engine.active_turns.lock().unwrap().insert(
+                (f.org_id.clone(), f.room_id.clone()),
+                ActiveRoomTurnControl {
+                    turn_id: f.remote_turn_id.clone(),
+                    interrupt_flag: Arc::clone(&interrupt_flag),
+                    interrupt_reason: Arc::clone(&interrupt_reason),
+                    cancel_notify: Arc::clone(&cancel_notify),
+                    wait_notify,
+                    token_id: Arc::clone(&token_id_slot),
+                    auth: f.auth.clone(),
+                    provider: Some(Arc::clone(&provider_arc)),
+                    backend: Arc::clone(&f.backend) as Arc<dyn OwnerBackend>,
+                    ai_service: f.ai_service.clone(),
+                    performed_room_action: Arc::new(AtomicBool::new(false)),
+                },
+            );
+
+            let bridge: Arc<dyn ChatApprovalBridge> = Arc::new(CommsRoomApprovalBridge {
+                engine: engine.clone(),
+                backend: Arc::clone(&f.backend) as Arc<dyn OwnerBackend>,
+                auth: f.auth.clone(),
+                ai_service: f.ai_service.clone(),
+                org_id: f.org_id.clone(),
+                room,
+                turn_id: f.remote_turn_id.clone(),
+                target_agent_id: agent_a.clone(),
+                approval_timeout: Some(Duration::from_secs(10)),
+                interrupt_flag: Arc::clone(&interrupt_flag),
+                interrupt_reason: Arc::clone(&interrupt_reason),
+                token_id_slot,
+            });
+
+            let chat_sid = ChatSessionId::new(f.room_id.as_str()).unwrap();
+            let chat_tid = ChatTurnId::new(f.remote_turn_id.as_str()).unwrap();
+            let (event_tx, _event_rx) = mpsc::channel(16);
+            let turn_req = ChatProviderTurnRequest {
+                org_id: f.org_id.clone(),
+                session_id: chat_sid.clone(),
+                turn_id: chat_tid.clone(),
+                turn_seq: 1,
+                agent_id: agent_a,
+                agent_name: "Agent A".to_string(),
+                agent_role: "Lead".to_string(),
+                model: None,
+                profile: None,
+                prompt: "run guarded tool".to_string(),
+                workspace_context: String::new(),
+                history: Vec::new(),
+                effective_autonomy: ChatAutonomyMode::ApprovalRequired,
+                working_directory: None,
+                repository: None,
+                base_ref: None,
+                existing_handle: None,
+                mcp_bridge: None,
+                timeout: Duration::from_secs(30),
+                approval_bridge: Some(bridge),
+                approval_timeout: Some(Duration::from_secs(10)),
+            };
+
+            let cancel_for_turn = Arc::clone(&cancel_notify);
+            let reason_for_turn = Arc::clone(&interrupt_reason);
+            let provider_for_turn = Arc::clone(&provider_arc);
+            let turn_handle = tokio::spawn(async move {
+                let cancelled = cancel_for_turn.notified();
+                tokio::pin!(cancelled);
+                cancelled.as_mut().enable();
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => {
+                        let reason = reason_for_turn
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(|| "Interrupted".to_string());
+                        let _ = provider_for_turn
+                            .interrupt_turn(&chat_sid, &chat_tid, &reason)
+                            .await;
+                    }
+                    _ = provider_for_turn.run_turn(turn_req, event_tx) => {}
+                }
+            });
+
+            let turn_start_req_id =
+                match tokio::time::timeout(Duration::from_secs(2), registered.outbound_rx.recv())
+                    .await
+                    .expect("expected TurnStart")
+                    .expect("outbound open")
+                {
+                    TunnelFrame::RpcRequest { request_id, .. } => request_id,
+                    other => panic!("expected RpcRequest(TurnStart), got {other:?}"),
+                };
+
+            registry
+                .handle_inbound_frame(
+                    &host_id,
+                    conn_id,
+                    TunnelFrame::TurnApprovalRequest {
+                        turn_id: ChatTurnId::new(f.remote_turn_id.as_str()).unwrap(),
+                        approval_id: "happr_deadlock_cas".to_string(),
+                        action: ActionType::RunTests,
+                        summary: "Run tests".to_string(),
+                        repository: None,
+                    },
+                )
+                .await;
+
+            let card_id =
+                match tokio::time::timeout(Duration::from_secs(2), registered.outbound_rx.recv())
+                    .await
+                    .expect("expected TurnApprovalRegistered")
+                    .expect("outbound open")
+                {
+                    TunnelFrame::TurnApprovalRegistered {
+                        approval_id,
+                        decision_card_id,
+                    } => {
+                        assert_eq!(approval_id, "happr_deadlock_cas");
+                        decision_card_id.expect("registered card_id")
+                    }
+                    other => panic!("expected TurnApprovalRegistered, got {other:?}"),
+                };
+
+            // Simulate lease loss AND an in-flight owner approval that wins CAS right as the
+            // remote host sends `TurnApprovalCancel(timed_out)`.
+            f.backend
+                .complete_comms_turn(&CompleteCommsTurnInput {
+                    org_id: f.org_id.clone(),
+                    room_id: f.room_id.clone(),
+                    turn_id: f.remote_turn_id.clone(),
+                    status: CommsTurnStatus::Failed,
+                    error_message: Some("lease expired during CAS race".to_string()),
+                })
+                .await
+                .unwrap();
+
+            let resolving_done = Arc::new(Notify::new());
+            let tx = {
+                let mut map = engine.pending_room_approvals.lock().unwrap();
+                let entry = map
+                    .get_mut(&(f.org_id.clone(), f.room_id.clone(), card_id.clone()))
+                    .expect("room approval entry registered");
+                entry.waiter_claimed_by_owner = true;
+                match std::mem::replace(
+                    &mut entry.state,
+                    RoomApprovalState::Resolving {
+                        done: Arc::clone(&resolving_done),
+                    },
+                ) {
+                    RoomApprovalState::Pending { tx } => tx,
+                    _ => panic!("expected Pending room approval"),
+                }
+            };
+
+            registry
+                .handle_inbound_frame(
+                    &host_id,
+                    conn_id,
+                    TunnelFrame::TurnApprovalCancel {
+                        approval_id: "happr_deadlock_cas".to_string(),
+                        decision_card_id: Some(card_id.clone()),
+                        resolution: "timed_out".to_string(),
+                        reason: "approval timed out".to_string(),
+                    },
+                )
+                .await;
+
+            let engine_for_resolve = engine.clone();
+            let org_for_resolve = f.org_id.clone();
+            let room_for_resolve = f.room_id.clone();
+            let card_for_resolve = card_id.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                {
+                    let mut map = engine_for_resolve.pending_room_approvals.lock().unwrap();
+                    if let Some(entry) =
+                        map.get_mut(&(org_for_resolve, room_for_resolve, card_for_resolve.clone()))
+                    {
+                        entry.state = RoomApprovalState::Resolved;
+                    }
+                }
+                resolving_done.notify_waiters();
+                let _ = tx.send(ChatApprovalDecision::Approved {
+                    decision_card_id: card_for_resolve,
+                    resolution: "approved by owner".to_string(),
+                });
+            });
+
+            // Intentionally hold all `TurnInterrupt` RPC requests unanswered until AFTER both
+            // `TurnApprovalResponse` (strictly first) and `TurnApprovalCancelAck` (strictly second)
+            // are received.
+            let mut saw_downgraded_response = false;
+            let mut saw_cancel_ack = false;
+            let mut interrupt_req_ids = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !saw_downgraded_response || !saw_cancel_ack || interrupt_req_ids.is_empty() {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "timed out waiting for downgraded TurnApprovalResponse + TurnApprovalCancelAck \
+                     + TurnInterrupt (response={saw_downgraded_response}, ack={saw_cancel_ack}, \
+                     interrupts={})",
+                    interrupt_req_ids.len()
+                );
+                let frame = tokio::time::timeout(remaining, registered.outbound_rx.recv())
+                    .await
+                    .expect("must not deadlock awaiting TurnInterrupt")
+                    .expect("outbound open");
+                match frame {
+                    TunnelFrame::TurnApprovalResponse {
+                        approval_id,
+                        approved,
+                        decision_card_id,
+                        resolution,
+                        ..
+                    } => {
+                        assert!(
+                            !saw_cancel_ack,
+                            "TurnApprovalResponse must arrive strictly BEFORE TurnApprovalCancelAck"
+                        );
+                        assert_eq!(approval_id, "happr_deadlock_cas");
+                        assert!(!approved, "lease loss must downgrade Approved to cancelled");
+                        assert_eq!(decision_card_id, Some(card_id.clone()));
+                        assert_eq!(resolution, "cancelled");
+                        saw_downgraded_response = true;
+                    }
+                    TunnelFrame::TurnApprovalCancelAck {
+                        approval_id,
+                        outcome,
+                    } => {
+                        assert!(
+                            saw_downgraded_response,
+                            "TurnApprovalCancelAck must arrive strictly AFTER TurnApprovalResponse"
+                        );
+                        assert_eq!(approval_id, "happr_deadlock_cas");
+                        assert_eq!(outcome, RemoteCancelApprovalOutcome::AlreadyResolved);
+                        saw_cancel_ack = true;
+                    }
+                    TunnelFrame::RpcRequest {
+                        request_id,
+                        payload: HostRpcRequest::TurnInterrupt { .. },
+                    } => {
+                        interrupt_req_ids.push(request_id);
+                    }
+                    other => panic!("unexpected frame during CAS lease-loss test: {other:?}"),
+                }
+            }
+            assert!(
+                interrupt_flag.load(Ordering::SeqCst),
+                "interrupt_flag must be set synchronously on lease loss"
+            );
+
+            for req_id in interrupt_req_ids {
+                registry
+                    .handle_inbound_frame(
+                        &host_id,
+                        conn_id,
+                        TunnelFrame::RpcResponse {
+                            request_id: req_id,
+                            result: HostRpcResult::Ok {
+                                payload: HostRpcResponse::Ack,
+                            },
+                        },
+                    )
+                    .await;
+            }
+            registry
+                .handle_inbound_frame(
+                    &host_id,
+                    conn_id,
+                    TunnelFrame::RpcResponse {
+                        request_id: turn_start_req_id,
+                        result: HostRpcResult::Ok {
+                            payload: HostRpcResponse::TurnCompleted {
+                                output: RemoteTurnOutput {
+                                    new_handle: None,
+                                    final_text: None,
+                                    model: None,
+                                    interrupted: true,
+                                },
+                            },
+                        },
+                    },
+                )
+                .await;
+            tokio::pin!(turn_handle);
+            let teardown_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let remaining =
+                    teardown_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                tokio::select! {
+                    _ = &mut turn_handle => break,
+                    maybe_frame = tokio::time::timeout(remaining, registered.outbound_rx.recv()) => {
+                        if let Ok(Some(TunnelFrame::RpcRequest { request_id, payload: HostRpcRequest::TurnInterrupt { .. } })) = maybe_frame {
+                            registry
+                                .handle_inbound_frame(
+                                    &host_id,
+                                    conn_id,
+                                    TunnelFrame::RpcResponse {
+                                        request_id,
+                                        result: HostRpcResult::Ok {
+                                            payload: HostRpcResponse::Ack,
+                                        },
+                                    },
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
         }
     }
 }

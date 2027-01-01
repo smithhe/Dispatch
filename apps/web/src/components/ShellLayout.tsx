@@ -14,6 +14,7 @@ import {
 } from "../lib/globalChatStream";
 import {
   approvalAffectsInbox,
+  approvalHasDecisionCard,
   createCommsStreamHub,
   GlobalCommsStreamContext,
   messageQueuesTurns,
@@ -175,10 +176,10 @@ export function ShellLayout() {
       const lists = await Promise.all([
         api.listCommsRooms({ status: "needs_owner_input" }, signal),
         api.listCommsRooms({ status: "paused" }, signal),
-        // A resumed room can still have an unanswered question.
+        // An active room can still have an unanswered question or a pending approval.
         api.listCommsRooms({ status: "active" }, signal),
       ]);
-      // Counts rooms, not questions, so one room is never counted twice.
+      // Counts rooms, not questions or approvals, so one room is never counted twice.
       const attentionIds = new Set(
         lists
           .flatMap((list) => list.rooms)
@@ -557,6 +558,7 @@ export function ShellLayout() {
             break;
           case "approval_requested":
           case "approval_resolved":
+            if (approvalHasDecisionCard(event)) scheduleCommsRoomsRefresh();
             if (approvalAffectsInbox(event)) {
               refreshInboxCounts();
               void queryClient.invalidateQueries({
@@ -567,9 +569,12 @@ export function ShellLayout() {
           case "turn_queued":
           case "turn_started":
           case "turn_completed":
+            schedulePresenceRefresh();
+            break;
           case "turn_failed":
           case "turn_interrupted":
           case "turn_cancelled":
+            scheduleCommsRoomsRefresh();
             schedulePresenceRefresh();
             break;
           case "room_created":

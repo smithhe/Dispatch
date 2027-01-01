@@ -49,6 +49,7 @@ import {
 import { formatAgentRoleLabel } from "../lib/formatRole";
 import {
   approvalAffectsInbox,
+  approvalHasDecisionCard,
   createCommsStreamHub,
   snapshotRoom,
   useGlobalCommsStream,
@@ -652,16 +653,7 @@ function isBlockedApprovalNotice(event: TurnEventLike): boolean {
 
 /** Whether an event can affect a card. Silent auto-approvals carry no card id. */
 function isApprovalCardEvent(event: TurnEventLike): boolean {
-  if (
-    event.event_type !== "approval_requested" &&
-    event.event_type !== "approval_resolved"
-  ) {
-    return false;
-  }
-  return (
-    Boolean(asString(asRecord(event.payload_json).decision_card_id)) ||
-    isBlockedApprovalNotice(event)
-  );
+  return approvalHasDecisionCard(event) || isBlockedApprovalNotice(event);
 }
 
 /**
@@ -1772,7 +1764,9 @@ export function AgentCommsView({
                   cachedRoom.active_turn_count !== roomSnap.active_turn_count ||
                   cachedRoom.message_count !== roomSnap.message_count ||
                   (cachedRoom.pending_question_count ?? 0) !==
-                    (roomSnap.pending_question_count ?? 0));
+                    (roomSnap.pending_question_count ?? 0) ||
+                  (cachedRoom.pending_approval_count ?? 0) !==
+                    (roomSnap.pending_approval_count ?? 0));
               if (isLagRecovery || snapshotDiffersFromDetail) {
                 // Rooms that are not open are only marked stale, and refetch when opened.
                 void queryClient.invalidateQueries({
@@ -1811,6 +1805,7 @@ export function AgentCommsView({
             void queryClient.invalidateQueries({
               queryKey: ["comms-room-detail", roomId],
             });
+            if (approvalHasDecisionCard(event)) scheduleRoomsRefresh();
             if (approvalAffectsInbox(event)) refreshOwnerQueues();
             break;
           }
@@ -3228,6 +3223,8 @@ export function AgentCommsView({
     const isNeedsAttention = roomNeedsAttention(room);
     const hasPendingQuestion =
       room.status !== "closed" && (room.pending_question_count ?? 0) > 0;
+    const hasPendingApproval =
+      room.status !== "closed" && (room.pending_approval_count ?? 0) > 0;
     const isClosed = room.status === "closed";
     const hasLiveTurn =
       room.active_turn_count > 0 ||
@@ -3295,7 +3292,23 @@ export function AgentCommsView({
               <span className="chat-hub-row-agent">
                 {renderHighlightedText(participantLabel, searchQuery)}
               </span>
-              {room.status === "needs_owner_input" || hasPendingQuestion ? (
+              {/* One pill at most: an approval holds up a running turn, so it comes first. */}
+              {hasPendingApproval ? (
+                <span
+                  className="chat-hub-row-status is-attention"
+                  title={
+                    hasPendingQuestion
+                      ? "An approval and a question are waiting for you"
+                      : undefined
+                  }
+                >
+                  <span
+                    className="chat-hub-row-status-dot"
+                    aria-hidden="true"
+                  />
+                  Needs approval
+                </span>
+              ) : room.status === "needs_owner_input" || hasPendingQuestion ? (
                 <span className="chat-hub-row-status is-attention">
                   <span
                     className="chat-hub-row-status-dot"

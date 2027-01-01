@@ -58,8 +58,8 @@ const SESSION_BUS_CAPACITY: usize = 256;
 const ORG_BUS_CAPACITY: usize = 512;
 const DEFAULT_MAX_CONCURRENT_STREAMS: usize = 256;
 const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(120);
-const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(90);
 const EPHEMERAL_CHAT_MCP_TOKEN_TTL_SECS: i64 = 900;
+const CHAT_APPROVAL_TOKEN_RENEW_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_CHAT_HISTORY_TURNS: usize = 20;
 const MAX_CHAT_HISTORY_TURN_BYTES: usize = 4096;
 const MAX_CHAT_MODEL_NAME_BYTES: usize = 128;
@@ -371,7 +371,7 @@ pub struct ChatRuntimeEngine {
     pending_approvals: PendingApprovalsMap,
     pending_session_approvals: PendingSessionApprovalsMap,
     turn_timeout: Duration,
-    approval_timeout: Duration,
+    approval_timeout: Option<Duration>,
 }
 
 impl fmt::Debug for ChatRuntimeEngine {
@@ -434,7 +434,7 @@ impl ChatRuntimeEngine {
             pending_approvals: Arc::new(StdMutex::new(HashMap::new())),
             pending_session_approvals: Arc::new(StdMutex::new(HashMap::new())),
             turn_timeout: DEFAULT_TURN_TIMEOUT,
-            approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
+            approval_timeout: None,
         }
     }
 
@@ -498,7 +498,7 @@ impl ChatRuntimeEngine {
 
     /// Overrides the bounded wait timeout for live mid-turn approval pauses.
     pub fn with_approval_timeout(mut self, timeout: Duration) -> Self {
-        self.approval_timeout = timeout.max(Duration::from_millis(25));
+        self.approval_timeout = Some(timeout.max(Duration::from_millis(25)));
         self
     }
 
@@ -4089,6 +4089,7 @@ impl ChatRuntimeEngine {
             }
         }
         let mut mcp_token_guard: Option<McpTokenRevokeGuard> = None;
+        let mut mcp_worker_token_id: Option<CredentialId> = None;
         let mcp_bridge = if !interrupt_flag.load(Ordering::SeqCst)
             && effective.effective_mode != ChatAutonomyMode::PlanReadOnly
             && let Some(ref provider) = live_provider
@@ -4107,7 +4108,8 @@ impl ChatRuntimeEngine {
                 .await
             {
                 Ok(issued) => {
-                    let mut guard = McpTokenRevokeGuard::new(auth.clone(), issued.record.token_id);
+                    let issued_token_id = issued.record.token_id.clone();
+                    let mut guard = McpTokenRevokeGuard::new(auth.clone(), issued_token_id.clone());
                     // Pass bare server base URL WITHOUT `/api/v1/worker` because `dispatch-mcp`
                     // appends `/api/v1/worker/...` internally.
                     let endpoint = owner.public_url().trim_end_matches('/').to_string();
@@ -4150,6 +4152,7 @@ impl ChatRuntimeEngine {
                     bridge.extra_env = extra;
                     if bridge.validate().is_ok() {
                         mcp_token_guard = Some(guard);
+                        mcp_worker_token_id = Some(issued_token_id);
                         Some(bridge)
                     } else {
                         guard.revoke_now().await;
@@ -4347,10 +4350,13 @@ impl ChatRuntimeEngine {
                     Arc::new(EngineChatApprovalBridge {
                         engine: self.clone(),
                         backend: Arc::clone(backend),
+                        auth: auth.clone(),
                         ai_service: ai_service.clone(),
                         org_id: org_id.clone(),
                         session: session.clone(),
                         turn_id: turn.id.clone(),
+                        worker_token_id: mcp_worker_token_id.clone(),
+                        token_renew_interval: CHAT_APPROVAL_TOKEN_RENEW_INTERVAL,
                     });
 
                 let provider_req = ChatProviderTurnRequest {
@@ -4374,7 +4380,7 @@ impl ChatRuntimeEngine {
                     mcp_bridge: mcp_bridge.clone(),
                     timeout: self.turn_timeout,
                     approval_bridge: Some(approval_bridge),
-                    approval_timeout: Some(self.approval_timeout),
+                    approval_timeout: self.approval_timeout,
                 };
 
                 let run_res = provider.run_turn(provider_req, ev_tx).await;
@@ -4758,10 +4764,13 @@ impl ChatRuntimeEngine {
 struct EngineChatApprovalBridge {
     engine: ChatRuntimeEngine,
     backend: Arc<dyn OwnerBackend>,
+    auth: AuthService,
     ai_service: WorkspaceAiService,
     org_id: OrgId,
     session: AgentChatSessionRecord,
     turn_id: ChatTurnId,
+    worker_token_id: Option<CredentialId>,
+    token_renew_interval: Duration,
 }
 
 #[async_trait::async_trait]
@@ -4846,7 +4855,17 @@ impl ChatApprovalBridge for EngineChatApprovalBridge {
                 prune_terminal_session_approvals(&mut map);
             }
             let map_ref = Arc::clone(&self.engine.pending_session_approvals);
+            let stop_slot: Arc<StdMutex<Option<oneshot::Sender<()>>>> =
+                Arc::new(StdMutex::new(None));
+            let stop_slot_drop = Arc::clone(&stop_slot);
             let pending = PendingChatApproval::new(card_id.clone(), rx, move || {
+                if let Some(stop_tx) = stop_slot_drop
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    let _ = stop_tx.send(());
+                }
                 let mut map = map_ref.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(entry) = map.get_mut(&key) else {
                     return false;
@@ -4922,6 +4941,9 @@ impl ChatApprovalBridge for EngineChatApprovalBridge {
                 ));
             }
 
+            self.renew_worker_token().await;
+            *stop_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                self.spawn_worker_token_heartbeat();
             return Some(pending);
         };
 
@@ -4940,7 +4962,16 @@ impl ChatApprovalBridge for EngineChatApprovalBridge {
             map.insert(key.clone(), tx);
         }
         let map_ref = Arc::clone(&self.engine.pending_approvals);
+        let stop_slot: Arc<StdMutex<Option<oneshot::Sender<()>>>> = Arc::new(StdMutex::new(None));
+        let stop_slot_drop = Arc::clone(&stop_slot);
         let pending = PendingChatApproval::new(card_id.clone(), rx, move || {
+            if let Some(stop_tx) = stop_slot_drop
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let _ = stop_tx.send(());
+            }
             let mut map = map_ref.lock().unwrap_or_else(|e| e.into_inner());
             map.remove(&key).is_some()
         });
@@ -4991,6 +5022,8 @@ impl ChatApprovalBridge for EngineChatApprovalBridge {
             }
         }
 
+        self.renew_worker_token().await;
+        *stop_slot.lock().unwrap_or_else(|e| e.into_inner()) = self.spawn_worker_token_heartbeat();
         Some(pending)
     }
 
@@ -5089,6 +5122,11 @@ impl ChatApprovalBridge for EngineChatApprovalBridge {
                 .map(|_| ()),
         )
     }
+
+    async fn on_approval_wait_finished(&self) -> bool {
+        self.renew_worker_token().await;
+        true
+    }
 }
 
 fn map_cancel_decision_card_result(res: Result<(), OwnerError>) -> CancelApprovalOutcome {
@@ -5102,6 +5140,84 @@ fn map_cancel_decision_card_result(res: Result<(), OwnerError>) -> CancelApprova
 }
 
 impl EngineChatApprovalBridge {
+    async fn renew_worker_token(&self) {
+        let Some(ref token_id) = self.worker_token_id else {
+            return;
+        };
+        const RETRY_BACKOFFS_MS: [Option<u64>; 3] = [Some(50), Some(100), None];
+        for (attempt, backoff_ms) in RETRY_BACKOFFS_MS.into_iter().enumerate() {
+            match self
+                .auth
+                .extend_worker_token_expiry(token_id, EPHEMERAL_CHAT_MCP_TOKEN_TTL_SECS)
+                .await
+            {
+                Ok(_) => return,
+                Err(err) => {
+                    tracing::warn!(
+                        org_id = %self.org_id,
+                        session_id = %self.session.id,
+                        turn_id = %self.turn_id,
+                        token_id = %token_id,
+                        attempt = attempt + 1,
+                        error = ?err,
+                        "failed to renew ephemeral chat worker token expiry"
+                    );
+                    let Some(delay_ms) = backoff_ms else {
+                        return;
+                    };
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+            }
+        }
+    }
+
+    fn spawn_worker_token_heartbeat(&self) -> Option<oneshot::Sender<()>> {
+        let token_id = self.worker_token_id.clone()?;
+        let auth = self.auth.clone();
+        let org_id = self.org_id.clone();
+        let session_id = self.session.id.clone();
+        let turn_id = self.turn_id.clone();
+        let interval = self.token_renew_interval.max(Duration::from_millis(10));
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(interval);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip immediate first tick since `renew_worker_token` already ran at wait entry.
+            tick.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stop_rx => break,
+                    _ = tick.tick() => {
+                        let res = tokio::select! {
+                            biased;
+                            _ = &mut stop_rx => break,
+                            res = auth.extend_worker_token_expiry(
+                                &token_id,
+                                EPHEMERAL_CHAT_MCP_TOKEN_TTL_SECS,
+                            ) => res,
+                        };
+                        match res {
+                            Ok(true) => {}
+                            Ok(false) => break,
+                            Err(err) => {
+                                tracing::warn!(
+                                    org_id = %org_id,
+                                    session_id = %session_id,
+                                    turn_id = %turn_id,
+                                    token_id = %token_id,
+                                    error = ?err,
+                                    "failed to renew ephemeral chat worker token expiry on heartbeat"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Some(stop_tx)
+    }
+
     async fn emit_blocked_approval(&self, reason: &str) {
         let declined = ChatTurnEvent::ApprovalResolved {
             decision_card_id: None,
@@ -8012,10 +8128,13 @@ mod tests {
         let bridge = EngineChatApprovalBridge {
             engine: engine.clone(),
             backend: backend.clone(),
+            auth: auth.clone(),
             ai_service: ai_service.clone(),
             org_id: org_id.clone(),
             session: ws_sess_rec.clone(),
             turn_id: t1.turn.id.clone(),
+            worker_token_id: None,
+            token_renew_interval: CHAT_APPROVAL_TOKEN_RENEW_INTERVAL,
         };
         let mut p_cancel = bridge
             .request_approval(ChatApprovalRequest {
@@ -8531,6 +8650,7 @@ mod tests {
             .unwrap();
 
         let cfg = Arc::new(ServerConfig::from_map(&HashMap::new()).unwrap());
+        let auth = AuthService::in_memory(Arc::clone(&cfg));
         let owner = OwnerService::new(backend.clone(), cfg);
         let ai_service = WorkspaceAiService::unconfigured();
         let principal = OwnerPrincipal {
@@ -8553,10 +8673,13 @@ mod tests {
         let bridge = Arc::new(EngineChatApprovalBridge {
             engine: engine.clone(),
             backend: backend.clone(),
+            auth,
             ai_service: ai_service.clone(),
             org_id: org_id.clone(),
             session: sess_rec,
             turn_id,
+            worker_token_id: None,
+            token_renew_interval: CHAT_APPROVAL_TOKEN_RENEW_INTERVAL,
         });
 
         // 1. Cancelling the outer HTTP `resolve_chat_approval` future mid-`append_chat_event`
@@ -8778,5 +8901,420 @@ mod tests {
         assert!(delivered.is_approved());
         assert!(!p2.take_waiter());
         drop(p2);
+    }
+
+    #[tokio::test]
+    async fn chat_approval_bridge_renews_worker_token_during_wait_and_on_resume_without_reviving_revoked()
+     {
+        let backend = Arc::new(InMemoryOwnerBackend::new());
+        let org_id = OrgId::new("org_chat_tok_renew").unwrap();
+        let team_id = TeamId::new("team_chat_tok_renew").unwrap();
+        let agent_id = AgentId::new("ag_chat_tok_renew").unwrap();
+        let sess_id = ChatSessionId::new("csess_tok_renew").unwrap();
+        let turn_id = ChatTurnId::new("cturn_tok_renew").unwrap();
+
+        backend
+            .seed_organization(
+                Organization::new(org_id.clone(), "Token Renew Org", "token-renew-org").unwrap(),
+            )
+            .await
+            .unwrap();
+        backend
+            .seed_team(Team::new(team_id.clone(), org_id.clone(), "Core", "COR").unwrap())
+            .await
+            .unwrap();
+        backend
+            .seed_agent(
+                Agent::new(
+                    agent_id.clone(),
+                    org_id.clone(),
+                    team_id,
+                    "Renew Agent",
+                    "Engineer",
+                    RuntimeKind::Antigravity,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: sess_id.clone(),
+                org_id: org_id.clone(),
+                agent_id: agent_id.clone(),
+                title: "Token renew chat".into(),
+                scope_kind: ChatScopeKind::Workspace,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                repository: None,
+                base_ref: None,
+                pinned: false,
+                autonomy_override: Some(ChatAutonomyMode::ApprovalRequired),
+            })
+            .await
+            .unwrap();
+        backend
+            .enqueue_chat_turn(&EnqueueChatTurnInput {
+                turn_id: turn_id.clone(),
+                owner_message_id: ChatMessageId::new("cmsg_tok_renew").unwrap(),
+                org_id: org_id.clone(),
+                session_id: sess_id.clone(),
+                mode: ChatTurnMode::Send,
+                initial_status: ChatTurnStatus::Running,
+                content: "Wait for approval".into(),
+            })
+            .await
+            .unwrap();
+
+        let base = Utc::now();
+        let clock_now = Arc::new(StdMutex::new(base));
+        let clock_ref = Arc::clone(&clock_now);
+        let clock: crate::auth::Clock = Arc::new(move || *clock_ref.lock().unwrap());
+        let cfg = Arc::new(ServerConfig::from_map(&HashMap::new()).unwrap());
+        let auth = AuthService::new(
+            cfg,
+            Arc::new(crate::auth::InMemorySessionStore::new()),
+            Arc::new(crate::auth::InMemoryWorkerTokenStore::new()),
+            crate::auth::AuthPolicy::default(),
+            clock,
+        );
+
+        let issued = auth
+            .issue_chat_turn_worker_token(
+                org_id.clone(),
+                agent_id,
+                sess_id.clone(),
+                turn_id.clone(),
+                Some("chat-approval-renew".to_string()),
+                Some(EPHEMERAL_CHAT_MCP_TOKEN_TTL_SECS),
+            )
+            .await
+            .expect("issue chat turn worker token");
+        let token_id = issued.record.token_id.clone();
+        let initial_expires_at = issued.record.expires_at;
+
+        let engine = ChatRuntimeEngine::new(
+            HarnessProviderRegistry::default_unconfigured(),
+            Arc::new(NoopChatWorktreeManager),
+        );
+        let sess_rec = backend
+            .get_chat_session(&org_id, &sess_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let bridge = EngineChatApprovalBridge {
+            engine: engine.clone(),
+            backend: backend.clone(),
+            auth: auth.clone(),
+            ai_service: WorkspaceAiService::unconfigured(),
+            org_id: org_id.clone(),
+            session: sess_rec,
+            turn_id,
+            worker_token_id: Some(token_id.clone()),
+            token_renew_interval: Duration::from_millis(20),
+        };
+
+        // 1. Register approval -> heartbeat extends token expiry while PendingChatApproval lives.
+        let pending = bridge
+            .request_approval(ChatApprovalRequest {
+                action: ActionType::RunTests,
+                summary: "Run long approval test".to_string(),
+                repository: None,
+            })
+            .await
+            .expect("session approval created");
+
+        *clock_now.lock().unwrap() = base + chrono::Duration::seconds(600);
+        let mut extended_by_heartbeat = false;
+        for _ in 0..40 {
+            if let Some(rec) = auth.worker_tokens().find_by_id(&token_id).await.unwrap()
+                && rec.expires_at > initial_expires_at
+            {
+                extended_by_heartbeat = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            extended_by_heartbeat,
+            "EngineChatApprovalBridge heartbeat must extend worker token while PendingChatApproval is alive"
+        );
+        let expiry_before_drop = auth
+            .worker_tokens()
+            .find_by_id(&token_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .expires_at;
+
+        // 2. Dropping PendingChatApproval stops the heartbeat task cleanly (no further ticks).
+        drop(pending);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        *clock_now.lock().unwrap() = base + chrono::Duration::seconds(850);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let expiry_after_drop = auth
+            .worker_tokens()
+            .find_by_id(&token_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .expires_at;
+        assert_eq!(
+            expiry_after_drop, expiry_before_drop,
+            "dropping PendingChatApproval must stop the worker token renewal heartbeat cleanly"
+        );
+
+        // 3. Advance clock past the initial 900s TTL (+1000s) and call `on_approval_wait_finished`:
+        //    token is renewed again and remains valid past its initial TTL.
+        *clock_now.lock().unwrap() = base + chrono::Duration::seconds(1000);
+        assert!(bridge.on_approval_wait_finished().await);
+        let authed = auth
+            .authenticate_worker_token(issued.bearer_token.expose())
+            .await
+            .expect("chat worker token must remain valid past initial TTL once approved");
+        assert_eq!(
+            authed.expires_at,
+            base + chrono::Duration::seconds(1000 + EPHEMERAL_CHAT_MCP_TOKEN_TTL_SECS)
+        );
+
+        // 4. Revoke token -> `on_approval_wait_finished` / `extend_worker_token_expiry` NEVER revives it.
+        assert!(auth.revoke_worker_token(&token_id).await.unwrap());
+        *clock_now.lock().unwrap() = base + chrono::Duration::seconds(1200);
+        assert!(bridge.on_approval_wait_finished().await);
+        let revoked_rec = auth
+            .worker_tokens()
+            .find_by_id(&token_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(revoked_rec.revoked_at.is_some());
+        assert!(matches!(
+            auth.authenticate_worker_token(issued.bearer_token.expose())
+                .await,
+            Err(crate::auth::AuthError::Unauthorized)
+        ));
+    }
+
+    #[tokio::test]
+    async fn chat_approval_bridge_retries_worker_token_renewal_on_transient_errors() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct FlakyExtendWorkerTokenStore {
+            inner: crate::auth::InMemoryWorkerTokenStore,
+            fail_remaining: StdMutex<usize>,
+            extend_calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::auth::WorkerTokenStore for FlakyExtendWorkerTokenStore {
+            async fn insert(
+                &self,
+                record: crate::auth::WorkerTokenRecord,
+            ) -> Result<(), crate::auth::AuthStoreError> {
+                self.inner.insert(record).await
+            }
+
+            async fn find_by_token_hash(
+                &self,
+                token_hash: &[u8; 32],
+            ) -> Result<Option<crate::auth::WorkerTokenRecord>, crate::auth::AuthStoreError>
+            {
+                self.inner.find_by_token_hash(token_hash).await
+            }
+
+            async fn find_by_id(
+                &self,
+                token_id: &CredentialId,
+            ) -> Result<Option<crate::auth::WorkerTokenRecord>, crate::auth::AuthStoreError>
+            {
+                self.inner.find_by_id(token_id).await
+            }
+
+            async fn revoke(
+                &self,
+                token_id: &CredentialId,
+                revoked_at: chrono::DateTime<Utc>,
+            ) -> Result<bool, crate::auth::AuthStoreError> {
+                self.inner.revoke(token_id, revoked_at).await
+            }
+
+            async fn extend_expiry(
+                &self,
+                token_id: &CredentialId,
+                new_expires_at: chrono::DateTime<Utc>,
+            ) -> Result<bool, crate::auth::AuthStoreError> {
+                self.extend_calls.fetch_add(1, Ordering::SeqCst);
+                let should_fail = {
+                    let mut rem = self.fail_remaining.lock().unwrap();
+                    if *rem > 0 {
+                        *rem -= 1;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_fail {
+                    return Err(crate::auth::AuthStoreError::Storage(
+                        "transient db failure".to_string(),
+                    ));
+                }
+                self.inner.extend_expiry(token_id, new_expires_at).await
+            }
+
+            async fn revoke_for_agent(
+                &self,
+                org_id: &OrgId,
+                agent_id: &AgentId,
+                revoked_at: chrono::DateTime<Utc>,
+            ) -> Result<u64, crate::auth::AuthStoreError> {
+                self.inner
+                    .revoke_for_agent(org_id, agent_id, revoked_at)
+                    .await
+            }
+
+            async fn rotate_for_agent(
+                &self,
+                org_id: &OrgId,
+                agent_id: &AgentId,
+                replacement: crate::auth::WorkerTokenRecord,
+                revoked_at: chrono::DateTime<Utc>,
+            ) -> Result<u64, crate::auth::AuthStoreError> {
+                self.inner
+                    .rotate_for_agent(org_id, agent_id, replacement, revoked_at)
+                    .await
+            }
+
+            async fn list_for_agent(
+                &self,
+                org_id: &OrgId,
+                agent_id: &AgentId,
+            ) -> Result<Vec<crate::auth::WorkerTokenRecord>, crate::auth::AuthStoreError>
+            {
+                self.inner.list_for_agent(org_id, agent_id).await
+            }
+
+            async fn purge_expired(
+                &self,
+                now: chrono::DateTime<Utc>,
+            ) -> Result<u64, crate::auth::AuthStoreError> {
+                self.inner.purge_expired(now).await
+            }
+        }
+
+        let backend = Arc::new(InMemoryOwnerBackend::new());
+        let org_id = OrgId::new("org_chat_tok_retry").unwrap();
+        let team_id = TeamId::new("team_chat_tok_retry").unwrap();
+        let agent_id = AgentId::new("ag_chat_tok_retry").unwrap();
+        let sess_id = ChatSessionId::new("csess_tok_retry").unwrap();
+        let turn_id = ChatTurnId::new("cturn_tok_retry").unwrap();
+
+        backend
+            .seed_organization(
+                Organization::new(org_id.clone(), "Token Retry Org", "token-retry-org").unwrap(),
+            )
+            .await
+            .unwrap();
+        backend
+            .seed_team(Team::new(team_id.clone(), org_id.clone(), "Core", "COR").unwrap())
+            .await
+            .unwrap();
+        backend
+            .seed_agent(
+                Agent::new(
+                    agent_id.clone(),
+                    org_id.clone(),
+                    team_id,
+                    "Retry Agent",
+                    "Engineer",
+                    RuntimeKind::Antigravity,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: sess_id.clone(),
+                org_id: org_id.clone(),
+                agent_id: agent_id.clone(),
+                title: "Token retry chat".into(),
+                scope_kind: ChatScopeKind::Workspace,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                repository: None,
+                base_ref: None,
+                pinned: false,
+                autonomy_override: Some(ChatAutonomyMode::ApprovalRequired),
+            })
+            .await
+            .unwrap();
+
+        let base = Utc::now();
+        let clock_now = Arc::new(StdMutex::new(base));
+        let clock_ref = Arc::clone(&clock_now);
+        let clock: crate::auth::Clock = Arc::new(move || *clock_ref.lock().unwrap());
+        let store = Arc::new(FlakyExtendWorkerTokenStore {
+            inner: crate::auth::InMemoryWorkerTokenStore::new(),
+            fail_remaining: StdMutex::new(2),
+            extend_calls: AtomicUsize::new(0),
+        });
+        let cfg = Arc::new(ServerConfig::from_map(&HashMap::new()).unwrap());
+        let auth = AuthService::new(
+            cfg,
+            Arc::new(crate::auth::InMemorySessionStore::new()),
+            store.clone(),
+            crate::auth::AuthPolicy::default(),
+            clock,
+        );
+        let issued = auth
+            .issue_chat_turn_worker_token(
+                org_id.clone(),
+                agent_id,
+                sess_id.clone(),
+                turn_id.clone(),
+                Some("chat-approval-retry".to_string()),
+                Some(EPHEMERAL_CHAT_MCP_TOKEN_TTL_SECS),
+            )
+            .await
+            .unwrap();
+        let token_id = issued.record.token_id.clone();
+        let sess_rec = backend
+            .get_chat_session(&org_id, &sess_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let bridge = EngineChatApprovalBridge {
+            engine: ChatRuntimeEngine::new(
+                HarnessProviderRegistry::new(),
+                Arc::new(NoopChatWorktreeManager),
+            ),
+            backend: Arc::clone(&backend) as Arc<dyn OwnerBackend>,
+            auth: auth.clone(),
+            ai_service: WorkspaceAiService::unconfigured(),
+            org_id,
+            session: sess_rec,
+            turn_id,
+            worker_token_id: Some(token_id.clone()),
+            token_renew_interval: Duration::from_secs(60),
+        };
+
+        *clock_now.lock().unwrap() = base + chrono::Duration::seconds(1000);
+        assert!(bridge.on_approval_wait_finished().await);
+        assert_eq!(
+            store.extend_calls.load(Ordering::SeqCst),
+            3,
+            "renew_worker_token must retry transient failures up to 3 attempts"
+        );
+        let authed = auth
+            .authenticate_worker_token(issued.bearer_token.expose())
+            .await
+            .expect("token must be renewed once 3rd retry succeeds");
+        assert_eq!(
+            authed.expires_at,
+            base + chrono::Duration::seconds(1000 + EPHEMERAL_CHAT_MCP_TOKEN_TTL_SECS)
+        );
     }
 }

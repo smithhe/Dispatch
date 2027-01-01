@@ -373,7 +373,8 @@ pub struct ChatProviderTurnRequest {
     pub timeout: Duration,
     /// Optional live mid-turn approval bridge wired by `ChatRuntimeEngine`.
     pub approval_bridge: Option<Arc<dyn ChatApprovalBridge>>,
-    /// Optional bounded timeout per mid-turn approval pause (clamped to remaining turn deadline).
+    /// Optional bounded timeout per mid-turn approval pause. When `None`, waits indefinitely
+    /// until the owner decides, the turn is interrupted, or the harness disconnects.
     pub approval_timeout: Option<Duration>,
 }
 
@@ -15798,7 +15799,7 @@ impl HarnessProvider for AcpChatProvider {
         let mut buffered_acp_frames: VecDeque<(Value, usize)> = VecDeque::new();
         let mut buffered_acp_bytes: usize = 0;
         let cancel_grace = config.cancel_grace;
-        let approval_timeout = req.approval_timeout.unwrap_or(req.timeout);
+        let approval_timeout = req.approval_timeout;
 
         // Helper closure-free async cancel drain: sends `session/cancel`, drains for up to
         // `cancel_grace`, terminates process group cleanly, and returns `Interrupted`.
@@ -16262,6 +16263,44 @@ impl HarnessProvider for AcpChatProvider {
                                     "ACP MCP-like permission request fell through to approval bridge"
                                 );
                             }
+                            let pre_cancel = cancel_rx.borrow().clone();
+                            if let Some(reason) = pre_cancel {
+                                let reject_reply =
+                                    build_acp_chat_permission_response(req_id, &params, false);
+                                let _ = live.conn.send_frame(reject_reply).await;
+                                return Err(graceful_acp_cancel(
+                                    &mut live,
+                                    prompt_rpc_id,
+                                    cancel_grace,
+                                    &mut accumulated,
+                                    &mut needs_paragraph_break,
+                                    &event_tx,
+                                    &secret_refs,
+                                    reason,
+                                )
+                                .await);
+                            }
+                            let pre_remaining_turn_budget =
+                                deadline.saturating_duration_since(tokio::time::Instant::now());
+                            if pre_remaining_turn_budget.is_zero() {
+                                let reject_reply =
+                                    build_acp_chat_permission_response(req_id, &params, false);
+                                let _ = live.conn.send_frame(reject_reply).await;
+                                let cancel_note = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/cancel",
+                                    "params": { "sessionId": live.acp_session_id }
+                                });
+                                let _ = live.conn.send_frame(cancel_note).await;
+                                live.conn.terminate().await;
+                                return Err(ChatProviderError::Unavailable {
+                                    reason: format!(
+                                        "{} ACP chat turn timed out waiting for approval",
+                                        self.diagnostic_label
+                                    ),
+                                    retryable: true,
+                                });
+                            }
                             if let Some(ref bridge) = req.approval_bridge {
                                 match bridge
                                     .request_approval(ChatApprovalRequest {
@@ -16273,20 +16312,96 @@ impl HarnessProvider for AcpChatProvider {
                                 {
                                     None => false,
                                     Some(mut pending) => {
-                                        waited_on_approval_bridge = true;
                                         let card_id = pending.decision_card_id().clone();
+                                        let post_reg_cancel = cancel_rx.borrow().clone();
+                                        if let Some(reason) = post_reg_cancel {
+                                            let _ = bridge
+                                                .cancel_approval(
+                                                    &card_id,
+                                                    "cancelled",
+                                                    "approval cancelled because turn was interrupted",
+                                                )
+                                                .await;
+                                            let removed_waiter = pending.take_waiter();
+                                            drop(pending);
+                                            if removed_waiter {
+                                                let _ = event_tx
+                                                    .send(ChatTurnEvent::ApprovalResolved {
+                                                        decision_card_id: Some(card_id),
+                                                        approved: false,
+                                                        resolution: "cancelled".to_string(),
+                                                        reason: Some(
+                                                            "approval cancelled because turn was interrupted"
+                                                                .to_string(),
+                                                        ),
+                                                    })
+                                                    .await;
+                                            }
+                                            let reject_reply = build_acp_chat_permission_response(
+                                                req_id, &params, false,
+                                            );
+                                            let _ = live.conn.send_frame(reject_reply).await;
+                                            return Err(graceful_acp_cancel(
+                                                &mut live,
+                                                prompt_rpc_id,
+                                                cancel_grace,
+                                                &mut accumulated,
+                                                &mut needs_paragraph_break,
+                                                &event_tx,
+                                                &secret_refs,
+                                                reason,
+                                            )
+                                            .await);
+                                        }
+                                        let remaining_turn_budget = deadline
+                                            .saturating_duration_since(tokio::time::Instant::now());
+                                        if remaining_turn_budget.is_zero() {
+                                            let _ = bridge
+                                                .cancel_approval(
+                                                    &card_id,
+                                                    "timed_out",
+                                                    "approval request timed out",
+                                                )
+                                                .await;
+                                            let removed_waiter = pending.take_waiter();
+                                            drop(pending);
+                                            if removed_waiter {
+                                                let _ = event_tx
+                                                    .send(ChatTurnEvent::ApprovalResolved {
+                                                        decision_card_id: Some(card_id),
+                                                        approved: false,
+                                                        resolution: "timed_out".to_string(),
+                                                        reason: Some(
+                                                            "approval request timed out"
+                                                                .to_string(),
+                                                        ),
+                                                    })
+                                                    .await;
+                                            }
+                                            let reject_reply = build_acp_chat_permission_response(
+                                                req_id, &params, false,
+                                            );
+                                            let _ = live.conn.send_frame(reject_reply).await;
+                                            let cancel_note = json!({
+                                                "jsonrpc": "2.0",
+                                                "method": "session/cancel",
+                                                "params": { "sessionId": live.acp_session_id }
+                                            });
+                                            let _ = live.conn.send_frame(cancel_note).await;
+                                            live.conn.terminate().await;
+                                            return Err(ChatProviderError::Unavailable {
+                                                reason: format!(
+                                                    "{} ACP chat turn timed out waiting for approval",
+                                                    self.diagnostic_label
+                                                ),
+                                                retryable: true,
+                                            });
+                                        }
+                                        waited_on_approval_bridge = true;
                                         approval_bridge_card_id = Some(card_id.clone());
-                                        let appr_deadline = if is_comms_room_scoped_mcp {
-                                            let remaining_turn_budget = deadline
-                                                .saturating_duration_since(
-                                                    tokio::time::Instant::now(),
-                                                );
-                                            suspended_turn_budget = Some(remaining_turn_budget);
-                                            tokio::time::Instant::now() + approval_timeout
-                                        } else {
-                                            (tokio::time::Instant::now() + approval_timeout)
-                                                .min(deadline)
-                                        };
+                                        suspended_turn_budget = Some(remaining_turn_budget);
+                                        let appr_deadline = approval_timeout
+                                            .map(|d| tokio::time::Instant::now() + d);
                                         enum AcpApprovalWaitOutcome {
                                             Decided(bool),
                                             TimedOut,
@@ -16294,12 +16409,20 @@ impl HarnessProvider for AcpChatProvider {
                                             TransportClosed(ChatProviderError),
                                         }
                                         let wait_outcome = loop {
-                                            let wait = appr_deadline.saturating_duration_since(
-                                                tokio::time::Instant::now(),
-                                            );
-                                            if wait.is_zero() {
+                                            if let Some(reason) = cancel_rx.borrow().clone() {
+                                                break AcpApprovalWaitOutcome::Interrupted(reason);
+                                            }
+                                            if appr_deadline
+                                                .is_some_and(|dl| tokio::time::Instant::now() >= dl)
+                                            {
                                                 break AcpApprovalWaitOutcome::TimedOut;
                                             }
+                                            let approval_sleep = async {
+                                                match appr_deadline {
+                                                    Some(dl) => tokio::time::sleep_until(dl).await,
+                                                    None => std::future::pending::<()>().await,
+                                                }
+                                            };
                                             tokio::select! {
                                                 _ = cancel_rx.changed() => {
                                                     let reason = cancel_rx
@@ -16308,17 +16431,19 @@ impl HarnessProvider for AcpChatProvider {
                                                         .unwrap_or_else(|| "interrupted by owner".to_string());
                                                     break AcpApprovalWaitOutcome::Interrupted(reason);
                                                 }
-                                                res = timeout(wait, pending.receiver_mut()) => {
+                                                res = pending.receiver_mut() => {
                                                     match res {
-                                                        Ok(Ok(ChatApprovalDecision::Approved { .. })) => {
+                                                        Ok(ChatApprovalDecision::Approved { .. }) => {
                                                             break AcpApprovalWaitOutcome::Decided(true);
                                                         }
-                                                        Ok(Ok(ChatApprovalDecision::Rejected { .. }))
-                                                        | Ok(Err(_)) => {
+                                                        Ok(ChatApprovalDecision::Rejected { .. })
+                                                        | Err(_) => {
                                                             break AcpApprovalWaitOutcome::Decided(false);
                                                         }
-                                                        Err(_) => break AcpApprovalWaitOutcome::TimedOut,
                                                     }
+                                                }
+                                                _ = approval_sleep => {
+                                                    break AcpApprovalWaitOutcome::TimedOut;
                                                 }
                                                 child_res = live.conn.recv_frame() => {
                                                     match child_res {
@@ -17821,7 +17946,7 @@ impl HarnessProvider for CodexChatProvider {
         let mut final_model = executed_model;
         let mut interrupted_reason: Option<String> = None;
         let mut deadline = tokio::time::Instant::now() + req.timeout;
-        let approval_timeout = req.approval_timeout.unwrap_or(req.timeout);
+        let approval_timeout = req.approval_timeout;
 
         let dispatch_control =
             |cmd: CodexControlCmd,
@@ -18115,6 +18240,7 @@ impl HarnessProvider for CodexChatProvider {
 
                         let mut interrupt_cmd_during_approval: Option<CodexControlCmd> = None;
                         let mut ws_closed_during_approval: Option<ChatProviderError> = None;
+                        let mut timed_out_during_approval = false;
                         let mut waited_on_approval_bridge = false;
                         let mut suspended_turn_budget: Option<Duration> = None;
                         let has_grant_root = params.get("grantRoot").is_some_and(|v| match v {
@@ -18307,7 +18433,24 @@ impl HarnessProvider for CodexChatProvider {
                                 "accept"
                             }
                             _ => {
-                                if let Some(ref bridge) = req.approval_bridge {
+                                while let Ok(cmd) = ctrl_rx.try_recv() {
+                                    if !cmd.is_stale_steer() {
+                                        pending_controls.push_back(cmd);
+                                    }
+                                }
+                                let has_pending_interrupt = interrupted_reason.is_some()
+                                    || pending_controls
+                                        .iter()
+                                        .any(|c| matches!(c, CodexControlCmd::Interrupt { .. }));
+                                if has_pending_interrupt {
+                                    "decline"
+                                } else if deadline
+                                    .saturating_duration_since(tokio::time::Instant::now())
+                                    .is_zero()
+                                {
+                                    timed_out_during_approval = true;
+                                    "decline"
+                                } else if let Some(ref bridge) = req.approval_bridge {
                                     match bridge
                                         .request_approval(ChatApprovalRequest {
                                             action,
@@ -18318,126 +18461,176 @@ impl HarnessProvider for CodexChatProvider {
                                     {
                                         None => "decline",
                                         Some(mut pending) => {
-                                            waited_on_approval_bridge = true;
                                             let card_id = pending.decision_card_id().clone();
-                                            let appr_deadline = if is_comms_room_scoped_mcp {
-                                                let remaining_turn_budget = deadline
-                                                    .saturating_duration_since(
-                                                        tokio::time::Instant::now(),
-                                                    );
-                                                suspended_turn_budget = Some(remaining_turn_budget);
-                                                tokio::time::Instant::now() + approval_timeout
-                                            } else {
-                                                (tokio::time::Instant::now() + approval_timeout)
-                                                    .min(deadline)
-                                            };
-                                            enum CodexApprovalWaitOutcome {
-                                                Decided(&'static str),
-                                                TimedOut,
-                                                Interrupted(CodexControlCmd),
-                                                WsClosed(ChatProviderError),
-                                            }
-                                            let wait_outcome = loop {
-                                                let wait = appr_deadline.saturating_duration_since(
+                                            let remaining_turn_budget = deadline
+                                                .saturating_duration_since(
                                                     tokio::time::Instant::now(),
                                                 );
-                                                if wait.is_zero() {
-                                                    break CodexApprovalWaitOutcome::TimedOut;
+                                            if remaining_turn_budget.is_zero() {
+                                                let _ = bridge
+                                                    .cancel_approval(
+                                                        &card_id,
+                                                        "timed_out",
+                                                        "approval request timed out",
+                                                    )
+                                                    .await;
+                                                let removed_waiter = pending.take_waiter();
+                                                drop(pending);
+                                                if removed_waiter {
+                                                    let _ = event_tx
+                                                        .send(ChatTurnEvent::ApprovalResolved {
+                                                            decision_card_id: Some(card_id),
+                                                            approved: false,
+                                                            resolution: "timed_out".to_string(),
+                                                            reason: Some(
+                                                                "approval request timed out"
+                                                                    .to_string(),
+                                                            ),
+                                                        })
+                                                        .await;
                                                 }
-                                                tokio::select! {
-                                                    res = timeout(wait, pending.receiver_mut()) => {
-                                                        match res {
-                                                            Ok(Ok(ChatApprovalDecision::Approved { .. })) => {
-                                                                break CodexApprovalWaitOutcome::Decided("accept");
+                                                timed_out_during_approval = true;
+                                                "decline"
+                                            } else {
+                                                waited_on_approval_bridge = true;
+                                                suspended_turn_budget = Some(remaining_turn_budget);
+                                                let appr_deadline = approval_timeout
+                                                    .map(|d| tokio::time::Instant::now() + d);
+                                                enum CodexApprovalWaitOutcome {
+                                                    Decided(&'static str),
+                                                    TimedOut,
+                                                    Interrupted(CodexControlCmd),
+                                                    WsClosed(ChatProviderError),
+                                                }
+                                                let wait_outcome = loop {
+                                                    match ctrl_rx.try_recv() {
+                                                        Ok(
+                                                            cmd @ CodexControlCmd::Interrupt {
+                                                                ..
+                                                            },
+                                                        ) => {
+                                                            break CodexApprovalWaitOutcome::Interrupted(cmd);
+                                                        }
+                                                        Ok(CodexControlCmd::Steer {
+                                                            ack, ..
+                                                        }) => {
+                                                            let _ = ack.send(Err(ChatProviderError::Unavailable {
+                                                            reason: "cannot steer while awaiting approval".to_string(),
+                                                            retryable: true,
+                                                        }));
+                                                            continue;
+                                                        }
+                                                        Err(_) => {}
+                                                    }
+                                                    if appr_deadline.is_some_and(|dl| {
+                                                        tokio::time::Instant::now() >= dl
+                                                    }) {
+                                                        break CodexApprovalWaitOutcome::TimedOut;
+                                                    }
+                                                    let approval_sleep = async {
+                                                        match appr_deadline {
+                                                            Some(dl) => {
+                                                                tokio::time::sleep_until(dl).await
                                                             }
-                                                            Ok(Ok(ChatApprovalDecision::Rejected { .. }))
-                                                            | Ok(Err(_)) => {
-                                                                break CodexApprovalWaitOutcome::Decided("decline");
-                                                            }
-                                                            Err(_) => {
-                                                                break CodexApprovalWaitOutcome::TimedOut;
+                                                            None => {
+                                                                std::future::pending::<()>().await
                                                             }
                                                         }
-                                                    }
-                                                    Some(cmd) = ctrl_rx.recv() => {
-                                                        match cmd {
-                                                            cmd @ CodexControlCmd::Interrupt { .. } => {
-                                                                break CodexApprovalWaitOutcome::Interrupted(cmd);
-                                                            }
-                                                            CodexControlCmd::Steer { ack, .. } => {
-                                                                let _ = ack.send(Err(ChatProviderError::Unavailable {
-                                                                    reason: "cannot steer while awaiting approval".to_string(),
-                                                                    retryable: true,
-                                                                }));
+                                                    };
+                                                    tokio::select! {
+                                                        res = pending.receiver_mut() => {
+                                                            match res {
+                                                                Ok(ChatApprovalDecision::Approved { .. }) => {
+                                                                    break CodexApprovalWaitOutcome::Decided("accept");
+                                                                }
+                                                                Ok(ChatApprovalDecision::Rejected { .. })
+                                                                | Err(_) => {
+                                                                    break CodexApprovalWaitOutcome::Decided("decline");
+                                                                }
                                                             }
                                                         }
-                                                    }
-                                                    ws_ev = ws.next() => {
-                                                        match ws_ev {
-                                                            Some(Ok(Message::Ping(payload))) => {
-                                                                let _ = timeout(
-                                                                    Duration::from_secs(2),
-                                                                    ws.send(Message::Pong(payload)),
-                                                                )
-                                                                .await;
+                                                        _ = approval_sleep => {
+                                                            break CodexApprovalWaitOutcome::TimedOut;
+                                                        }
+                                                        Some(cmd) = ctrl_rx.recv() => {
+                                                            match cmd {
+                                                                cmd @ CodexControlCmd::Interrupt { .. } => {
+                                                                    break CodexApprovalWaitOutcome::Interrupted(cmd);
+                                                                }
+                                                                CodexControlCmd::Steer { ack, .. } => {
+                                                                    let _ = ack.send(Err(ChatProviderError::Unavailable {
+                                                                        reason: "cannot steer while awaiting approval".to_string(),
+                                                                        retryable: true,
+                                                                    }));
+                                                                }
                                                             }
-                                                            Some(Ok(Message::Text(txt))) => {
-                                                                if buffered_ws_frames.len() >= MAX_PAUSED_BUFFERED_FRAMES
-                                                                    || buffered_ws_bytes.saturating_add(txt.len())
-                                                                        > MAX_PAUSED_BUFFERED_BYTES
-                                                                {
+                                                        }
+                                                        ws_ev = ws.next() => {
+                                                            match ws_ev {
+                                                                Some(Ok(Message::Ping(payload))) => {
+                                                                    let _ = timeout(
+                                                                        Duration::from_secs(2),
+                                                                        ws.send(Message::Pong(payload)),
+                                                                    )
+                                                                    .await;
+                                                                }
+                                                                Some(Ok(Message::Text(txt))) => {
+                                                                    if buffered_ws_frames.len() >= MAX_PAUSED_BUFFERED_FRAMES
+                                                                        || buffered_ws_bytes.saturating_add(txt.len())
+                                                                            > MAX_PAUSED_BUFFERED_BYTES
+                                                                    {
+                                                                        break CodexApprovalWaitOutcome::WsClosed(
+                                                                            ChatProviderError::Unavailable {
+                                                                                reason: "codex websocket buffered frame/byte limit exceeded while awaiting approval".to_string(),
+                                                                                retryable: true,
+                                                                            },
+                                                                        );
+                                                                    }
+                                                                    buffered_ws_bytes =
+                                                                        buffered_ws_bytes.saturating_add(txt.len());
+                                                                    buffered_ws_frames.push_back(txt.to_string());
+                                                                }
+                                                                None | Some(Ok(Message::Close(_))) => {
                                                                     break CodexApprovalWaitOutcome::WsClosed(
                                                                         ChatProviderError::Unavailable {
-                                                                            reason: "codex websocket buffered frame/byte limit exceeded while awaiting approval".to_string(),
+                                                                            reason: "codex websocket closed while awaiting approval".to_string(),
                                                                             retryable: true,
                                                                         },
                                                                     );
                                                                 }
-                                                                buffered_ws_bytes =
-                                                                    buffered_ws_bytes.saturating_add(txt.len());
-                                                                buffered_ws_frames.push_back(txt.to_string());
+                                                                Some(Err(err)) => {
+                                                                    break CodexApprovalWaitOutcome::WsClosed(
+                                                                        ChatProviderError::Unavailable {
+                                                                            reason: sanitize_provider_text(&err.to_string(), &secret_refs),
+                                                                            retryable: true,
+                                                                        },
+                                                                    );
+                                                                }
+                                                                Some(Ok(_)) => {}
                                                             }
-                                                            None | Some(Ok(Message::Close(_))) => {
-                                                                break CodexApprovalWaitOutcome::WsClosed(
-                                                                    ChatProviderError::Unavailable {
-                                                                        reason: "codex websocket closed while awaiting approval".to_string(),
-                                                                        retryable: true,
-                                                                    },
-                                                                );
-                                                            }
-                                                            Some(Err(err)) => {
-                                                                break CodexApprovalWaitOutcome::WsClosed(
-                                                                    ChatProviderError::Unavailable {
-                                                                        reason: sanitize_provider_text(&err.to_string(), &secret_refs),
-                                                                        retryable: true,
-                                                                    },
-                                                                );
-                                                            }
-                                                            Some(Ok(_)) => {}
                                                         }
                                                     }
-                                                }
-                                            };
-                                            match wait_outcome {
-                                                CodexApprovalWaitOutcome::Decided(d) => {
-                                                    let _ = pending.take_waiter();
-                                                    drop(pending);
-                                                    d
-                                                }
-                                                CodexApprovalWaitOutcome::TimedOut => {
-                                                    // Use DB CAS (`cancel_approval`) as the single
-                                                    // source of truth: drain on `AlreadyResolved`,
-                                                    // or on `Failed` when `!pending.take_waiter()`
-                                                    // proves the owner resolution already claimed
-                                                    // the waiter in-flight.
-                                                    let cancel_outcome = bridge
-                                                        .cancel_approval(
-                                                            &card_id,
-                                                            "timed_out",
-                                                            "approval request timed out",
-                                                        )
-                                                        .await;
-                                                    let (removed_early, should_drain) =
+                                                };
+                                                match wait_outcome {
+                                                    CodexApprovalWaitOutcome::Decided(d) => {
+                                                        let _ = pending.take_waiter();
+                                                        drop(pending);
+                                                        d
+                                                    }
+                                                    CodexApprovalWaitOutcome::TimedOut => {
+                                                        // Use DB CAS (`cancel_approval`) as the single
+                                                        // source of truth: drain on `AlreadyResolved`,
+                                                        // or on `Failed` when `!pending.take_waiter()`
+                                                        // proves the owner resolution already claimed
+                                                        // the waiter in-flight.
+                                                        let cancel_outcome = bridge
+                                                            .cancel_approval(
+                                                                &card_id,
+                                                                "timed_out",
+                                                                "approval request timed out",
+                                                            )
+                                                            .await;
+                                                        let (removed_early, should_drain) =
                                                         match cancel_outcome {
                                                             CancelApprovalOutcome::AlreadyResolved => {
                                                                 (None, true)
@@ -18450,56 +18643,59 @@ impl HarnessProvider for CodexChatProvider {
                                                                 (Some(pending.take_waiter()), false)
                                                             }
                                                         };
-                                                    let owner_decision = if should_drain {
-                                                        let drain_deadline =
-                                                            if suspended_turn_budget.is_some() {
-                                                                tokio::time::Instant::now()
-                                                                    + Duration::from_secs(10)
-                                                            } else {
-                                                                (tokio::time::Instant::now()
-                                                                    + Duration::from_secs(10))
-                                                                .min(deadline)
-                                                            };
-                                                        loop {
-                                                            let wait = drain_deadline
-                                                                .saturating_duration_since(
-                                                                    tokio::time::Instant::now(),
-                                                                );
-                                                            if wait.is_zero() {
-                                                                break None;
-                                                            }
-                                                            tokio::select! {
-                                                                res = timeout(wait, pending.receiver_mut()) => {
-                                                                    break res.ok().and_then(Result::ok);
+                                                        let owner_decision = if should_drain {
+                                                            let drain_deadline =
+                                                                if suspended_turn_budget.is_some() {
+                                                                    tokio::time::Instant::now()
+                                                                        + Duration::from_secs(10)
+                                                                } else {
+                                                                    (tokio::time::Instant::now()
+                                                                        + Duration::from_secs(10))
+                                                                    .min(deadline)
+                                                                };
+                                                            loop {
+                                                                let wait = drain_deadline
+                                                                    .saturating_duration_since(
+                                                                        tokio::time::Instant::now(),
+                                                                    );
+                                                                if wait.is_zero() {
+                                                                    break None;
                                                                 }
-                                                                Some(cmd) = ctrl_rx.recv() => {
-                                                                    match cmd {
-                                                                        cmd @ CodexControlCmd::Interrupt { .. } => {
-                                                                            interrupt_cmd_during_approval = Some(cmd);
-                                                                            break None;
-                                                                        }
-                                                                        CodexControlCmd::Steer { ack, .. } => {
-                                                                            let _ = ack.send(Err(ChatProviderError::Unavailable {
-                                                                                reason: "cannot steer while awaiting approval".to_string(),
-                                                                                retryable: true,
-                                                                            }));
+                                                                tokio::select! {
+                                                                    res = timeout(wait, pending.receiver_mut()) => {
+                                                                        break res.ok().and_then(Result::ok);
+                                                                    }
+                                                                    Some(cmd) = ctrl_rx.recv() => {
+                                                                        match cmd {
+                                                                            cmd @ CodexControlCmd::Interrupt { .. } => {
+                                                                                interrupt_cmd_during_approval = Some(cmd);
+                                                                                break None;
+                                                                            }
+                                                                            CodexControlCmd::Steer { ack, .. } => {
+                                                                                let _ = ack.send(Err(ChatProviderError::Unavailable {
+                                                                                    reason: "cannot steer while awaiting approval".to_string(),
+                                                                                    retryable: true,
+                                                                                }));
+                                                                            }
                                                                         }
                                                                     }
                                                                 }
                                                             }
-                                                        }
-                                                    } else {
-                                                        None
-                                                    };
-                                                    let removed_waiter = removed_early
-                                                        .unwrap_or_else(|| pending.take_waiter());
-                                                    drop(pending);
-                                                    let within_turn_deadline = suspended_turn_budget
-                                                        .is_some()
-                                                        || tokio::time::Instant::now() < deadline;
-                                                    if interrupt_cmd_during_approval.is_some() {
-                                                        if removed_waiter {
-                                                            let _ = event_tx
+                                                        } else {
+                                                            None
+                                                        };
+                                                        let removed_waiter = removed_early
+                                                            .unwrap_or_else(|| {
+                                                                pending.take_waiter()
+                                                            });
+                                                        drop(pending);
+                                                        let within_turn_deadline =
+                                                            suspended_turn_budget.is_some()
+                                                                || tokio::time::Instant::now()
+                                                                    < deadline;
+                                                        if interrupt_cmd_during_approval.is_some() {
+                                                            if removed_waiter {
+                                                                let _ = event_tx
                                                                 .send(ChatTurnEvent::ApprovalResolved {
                                                                     decision_card_id: Some(card_id),
                                                                     approved: false,
@@ -18511,19 +18707,20 @@ impl HarnessProvider for CodexChatProvider {
                                                                     ),
                                                                 })
                                                                 .await;
-                                                        }
-                                                        "decline"
-                                                    } else if let Some(decision) = owner_decision
-                                                        && within_turn_deadline
-                                                    {
-                                                        if decision.is_approved() {
-                                                            "accept"
-                                                        } else {
+                                                            }
                                                             "decline"
-                                                        }
-                                                    } else {
-                                                        if removed_waiter {
-                                                            let _ = event_tx
+                                                        } else if let Some(decision) =
+                                                            owner_decision
+                                                            && within_turn_deadline
+                                                        {
+                                                            if decision.is_approved() {
+                                                                "accept"
+                                                            } else {
+                                                                "decline"
+                                                            }
+                                                        } else {
+                                                            if removed_waiter {
+                                                                let _ = event_tx
                                                                 .send(
                                                                     ChatTurnEvent::ApprovalResolved {
                                                                         decision_card_id: Some(
@@ -18539,22 +18736,22 @@ impl HarnessProvider for CodexChatProvider {
                                                                     },
                                                                 )
                                                                 .await;
+                                                            }
+                                                            "decline"
                                                         }
-                                                        "decline"
                                                     }
-                                                }
-                                                CodexApprovalWaitOutcome::Interrupted(cmd) => {
-                                                    let _ = bridge
+                                                    CodexApprovalWaitOutcome::Interrupted(cmd) => {
+                                                        let _ = bridge
                                                         .cancel_approval(
                                                             &card_id,
                                                             "cancelled",
                                                             "approval cancelled because turn was interrupted",
                                                         )
                                                         .await;
-                                                    let removed_waiter = pending.take_waiter();
-                                                    drop(pending);
-                                                    if removed_waiter {
-                                                        let _ = event_tx
+                                                        let removed_waiter = pending.take_waiter();
+                                                        drop(pending);
+                                                        if removed_waiter {
+                                                            let _ = event_tx
                                                             .send(ChatTurnEvent::ApprovalResolved {
                                                                 decision_card_id: Some(card_id),
                                                                 approved: false,
@@ -18565,22 +18762,22 @@ impl HarnessProvider for CodexChatProvider {
                                                                 ),
                                                             })
                                                             .await;
+                                                        }
+                                                        interrupt_cmd_during_approval = Some(cmd);
+                                                        "decline"
                                                     }
-                                                    interrupt_cmd_during_approval = Some(cmd);
-                                                    "decline"
-                                                }
-                                                CodexApprovalWaitOutcome::WsClosed(err) => {
-                                                    let _ = bridge
+                                                    CodexApprovalWaitOutcome::WsClosed(err) => {
+                                                        let _ = bridge
                                                         .cancel_approval(
                                                             &card_id,
                                                             "cancelled",
                                                             "approval cancelled because codex websocket closed",
                                                         )
                                                         .await;
-                                                    let removed_waiter = pending.take_waiter();
-                                                    drop(pending);
-                                                    if removed_waiter {
-                                                        let _ = event_tx
+                                                        let removed_waiter = pending.take_waiter();
+                                                        drop(pending);
+                                                        if removed_waiter {
+                                                            let _ = event_tx
                                                             .send(ChatTurnEvent::ApprovalResolved {
                                                                 decision_card_id: Some(card_id),
                                                                 approved: false,
@@ -18591,9 +18788,10 @@ impl HarnessProvider for CodexChatProvider {
                                                                 ),
                                                             })
                                                             .await;
+                                                        }
+                                                        ws_closed_during_approval = Some(err);
+                                                        "decline"
                                                     }
-                                                    ws_closed_during_approval = Some(err);
-                                                    "decline"
                                                 }
                                             }
                                         }
@@ -18619,6 +18817,7 @@ impl HarnessProvider for CodexChatProvider {
                         let mut lease_lost_on_resume = false;
                         if waited_on_approval_bridge
                             && interrupt_cmd_during_approval.is_none()
+                            && !timed_out_during_approval
                             && let Some(ref bridge) = req.approval_bridge
                             && !bridge.on_approval_wait_finished().await
                         {
@@ -18648,6 +18847,32 @@ impl HarnessProvider for CodexChatProvider {
                                 }
                             }
                             break Err(err);
+                        }
+                        if timed_out_during_approval {
+                            if let Some(ref rtid) = remote_turn_id {
+                                next_rpc_id += 1;
+                                let timeout_int = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": next_rpc_id,
+                                    "method": "turn/interrupt",
+                                    "params": {
+                                        "threadId": thread_id,
+                                        "turnId": rtid,
+                                        "reason": "turn timed out",
+                                    }
+                                });
+                                let _ = send_codex_json(
+                                    &mut ws,
+                                    &timeout_int,
+                                    Duration::from_secs(2),
+                                    &secret_refs,
+                                )
+                                .await;
+                            }
+                            break Err(ChatProviderError::Unavailable {
+                                reason: "codex chat turn timed out".to_string(),
+                                retryable: true,
+                            });
                         }
                         if lease_lost_on_resume {
                             if let Some(ref rtid) = remote_turn_id {
@@ -18707,9 +18932,15 @@ impl HarnessProvider for CodexChatProvider {
                                 pending_controls.push_back(int_cmd);
                             }
                         }
-                        if interrupted_during_approval || interrupted_reason.is_some() {
+                        let has_queued_interrupt = pending_controls
+                            .iter()
+                            .any(|c| matches!(c, CodexControlCmd::Interrupt { .. }));
+                        if interrupted_during_approval
+                            || interrupted_reason.is_some()
+                            || has_queued_interrupt
+                        {
                             // Reject any queued Steer commands instead of flushing them after an
-                            // interrupt arrived during the approval pause.
+                            // interrupt arrived before or during the approval pause.
                             let mut kept = VecDeque::new();
                             while let Some(queued_cmd) = pending_controls.pop_front() {
                                 match queued_cmd {
@@ -36229,8 +36460,9 @@ done
                 .contains("codex resumed after approval")
         );
 
-        // 3. Ordinary `/chat` turns (non-comms-room-scoped) must NOT suspend or extend the turn
-        // deadline during an approval wait: approval wait stays capped by `req.timeout`.
+        // 3. Ordinary `/chat` turns (non-comms-room-scoped) ALSO suspend the turn execution
+        // deadline during approval waits, and `approval_timeout: None` waits past `req.timeout`
+        // until the owner approves or rejects.
         let chat_acp_transport = Arc::new(ScriptedAcpTransport::new());
         chat_acp_transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
             let init = rx.recv().await.unwrap();
@@ -36238,10 +36470,11 @@ done
                 .await
                 .unwrap();
             let snew = rx.recv().await.unwrap();
-            tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "acp_chat_cap" } }))
+            tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "acp_chat_indef" } }))
                 .await
                 .unwrap();
-            let _prompt = rx.recv().await.unwrap();
+            let prompt = rx.recv().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(80)).await;
             tx.send(json!({
                 "jsonrpc": "2.0",
                 "id": 9102,
@@ -36260,32 +36493,42 @@ done
             }))
             .await
             .unwrap();
-            let _ = rx.recv().await;
+            let reply = rx.recv().await.unwrap();
+            assert_eq!(
+                reply["result"]["outcome"],
+                json!({ "outcome": "selected", "optionId": "allow" })
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn", "text": "chat acp completed after indefinite approval" }
+            }))
+            .await
+            .unwrap();
         });
         let chat_acp = AcpChatProvider::cursor_local_with_transport(
             AcpHarnessConfig::default(),
             Arc::clone(&chat_acp_transport) as Arc<dyn AcpChatTransport>,
         );
         let mut chat_acp_req =
-            sample_turn_request("t_chat_cap_acp", 1, ChatAutonomyMode::ApprovalRequired);
-        chat_acp_req.timeout = Duration::from_millis(120);
-        chat_acp_req.approval_timeout = Some(Duration::from_secs(5));
+            sample_turn_request("t_chat_indef_acp", 1, ChatAutonomyMode::ApprovalRequired);
+        chat_acp_req.timeout = Duration::from_millis(220);
+        chat_acp_req.approval_timeout = None;
         chat_acp_req.approval_bridge = Some(Arc::new(DelayedApproveBridge {
-            delay: Duration::from_secs(2),
+            delay: Duration::from_millis(320),
         }));
         let (chat_ev_tx, _chat_ev_rx) = mpsc::channel(16);
-        let chat_acp_started = Instant::now();
-        let chat_acp_err = chat_acp
+        let chat_acp_out = chat_acp
             .run_turn(chat_acp_req, chat_ev_tx)
             .await
-            .expect_err("ordinary /chat ACP turn must time out at turn deadline");
+            .expect("ordinary /chat ACP turn must suspend turn budget and wait past req.timeout when approval_timeout is None");
         assert!(
-            chat_acp_started.elapsed() < Duration::from_secs(1),
-            "ordinary /chat ACP approval wait must remain bounded by turn deadline"
-        );
-        assert!(
-            matches!(chat_acp_err, ChatProviderError::Unavailable { .. }),
-            "unexpected ordinary /chat ACP timeout error: {chat_acp_err:?}"
+            chat_acp_out
+                .final_text
+                .as_deref()
+                .unwrap_or("")
+                .contains("chat acp completed after indefinite approval")
         );
 
         let chat_codex_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -36310,7 +36553,7 @@ done
                     }
                     "thread/start" => {
                         ws.send(Message::Text(
-                            json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": { "id": "thr_chat_cap" } } })
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": { "id": "thr_chat_indef" } } })
                                 .to_string()
                                 .into(),
                         ))
@@ -36319,12 +36562,13 @@ done
                     }
                     "turn/start" => {
                         ws.send(Message::Text(
-                            json!({ "jsonrpc": "2.0", "id": id, "result": { "turn": { "id": "turn_chat_cap" } } })
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "turn": { "id": "turn_chat_indef" } } })
                                 .to_string()
                                 .into(),
                         ))
                         .await
                         .unwrap();
+                        tokio::time::sleep(Duration::from_millis(80)).await;
                         ws.send(Message::Text(
                             json!({
                                 "jsonrpc": "2.0",
@@ -36343,6 +36587,29 @@ done
                                 chat_codex_decisions_c.lock().unwrap().push(d.to_string());
                             }
                         }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "item/agentMessage/delta",
+                                "params": { "delta": "chat codex resumed after indefinite approval" }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "turn": { "id": "turn_chat_indef", "status": "completed" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
                         break;
                     }
                     _ => {}
@@ -36353,28 +36620,239 @@ done
             CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{chat_codex_addr}")))
                 .expect("codex chat provider");
         let mut chat_codex_req =
-            sample_turn_request("t_chat_cap_codex", 1, ChatAutonomyMode::ApprovalRequired);
-        chat_codex_req.timeout = Duration::from_millis(120);
-        chat_codex_req.approval_timeout = Some(Duration::from_secs(5));
+            sample_turn_request("t_chat_indef_codex", 1, ChatAutonomyMode::ApprovalRequired);
+        chat_codex_req.timeout = Duration::from_millis(220);
+        chat_codex_req.approval_timeout = None;
         chat_codex_req.approval_bridge = Some(Arc::new(DelayedApproveBridge {
-            delay: Duration::from_secs(2),
+            delay: Duration::from_millis(320),
         }));
         let (chat_codex_ev_tx, _chat_codex_ev_rx) = mpsc::channel(16);
-        let chat_codex_started = Instant::now();
-        let chat_codex_err = chat_codex
+        let chat_codex_out = chat_codex
             .run_turn(chat_codex_req, chat_codex_ev_tx)
             .await
-            .expect_err("ordinary /chat Codex turn must time out at turn deadline");
+            .expect("ordinary /chat Codex turn must suspend turn budget and wait past req.timeout when approval_timeout is None");
         chat_codex_server.await.unwrap();
+        assert_eq!(*chat_codex_decisions.lock().unwrap(), vec!["accept"]);
         assert!(
-            chat_codex_started.elapsed() < Duration::from_secs(1),
-            "ordinary /chat Codex approval wait must remain bounded by turn deadline"
+            chat_codex_out
+                .final_text
+                .as_deref()
+                .unwrap_or("")
+                .contains("chat codex resumed after indefinite approval")
         );
-        assert!(
-            matches!(chat_codex_err, ChatProviderError::Unavailable { .. }),
-            "unexpected ordinary /chat Codex timeout error: {chat_codex_err:?}"
+
+        // 4. Indefinite wait (`approval_timeout: None`) still cancels immediately on
+        // `interrupt_turn` for both ACP and Codex even after waiting past `req.timeout`.
+        struct HoldApprovalBridge {
+            requested: Arc<tokio::sync::Notify>,
+            cancelled: Arc<AtomicBool>,
+            _hold_tx: StdMutex<Option<oneshot::Sender<ChatApprovalDecision>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for HoldApprovalBridge {
+            async fn request_approval(
+                &self,
+                _req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                let card_id = DecisionCardId::new("card_indef_interrupt").unwrap();
+                let (tx, rx) = oneshot::channel();
+                *self._hold_tx.lock().unwrap() = Some(tx);
+                self.requested.notify_one();
+                Some(PendingChatApproval::new(card_id, rx, || true))
+            }
+
+            async fn cancel_approval(
+                &self,
+                _decision_card_id: &DecisionCardId,
+                _resolution: &str,
+                _reason: &str,
+            ) -> CancelApprovalOutcome {
+                self.cancelled.store(true, Ordering::SeqCst);
+                CancelApprovalOutcome::Cancelled
+            }
+        }
+
+        // 4a. ACP indefinite wait + interrupt_turn
+        let int_acp_transport = Arc::new(ScriptedAcpTransport::new());
+        int_acp_transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.unwrap();
+            tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                .await
+                .unwrap();
+            let snew = rx.recv().await.unwrap();
+            tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "acp_indef_int" } }))
+                .await
+                .unwrap();
+            let _prompt = rx.recv().await.unwrap();
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": 9103,
+                "method": "session/request_permission",
+                "params": {
+                    "toolCall": {
+                        "kind": "edit",
+                        "title": "Edit src/lib.rs",
+                        "rawInput": { "path": "src/lib.rs", "content": "fn int() {}" }
+                    },
+                    "options": [
+                        { "optionId": "allow", "kind": "allow_once" },
+                        { "optionId": "reject", "kind": "reject_once" }
+                    ]
+                }
+            }))
+            .await
+            .unwrap();
+            let _ = rx.recv().await;
+            let _ = rx.recv().await;
+        });
+        let int_acp = Arc::new(AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig {
+                cancel_grace: Duration::from_millis(100),
+                ..AcpHarnessConfig::default()
+            },
+            Arc::clone(&int_acp_transport) as Arc<dyn AcpChatTransport>,
+        ));
+        let acp_int_requested = Arc::new(tokio::sync::Notify::new());
+        let acp_int_cancelled = Arc::new(AtomicBool::new(false));
+        let mut int_acp_req =
+            sample_turn_request("t_indef_int_acp", 1, ChatAutonomyMode::ApprovalRequired);
+        int_acp_req.timeout = Duration::from_millis(100);
+        int_acp_req.approval_timeout = None;
+        int_acp_req.approval_bridge = Some(Arc::new(HoldApprovalBridge {
+            requested: Arc::clone(&acp_int_requested),
+            cancelled: Arc::clone(&acp_int_cancelled),
+            _hold_tx: StdMutex::new(None),
+        }));
+        let acp_sid = int_acp_req.session_id.clone();
+        let acp_tid = int_acp_req.turn_id.clone();
+        let (int_acp_tx, _int_acp_rx) = mpsc::channel(16);
+        let int_acp_run = Arc::clone(&int_acp);
+        let acp_task =
+            tokio::spawn(async move { int_acp_run.run_turn(int_acp_req, int_acp_tx).await });
+        acp_int_requested.notified().await;
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        int_acp
+            .interrupt_turn(&acp_sid, &acp_tid, "owner stopped turn")
+            .await
+            .expect("interrupt_turn must succeed while ACP awaits indefinite approval");
+        let acp_int_err = acp_task
+            .await
+            .unwrap()
+            .expect_err("ACP turn must terminate with Interrupted");
+        assert!(matches!(acp_int_err, ChatProviderError::Interrupted { .. }));
+        assert!(acp_int_cancelled.load(Ordering::SeqCst));
+
+        // 4b. Codex indefinite wait + interrupt_turn
+        let int_codex_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let int_codex_addr = int_codex_listener.local_addr().unwrap();
+        let int_codex_server = tokio::spawn(async move {
+            let (stream, _) = int_codex_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                let id = v.get("id").cloned();
+                match v.get("method").and_then(Value::as_str).unwrap_or("") {
+                    "initialize" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "capabilities": {} } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "thread/start" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": { "id": "thr_indef_int" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "turn/start" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "turn": { "id": "turn_indef_int" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 9203,
+                                "method": "item/fileChange/requestApproval",
+                                "params": { "changes": [{ "path": "src/lib.rs" }] }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "turn/interrupt" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "turn": { "id": "turn_indef_int", "status": "interrupted" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let int_codex = Arc::new(
+            CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{int_codex_addr}")))
+                .expect("codex interrupt provider"),
         );
-        assert_eq!(*chat_codex_decisions.lock().unwrap(), vec!["decline"]);
+        let codex_int_requested = Arc::new(tokio::sync::Notify::new());
+        let codex_int_cancelled = Arc::new(AtomicBool::new(false));
+        let mut int_codex_req =
+            sample_turn_request("t_indef_int_codex", 1, ChatAutonomyMode::ApprovalRequired);
+        int_codex_req.timeout = Duration::from_millis(100);
+        int_codex_req.approval_timeout = None;
+        int_codex_req.approval_bridge = Some(Arc::new(HoldApprovalBridge {
+            requested: Arc::clone(&codex_int_requested),
+            cancelled: Arc::clone(&codex_int_cancelled),
+            _hold_tx: StdMutex::new(None),
+        }));
+        let codex_sid = int_codex_req.session_id.clone();
+        let codex_tid = int_codex_req.turn_id.clone();
+        let (int_codex_tx, _int_codex_rx) = mpsc::channel(16);
+        let int_codex_run = Arc::clone(&int_codex);
+        let codex_task =
+            tokio::spawn(async move { int_codex_run.run_turn(int_codex_req, int_codex_tx).await });
+        codex_int_requested.notified().await;
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        int_codex
+            .interrupt_turn(&codex_sid, &codex_tid, "owner stopped codex turn")
+            .await
+            .expect("interrupt_turn must succeed while Codex awaits indefinite approval");
+        let codex_int_err = codex_task
+            .await
+            .unwrap()
+            .expect_err("Codex turn must terminate with Interrupted");
+        int_codex_server.await.unwrap();
+        assert!(matches!(
+            codex_int_err,
+            ChatProviderError::Interrupted { .. }
+        ));
+        assert!(codex_int_cancelled.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
@@ -45321,6 +45799,735 @@ done
                 "bound personal ApprovalRequired must auto-approve non-git read-only commands and escalate git"
             );
             assert_eq!(bridge_reqs.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_and_acp_pre_received_interrupt_declines_without_entering_approval_wait() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct PanicOnRequestBridge {
+            request_count: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl ChatApprovalBridge for PanicOnRequestBridge {
+            async fn request_approval(
+                &self,
+                _req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.request_count.fetch_add(1, Ordering::SeqCst);
+                let (_tx, rx) = oneshot::channel();
+                Some(PendingChatApproval::new(
+                    DecisionCardId::new("card_should_never_create").unwrap(),
+                    rx,
+                    || false,
+                ))
+            }
+        }
+
+        // 1a. Codex race (post-`turn/start`): `interrupt_turn` arrives BEFORE
+        //     `item/commandExecution/requestApproval` (with `approval_timeout: None`).
+        //     Codex must NOT register an approval card, immediately send `"decline"`, and finish
+        //     cleanly as `Interrupted`.
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let turn_started_notify = Arc::new(tokio::sync::Notify::new());
+            let turn_started_c = Arc::clone(&turn_started_notify);
+            let observed_decision = Arc::new(StdMutex::new(None::<String>));
+            let observed_decision_c = Arc::clone(&observed_decision);
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                    let v: Value = serde_json::from_str(&txt).unwrap();
+                    let id = v.get("id").cloned();
+                    match v.get("method").and_then(Value::as_str) {
+                        Some("initialize") => {
+                            ws.send(Message::Text(
+                                json!({ "jsonrpc": "2.0", "id": id, "result": { "capabilities": {} } })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        Some("thread/start") => {
+                            ws.send(Message::Text(
+                                json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": { "id": "thr_pre_int" } } })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        Some("turn/start") => {
+                            ws.send(Message::Text(
+                                json!({ "jsonrpc": "2.0", "id": id, "result": { "turn": { "id": "turn_pre_int" } } })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            turn_started_c.notify_one();
+                        }
+                        Some("turn/interrupt") => {
+                            // Emit approval request AFTER receiving turn/interrupt and BEFORE
+                            // completing the interrupted turn (reproducing the exact race!).
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 9401,
+                                    "method": "item/commandExecution/requestApproval",
+                                    "params": {
+                                        "kind": "command",
+                                        "threadId": "thr_pre_int",
+                                        "turnId": "turn_pre_int",
+                                        "command": "rm -rf ./scratch"
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            // Wait for client's immediate `"decline"` reply.
+                            if let Some(Ok(Message::Text(reply_txt))) = ws.next().await {
+                                let reply: Value = serde_json::from_str(&reply_txt).unwrap();
+                                *observed_decision_c.lock().unwrap() = reply["result"]["decision"]
+                                    .as_str()
+                                    .map(ToString::to_string);
+                            }
+                            ws.send(Message::Text(
+                                json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "turn/completed",
+                                    "params": { "turn": { "id": "turn_pre_int", "status": "interrupted" } }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let codex = Arc::new(
+                CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{addr}")))
+                    .expect("codex provider"),
+            );
+            let request_count = Arc::new(AtomicUsize::new(0));
+            let mut req =
+                sample_turn_request("t_codex_pre_int", 1, ChatAutonomyMode::ApprovalRequired);
+            req.approval_timeout = None;
+            req.approval_bridge = Some(Arc::new(PanicOnRequestBridge {
+                request_count: Arc::clone(&request_count),
+            }));
+            let sid = req.session_id.clone();
+            let tid = req.turn_id.clone();
+            let (ev_tx, _ev_rx) = mpsc::channel(16);
+            let codex_run = Arc::clone(&codex);
+            let turn_task = tokio::spawn(async move { codex_run.run_turn(req, ev_tx).await });
+
+            turn_started_notify.notified().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            codex
+                .interrupt_turn(&sid, &tid, "owner stopped before approval")
+                .await
+                .expect("interrupt_turn succeeds");
+
+            let err = tokio::time::timeout(Duration::from_secs(3), turn_task)
+                .await
+                .expect(
+                    "Codex must NOT hang in indefinite approval wait after pre-received interrupt",
+                )
+                .unwrap()
+                .expect_err("Codex turn must finish with Interrupted");
+            server.await.unwrap();
+
+            assert!(matches!(err, ChatProviderError::Interrupted { .. }));
+            assert_eq!(
+                request_count.load(Ordering::SeqCst),
+                0,
+                "must NOT register any approval card once interrupt was already received"
+            );
+            assert_eq!(
+                observed_decision.lock().unwrap().as_deref(),
+                Some("decline"),
+                "Codex must immediately send decline to requestApproval"
+            );
+        }
+
+        // 1b. Codex race (pre-`turn/start` response): `Interrupt` is queued in `pending_controls`
+        //     before `remote_turn_id` is known, then `item/commandExecution/requestApproval`
+        //     arrives before `turn/start` response. Must decline immediately without creating an
+        //     approval card, then dispatch `turn/interrupt` once `turn/start` resolves.
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let turn_start_seen = Arc::new(tokio::sync::Notify::new());
+            let turn_start_seen_c = Arc::clone(&turn_start_seen);
+            let proceed_after_int = Arc::new(tokio::sync::Notify::new());
+            let proceed_after_int_c = Arc::clone(&proceed_after_int);
+            let observed_decision = Arc::new(StdMutex::new(None::<String>));
+            let observed_decision_c = Arc::clone(&observed_decision);
+            let interrupt_dispatched = Arc::new(AtomicBool::new(false));
+            let interrupt_dispatched_c = Arc::clone(&interrupt_dispatched);
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                    let v: Value = serde_json::from_str(&txt).unwrap();
+                    let id = v.get("id").cloned();
+                    match v.get("method").and_then(Value::as_str) {
+                        Some("initialize") => {
+                            ws.send(Message::Text(
+                                json!({ "jsonrpc": "2.0", "id": id, "result": { "capabilities": {} } })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        Some("thread/start") => {
+                            ws.send(Message::Text(
+                                json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": { "id": "thr_pending_int" } } })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        Some("turn/start") => {
+                            let turn_start_id = id;
+                            turn_start_seen_c.notify_one();
+                            // Wait until the client has queued `Interrupt` into `pending_controls`.
+                            proceed_after_int_c.notified().await;
+                            // Send approval request BEFORE `turn/start` response!
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 9402,
+                                    "method": "item/commandExecution/requestApproval",
+                                    "params": {
+                                        "kind": "command",
+                                        "threadId": "thr_pending_int",
+                                        "command": "rm -rf ./scratch"
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            // Expect immediate `"decline"` reply.
+                            if let Some(Ok(Message::Text(reply_txt))) = ws.next().await {
+                                let reply: Value = serde_json::from_str(&reply_txt).unwrap();
+                                *observed_decision_c.lock().unwrap() = reply["result"]["decision"]
+                                    .as_str()
+                                    .map(ToString::to_string);
+                            }
+                            // Now send `turn/start` response so queued `Interrupt` is dispatched.
+                            ws.send(Message::Text(
+                                json!({ "jsonrpc": "2.0", "id": turn_start_id, "result": { "turn": { "id": "turn_pending_int" } } })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        Some("turn/interrupt") => {
+                            interrupt_dispatched_c.store(true, Ordering::SeqCst);
+                            ws.send(Message::Text(
+                                json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "turn/completed",
+                                    "params": { "turn": { "id": "turn_pending_int", "status": "interrupted" } }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let codex = Arc::new(
+                CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{addr}")))
+                    .expect("codex provider"),
+            );
+            let request_count = Arc::new(AtomicUsize::new(0));
+            let mut req =
+                sample_turn_request("t_codex_pending_int", 1, ChatAutonomyMode::ApprovalRequired);
+            req.approval_timeout = None;
+            req.approval_bridge = Some(Arc::new(PanicOnRequestBridge {
+                request_count: Arc::clone(&request_count),
+            }));
+            let sid = req.session_id.clone();
+            let tid = req.turn_id.clone();
+            let (ev_tx, _ev_rx) = mpsc::channel(16);
+            let codex_run = Arc::clone(&codex);
+            let turn_task = tokio::spawn(async move { codex_run.run_turn(req, ev_tx).await });
+
+            turn_start_seen.notified().await;
+            let codex_int = Arc::clone(&codex);
+            let sid_c = sid.clone();
+            let tid_c = tid.clone();
+            let int_task = tokio::spawn(async move {
+                codex_int
+                    .interrupt_turn(&sid_c, &tid_c, "owner stopped before turn/start ack")
+                    .await
+            });
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            proceed_after_int.notify_one();
+
+            int_task
+                .await
+                .unwrap()
+                .expect("queued interrupt_turn ack succeeds");
+            let err = tokio::time::timeout(Duration::from_secs(3), turn_task)
+                .await
+                .expect("Codex must NOT hang with pending Interrupt in pending_controls")
+                .unwrap()
+                .expect_err("Codex turn must finish with Interrupted");
+            server.await.unwrap();
+
+            assert!(matches!(err, ChatProviderError::Interrupted { .. }));
+            assert_eq!(request_count.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                observed_decision.lock().unwrap().as_deref(),
+                Some("decline")
+            );
+            assert!(interrupt_dispatched.load(Ordering::SeqCst));
+        }
+
+        // 2. ACP race: `cancel_rx` becomes set while a permission request is already in-flight
+        //    (buffered behind an earlier approval). ACP must NOT register a second approval card,
+        //    immediately reply with `reject_once`, and run `graceful_acp_cancel`.
+        {
+            struct ApproveFirstThenPanicBridge {
+                request_count: Arc<AtomicUsize>,
+                first_entered: Arc<tokio::sync::Notify>,
+                release_first: Arc<StdMutex<Option<oneshot::Sender<ChatApprovalDecision>>>>,
+            }
+
+            #[async_trait]
+            impl ChatApprovalBridge for ApproveFirstThenPanicBridge {
+                async fn request_approval(
+                    &self,
+                    _req: ChatApprovalRequest,
+                ) -> Option<PendingChatApproval> {
+                    let n = self.request_count.fetch_add(1, Ordering::SeqCst);
+                    let (tx, rx) = oneshot::channel();
+                    if n == 0 {
+                        *self.release_first.lock().unwrap() = Some(tx);
+                        self.first_entered.notify_one();
+                    }
+                    Some(PendingChatApproval::new(
+                        DecisionCardId::new(format!("card_acp_race_{n}")).unwrap(),
+                        rx,
+                        || false,
+                    ))
+                }
+            }
+
+            let transport = Arc::new(ScriptedAcpTransport::new());
+            let observed_second_outcome = Arc::new(StdMutex::new(None::<String>));
+            let observed_second_c = Arc::clone(&observed_second_outcome);
+            let saw_cancel = Arc::new(AtomicBool::new(false));
+            let saw_cancel_c = Arc::clone(&saw_cancel);
+            let buffered_sent = Arc::new(tokio::sync::Notify::new());
+            let buffered_sent_c = Arc::clone(&buffered_sent);
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let observed_second_c = Arc::clone(&observed_second_c);
+                let saw_cancel_c = Arc::clone(&saw_cancel_c);
+                let buffered_sent_c = Arc::clone(&buffered_sent_c);
+                async move {
+                    let init = rx.recv().await.unwrap();
+                    tx.send(json!({"jsonrpc": "2.0", "id": init["id"], "result": {"protocolVersion": 1}})).await.unwrap();
+                    let snew = rx.recv().await.unwrap();
+                    tx.send(json!({"jsonrpc": "2.0", "id": snew["id"], "result": {"sessionId": "acp_pre_int"}})).await.unwrap();
+                    let _prompt = rx.recv().await.unwrap();
+                    // Send permission #1 and immediately enqueue permission #2 so #2 gets
+                    // buffered while #1 is awaiting approval.
+                    for perm_id in [701, 702] {
+                        tx.send(json!({
+                            "jsonrpc": "2.0",
+                            "id": perm_id,
+                            "method": "session/request_permission",
+                            "params": {
+                                "sessionId": "acp_pre_int",
+                                "toolCall": {
+                                    "name": "run_command",
+                                    "kind": "execute",
+                                    "title": "rm -rf ./tmp",
+                                    "rawInput": { "CommandLine": "rm -rf ./tmp" }
+                                },
+                                "options": [
+                                    { "optionId": "allow_once", "kind": "allow_once" },
+                                    { "optionId": "reject_once", "kind": "reject_once" }
+                                ]
+                            }
+                        })).await.unwrap();
+                    }
+                    buffered_sent_c.notify_one();
+                    while let Some(msg) = rx.recv().await {
+                        if msg.get("id").and_then(Value::as_u64) == Some(702) {
+                            *observed_second_c.lock().unwrap() = msg["result"]["outcome"]
+                                ["optionId"]
+                                .as_str()
+                                .map(ToString::to_string);
+                        }
+                        if msg.get("method").and_then(Value::as_str) == Some("session/cancel") {
+                            saw_cancel_c.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let acp = Arc::new(AcpChatProvider::with_transport(
+                RuntimeKind::Antigravity,
+                AcpHarnessConfig {
+                    cancel_grace: Duration::from_millis(50),
+                    ..AcpHarnessConfig::default()
+                },
+                transport,
+            ));
+            let request_count = Arc::new(AtomicUsize::new(0));
+            let first_entered = Arc::new(tokio::sync::Notify::new());
+            let release_first = Arc::new(StdMutex::new(None));
+            let mut req =
+                sample_turn_request("t_acp_pre_int", 1, ChatAutonomyMode::ApprovalRequired);
+            req.approval_timeout = None;
+            req.approval_bridge = Some(Arc::new(ApproveFirstThenPanicBridge {
+                request_count: Arc::clone(&request_count),
+                first_entered: Arc::clone(&first_entered),
+                release_first: Arc::clone(&release_first),
+            }));
+            let sid = req.session_id.clone();
+            let tid = req.turn_id.clone();
+            let (ev_tx, _ev_rx) = mpsc::channel(16);
+            let acp_run = Arc::clone(&acp);
+            let turn_task = tokio::spawn(async move { acp_run.run_turn(req, ev_tx).await });
+
+            first_entered.notified().await;
+            buffered_sent.notified().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            // Trigger interrupt so `cancel_rx` is set before permission #2 can ever register.
+            acp.interrupt_turn(&sid, &tid, "owner stopped acp")
+                .await
+                .expect("acp interrupt succeeds");
+            if let Some(tx) = release_first.lock().unwrap().take() {
+                let _ = tx.send(ChatApprovalDecision::Approved {
+                    decision_card_id: DecisionCardId::new("card_acp_race_0").unwrap(),
+                    resolution: "approved".to_string(),
+                });
+            }
+
+            let err = tokio::time::timeout(Duration::from_secs(3), turn_task)
+                .await
+                .expect("ACP must NOT hang on buffered permission after cancel")
+                .unwrap()
+                .expect_err("ACP turn must terminate with Interrupted");
+            assert!(matches!(err, ChatProviderError::Interrupted { .. }));
+            assert_eq!(
+                request_count.load(Ordering::SeqCst),
+                1,
+                "permission #2 must NOT register an approval card once cancel_rx is set"
+            );
+            assert!(saw_cancel.load(Ordering::SeqCst));
+            // If #1 completed before cancel was observed, #2 must have received `reject_once`.
+            if let Some(opt) = observed_second_outcome.lock().unwrap().as_deref() {
+                assert_eq!(opt, "reject_once");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_remaining_turn_budget_at_approval_registration_fails_closed_for_acp_and_codex() {
+        struct SlowRegisterBridge {
+            delay: Duration,
+            cancelled: Arc<AtomicBool>,
+            cancel_resolution: Arc<StdMutex<Option<String>>>,
+            _hold_tx: StdMutex<Option<oneshot::Sender<ChatApprovalDecision>>>,
+        }
+
+        #[async_trait]
+        impl ChatApprovalBridge for SlowRegisterBridge {
+            async fn request_approval(
+                &self,
+                _req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                tokio::time::sleep(self.delay).await;
+                let (tx, rx) = oneshot::channel();
+                *self._hold_tx.lock().unwrap() = Some(tx);
+                Some(PendingChatApproval::new(
+                    DecisionCardId::new("card_zero_budget").unwrap(),
+                    rx,
+                    || true,
+                ))
+            }
+
+            async fn cancel_approval(
+                &self,
+                _decision_card_id: &DecisionCardId,
+                resolution: &str,
+                _reason: &str,
+            ) -> CancelApprovalOutcome {
+                self.cancelled.store(true, Ordering::SeqCst);
+                *self.cancel_resolution.lock().unwrap() = Some(resolution.to_string());
+                CancelApprovalOutcome::Cancelled
+            }
+        }
+
+        // 1. ACP: turn timeout expires while `request_approval` is registering, with
+        //    `approval_timeout: None`. Must cancel card with `"timed_out"`, send `reject_once`,
+        //    emit `ApprovalResolved(timed_out)`, and return timeout error instead of waiting!
+        {
+            let transport = Arc::new(ScriptedAcpTransport::new());
+            let (outcome_tx, outcome_rx) = oneshot::channel::<Option<String>>();
+            let outcome_tx = Arc::new(StdMutex::new(Some(outcome_tx)));
+            let outcome_tx_c = Arc::clone(&outcome_tx);
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let outcome_tx_c = Arc::clone(&outcome_tx_c);
+                async move {
+                    let init = rx.recv().await.unwrap();
+                    tx.send(json!({"jsonrpc": "2.0", "id": init["id"], "result": {"protocolVersion": 1}})).await.unwrap();
+                    let snew = rx.recv().await.unwrap();
+                    tx.send(json!({"jsonrpc": "2.0", "id": snew["id"], "result": {"sessionId": "acp_zero_budget"}})).await.unwrap();
+                    let _prompt = rx.recv().await.unwrap();
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 8801,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "acp_zero_budget",
+                            "toolCall": {
+                                "name": "run_command",
+                                "kind": "execute",
+                                "title": "cargo publish",
+                                "rawInput": { "CommandLine": "cargo publish" }
+                            },
+                            "options": [
+                                { "optionId": "allow_once", "kind": "allow_once" },
+                                { "optionId": "reject_once", "kind": "reject_once" }
+                            ]
+                        }
+                    })).await.unwrap();
+                    while let Some(msg) = rx.recv().await {
+                        if msg.get("id").and_then(Value::as_u64) == Some(8801) {
+                            let opt = msg["result"]["outcome"]["optionId"]
+                                .as_str()
+                                .map(ToString::to_string);
+                            if let Some(otx) = outcome_tx_c.lock().unwrap().take() {
+                                let _ = otx.send(opt);
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let acp = AcpChatProvider::with_transport(
+                RuntimeKind::Antigravity,
+                AcpHarnessConfig::default(),
+                transport,
+            );
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let cancel_resolution = Arc::new(StdMutex::new(None));
+            let mut req =
+                sample_turn_request("t_acp_zero_budget", 1, ChatAutonomyMode::ApprovalRequired);
+            req.timeout = Duration::from_millis(250);
+            req.approval_timeout = None;
+            req.approval_bridge = Some(Arc::new(SlowRegisterBridge {
+                delay: Duration::from_millis(320),
+                cancelled: Arc::clone(&cancelled),
+                cancel_resolution: Arc::clone(&cancel_resolution),
+                _hold_tx: StdMutex::new(None),
+            }));
+            let (ev_tx, mut ev_rx) = mpsc::channel(16);
+            let err = tokio::time::timeout(Duration::from_secs(3), acp.run_turn(req, ev_tx))
+                .await
+                .expect("ACP must fail closed instead of waiting indefinitely with zero budget")
+                .expect_err("ACP must return timeout error");
+
+            assert!(
+                matches!(err, ChatProviderError::Unavailable { ref reason, .. } if reason.contains("timed out")),
+                "expected timeout error, got: {err:?}"
+            );
+            assert!(cancelled.load(Ordering::SeqCst));
+            assert_eq!(
+                cancel_resolution.lock().unwrap().as_deref(),
+                Some("timed_out")
+            );
+            let observed_outcome = tokio::time::timeout(Duration::from_secs(1), outcome_rx)
+                .await
+                .expect("mock ACP transport must observe reject_once reply")
+                .expect("outcome channel");
+            assert_eq!(observed_outcome.as_deref(), Some("reject_once"));
+            let mut saw_timed_out_event = false;
+            while let Ok(ev) = ev_rx.try_recv() {
+                if matches!(
+                    ev,
+                    ChatTurnEvent::ApprovalResolved {
+                        approved: false,
+                        ref resolution,
+                        ..
+                    } if resolution == "timed_out"
+                ) {
+                    saw_timed_out_event = true;
+                }
+            }
+            assert!(
+                saw_timed_out_event,
+                "ACP must emit ApprovalResolved(timed_out) when cancelling zero-budget approval"
+            );
+        }
+
+        // 2. Codex: turn timeout expires while `request_approval` is registering, with
+        //    `approval_timeout: None`. Must cancel card with `"timed_out"`, send `"decline"`,
+        //    emit `ApprovalResolved(timed_out)`, and terminate with timeout error!
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let observed_decision = Arc::new(StdMutex::new(None::<String>));
+            let observed_decision_c = Arc::clone(&observed_decision);
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                    let v: Value = serde_json::from_str(&txt).unwrap();
+                    let id = v.get("id").cloned();
+                    match v.get("method").and_then(Value::as_str) {
+                        Some("initialize") => {
+                            ws.send(Message::Text(
+                                json!({ "jsonrpc": "2.0", "id": id, "result": { "capabilities": {} } })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        Some("thread/start") => {
+                            ws.send(Message::Text(
+                                json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": { "id": "thr_zero_budget" } } })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        Some("turn/start") => {
+                            ws.send(Message::Text(
+                                json!({ "jsonrpc": "2.0", "id": id, "result": { "turn": { "id": "turn_zero_budget" } } })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 8802,
+                                    "method": "item/commandExecution/requestApproval",
+                                    "params": {
+                                        "kind": "command",
+                                        "threadId": "thr_zero_budget",
+                                        "turnId": "turn_zero_budget",
+                                        "command": "cargo publish"
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        None if v.get("id").and_then(Value::as_u64) == Some(8802) => {
+                            *observed_decision_c.lock().unwrap() =
+                                v["result"]["decision"].as_str().map(ToString::to_string);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let codex = CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{addr}")))
+                .expect("codex provider");
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let cancel_resolution = Arc::new(StdMutex::new(None));
+            let mut req =
+                sample_turn_request("t_codex_zero_budget", 1, ChatAutonomyMode::ApprovalRequired);
+            req.timeout = Duration::from_millis(250);
+            req.approval_timeout = None;
+            req.approval_bridge = Some(Arc::new(SlowRegisterBridge {
+                delay: Duration::from_millis(320),
+                cancelled: Arc::clone(&cancelled),
+                cancel_resolution: Arc::clone(&cancel_resolution),
+                _hold_tx: StdMutex::new(None),
+            }));
+            let (ev_tx, mut ev_rx) = mpsc::channel(16);
+            let err = tokio::time::timeout(Duration::from_secs(3), codex.run_turn(req, ev_tx))
+                .await
+                .expect("Codex must fail closed instead of waiting indefinitely with zero budget")
+                .expect_err("Codex must return timeout error");
+            server.await.unwrap();
+
+            assert!(
+                matches!(err, ChatProviderError::Unavailable { ref reason, .. } if reason.contains("timed out")),
+                "expected timeout error, got: {err:?}"
+            );
+            assert!(cancelled.load(Ordering::SeqCst));
+            assert_eq!(
+                cancel_resolution.lock().unwrap().as_deref(),
+                Some("timed_out")
+            );
+            assert_eq!(
+                observed_decision.lock().unwrap().as_deref(),
+                Some("decline")
+            );
+            let mut saw_timed_out_event = false;
+            while let Ok(ev) = ev_rx.try_recv() {
+                if matches!(
+                    ev,
+                    ChatTurnEvent::ApprovalResolved {
+                        approved: false,
+                        ref resolution,
+                        ..
+                    } if resolution == "timed_out"
+                ) {
+                    saw_timed_out_event = true;
+                }
+            }
+            assert!(
+                saw_timed_out_event,
+                "Codex must emit ApprovalResolved(timed_out) when cancelling zero-budget approval"
+            );
         }
     }
 }

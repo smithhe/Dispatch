@@ -170,6 +170,15 @@ pub trait WorkerTokenStore: Send + Sync {
         revoked_at: DateTime<Utc>,
     ) -> Result<bool, AuthStoreError>;
 
+    /// Monotonically extends `expires_at` (`GREATEST(expires_at, new_expires_at)`) for an active
+    /// (non-revoked) worker token. Returns `Ok(true)` if an active token matched and `Ok(false)`
+    /// if the token does not exist or has already been revoked. NEVER un-revokes a revoked token.
+    async fn extend_expiry(
+        &self,
+        token_id: &CredentialId,
+        new_expires_at: DateTime<Utc>,
+    ) -> Result<bool, AuthStoreError>;
+
     async fn revoke_for_agent(
         &self,
         org_id: &OrgId,
@@ -303,6 +312,24 @@ impl WorkerTokenStore for InMemoryWorkerTokenStore {
             _ => return Ok(false),
         };
         guard.by_hash.remove(&token_hash);
+        Ok(true)
+    }
+
+    async fn extend_expiry(
+        &self,
+        token_id: &CredentialId,
+        new_expires_at: DateTime<Utc>,
+    ) -> Result<bool, AuthStoreError> {
+        let mut guard = self.inner.write().await;
+        let Some(record) = guard.by_id.get_mut(token_id) else {
+            return Ok(false);
+        };
+        if record.revoked_at.is_some() {
+            return Ok(false);
+        }
+        if new_expires_at > record.expires_at {
+            record.expires_at = new_expires_at;
+        }
         Ok(true)
     }
 

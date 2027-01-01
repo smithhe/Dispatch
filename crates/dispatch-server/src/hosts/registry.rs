@@ -8,14 +8,14 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use dispatch_core::{ActionType, ChatTurnId, DecisionCardId, HostId, OrgId};
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::timeout;
 
 use crate::auth::crypto::generate_public_id;
@@ -387,7 +387,7 @@ impl HostRegistry {
         payload: HostRpcRequest,
         rpc_timeout: Duration,
     ) -> Result<HostRpcResponse, HostRegistryError> {
-        self.call_rpc_inner(host_id, None, payload, rpc_timeout)
+        self.call_rpc_inner(host_id, None, payload, rpc_timeout, None)
             .await
     }
 
@@ -400,8 +400,36 @@ impl HostRegistry {
         payload: HostRpcRequest,
         rpc_timeout: Duration,
     ) -> Result<HostRpcResponse, HostRegistryError> {
-        self.call_rpc_inner(host_id, Some(expected_connection_id), payload, rpc_timeout)
-            .await
+        self.call_rpc_inner(
+            host_id,
+            Some(expected_connection_id),
+            payload,
+            rpc_timeout,
+            None,
+        )
+        .await
+    }
+
+    /// Dispatches a typed RPC request pinned to `expected_connection_id` whose `rpc_timeout`
+    /// countdown suspends whenever `paused_count > 0` (for example while mid-turn owner approvals
+    /// are awaiting human action), while still waking immediately on RPC completion or disconnect.
+    pub async fn call_rpc_on_connection_pausable(
+        &self,
+        host_id: &HostId,
+        expected_connection_id: u64,
+        payload: HostRpcRequest,
+        rpc_timeout: Duration,
+        paused_count: Arc<AtomicUsize>,
+        pause_notify: Arc<Notify>,
+    ) -> Result<HostRpcResponse, HostRegistryError> {
+        self.call_rpc_inner(
+            host_id,
+            Some(expected_connection_id),
+            payload,
+            rpc_timeout,
+            Some((paused_count, pause_notify)),
+        )
+        .await
     }
 
     async fn call_rpc_inner(
@@ -410,6 +438,7 @@ impl HostRegistry {
         expected_connection_id: Option<u64>,
         payload: HostRpcRequest,
         rpc_timeout: Duration,
+        pause_state: Option<(Arc<AtomicUsize>, Arc<Notify>)>,
     ) -> Result<HostRpcResponse, HostRegistryError> {
         let request_id = generate_public_id("hrpc_", 12)
             .map_err(|_| HostRegistryError::Transport("CSPRNG unavailable".to_string()))?;
@@ -425,7 +454,7 @@ impl HostRegistry {
             )));
         }
 
-        let (resp_tx, resp_rx) = oneshot::channel();
+        let (resp_tx, mut resp_rx) = oneshot::channel();
         let (connection_id, outbound_tx) = {
             let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(conn) = map.get_mut(host_id) else {
@@ -452,10 +481,64 @@ impl HostRegistry {
             return Err(HostRegistryError::HostOffline);
         }
 
-        match timeout(rpc_timeout, resp_rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(HostRegistryError::HostOffline),
-            Err(_) => Err(HostRegistryError::Timeout),
+        let Some((paused_count, pause_notify)) = pause_state else {
+            return match timeout(rpc_timeout, resp_rx).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => Err(HostRegistryError::HostOffline),
+                Err(_) => Err(HostRegistryError::Timeout),
+            };
+        };
+
+        let mut remaining = rpc_timeout;
+        loop {
+            // Enable `notified` BEFORE inspecting `paused_count` so concurrent transitions can
+            // never slip past between the atomic load and the `select!`.
+            let notified = pause_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if paused_count.load(Ordering::SeqCst) > 0 {
+                tokio::select! {
+                    biased;
+                    res = &mut resp_rx => {
+                        return match res {
+                            Ok(result) => result,
+                            Err(_) => Err(HostRegistryError::HostOffline),
+                        };
+                    }
+                    _ = &mut notified => {
+                        continue;
+                    }
+                }
+            }
+
+            if remaining.is_zero() {
+                return Err(HostRegistryError::Timeout);
+            }
+
+            let started = tokio::time::Instant::now();
+            let sleep = tokio::time::sleep(remaining);
+            tokio::pin!(sleep);
+            tokio::select! {
+                biased;
+                res = &mut resp_rx => {
+                    return match res {
+                        Ok(result) => result,
+                        Err(_) => Err(HostRegistryError::HostOffline),
+                    };
+                }
+                _ = &mut notified => {
+                    remaining = remaining.saturating_sub(started.elapsed());
+                    continue;
+                }
+                _ = &mut sleep => {
+                    if paused_count.load(Ordering::SeqCst) > 0 {
+                        remaining = Duration::ZERO;
+                        continue;
+                    }
+                    return Err(HostRegistryError::Timeout);
+                }
+            }
         }
     }
 

@@ -7053,6 +7053,34 @@ async fn comms_room_approval_bridge_supports_inline_inbox_and_fail_closed_resolu
         "product-scoped room approval must be backed_by_inbox"
     );
 
+    // Room list and room detail must immediately project `pending_approval_count == 1`.
+    let (st, list_pending_1) = json_request(
+        &app,
+        Method::GET,
+        "/api/v1/comms/rooms",
+        &owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let listed_room_1 = list_pending_1["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == room_id.as_str())
+        .expect("room must appear in list");
+    assert_eq!(listed_room_1["pending_approval_count"], 1);
+    let (st, detail_pending_1) = json_request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/comms/rooms/{room_id}"),
+        &owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(detail_pending_1["room"]["pending_approval_count"], 1);
+
     // Verify Decision Inbox surfaces the card with `comms_room_id` so InboxView shows Open Agent Room.
     let (st, inbox_list) =
         json_request(&app, Method::GET, "/api/v1/inbox", &owner_bearer, None).await;
@@ -7079,6 +7107,22 @@ async fn comms_room_approval_bridge_supports_inline_inbox_and_fail_closed_resolu
     assert_eq!(resolved_1["approved"], true);
 
     wait_for_turn_completed(&backend, &org_id, &room_id, &turn1_id).await;
+    let (st, list_after_approve) = json_request(
+        &app,
+        Method::GET,
+        "/api/v1/comms/rooms",
+        &owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let listed_after_approve = list_after_approve["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == room_id.as_str())
+        .unwrap();
+    assert_eq!(listed_after_approve["pending_approval_count"], 0);
     let msgs_1 = backend
         .list_comms_messages(&org_id, &room_id)
         .await
@@ -7124,6 +7168,17 @@ async fn comms_room_approval_bridge_supports_inline_inbox_and_fail_closed_resolu
     let (req_seq_2, card2_id, _) =
         wait_for_approval_requested(&backend, &org_id, &room_id, latest_seq_1).await;
 
+    let (st, detail_pending_2) = json_request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/comms/rooms/{room_id}"),
+        &owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(detail_pending_2["room"]["pending_approval_count"], 1);
+
     let (st, resolved_2) = json_request(
         &app,
         Method::POST,
@@ -7136,6 +7191,16 @@ async fn comms_room_approval_bridge_supports_inline_inbox_and_fail_closed_resolu
     assert_eq!(resolved_2["approved"], false);
 
     wait_for_turn_completed(&backend, &org_id, &room_id, &turn2_id).await;
+    let (st, detail_after_reject) = json_request(
+        &app,
+        Method::GET,
+        &format!("/api/v1/comms/rooms/{room_id}"),
+        &owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(detail_after_reject["room"]["pending_approval_count"], 0);
     let msgs_2 = backend
         .list_comms_messages(&org_id, &room_id)
         .await
@@ -12327,4 +12392,258 @@ async fn answer_card_backed_question_returns_error_when_room_delivery_fails() {
         !events.iter().any(|ev| ev.event_type == "question_answered"),
         "failed delivery must not emit a false question_answered event: {events:?}"
     );
+}
+
+#[tokio::test]
+async fn comms_room_pending_approval_count_handles_distinct_cards_interrupts_closed_rooms_and_dead_turns()
+ {
+    use dispatch_core::{CommsMessageSenderKind, CommsTurnStatus, RoomMessageId};
+    use dispatch_server::owner::backend::{
+        AppendCommsEventInput, AppendCommsMessageInput, CompleteCommsTurnInput,
+        EnqueueCommsTurnInput,
+    };
+
+    let h = setup_comms_harness().await;
+    let backend = h.state.owner.backend();
+
+    // Create two rooms: one active room and one room we will close.
+    let (st, r1_body) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &h.owner_bearer,
+        Some(json!({
+            "title": "Badge Projection Active Room",
+            "participant_agent_ids": [h.lead_a_id.as_str(), h.ic_a1_id.as_str()],
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "r1={r1_body}");
+    let room_active = RoomId::new(r1_body["room"]["id"].as_str().unwrap()).unwrap();
+    assert_eq!(r1_body["room"]["pending_approval_count"], 0);
+
+    let (st, r2_body) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &h.owner_bearer,
+        Some(json!({
+            "title": "Badge Projection Closed Room",
+            "participant_agent_ids": [h.lead_a_id.as_str(), h.ic_a1_id.as_str()],
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "r2={r2_body}");
+    let room_closed = RoomId::new(r2_body["room"]["id"].as_str().unwrap()).unwrap();
+
+    // Seed an active running turn and a failed turn in `room_active`.
+    let msg_id = RoomMessageId::new("rmsg_badge_seed_1").unwrap();
+    backend
+        .append_comms_message(&AppendCommsMessageInput {
+            id: msg_id.clone(),
+            org_id: h.org_id.clone(),
+            room_id: room_active.clone(),
+            sender_kind: CommsMessageSenderKind::Owner,
+            sender_agent_id: None,
+            turn_id: None,
+            content: "Trigger turn".to_string(),
+            mentioned_agent_ids: vec![h.ic_a1_id.clone()],
+            model: None,
+            tool_summary_json: None,
+            resume_from_owner_input: false,
+            expected_escalation_card_id: None,
+            require_no_escalation_card: false,
+            allow_non_active_for_close: false,
+            delivery_events: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let dead_turn_id = RoomTurnId::new("rturn_badge_failed").unwrap();
+    let live_turn_id = RoomTurnId::new("rturn_badge_running").unwrap();
+    backend
+        .enqueue_comms_turns(&[
+            EnqueueCommsTurnInput {
+                id: dead_turn_id.clone(),
+                org_id: h.org_id.clone(),
+                room_id: room_active.clone(),
+                target_agent_id: h.ic_a1_id.clone(),
+                triggered_by_message_id: msg_id.clone(),
+            },
+            EnqueueCommsTurnInput {
+                id: live_turn_id.clone(),
+                org_id: h.org_id.clone(),
+                room_id: room_active.clone(),
+                target_agent_id: h.ic_a1_id.clone(),
+                triggered_by_message_id: msg_id.clone(),
+            },
+        ])
+        .await
+        .unwrap();
+    let _ = backend
+        .claim_next_queued_comms_turn(&h.org_id, &room_active)
+        .await
+        .unwrap();
+    backend
+        .complete_comms_turn(&CompleteCommsTurnInput {
+            org_id: h.org_id.clone(),
+            room_id: room_active.clone(),
+            turn_id: dead_turn_id.clone(),
+            status: CommsTurnStatus::Failed,
+            error_message: Some("simulated crash".to_string()),
+        })
+        .await
+        .unwrap();
+    let _ = backend
+        .claim_next_queued_comms_turn(&h.org_id, &room_active)
+        .await
+        .unwrap();
+
+    // 1. Unresolved approval on a FAILED turn must NOT count.
+    backend
+        .append_comms_event(&AppendCommsEventInput {
+            org_id: h.org_id.clone(),
+            room_id: room_active.clone(),
+            turn_id: Some(dead_turn_id.clone()),
+            event_type: "approval_requested".to_string(),
+            payload_json: json!({ "decision_card_id": "card_dead_turn_1" }),
+        })
+        .await
+        .unwrap();
+    // Blank / missing decision_card_id must also be ignored.
+    backend
+        .append_comms_event(&AppendCommsEventInput {
+            org_id: h.org_id.clone(),
+            room_id: room_active.clone(),
+            turn_id: Some(live_turn_id.clone()),
+            event_type: "approval_requested".to_string(),
+            payload_json: json!({ "decision_card_id": "   " }),
+        })
+        .await
+        .unwrap();
+
+    let (st, detail0) = json_request(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/comms/rooms/{room_active}"),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(detail0["room"]["pending_approval_count"], 0);
+
+    // 2. Active turn requests two distinct cards (with a duplicate event for the first) -> count 2.
+    for cid in ["card_live_1", "card_live_1", "card_live_2"] {
+        backend
+            .append_comms_event(&AppendCommsEventInput {
+                org_id: h.org_id.clone(),
+                room_id: room_active.clone(),
+                turn_id: Some(live_turn_id.clone()),
+                event_type: "approval_requested".to_string(),
+                payload_json: json!({ "decision_card_id": cid }),
+            })
+            .await
+            .unwrap();
+    }
+    let (st, list2) = json_request(
+        &h.app,
+        Method::GET,
+        "/api/v1/comms/rooms",
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let r_active_summary = list2["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == room_active.as_str())
+        .unwrap();
+    assert_eq!(r_active_summary["pending_approval_count"], 2);
+
+    // 3. Resolving card_live_1 (cancelled/interrupted) drops count to 1; resolving card_live_2 drops to 0.
+    backend
+        .append_comms_event(&AppendCommsEventInput {
+            org_id: h.org_id.clone(),
+            room_id: room_active.clone(),
+            turn_id: Some(live_turn_id.clone()),
+            event_type: "approval_resolved".to_string(),
+            payload_json: json!({
+                "decision_card_id": "card_live_1",
+                "approved": false,
+                "resolution": "cancelled"
+            }),
+        })
+        .await
+        .unwrap();
+    let (st, detail1) = json_request(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/comms/rooms/{room_active}"),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(detail1["room"]["pending_approval_count"], 1);
+
+    backend
+        .append_comms_event(&AppendCommsEventInput {
+            org_id: h.org_id.clone(),
+            room_id: room_active.clone(),
+            turn_id: Some(live_turn_id.clone()),
+            event_type: "approval_resolved".to_string(),
+            payload_json: json!({
+                "decision_card_id": "card_live_2",
+                "approved": true,
+                "resolution": "approved"
+            }),
+        })
+        .await
+        .unwrap();
+    let (st, detail_zero) = json_request(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/comms/rooms/{room_active}"),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(detail_zero["room"]["pending_approval_count"], 0);
+
+    // 4. Closed room with unresolved turn-less approval_requested must ALWAYS project 0.
+    backend
+        .append_comms_event(&AppendCommsEventInput {
+            org_id: h.org_id.clone(),
+            room_id: room_closed.clone(),
+            turn_id: None,
+            event_type: "approval_requested".to_string(),
+            payload_json: json!({ "decision_card_id": "card_closed_room_1" }),
+        })
+        .await
+        .unwrap();
+    let (st, before_close) = json_request(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/comms/rooms/{room_closed}"),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(before_close["room"]["pending_approval_count"], 1);
+
+    let (st, closed_resp) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_closed}/close"),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "close={closed_resp}");
+    assert_eq!(closed_resp["room"]["pending_approval_count"], 0);
 }

@@ -849,6 +849,24 @@ impl AuthService {
             .map_err(|_| AuthError::Internal)
     }
 
+    /// Monotonically extends the expiry of an active (non-revoked) worker bearer token to at
+    /// least `now + ttl_secs` using this service's clock. Returns `Ok(false)` if the token does
+    /// not exist or was already revoked (never reviving a revoked token).
+    pub async fn extend_worker_token_expiry(
+        &self,
+        token_id: &CredentialId,
+        ttl_secs: i64,
+    ) -> Result<bool, AuthError> {
+        if ttl_secs <= 0 || ttl_secs > self.policy.max_worker_token_ttl_secs {
+            return Err(AuthError::BadRequest);
+        }
+        let new_expires_at = (self.clock)() + ChronoDuration::seconds(ttl_secs);
+        self.worker_tokens
+            .extend_expiry(token_id, new_expires_at)
+            .await
+            .map_err(|_| AuthError::Internal)
+    }
+
     /// Lists non-secret metadata for all worker bearer tokens bound to `(org_id, agent_id)`.
     pub async fn list_worker_tokens_for_agent(
         &self,
@@ -1142,5 +1160,99 @@ mod tests {
         assert!(allowed.contains(&"tauri://localhost".to_string()));
         assert!(!allowed.contains(&"http://localhost:5173".to_string()));
         assert!(!allowed.contains(&"http://tauri.localhost".to_string()));
+    }
+
+    #[tokio::test]
+    async fn extend_worker_token_expiry_extends_active_token_and_never_revives_revoked() {
+        use std::sync::Mutex;
+
+        let base = Utc::now();
+        let clock_now = Arc::new(Mutex::new(base));
+        let clock_ref = Arc::clone(&clock_now);
+        let clock: Clock = Arc::new(move || *clock_ref.lock().unwrap());
+        let config = Arc::new(ServerConfig::from_map(&HashMap::new()).expect("default config"));
+        let auth = AuthService::new(
+            config,
+            Arc::new(InMemorySessionStore::new()),
+            Arc::new(InMemoryWorkerTokenStore::new()),
+            AuthPolicy::default(),
+            clock,
+        );
+
+        let org_id = OrgId::new("org_tok_ext").unwrap();
+        let agent_id = AgentId::new("agent_tok_ext").unwrap();
+        let issued = auth
+            .issue_worker_token(
+                org_id,
+                agent_id,
+                Some("approval-test".to_string()),
+                Some(60),
+            )
+            .await
+            .expect("issue worker token");
+        let initial_expires_at = issued.record.expires_at;
+
+        // Advance clock 45s (still within initial 60s TTL) and extend by 60s -> expires_at = base + 105s.
+        *clock_now.lock().unwrap() = base + ChronoDuration::seconds(45);
+        assert!(
+            auth.extend_worker_token_expiry(&issued.record.token_id, 60)
+                .await
+                .expect("extend active token"),
+            "extending an active worker token must return true"
+        );
+
+        // Extending with a shorter TTL must NEVER shorten `expires_at` (monotonic GREATEST).
+        assert!(
+            auth.extend_worker_token_expiry(&issued.record.token_id, 10)
+                .await
+                .expect("monotonic extend")
+        );
+        let stored = auth
+            .worker_tokens()
+            .find_by_id(&issued.record.token_id)
+            .await
+            .unwrap()
+            .expect("token exists");
+        assert_eq!(stored.expires_at, base + ChronoDuration::seconds(105));
+        assert!(stored.expires_at > initial_expires_at);
+
+        // Advance clock past the initial 60s TTL (+80s): token must still authenticate cleanly.
+        *clock_now.lock().unwrap() = base + ChronoDuration::seconds(80);
+        let authed = auth
+            .authenticate_worker_token(issued.bearer_token.expose())
+            .await
+            .expect("extended token must remain valid past initial TTL");
+        assert_eq!(authed.token_id, issued.record.token_id);
+
+        // Revoke the token, then attempt to extend expiry: must return false and NEVER revive it.
+        assert!(
+            auth.revoke_worker_token(&issued.record.token_id)
+                .await
+                .expect("revoke token")
+        );
+        *clock_now.lock().unwrap() = base + ChronoDuration::seconds(90);
+        assert!(
+            !auth
+                .extend_worker_token_expiry(&issued.record.token_id, 300)
+                .await
+                .expect("extend revoked token must succeed with Ok(false)"),
+            "extend_worker_token_expiry must return false for a revoked token"
+        );
+        let after_revoked_extend = auth
+            .worker_tokens()
+            .find_by_id(&issued.record.token_id)
+            .await
+            .unwrap()
+            .expect("revoked token record retained");
+        assert!(after_revoked_extend.revoked_at.is_some());
+        assert_eq!(
+            after_revoked_extend.expires_at,
+            base + ChronoDuration::seconds(105)
+        );
+        assert!(matches!(
+            auth.authenticate_worker_token(issued.bearer_token.expose())
+                .await,
+            Err(AuthError::Unauthorized)
+        ));
     }
 }

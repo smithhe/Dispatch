@@ -2490,7 +2490,59 @@ async fn postgres_session_and_worker_token_stores_persist_revoke_and_purge_out_o
             .unwrap()
             .is_some()
     );
+    // Monotonically extend active worker token expiry via GREATEST(expires_at, $2).
+    let extended_exp = now + ChronoDuration::hours(8);
+    assert!(
+        worker_tokens
+            .extend_expiry(&tok_live_id, extended_exp)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        worker_tokens
+            .find_by_id(&tok_live_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .expires_at
+            .timestamp_micros(),
+        extended_exp.timestamp_micros()
+    );
+    // An earlier timestamp must NEVER shorten `expires_at`.
+    assert!(
+        worker_tokens
+            .extend_expiry(&tok_live_id, now + ChronoDuration::hours(1))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        worker_tokens
+            .find_by_id(&tok_live_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .expires_at
+            .timestamp_micros(),
+        extended_exp.timestamp_micros()
+    );
     assert!(worker_tokens.revoke(&tok_live_id, now).await.unwrap());
+    // Extending a revoked token MUST return false and NEVER revive or mutate it.
+    assert!(
+        !worker_tokens
+            .extend_expiry(&tok_live_id, now + ChronoDuration::hours(12))
+            .await
+            .unwrap()
+    );
+    let revoked_after_extend = worker_tokens
+        .find_by_id(&tok_live_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(revoked_after_extend.revoked_at.is_some());
+    assert_eq!(
+        revoked_after_extend.expires_at.timestamp_micros(),
+        extended_exp.timestamp_micros()
+    );
     assert!(
         worker_tokens
             .find_by_token_hash(&tok_live_hash)
@@ -9997,6 +10049,305 @@ async fn postgres_owner_backend_active_turn_context_queries_match_presence_seman
         .unwrap();
     assert_eq!(comms_ctx_b.len(), 1);
     assert_eq!(comms_ctx_b[0].turn.id, rt_org_b);
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn postgres_pending_comms_approval_counts_and_room_summary_parity() {
+    use dispatch_core::{
+        CommsMessageSenderKind, CommsRoomKind, CommsRoomStatus, CommsTurnStatus, RoomId,
+        RoomMessageId, RoomTurnId,
+    };
+    use dispatch_server::owner::OwnerBackend as _;
+    use dispatch_server::owner::backend::{
+        AppendCommsEventInput, AppendCommsMessageInput, CommsParticipantRecord, CommsRoomRecord,
+        CompleteCommsTurnInput, EnqueueCommsTurnInput, NewCommsRoomInput,
+    };
+    use dispatch_server::owner::comms_engine::CommsRuntimeEngine;
+
+    let Some(db) = TestDb::setup().await else {
+        return;
+    };
+    let repos = db.repos();
+    let backend = dispatch_server::owner::PostgresOwnerBackend::new(repos.clone());
+    let now = Utc::now();
+
+    let org_a = OrgId::new("org_pg_appr_a").unwrap();
+    let org_b = OrgId::new("org_pg_appr_b").unwrap();
+    let team_a = TeamId::new("team_pg_appr_a").unwrap();
+    let team_b = TeamId::new("team_pg_appr_b").unwrap();
+    let agent_a = AgentId::new("agent_pg_appr_a").unwrap();
+    let agent_b = AgentId::new("agent_pg_appr_b").unwrap();
+
+    for (org, slug, team, key, agent) in [
+        (&org_a, "appr-a", &team_a, "APA", &agent_a),
+        (&org_b, "appr-b", &team_b, "APB", &agent_b),
+    ] {
+        repos
+            .roster()
+            .create_organization(&Organization::new(org.clone(), org.as_str(), slug).unwrap())
+            .await
+            .unwrap();
+        repos
+            .roster()
+            .create_team(&Team::new(team.clone(), org.clone(), team.as_str(), key).unwrap())
+            .await
+            .unwrap();
+        repos
+            .roster()
+            .create_agent(
+                &Agent::new(
+                    agent.clone(),
+                    org.clone(),
+                    team.clone(),
+                    agent.as_str(),
+                    "Engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+
+    let room_active = RoomId::new("room_pg_appr_active").unwrap();
+    let room_closed = RoomId::new("room_pg_appr_closed").unwrap();
+    let room_other_org = RoomId::new("room_pg_appr_org_b").unwrap();
+
+    for (org, room_id, agent, title) in [
+        (&org_a, &room_active, &agent_a, "Active Approvals Room"),
+        (&org_a, &room_closed, &agent_a, "Closed Approvals Room"),
+        (&org_b, &room_other_org, &agent_b, "Other Org Room"),
+    ] {
+        backend
+            .create_comms_room(&NewCommsRoomInput {
+                room: CommsRoomRecord {
+                    id: room_id.clone(),
+                    org_id: org.clone(),
+                    title: title.to_string(),
+                    topic: "Approval parity".to_string(),
+                    kind: CommsRoomKind::IntraTeam,
+                    status: CommsRoomStatus::Active,
+                    pause_reason: None,
+                    created_by_agent_id: None,
+                    created_by_owner: true,
+                    parent_chat_session_id: None,
+                    product_id: None,
+                    project_id: None,
+                    ticket_id: None,
+                    turn_count: 0,
+                    turn_limit: 20,
+                    escalation_card_id: None,
+                    created_at: now,
+                    updated_at: now,
+                    closed_at: None,
+                },
+                participants: vec![CommsParticipantRecord {
+                    room_id: room_id.clone(),
+                    agent_id: agent.clone(),
+                    org_id: org.clone(),
+                    invited_by_agent_id: None,
+                    invited_by_owner: true,
+                    joined_at: now,
+                }],
+            })
+            .await
+            .unwrap();
+    }
+
+    let msg_a = RoomMessageId::new("rmsg_pg_appr_a1").unwrap();
+    backend
+        .append_comms_message(&AppendCommsMessageInput {
+            id: msg_a.clone(),
+            org_id: org_a.clone(),
+            room_id: room_active.clone(),
+            sender_kind: CommsMessageSenderKind::Owner,
+            sender_agent_id: None,
+            turn_id: None,
+            content: "Run checks".to_string(),
+            mentioned_agent_ids: vec![agent_a.clone()],
+            model: None,
+            tool_summary_json: None,
+            resume_from_owner_input: false,
+            expected_escalation_card_id: None,
+            require_no_escalation_card: false,
+            allow_non_active_for_close: false,
+            delivery_events: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let dead_turn = RoomTurnId::new("rturn_pg_appr_dead").unwrap();
+    let live_turn = RoomTurnId::new("rturn_pg_appr_live").unwrap();
+    backend
+        .enqueue_comms_turns(&[
+            EnqueueCommsTurnInput {
+                id: dead_turn.clone(),
+                org_id: org_a.clone(),
+                room_id: room_active.clone(),
+                target_agent_id: agent_a.clone(),
+                triggered_by_message_id: msg_a.clone(),
+            },
+            EnqueueCommsTurnInput {
+                id: live_turn.clone(),
+                org_id: org_a.clone(),
+                room_id: room_active.clone(),
+                target_agent_id: agent_a.clone(),
+                triggered_by_message_id: msg_a,
+            },
+        ])
+        .await
+        .unwrap();
+    let _ = backend
+        .claim_next_queued_comms_turn(&org_a, &room_active)
+        .await
+        .unwrap();
+    backend
+        .complete_comms_turn(&CompleteCommsTurnInput {
+            org_id: org_a.clone(),
+            room_id: room_active.clone(),
+            turn_id: dead_turn.clone(),
+            status: CommsTurnStatus::Failed,
+            error_message: Some("terminated".to_string()),
+        })
+        .await
+        .unwrap();
+    let _ = backend
+        .claim_next_queued_comms_turn(&org_a, &room_active)
+        .await
+        .unwrap();
+
+    // Events in `room_active`:
+    // - `card_dead` on failed turn -> excluded
+    // - blank `decision_card_id` -> excluded
+    // - `card_resolved` requested & resolved -> excluded
+    // - `card_live_1` requested twice (distinct -> 1) + `card_live_2` -> total 2
+    for (turn_id, event_type, payload_json) in [
+        (
+            Some(dead_turn.clone()),
+            "approval_requested",
+            serde_json::json!({ "decision_card_id": "card_pg_dead" }),
+        ),
+        (
+            Some(live_turn.clone()),
+            "approval_requested",
+            serde_json::json!({ "decision_card_id": "   " }),
+        ),
+        (
+            Some(live_turn.clone()),
+            "approval_requested",
+            serde_json::json!({ "decision_card_id": "card_pg_resolved" }),
+        ),
+        (
+            Some(live_turn.clone()),
+            "approval_resolved",
+            serde_json::json!({ "decision_card_id": "card_pg_resolved", "approved": true }),
+        ),
+        (
+            Some(live_turn.clone()),
+            "approval_requested",
+            serde_json::json!({ "decision_card_id": "card_pg_live_1" }),
+        ),
+        (
+            Some(live_turn.clone()),
+            "approval_requested",
+            serde_json::json!({ "decision_card_id": "card_pg_live_1" }),
+        ),
+        (
+            Some(live_turn.clone()),
+            "approval_requested",
+            serde_json::json!({ "decision_card_id": "card_pg_live_2" }),
+        ),
+    ] {
+        backend
+            .append_comms_event(&AppendCommsEventInput {
+                org_id: org_a.clone(),
+                room_id: room_active.clone(),
+                turn_id,
+                event_type: event_type.to_string(),
+                payload_json,
+            })
+            .await
+            .unwrap();
+    }
+
+    // Unresolved event in closed room -> must be excluded once closed.
+    backend
+        .append_comms_event(&AppendCommsEventInput {
+            org_id: org_a.clone(),
+            room_id: room_closed.clone(),
+            turn_id: None,
+            event_type: "approval_requested".to_string(),
+            payload_json: serde_json::json!({ "decision_card_id": "card_pg_closed" }),
+        })
+        .await
+        .unwrap();
+    let _ = backend
+        .close_comms_room(&org_a, &room_closed)
+        .await
+        .unwrap();
+
+    // Unresolved event in `org_b` -> must NOT leak into `org_a`.
+    backend
+        .append_comms_event(&AppendCommsEventInput {
+            org_id: org_b.clone(),
+            room_id: room_other_org.clone(),
+            turn_id: None,
+            event_type: "approval_requested".to_string(),
+            payload_json: serde_json::json!({ "decision_card_id": "card_pg_org_b" }),
+        })
+        .await
+        .unwrap();
+
+    let org_a_counts = backend
+        .list_pending_comms_approval_counts_for_org(&org_a)
+        .await
+        .unwrap();
+    assert_eq!(org_a_counts.len(), 1);
+    assert_eq!(org_a_counts.get(&room_active).copied(), Some(2));
+    assert_eq!(org_a_counts.get(&room_closed).copied(), None);
+    assert_eq!(
+        backend
+            .count_pending_comms_approvals_for_room(&org_a, &room_active)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        backend
+            .count_pending_comms_approvals_for_room(&org_a, &room_closed)
+            .await
+            .unwrap(),
+        0
+    );
+
+    let org_b_counts = backend
+        .list_pending_comms_approval_counts_for_org(&org_b)
+        .await
+        .unwrap();
+    assert_eq!(org_b_counts.len(), 1);
+    assert_eq!(org_b_counts.get(&room_other_org).copied(), Some(1));
+
+    // Verify `CommsRuntimeEngine::build_room_summaries` projects exact counts on `CommsRoomSummary`.
+    let rooms_a = backend
+        .list_comms_rooms_for_org(&org_a, None, 20)
+        .await
+        .unwrap();
+    let summaries = CommsRuntimeEngine::new()
+        .build_room_summaries(&backend, &org_a, &rooms_a)
+        .await
+        .unwrap();
+    let active_summary = summaries
+        .iter()
+        .find(|r| r.id == room_active)
+        .expect("active summary");
+    let closed_summary = summaries
+        .iter()
+        .find(|r| r.id == room_closed)
+        .expect("closed summary");
+    assert_eq!(active_summary.pending_approval_count, 2);
+    assert_eq!(closed_summary.pending_approval_count, 0);
 
     db.cleanup().await;
 }

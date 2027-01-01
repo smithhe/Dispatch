@@ -7702,6 +7702,102 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(map_db_err)
     }
 
+    async fn list_pending_comms_approval_counts_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<HashMap<RoomId, u32>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                req.room_id,
+                COUNT(DISTINCT (req.payload_json->>'decision_card_id'))::BIGINT AS pending_count
+            FROM agent_comms_events req
+            INNER JOIN agent_comms_rooms r
+                ON r.org_id = req.org_id
+               AND r.id = req.room_id
+               AND r.status <> 'closed'
+            LEFT JOIN agent_comms_turns t
+                ON t.org_id = req.org_id
+               AND t.room_id = req.room_id
+               AND t.id = req.turn_id
+            WHERE req.org_id = $1
+              AND req.event_type = 'approval_requested'
+              AND jsonb_typeof(req.payload_json->'decision_card_id') = 'string'
+              AND btrim(req.payload_json->>'decision_card_id') <> ''
+              AND (req.turn_id IS NULL OR t.status IN ('queued', 'running'))
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM agent_comms_events res
+                  WHERE res.org_id = req.org_id
+                    AND res.room_id = req.room_id
+                    AND res.event_type = 'approval_resolved'
+                    AND res.payload_json->>'decision_card_id' = req.payload_json->>'decision_card_id'
+              )
+            GROUP BY req.room_id
+            "#,
+        )
+        .bind(org_id.as_str())
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let mut counts = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let room_id_raw: String = row.try_get("room_id").map_err(|e| map_db_err(e.into()))?;
+            let pending_raw: i64 = row
+                .try_get("pending_count")
+                .map_err(|e| map_db_err(e.into()))?;
+            let room_id = RoomId::new(room_id_raw).map_err(|e| map_db_err(e.into()))?;
+            let count = u32::try_from(pending_raw.max(0)).unwrap_or(u32::MAX);
+            if count > 0 {
+                counts.insert(room_id, count);
+            }
+        }
+        Ok(counts)
+    }
+
+    async fn count_pending_comms_approvals_for_room(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<u32, OwnerError> {
+        let pending_raw: i64 = sqlx::query_scalar(
+            r#"
+            SELECT
+                COUNT(DISTINCT (req.payload_json->>'decision_card_id'))::BIGINT
+            FROM agent_comms_events req
+            INNER JOIN agent_comms_rooms r
+                ON r.org_id = req.org_id
+               AND r.id = req.room_id
+               AND r.status <> 'closed'
+            LEFT JOIN agent_comms_turns t
+                ON t.org_id = req.org_id
+               AND t.room_id = req.room_id
+               AND t.id = req.turn_id
+            WHERE req.org_id = $1
+              AND req.room_id = $2
+              AND req.event_type = 'approval_requested'
+              AND jsonb_typeof(req.payload_json->'decision_card_id') = 'string'
+              AND btrim(req.payload_json->>'decision_card_id') <> ''
+              AND (req.turn_id IS NULL OR t.status IN ('queued', 'running'))
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM agent_comms_events res
+                  WHERE res.org_id = req.org_id
+                    AND res.room_id = req.room_id
+                    AND res.event_type = 'approval_resolved'
+                    AND res.payload_json->>'decision_card_id' = req.payload_json->>'decision_card_id'
+              )
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .fetch_one(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+        Ok(u32::try_from(pending_raw.max(0)).unwrap_or(u32::MAX))
+    }
+
     async fn has_comms_turn_room_action_event(
         &self,
         org_id: &OrgId,

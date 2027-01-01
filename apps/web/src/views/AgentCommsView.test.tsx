@@ -5312,6 +5312,18 @@ describe("Shared comms event stream", () => {
     await waitFor(() => expect(mock.calls.length).toBeGreaterThan(before));
   });
 
+  it("refetches the open room when a snapshot differs only in pending approvals", async () => {
+    const shell = renderShell(`/comms?room=${ROOM_ID}`);
+    await streamOpened(shell.client);
+    await screen.findByRole("textbox", { name: /message/i });
+    const { mock } = vi.mocked(shell.client.getCommsRoomDetail);
+    const before = mock.calls.length;
+    shell.updateRoom({ pending_approval_count: 1 });
+    // The first snapshot of a connection, so lag recovery does not explain the refetch.
+    shell.emitSnapshot();
+    await waitFor(() => expect(mock.calls.length).toBeGreaterThan(before));
+  });
+
   it("reopens a stream that gave up once /comms is opened", async () => {
     const shell = renderShell("/chat");
     await streamOpened(shell.client);

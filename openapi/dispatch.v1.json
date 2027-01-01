@@ -1852,6 +1852,12 @@
           "pause_reason": {
             "type": "string"
           },
+          "pending_approval_count": {
+            "description": "Number of unresolved mid-turn approval requests currently waiting for owner action in this room.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
           "pending_question_count": {
             "format": "int32",
             "minimum": 0,

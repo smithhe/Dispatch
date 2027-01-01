@@ -93,6 +93,9 @@ pub struct CommsRoomSummary {
     pub active_turn_count: u64,
     #[serde(default)]
     pub pending_question_count: u32,
+    /// Number of unresolved mid-turn approval requests currently waiting for owner action in this room.
+    #[serde(default)]
+    pub pending_approval_count: u32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
