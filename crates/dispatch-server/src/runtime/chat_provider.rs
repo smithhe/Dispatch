@@ -17195,10 +17195,32 @@ impl HarnessProvider for AcpChatProvider {
                     let can_dispatch_steer = if let Some(err_val) =
                         frame.get("error").filter(|v| !v.is_null())
                     {
-                        if had_steer_cancel
-                            && live.conn.is_alive()
-                            && is_acp_prompt_cancelled_error(err_val)
-                        {
+                        if is_acp_prompt_cancelled_error(err_val) {
+                            if !had_steer_cancel {
+                                steer_state.close_with_err(|| ChatProviderError::TurnNotRunning);
+                                live.conn.terminate().await;
+                                let safe_partial =
+                                    sanitize_provider_text(&accumulated, &secret_refs);
+                                let raw_reason =
+                                    format!("{} ACP turn cancelled", self.diagnostic_label);
+                                return Err(ChatProviderError::Interrupted {
+                                    partial_text: (!safe_partial.trim().is_empty())
+                                        .then_some(safe_partial),
+                                    reason: sanitize_provider_text(&raw_reason, &secret_refs),
+                                });
+                            }
+                            if !live.conn.is_alive() {
+                                let err = ChatProviderError::Unavailable {
+                                    reason: format!(
+                                        "{} ACP process closed before steer prompt dispatch",
+                                        self.diagnostic_label
+                                    ),
+                                    retryable: true,
+                                };
+                                steer_state.close_with_err(|| err.clone());
+                                live.conn.terminate().await;
+                                return Err(err);
+                            }
                             true
                         } else {
                             let raw = err_val
@@ -17371,51 +17393,78 @@ impl HarnessProvider for AcpChatProvider {
                                 live.conn.terminate().await;
                                 return Err(err);
                             }
-                            let combined_guidance = drained
-                                .iter()
-                                .map(|c| c.guidance.as_str())
-                                .collect::<Vec<_>>()
-                                .join("\n\n");
-                            retire_all_cursor_tool_calls(&mut tracked_cursor_tool_calls);
-                            active_tool_names.clear();
-                            active_subagents.clear();
-                            needs_paragraph_break = !accumulated.is_empty();
-                            current_prompt_emitted_delta = false;
-                            prompt_rpc_id = live.next_rpc_id;
-                            live.next_rpc_id += 1;
-                            let steer_prompt_msg = json!({
-                                "jsonrpc": "2.0",
-                                "id": prompt_rpc_id,
-                                "method": "session/prompt",
-                                "params": {
-                                    "sessionId": live.acp_session_id,
-                                    "prompt": [
-                                        {
-                                            "type": "text",
-                                            "text": combined_guidance,
-                                        }
-                                    ]
+                            if !live.conn.is_alive() {
+                                if response_was_end_turn && !had_steer_cancel {
+                                    for cmd in drained {
+                                        let _ =
+                                            cmd.ack.send(Err(ChatProviderError::TurnNotRunning));
+                                    }
+                                    steer_state
+                                        .close_with_err(|| ChatProviderError::TurnNotRunning);
+                                    // Fall through to complete the already-finished `"end_turn"`
+                                    // cleanly without dispatching a replacement prompt.
+                                } else {
+                                    let err = ChatProviderError::Unavailable {
+                                        reason: format!(
+                                            "{} ACP process closed before steer prompt dispatch",
+                                            self.diagnostic_label
+                                        ),
+                                        retryable: true,
+                                    };
+                                    for cmd in drained {
+                                        let _ = cmd.ack.send(Err(err.clone()));
+                                    }
+                                    steer_state.close_with_err(|| err.clone());
+                                    live.conn.terminate().await;
+                                    return Err(err);
                                 }
-                            });
-                            steer_cancel_deadline = None;
-                            if let Err(err) = live.conn.send_frame(steer_prompt_msg).await {
+                            } else {
+                                let combined_guidance = drained
+                                    .iter()
+                                    .map(|c| c.guidance.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("\n\n");
+                                retire_all_cursor_tool_calls(&mut tracked_cursor_tool_calls);
+                                active_tool_names.clear();
+                                active_subagents.clear();
+                                needs_paragraph_break = !accumulated.is_empty();
+                                current_prompt_emitted_delta = false;
+                                prompt_rpc_id = live.next_rpc_id;
+                                live.next_rpc_id += 1;
+                                let steer_prompt_msg = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": prompt_rpc_id,
+                                    "method": "session/prompt",
+                                    "params": {
+                                        "sessionId": live.acp_session_id,
+                                        "prompt": [
+                                            {
+                                                "type": "text",
+                                                "text": combined_guidance,
+                                            }
+                                        ]
+                                    }
+                                });
+                                steer_cancel_deadline = None;
+                                if let Err(err) = live.conn.send_frame(steer_prompt_msg).await {
+                                    for cmd in drained {
+                                        let _ = cmd.ack.send(Err(err.clone()));
+                                    }
+                                    steer_state.close_with_err(|| err.clone());
+                                    live.conn.terminate().await;
+                                    return Err(err);
+                                }
                                 for cmd in drained {
-                                    let _ = cmd.ack.send(Err(err.clone()));
+                                    let _ = cmd.ack.send(Ok(()));
                                 }
-                                steer_state.close_with_err(|| err.clone());
-                                live.conn.terminate().await;
-                                return Err(err);
+                                continue;
                             }
-                            for cmd in drained {
-                                let _ = cmd.ack.send(Ok(()));
-                            }
-                            continue;
                         }
                     }
                 }
 
                 if let Some(err_val) = frame.get("error").filter(|v| !v.is_null()) {
-                    if had_steer_cancel && is_acp_prompt_cancelled_error(err_val) {
+                    if is_acp_prompt_cancelled_error(err_val) {
                         let cancel_reason = cancel_rx.borrow().clone();
                         if let Some(reason) = cancel_reason {
                             steer_state.close_with_err(|| ChatProviderError::Unavailable {
@@ -17430,16 +17479,26 @@ impl HarnessProvider for AcpChatProvider {
                                 reason: sanitize_provider_text(&reason, &secret_refs),
                             });
                         }
-                        let err = ChatProviderError::Unavailable {
-                            reason: format!(
-                                "{} ACP steer expired before prompt dispatch",
-                                self.diagnostic_label
-                            ),
-                            retryable: true,
-                        };
-                        steer_state.close_with_err(|| err.clone());
+                        if had_steer_cancel {
+                            let err = ChatProviderError::Unavailable {
+                                reason: format!(
+                                    "{} ACP steer expired before prompt dispatch",
+                                    self.diagnostic_label
+                                ),
+                                retryable: true,
+                            };
+                            steer_state.close_with_err(|| err.clone());
+                            live.conn.terminate().await;
+                            return Err(err);
+                        }
+                        steer_state.close_with_err(|| ChatProviderError::TurnNotRunning);
                         live.conn.terminate().await;
-                        return Err(err);
+                        let safe_partial = sanitize_provider_text(&accumulated, &secret_refs);
+                        let raw_reason = format!("{} ACP turn cancelled", self.diagnostic_label);
+                        return Err(ChatProviderError::Interrupted {
+                            partial_text: (!safe_partial.trim().is_empty()).then_some(safe_partial),
+                            reason: sanitize_provider_text(&raw_reason, &secret_refs),
+                        });
                     }
                     let raw = err_val
                         .get("message")
@@ -49644,5 +49703,482 @@ done
             auto_approved_read_only_count, 1,
             "only fresh_call_99 should emit auto_approved_read_only_inspection"
         );
+    }
+
+    #[tokio::test]
+    async fn acp_mid_turn_steer_rechecks_liveness_before_dispatch_on_end_turn() {
+        struct SteerOnResumeBridge {
+            requested: Arc<tokio::sync::Notify>,
+            decision_tx: Arc<StdMutex<Option<oneshot::Sender<ChatApprovalDecision>>>>,
+            resume_started: Arc<tokio::sync::Notify>,
+            allow_resume: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for SteerOnResumeBridge {
+            async fn request_approval(
+                &self,
+                _req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                let card_id = DecisionCardId::new("card_dead_end_turn").unwrap();
+                let (tx, rx) = oneshot::channel();
+                *self.decision_tx.lock().unwrap() = Some(tx);
+                self.requested.notify_one();
+                Some(PendingChatApproval::new(card_id, rx, || true))
+            }
+
+            async fn on_approval_wait_finished(&self) -> bool {
+                self.resume_started.notify_one();
+                self.allow_resume.notified().await;
+                true
+            }
+        }
+
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        let send_end_turn = Arc::new(tokio::sync::Notify::new());
+        let send_end_turn_srv = Arc::clone(&send_end_turn);
+        let end_turn_sent = Arc::new(tokio::sync::Notify::new());
+        let end_turn_sent_srv = Arc::clone(&end_turn_sent);
+        let saw_replacement_prompt = Arc::new(AtomicBool::new(false));
+        let saw_replacement_prompt_srv = Arc::clone(&saw_replacement_prompt);
+        let saw_client_cancel = Arc::new(AtomicBool::new(false));
+        let saw_client_cancel_srv = Arc::clone(&saw_client_cancel);
+
+        transport.push_connection(move |_wd, mut rx, tx, alive| {
+            let send_end_turn_srv = Arc::clone(&send_end_turn_srv);
+            let end_turn_sent_srv = Arc::clone(&end_turn_sent_srv);
+            let saw_replacement_prompt_srv = Arc::clone(&saw_replacement_prompt_srv);
+            let saw_client_cancel_srv = Arc::clone(&saw_client_cancel_srv);
+            async move {
+                let init = rx.recv().await.unwrap();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": init["id"],
+                    "result": { "protocolVersion": 1 }
+                }))
+                .await
+                .unwrap();
+
+                let snew = rx.recv().await.unwrap();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": snew["id"],
+                    "result": { "sessionId": "acp_dead_end_turn" }
+                }))
+                .await
+                .unwrap();
+
+                let prompt1 = rx.recv().await.unwrap();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": 9920,
+                    "method": "session/request_permission",
+                    "params": {
+                        "toolCall": {
+                            "kind": "edit",
+                            "title": "Edit src/lib.rs",
+                            "rawInput": { "path": "src/lib.rs", "content": "fn x() {}" }
+                        },
+                        "options": [
+                            { "optionId": "allow_once_id", "kind": "allow_once" },
+                            { "optionId": "reject_once_id", "kind": "reject_once" }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+
+                send_end_turn_srv.notified().await;
+                // Prompt finishes with `end_turn` and the child exits (`alive = false`) while
+                // keeping `rx` open so `send_frame` would succeed if liveness were not re-checked.
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt1["id"],
+                    "result": {
+                        "stopReason": "end_turn",
+                        "text": "Finished cleanly before exit."
+                    }
+                }))
+                .await
+                .unwrap();
+                alive.store(false, Ordering::SeqCst);
+                end_turn_sent_srv.notify_one();
+
+                while let Some(frame) = rx.recv().await {
+                    match frame.get("method").and_then(Value::as_str) {
+                        Some("session/prompt") => {
+                            saw_replacement_prompt_srv.store(true, Ordering::SeqCst);
+                        }
+                        Some("session/cancel") => {
+                            saw_client_cancel_srv.store(true, Ordering::SeqCst);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let provider = Arc::new(AcpChatProvider::antigravity_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        ));
+        let requested = Arc::new(tokio::sync::Notify::new());
+        let decision_tx = Arc::new(StdMutex::new(None));
+        let resume_started = Arc::new(tokio::sync::Notify::new());
+        let allow_resume = Arc::new(tokio::sync::Notify::new());
+        let mut req =
+            sample_turn_request("t_acp_dead_end_turn", 1, ChatAutonomyMode::ApprovalRequired);
+        req.approval_bridge = Some(Arc::new(SteerOnResumeBridge {
+            requested: Arc::clone(&requested),
+            decision_tx: Arc::clone(&decision_tx),
+            resume_started: Arc::clone(&resume_started),
+            allow_resume: Arc::clone(&allow_resume),
+        }));
+        let sid = req.session_id.clone();
+        let tid = req.turn_id.clone();
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        let run_p = Arc::clone(&provider);
+        let turn_task = tokio::spawn(async move { run_p.run_turn(req, ev_tx).await });
+
+        requested.notified().await;
+        send_end_turn.notify_one();
+        end_turn_sent.notified().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let tx = decision_tx.lock().unwrap().take().unwrap();
+        tx.send(ChatApprovalDecision::Rejected {
+            decision_card_id: Some(DecisionCardId::new("card_dead_end_turn").unwrap()),
+            resolution: "rejected".to_string(),
+            reason: None,
+        })
+        .unwrap();
+
+        resume_started.notified().await;
+        let steer_p = Arc::clone(&provider);
+        let steer_sid = sid.clone();
+        let steer_tid = tid.clone();
+        let steer_task = tokio::spawn(async move {
+            steer_p
+                .steer_turn(&steer_sid, &steer_tid, "Late steer on dead child")
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        allow_resume.notify_one();
+
+        let steer_err = tokio::time::timeout(Duration::from_secs(2), steer_task)
+            .await
+            .expect("steer_turn must fail promptly")
+            .unwrap()
+            .expect_err("steer racing with dead end_turn process must fail with TurnNotRunning");
+        assert_eq!(steer_err, ChatProviderError::TurnNotRunning);
+
+        let out = tokio::time::timeout(Duration::from_secs(2), turn_task)
+            .await
+            .expect("run_turn must complete promptly")
+            .unwrap()
+            .expect("already-finished end_turn must complete cleanly");
+        assert!(!out.interrupted);
+        assert_eq!(
+            out.final_text.as_deref(),
+            Some("Finished cleanly before exit.")
+        );
+
+        let mut deltas = Vec::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let ChatTurnEvent::DeltaText { delta } = ev {
+                deltas.push(delta);
+            }
+        }
+        assert_eq!(
+            deltas,
+            vec!["Finished cleanly before exit.".to_string()],
+            "direct result text must not be duplicated on fall-through to end_turn"
+        );
+        assert!(
+            !saw_client_cancel.load(Ordering::SeqCst),
+            "no session/cancel should be sent"
+        );
+        assert!(
+            !saw_replacement_prompt.load(Ordering::SeqCst),
+            "replacement session/prompt must not be dispatched when connection is not alive"
+        );
+        assert_eq!(transport.terminated_flags(), vec![true]);
+    }
+
+    #[tokio::test]
+    async fn acp_mid_turn_steer_treats_spontaneous_cancelled_jsonrpc_error_as_interrupted() {
+        // 1. Spontaneous JSON-RPC -32800 error racing with a queued steer (`!had_steer_cancel`)
+        //    fails the steer with `TurnNotRunning` and returns `Interrupted` with `partial_text`.
+        {
+            struct SteerOnResumeBridge {
+                requested: Arc<tokio::sync::Notify>,
+                decision_tx: Arc<StdMutex<Option<oneshot::Sender<ChatApprovalDecision>>>>,
+                resume_started: Arc<tokio::sync::Notify>,
+                allow_resume: Arc<tokio::sync::Notify>,
+            }
+            #[async_trait]
+            impl ChatApprovalBridge for SteerOnResumeBridge {
+                async fn request_approval(
+                    &self,
+                    _req: ChatApprovalRequest,
+                ) -> Option<PendingChatApproval> {
+                    let card_id = DecisionCardId::new("card_spontaneous_32800").unwrap();
+                    let (tx, rx) = oneshot::channel();
+                    *self.decision_tx.lock().unwrap() = Some(tx);
+                    self.requested.notify_one();
+                    Some(PendingChatApproval::new(card_id, rx, || true))
+                }
+
+                async fn on_approval_wait_finished(&self) -> bool {
+                    self.resume_started.notify_one();
+                    self.allow_resume.notified().await;
+                    true
+                }
+            }
+
+            let transport = Arc::new(ScriptedAcpTransport::new());
+            let send_err = Arc::new(tokio::sync::Notify::new());
+            let send_err_srv = Arc::clone(&send_err);
+            let err_sent = Arc::new(tokio::sync::Notify::new());
+            let err_sent_srv = Arc::clone(&err_sent);
+            let saw_replacement_prompt = Arc::new(AtomicBool::new(false));
+            let saw_replacement_prompt_srv = Arc::clone(&saw_replacement_prompt);
+            let saw_client_cancel = Arc::new(AtomicBool::new(false));
+            let saw_client_cancel_srv = Arc::clone(&saw_client_cancel);
+
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let send_err_srv = Arc::clone(&send_err_srv);
+                let err_sent_srv = Arc::clone(&err_sent_srv);
+                let saw_replacement_prompt_srv = Arc::clone(&saw_replacement_prompt_srv);
+                let saw_client_cancel_srv = Arc::clone(&saw_client_cancel_srv);
+                async move {
+                    let init = rx.recv().await.unwrap();
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": init["id"],
+                        "result": { "protocolVersion": 1 }
+                    }))
+                    .await
+                    .unwrap();
+
+                    let snew = rx.recv().await.unwrap();
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": snew["id"],
+                        "result": { "sessionId": "acp_spontaneous_32800_steer" }
+                    }))
+                    .await
+                    .unwrap();
+
+                    let prompt1 = rx.recv().await.unwrap();
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "acp_spontaneous_32800_steer",
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": "Partial before -32800." }
+                            }
+                        }
+                    }))
+                    .await
+                    .unwrap();
+
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 9930,
+                        "method": "session/request_permission",
+                        "params": {
+                            "toolCall": {
+                                "kind": "edit",
+                                "title": "Edit src/lib.rs",
+                                "rawInput": { "path": "src/lib.rs", "content": "fn x() {}" }
+                            },
+                            "options": [
+                                { "optionId": "allow_once_id", "kind": "allow_once" },
+                                { "optionId": "reject_once_id", "kind": "reject_once" }
+                            ]
+                        }
+                    }))
+                    .await
+                    .unwrap();
+
+                    send_err_srv.notified().await;
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt1["id"],
+                        "error": { "code": -32800, "message": "Request cancelled" }
+                    }))
+                    .await
+                    .unwrap();
+                    err_sent_srv.notify_one();
+
+                    while let Some(frame) = rx.recv().await {
+                        match frame.get("method").and_then(Value::as_str) {
+                            Some("session/prompt") => {
+                                saw_replacement_prompt_srv.store(true, Ordering::SeqCst);
+                            }
+                            Some("session/cancel") => {
+                                saw_client_cancel_srv.store(true, Ordering::SeqCst);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            });
+
+            let provider = Arc::new(AcpChatProvider::antigravity_with_transport(
+                AcpHarnessConfig::default(),
+                Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+            ));
+            let requested = Arc::new(tokio::sync::Notify::new());
+            let decision_tx = Arc::new(StdMutex::new(None));
+            let resume_started = Arc::new(tokio::sync::Notify::new());
+            let allow_resume = Arc::new(tokio::sync::Notify::new());
+            let mut req = sample_turn_request(
+                "t_acp_spontaneous_32800_steer",
+                1,
+                ChatAutonomyMode::ApprovalRequired,
+            );
+            req.approval_bridge = Some(Arc::new(SteerOnResumeBridge {
+                requested: Arc::clone(&requested),
+                decision_tx: Arc::clone(&decision_tx),
+                resume_started: Arc::clone(&resume_started),
+                allow_resume: Arc::clone(&allow_resume),
+            }));
+            let sid = req.session_id.clone();
+            let tid = req.turn_id.clone();
+            let (ev_tx, _ev_rx) = mpsc::channel(32);
+            let run_p = Arc::clone(&provider);
+            let turn_task = tokio::spawn(async move { run_p.run_turn(req, ev_tx).await });
+
+            requested.notified().await;
+            send_err.notify_one();
+            err_sent.notified().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            let tx = decision_tx.lock().unwrap().take().unwrap();
+            tx.send(ChatApprovalDecision::Rejected {
+                decision_card_id: Some(DecisionCardId::new("card_spontaneous_32800").unwrap()),
+                resolution: "rejected".to_string(),
+                reason: None,
+            })
+            .unwrap();
+
+            resume_started.notified().await;
+            let steer_p = Arc::clone(&provider);
+            let steer_sid = sid.clone();
+            let steer_tid = tid.clone();
+            let steer_task = tokio::spawn(async move {
+                steer_p
+                    .steer_turn(&steer_sid, &steer_tid, "Should fail on -32800")
+                    .await
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            allow_resume.notify_one();
+
+            let steer_err = tokio::time::timeout(Duration::from_secs(2), steer_task)
+                .await
+                .expect("steer_turn must fail promptly")
+                .unwrap()
+                .expect_err("racing steer must fail with TurnNotRunning");
+            assert_eq!(steer_err, ChatProviderError::TurnNotRunning);
+
+            let turn_err = tokio::time::timeout(Duration::from_secs(2), turn_task)
+                .await
+                .expect("run_turn must fail promptly")
+                .unwrap()
+                .expect_err("spontaneous -32800 error must return Interrupted");
+            assert!(
+                matches!(
+                    turn_err,
+                    ChatProviderError::Interrupted {
+                        partial_text: Some(ref text),
+                        ref reason,
+                    } if text == "Partial before -32800."
+                        && reason == "antigravity ACP turn cancelled"
+                ),
+                "unexpected turn_err: {turn_err:?}"
+            );
+            assert!(!saw_client_cancel.load(Ordering::SeqCst));
+            assert!(!saw_replacement_prompt.load(Ordering::SeqCst));
+            assert_eq!(transport.terminated_flags(), vec![true]);
+        }
+
+        // 2. Spontaneous JSON-RPC -32800 error with no steer returns `Interrupted` preserving
+        //    `partial_text` and terminates the connection.
+        {
+            let transport = Arc::new(ScriptedAcpTransport::new());
+            transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+                let init = rx.recv().await.unwrap();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": init["id"],
+                    "result": { "protocolVersion": 1 }
+                }))
+                .await
+                .unwrap();
+
+                let snew = rx.recv().await.unwrap();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": snew["id"],
+                    "result": { "sessionId": "acp_spontaneous_32800_no_steer" }
+                }))
+                .await
+                .unwrap();
+
+                let prompt1 = rx.recv().await.unwrap();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "acp_spontaneous_32800_no_steer",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": "Partial without steer." }
+                        }
+                    }
+                }))
+                .await
+                .unwrap();
+
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt1["id"],
+                    "error": { "code": -32800, "message": "Request cancelled" }
+                }))
+                .await
+                .unwrap();
+                let _ = rx.recv().await;
+            });
+
+            let provider = Arc::new(AcpChatProvider::antigravity_with_transport(
+                AcpHarnessConfig::default(),
+                Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+            ));
+            let req = sample_turn_request(
+                "t_acp_spontaneous_32800_no_steer",
+                1,
+                ChatAutonomyMode::ApprovalRequired,
+            );
+            let (ev_tx, _ev_rx) = mpsc::channel(16);
+            let turn_err = provider
+                .run_turn(req, ev_tx)
+                .await
+                .expect_err("spontaneous -32800 error must return Interrupted");
+            assert!(
+                matches!(
+                    turn_err,
+                    ChatProviderError::Interrupted {
+                        partial_text: Some(ref text),
+                        ref reason,
+                    } if text == "Partial without steer."
+                        && reason == "antigravity ACP turn cancelled"
+                ),
+                "unexpected turn_err: {turn_err:?}"
+            );
+            assert_eq!(transport.terminated_flags(), vec![true]);
+        }
     }
 }
