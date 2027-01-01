@@ -605,7 +605,8 @@ where
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<TunnelFrame>(256);
     // Dedicated semaphores prevent full concurrency of long-running `TurnStart` RPCs from
-    // starving lightweight control RPCs (`TurnInterrupt`, `TurnSteer`, `SessionCompact`, `Auth*`, `SkillsList`).
+    // starving control RPCs (`TurnInterrupt`, `TurnSteer`, `SessionCompact`,
+    // `SessionNativeCompact`, `Auth*`, `SkillsList`, `ModelsList`).
     let turn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_HOST_TURNS));
     let control_rpc_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_HOST_CONTROL_RPCS));
 

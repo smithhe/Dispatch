@@ -14617,6 +14617,7 @@ mod tests {
                 RemoteHostProviderConfig {
                     host_id: host_id.clone(),
                     host_name: "Worker Normal".to_string(),
+                    agent_id: AgentId::new("agent_worker_normal").unwrap(),
                     runtime_kind: RuntimeKind::Codex,
                     mode: "managed_local".to_string(),
                     binary_path: None,
@@ -14933,6 +14934,7 @@ mod tests {
                 RemoteHostProviderConfig {
                     host_id: host_id.clone(),
                     host_name: "Worker CAS".to_string(),
+                    agent_id: AgentId::new("agent_worker_cas").unwrap(),
                     runtime_kind: RuntimeKind::Codex,
                     mode: "managed_local".to_string(),
                     binary_path: None,

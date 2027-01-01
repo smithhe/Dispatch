@@ -77,6 +77,7 @@ impl HarnessProvider for RecordingCommsHarness {
                 supports_steer: false,
                 supports_interrupt: true,
                 supports_worktree_edits: false,
+                supports_native_compact: false,
             },
         }
     }
@@ -1260,6 +1261,7 @@ impl HarnessProvider for ControlledCommsHarness {
                 supports_steer: false,
                 supports_interrupt: true,
                 supports_worktree_edits: false,
+                supports_native_compact: false,
             },
         }
     }
@@ -2160,6 +2162,7 @@ async fn active_turn_self_close_and_self_escalate_do_not_self_interrupt_while_ot
                     supports_steer: false,
                     supports_interrupt: true,
                     supports_worktree_edits: false,
+                    supports_native_compact: false,
                 },
             }
         }
@@ -3747,6 +3750,7 @@ async fn silent_empty_turns_fail_with_diagnostics_while_worker_room_actions_comp
                     supports_steer: false,
                     supports_interrupt: true,
                     supports_worktree_edits: false,
+                    supports_native_compact: false,
                 },
             }
         }
@@ -4352,6 +4356,7 @@ async fn comms_fallback_text_reply_persists_mentions_enqueues_turn_and_enforces_
                     supports_steer: false,
                     supports_interrupt: true,
                     supports_worktree_edits: false,
+                    supports_native_compact: false,
                 },
             }
         }
@@ -5265,6 +5270,7 @@ async fn queued_turn_deduplication_skips_duplicate_queued_turns_but_queues_follo
                     supports_steer: false,
                     supports_interrupt: true,
                     supports_worktree_edits: false,
+                    supports_native_compact: false,
                 },
             }
         }
@@ -6260,6 +6266,7 @@ async fn multi_replica_persisted_room_action_event_completes_empty_turn_cleanly(
                     supports_steer: false,
                     supports_interrupt: true,
                     supports_worktree_edits: false,
+                    supports_native_compact: false,
                 },
             }
         }
@@ -6770,6 +6777,7 @@ async fn comms_room_approval_bridge_supports_inline_inbox_and_fail_closed_resolu
                     supports_steer: false,
                     supports_interrupt: true,
                     supports_worktree_edits: false,
+                    supports_native_compact: false,
                 },
             }
         }
@@ -7427,6 +7435,7 @@ async fn comms_room_pause_and_close_cancel_pending_approvals_and_interrupt_turn(
                     supports_steer: false,
                     supports_interrupt: true,
                     supports_worktree_edits: false,
+                    supports_native_compact: false,
                 },
             }
         }
@@ -7832,6 +7841,7 @@ async fn cross_replica_approval_resolution_reconciles_and_wakes_owning_replica()
                     supports_steer: false,
                     supports_interrupt: true,
                     supports_worktree_edits: false,
+                    supports_native_compact: false,
                 },
             }
         }
@@ -8095,6 +8105,7 @@ async fn concurrent_pause_during_approval_request_leaves_zero_orphaned_pending_c
                     supports_steer: false,
                     supports_interrupt: true,
                     supports_worktree_edits: false,
+                    supports_native_compact: false,
                 },
             }
         }
@@ -8314,6 +8325,7 @@ async fn atomic_stale_turn_recovery_respects_renewed_lease_and_lost_lease_interr
                     supports_steer: false,
                     supports_interrupt: true,
                     supports_worktree_edits: false,
+                    supports_native_compact: false,
                 },
             }
         }
@@ -8553,6 +8565,7 @@ async fn room_tool_approval_resolution_and_cancellation_leave_linked_blocked_tic
                     supports_steer: false,
                     supports_interrupt: true,
                     supports_worktree_edits: false,
+                    supports_native_compact: false,
                 },
             }
         }

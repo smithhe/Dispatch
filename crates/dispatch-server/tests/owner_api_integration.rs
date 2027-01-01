@@ -5570,6 +5570,7 @@ async fn live_chat_turn_queue_steer_interrupt_handle_recreate_and_approval_inbox
             supports_steer: true,
             supports_interrupt: true,
             supports_worktree_edits: true,
+            supports_native_compact: false,
         },
     ));
     // CursorCloud mock honestly reports `supports_steer: false`.
@@ -5582,6 +5583,7 @@ async fn live_chat_turn_queue_steer_interrupt_handle_recreate_and_approval_inbox
             supports_steer: false,
             supports_interrupt: true,
             supports_worktree_edits: true,
+            supports_native_compact: false,
         },
     ));
 
@@ -6156,6 +6158,7 @@ async fn live_chat_sse_and_websocket_streaming_with_since_seq_replay() {
             supports_steer: true,
             supports_interrupt: true,
             supports_worktree_edits: true,
+            supports_native_compact: false,
         },
     ));
     codex_mock.push_behavior(MockTurnBehavior::Complete {
@@ -6462,6 +6465,7 @@ async fn live_chat_opt_in_git_worktrees_hidden_checkpoints_redacted_diff_and_rol
                     supports_steer: false,
                     supports_interrupt: true,
                     supports_worktree_edits: true,
+                    supports_native_compact: false,
                 },
             }
         }
@@ -6904,6 +6908,7 @@ async fn live_chat_hardening_cswsh_policy_recovery_diff_boundary_lineage_and_cro
             supports_steer: true,
             supports_interrupt: true,
             supports_worktree_edits: true,
+            supports_native_compact: false,
         },
     ));
     codex_mock.push_behavior(MockTurnBehavior::Complete {
@@ -7304,6 +7309,7 @@ async fn live_chat_hardening_cswsh_policy_recovery_diff_boundary_lineage_and_cro
                     supports_steer: false,
                     supports_interrupt: true,
                     supports_worktree_edits: true,
+                    supports_native_compact: false,
                 },
             }
         }
@@ -11470,5 +11476,282 @@ async fn antigravity_acp_mid_turn_steer_endpoint_delivers_and_records_event() {
                 |c| c.contains("Initial analysis.") && c.contains("Refined after steer.")
             )),
         "persisted agent message must include both pre-steer and post-steer output: {msgs:?}"
+    );
+}
+
+#[tokio::test]
+async fn chat_session_native_compact_preserves_handle_and_falls_back_cleanly() {
+    use dispatch_server::runtime::{
+        ChatSessionCompactOutput, ChatTurnEvent, HarnessCapabilities, HarnessProviderRegistry,
+        MockCompactBehavior, MockHarnessProvider, MockTurnBehavior,
+    };
+    use std::time::Duration;
+
+    let h = setup_harness().await;
+    let codex_mock = Arc::new(MockHarnessProvider::new(
+        RuntimeKind::Codex,
+        HarnessCapabilities {
+            supports_streaming: true,
+            supports_session_resume: true,
+            supports_mcp: true,
+            supports_steer: true,
+            supports_interrupt: true,
+            supports_worktree_edits: true,
+            supports_native_compact: true,
+        },
+    ));
+    let mut registry = HarnessProviderRegistry::new();
+    registry.register(codex_mock.clone());
+    let app =
+        build_router(h.state.clone().with_chat_provider_registry(registry)).expect("build router");
+    let backend = h.state.owner.backend();
+
+    async fn wait_for_completed_turn(
+        app: &Router,
+        org_id: &OrgId,
+        bearer: &str,
+        session_id: &str,
+        turn_id: &str,
+    ) {
+        for _ in 0..100 {
+            let (st, body) = send_json(
+                app,
+                Method::GET,
+                &format!("/api/v1/chat/sessions/{session_id}/turns?org_id={org_id}"),
+                Some(bearer),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            if body["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["id"] == turn_id && t["status"] == "completed")
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out waiting for turn {turn_id} to complete");
+    }
+
+    // Create a Codex chat session.
+    let (create_st, create_body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chat/sessions?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({
+            "agent_id": h.agent_codex,
+            "scope_kind": "workspace",
+            "title": "Native Compact Integration"
+        })),
+    )
+    .await;
+    assert_eq!(create_st, StatusCode::CREATED);
+    let sid_str = create_body["session"]["id"].as_str().unwrap().to_string();
+    let sid = dispatch_core::ChatSessionId::new(&sid_str).unwrap();
+
+    // Turn 1 persists a Codex thread handle and 120k / 258.4k token usage.
+    codex_mock.push_behavior(MockTurnBehavior::Complete {
+        events: vec![ChatTurnEvent::ContextUsageUpdated {
+            used_tokens: 120_000,
+            max_tokens: 258_400,
+        }],
+        final_text: "First turn complete.".to_string(),
+        model: Some("gpt-5.3-codex".to_string()),
+        new_handle: Some(json!({
+            "provider": "codex",
+            "thread_id": "thr_native_1",
+            "autonomy": "approval_required"
+        })),
+        delay: Duration::ZERO,
+    });
+    let (t1_st, t1_body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chat/sessions/{sid_str}/turns?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Hello Codex" })),
+    )
+    .await;
+    assert_eq!(t1_st, StatusCode::ACCEPTED);
+    wait_for_completed_turn(
+        &app,
+        &h.org_a,
+        &h.owner_bearer,
+        &sid_str,
+        t1_body["turn"]["id"].as_str().unwrap(),
+    )
+    .await;
+
+    // 1. Native compaction success preserves persisted handle, does NOT evict, persists updated
+    //    telemetry + context_compacted event, and next turn resumes the exact same handle!
+    codex_mock.push_compact_behavior(MockCompactBehavior::Succeed(ChatSessionCompactOutput {
+        updated_handle: Some(json!({
+            "provider": "codex",
+            "thread_id": "thr_native_1",
+            "autonomy": "approval_required",
+            "compacted_generation": 1
+        })),
+        used_tokens: Some(24_500),
+        max_tokens: Some(258_400),
+    }));
+    let (cmp1_st, cmp1_body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chat/sessions/{sid_str}/compact?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(cmp1_st, StatusCode::OK);
+    assert_eq!(cmp1_body["context_usage"]["used_tokens"], 24_500);
+    assert_eq!(cmp1_body["context_usage"]["max_tokens"], 258_400);
+    assert!(cmp1_body["context_usage"]["compacted_at"].is_string());
+    assert!(
+        codex_mock.evicted_sessions().is_empty(),
+        "native compaction success must NOT evict live session"
+    );
+    let preserved = backend
+        .get_chat_runtime_handle(&h.org_a, &sid)
+        .await
+        .unwrap()
+        .expect("native compaction must preserve persisted runtime handle");
+    assert_eq!(preserved.handle_json["thread_id"], "thr_native_1");
+    assert_eq!(preserved.handle_json["compacted_generation"], 1);
+
+    // Turn 2 must receive the preserved handle instead of discarding it as stale pre-compaction!
+    codex_mock.push_behavior(MockTurnBehavior::Complete {
+        events: vec![ChatTurnEvent::ContextUsageUpdated {
+            used_tokens: 90_000,
+            max_tokens: 258_400,
+        }],
+        final_text: "Second turn resumed compacted thread.".to_string(),
+        model: Some("gpt-5.3-codex".to_string()),
+        new_handle: Some(json!({
+            "provider": "codex",
+            "thread_id": "thr_native_1",
+            "autonomy": "approval_required",
+            "compacted_generation": 1
+        })),
+        delay: Duration::ZERO,
+    });
+    let (t2_st, t2_body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chat/sessions/{sid_str}/turns?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Follow up after native compact" })),
+    )
+    .await;
+    assert_eq!(t2_st, StatusCode::ACCEPTED);
+    wait_for_completed_turn(
+        &app,
+        &h.org_a,
+        &h.owner_bearer,
+        &sid_str,
+        t2_body["turn"]["id"].as_str().unwrap(),
+    )
+    .await;
+    let calls = codex_mock.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[1].existing_handle.as_ref().unwrap()["thread_id"],
+        "thr_native_1",
+        "Turn 2 must resume the natively compacted handle"
+    );
+
+    // 2. Transient Unavailable error returns 503 and PRESERVES the persisted runtime handle!
+    codex_mock.push_compact_behavior(MockCompactBehavior::Unavailable {
+        reason: "codex app-server temporarily busy".to_string(),
+        retryable: true,
+    });
+    let (cmp2_st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chat/sessions/{sid_str}/compact?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(cmp2_st, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        backend
+            .get_chat_runtime_handle(&h.org_a, &sid)
+            .await
+            .unwrap()
+            .is_some(),
+        "transient Unavailable error must preserve persisted runtime handle for retry"
+    );
+    assert!(
+        codex_mock.evicted_sessions().is_empty(),
+        "transient Unavailable error must NOT evict live session"
+    );
+
+    // 3. UnsupportedCapability falls back cleanly to server-side summary compaction + eviction!
+    codex_mock.push_compact_behavior(MockCompactBehavior::Unsupported);
+    let (cmp3_st, cmp3_body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chat/sessions/{sid_str}/compact?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(cmp3_st, StatusCode::OK);
+    assert_eq!(cmp3_body["context_usage"]["used_tokens"], 30_000);
+    assert!(
+        backend
+            .get_chat_runtime_handle(&h.org_a, &sid)
+            .await
+            .unwrap()
+            .is_none(),
+        "UnsupportedCapability fallback must delete persisted runtime handle"
+    );
+    assert_eq!(
+        codex_mock.evicted_sessions().len(),
+        1,
+        "UnsupportedCapability fallback must evict live session"
+    );
+
+    // 4. HandleExpired also falls back cleanly to server-side summary compaction + eviction!
+    backend
+        .upsert_chat_runtime_handle(
+            &dispatch_server::owner::backend::AgentChatRuntimeHandleRecord {
+                org_id: h.org_a.clone(),
+                session_id: sid.clone(),
+                runtime_kind: RuntimeKind::Codex,
+                handle_json: json!({ "provider": "codex", "thread_id": "thr_expired_99" }),
+                updated_at: chrono::Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+    codex_mock.push_compact_behavior(MockCompactBehavior::HandleExpired {
+        reason: "thread not found".to_string(),
+    });
+    let (cmp4_st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chat/sessions/{sid_str}/compact?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(cmp4_st, StatusCode::OK);
+    assert!(
+        backend
+            .get_chat_runtime_handle(&h.org_a, &sid)
+            .await
+            .unwrap()
+            .is_none(),
+        "HandleExpired fallback must delete persisted runtime handle"
+    );
+    assert_eq!(
+        codex_mock.evicted_sessions().len(),
+        2,
+        "HandleExpired fallback must evict live session"
     );
 }

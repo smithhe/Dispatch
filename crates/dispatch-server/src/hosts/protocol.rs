@@ -341,6 +341,23 @@ pub enum HostRpcRequest {
         org_id: OrgId,
         session_id: ChatSessionId,
     },
+    SessionNativeCompact {
+        org_id: OrgId,
+        session_id: ChatSessionId,
+        agent_id: AgentId,
+        runtime_kind: RuntimeKind,
+        mode: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binary_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ws_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api_base_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api_secret: Option<String>,
+        existing_handle: Value,
+        timeout_ms: u64,
+    },
     SkillsList {
         agent_id: AgentId,
     },
@@ -446,6 +463,31 @@ impl fmt::Debug for HostRpcRequest {
                 .debug_struct("SessionCompact")
                 .field("org_id", org_id)
                 .field("session_id", session_id)
+                .finish(),
+            Self::SessionNativeCompact {
+                org_id,
+                session_id,
+                agent_id,
+                runtime_kind,
+                mode,
+                binary_path,
+                ws_url,
+                api_base_url,
+                api_secret,
+                timeout_ms,
+                ..
+            } => f
+                .debug_struct("SessionNativeCompact")
+                .field("org_id", org_id)
+                .field("session_id", session_id)
+                .field("agent_id", agent_id)
+                .field("runtime_kind", runtime_kind)
+                .field("mode", mode)
+                .field("binary_path", binary_path)
+                .field("ws_url", ws_url)
+                .field("api_base_url", api_base_url)
+                .field("has_api_secret", &api_secret.is_some())
+                .field("timeout_ms", timeout_ms)
                 .finish(),
             Self::SkillsList { agent_id } => f
                 .debug_struct("SkillsList")
@@ -736,6 +778,14 @@ pub enum HostRpcResponse {
     },
     TurnCompleted {
         output: RemoteTurnOutput,
+    },
+    SessionNativeCompacted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        updated_handle: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        used_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_tokens: Option<u64>,
     },
     SkillsList {
         catalog: ChatSkillsCatalogResponse,

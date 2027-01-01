@@ -54,6 +54,8 @@ pub struct HarnessCapabilities {
     pub supports_steer: bool,
     pub supports_interrupt: bool,
     pub supports_worktree_edits: bool,
+    #[serde(default)]
+    pub supports_native_compact: bool,
 }
 
 /// Public secret-free descriptor returned by `GET /api/v1/chat/providers`.
@@ -413,6 +415,27 @@ pub struct ChatProviderTurnOutput {
     pub interrupted: bool,
 }
 
+/// Input context supplied to [`HarnessProvider::compact_session`].
+#[derive(Debug, Clone)]
+pub struct ChatSessionCompactRequest {
+    pub org_id: OrgId,
+    pub session_id: ChatSessionId,
+    pub existing_handle: Value,
+    pub working_directory: Option<String>,
+    pub timeout: Duration,
+}
+
+/// Output returned by [`HarnessProvider::compact_session`] on native compaction success.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatSessionCompactOutput {
+    /// Updated upstream runtime handle JSON object to persist, if refreshed by the harness.
+    pub updated_handle: Option<Value>,
+    /// Post-compaction context token usage reported by the harness, if available.
+    pub used_tokens: Option<u64>,
+    /// Post-compaction context window size reported by the harness, if available.
+    pub max_tokens: Option<u64>,
+}
+
 /// Secret-free error returned by [`HarnessProvider`] operations.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ChatProviderError {
@@ -469,6 +492,15 @@ pub trait HarnessProvider: Send + Sync {
         turn_id: &ChatTurnId,
         reason: &str,
     ) -> Result<(), ChatProviderError>;
+
+    /// Triggers harness-native context compaction on an existing persisted runtime session when
+    /// `supports_native_compact` is `true`.
+    async fn compact_session(
+        &self,
+        _req: ChatSessionCompactRequest,
+    ) -> Result<ChatSessionCompactOutput, ChatProviderError> {
+        Err(ChatProviderError::UnsupportedCapability("compact_session"))
+    }
 
     /// Terminates and evicts any pooled live process/connection associated with
     /// `(org_id, session_id)` (e.g., on session archive or checkpoint rollback).
@@ -15564,6 +15596,7 @@ impl AcpChatProvider {
         supports_steer: true,
         supports_interrupt: true,
         supports_worktree_edits: true,
+        supports_native_compact: false,
     };
 }
 
@@ -19283,6 +19316,7 @@ impl CodexChatProvider {
         supports_steer: true,
         supports_interrupt: true,
         supports_worktree_edits: true,
+        supports_native_compact: true,
     };
 }
 
@@ -20895,6 +20929,536 @@ impl HarnessProvider for CodexChatProvider {
             })?
             .map_err(|_| ChatProviderError::TurnNotRunning)?
     }
+
+    async fn compact_session(
+        &self,
+        req: ChatSessionCompactRequest,
+    ) -> Result<ChatSessionCompactOutput, ChatProviderError> {
+        let Some(cfg) = self.config.clone() else {
+            return Err(ChatProviderError::Unconfigured);
+        };
+
+        let tid = req
+            .existing_handle
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ChatProviderError::HandleExpired {
+                reason: "persisted codex runtime handle is missing thread_id".to_string(),
+            })?
+            .to_string();
+
+        let mut secret_refs: Vec<&str> = Vec::with_capacity(1);
+        if let Some(ref tok) = cfg.auth_token {
+            secret_refs.push(tok.expose());
+        }
+
+        let deadline = tokio::time::Instant::now() + req.timeout;
+        let remaining_step = |cap: Duration| -> Result<Duration, ChatProviderError> {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                Err(ChatProviderError::Unavailable {
+                    reason: "codex compaction timed out".to_string(),
+                    retryable: true,
+                })
+            } else {
+                Ok(rem.min(cap))
+            }
+        };
+
+        let parsed_ws =
+            super::validate_ws_endpoint_url("codex.ws_url", &cfg.ws_url).map_err(|err| {
+                ChatProviderError::Unavailable {
+                    reason: redact_secrets(&err.to_string(), &secret_refs),
+                    retryable: false,
+                }
+            })?;
+        let forbidden_ports: Vec<u16> = cfg
+            .forbidden_loopback_ports
+            .as_ref()
+            .map(|map| {
+                map.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .keys()
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let validated_addrs = super::resolve_and_validate_ws_addrs(
+            &parsed_ws,
+            !cfg.enforce_public_ws_ip,
+            &forbidden_ports,
+        )
+        .await
+        .map_err(|reason| ChatProviderError::Unavailable {
+            reason: redact_secrets(&reason, &secret_refs),
+            retryable: false,
+        })?;
+
+        let mut ws_req = parsed_ws.as_str().into_client_request().map_err(|err| {
+            ChatProviderError::Unavailable {
+                reason: redact_secrets(&err.to_string(), &secret_refs),
+                retryable: false,
+            }
+        })?;
+        if let Some(ref token) = cfg.auth_token {
+            let mut val = HeaderValue::from_str(&token.bearer_header_value()).map_err(|_| {
+                ChatProviderError::Unavailable {
+                    reason: "invalid codex auth header".to_string(),
+                    retryable: false,
+                }
+            })?;
+            val.set_sensitive(true);
+            ws_req.headers_mut().insert(AUTHORIZATION, val);
+        }
+
+        let mut ws_cfg = WebSocketConfig::default();
+        ws_cfg.max_message_size = Some(cfg.max_frame_bytes);
+        ws_cfg.max_frame_size = Some(cfg.max_frame_bytes);
+
+        let connect_wait = remaining_step(cfg.connect_timeout)?;
+        let mut ws = super::connect_pinned_ws(ws_req, &validated_addrs, ws_cfg, connect_wait)
+            .await
+            .map_err(|reason| ChatProviderError::Unavailable {
+                reason: redact_secrets(&reason, &secret_refs),
+                retryable: true,
+            })?;
+
+        // 1. JSON-RPC initialize (with experimentalApi enabled) + initialized handshake.
+        let init_msg = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": { "name": "dispatch-server", "version": env!("CARGO_PKG_VERSION") },
+                "capabilities": { "experimentalApi": true }
+            }
+        });
+        send_codex_json(
+            &mut ws,
+            &init_msg,
+            remaining_step(cfg.request_timeout)?,
+            &secret_refs,
+        )
+        .await?;
+        let _ = read_codex_rpc_response(
+            &mut ws,
+            1,
+            remaining_step(cfg.request_timeout)?,
+            &secret_refs,
+            false,
+        )
+        .await?;
+        let initialized_note = json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} });
+        send_codex_json(
+            &mut ws,
+            &initialized_note,
+            remaining_step(cfg.request_timeout)?,
+            &secret_refs,
+        )
+        .await?;
+
+        // 2. Resume the thread in read-only/untrusted mode first so this WebSocket connection is
+        //    subscribed to the thread's notifications. Ignore any pre-compaction token usage
+        //    notifications emitted during `thread/resume`.
+        let explicit_cwd = req
+            .working_directory
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let _ephemeral_sandbox = if explicit_cwd.is_none() {
+            Some(AcpChatSandboxDir::create()?)
+        } else {
+            None
+        };
+        let resume_cwd = match explicit_cwd {
+            Some(dir) => dir.to_string(),
+            None => {
+                let sandbox = _ephemeral_sandbox
+                    .as_ref()
+                    .expect("ephemeral sandbox created when working_directory is absent");
+                let canon_work =
+                    std::fs::canonicalize(&sandbox.work).unwrap_or_else(|_| sandbox.work.clone());
+                canon_work.to_str().map(str::to_string).ok_or_else(|| {
+                    ChatProviderError::Unavailable {
+                        reason: "Codex ephemeral sandbox path is not valid UTF-8".to_string(),
+                        retryable: false,
+                    }
+                })?
+            }
+        };
+        let resume_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "thread/resume",
+            "params": {
+                "threadId": tid,
+                "sandbox": "read-only",
+                "approvalPolicy": "untrusted",
+                "cwd": resume_cwd,
+            }
+        });
+        send_codex_json(
+            &mut ws,
+            &resume_req,
+            remaining_step(cfg.request_timeout)?,
+            &secret_refs,
+        )
+        .await?;
+        let resume_result = read_codex_rpc_response(
+            &mut ws,
+            2,
+            remaining_step(cfg.request_timeout)?,
+            &secret_refs,
+            true,
+        )
+        .await?;
+        let resolved_thread_id = resume_result
+            .get("thread")
+            .and_then(|t| t.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&tid)
+            .to_string();
+
+        // 3. Trigger native context compaction and stream notifications without dropping frames
+        //    that arrive before or immediately after the `id: 3` RPC response.
+        let compact_req = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "thread/compact/start",
+            "params": {
+                "threadId": resolved_thread_id,
+            }
+        });
+        send_codex_json(
+            &mut ws,
+            &compact_req,
+            remaining_step(cfg.request_timeout)?,
+            &secret_refs,
+        )
+        .await?;
+
+        let mut compact_rpc_acked = false;
+        let mut compact_turn_id: Option<String> = None;
+        let mut saw_compaction_marker = false;
+        let mut used_tokens: Option<u64> = None;
+        let mut max_tokens: Option<u64> = None;
+        let mut matched_turn_usage = false;
+        let mut pending_completed_outcome: Option<Result<(), ChatProviderError>> = None;
+
+        let compact_outcome: Result<(), ChatProviderError> = loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break Err(ChatProviderError::Unavailable {
+                    reason: "codex compaction timed out".to_string(),
+                    retryable: true,
+                });
+            }
+            match timeout(remaining, ws.next()).await {
+                Err(_) => {
+                    break Err(ChatProviderError::Unavailable {
+                        reason: "codex compaction timed out".to_string(),
+                        retryable: true,
+                    });
+                }
+                Ok(None) | Ok(Some(Ok(Message::Close(_)))) => {
+                    if let Some(res) = pending_completed_outcome.take() {
+                        break res;
+                    }
+                    if compact_rpc_acked && saw_compaction_marker {
+                        break Ok(());
+                    }
+                    break Err(ChatProviderError::Unavailable {
+                        reason: "codex compaction stream closed before completion".to_string(),
+                        retryable: true,
+                    });
+                }
+                Ok(Some(Err(err))) => {
+                    break Err(ChatProviderError::Unavailable {
+                        reason: sanitize_provider_text(&err.to_string(), &secret_refs),
+                        retryable: true,
+                    });
+                }
+                Ok(Some(Ok(Message::Ping(payload)))) => {
+                    let _ = timeout(
+                        Duration::from_secs(2).min(remaining),
+                        ws.send(Message::Pong(payload)),
+                    )
+                    .await;
+                }
+                Ok(Some(Ok(Message::Text(text)))) => {
+                    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                        continue;
+                    };
+                    // Client-bound JSON-RPC response for `thread/compact/start` (`id: 3`).
+                    if val.get("method").is_none()
+                        && val.get("id").and_then(Value::as_u64) == Some(3)
+                    {
+                        if let Some(err) = val.get("error") {
+                            if err.get("code").and_then(Value::as_i64) == Some(-32601) {
+                                break Err(ChatProviderError::UnsupportedCapability(
+                                    "thread/compact/start",
+                                ));
+                            }
+                            let msg = err
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("codex thread/compact/start failed");
+                            if is_codex_handle_expired_error(err) {
+                                break Err(ChatProviderError::HandleExpired {
+                                    reason: redact_secrets(msg, &secret_refs),
+                                });
+                            }
+                            break Err(ChatProviderError::Unavailable {
+                                reason: sanitize_provider_text(msg, &secret_refs),
+                                retryable: true,
+                            });
+                        }
+                        compact_rpc_acked = true;
+                        if compact_turn_id.is_none()
+                            && let Some(rtid) = val
+                                .get("result")
+                                .and_then(|r| r.get("turn"))
+                                .and_then(|t| t.get("id"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        {
+                            compact_turn_id = Some(rtid.to_string());
+                        }
+                        if let Some(res) = pending_completed_outcome.take() {
+                            break res;
+                        }
+                        continue;
+                    }
+
+                    let Some(method) = val.get("method").and_then(Value::as_str) else {
+                        continue;
+                    };
+
+                    // Fail closed immediately on any unexpected server-to-client RPC request
+                    // during compaction so the server never hangs awaiting a client reply.
+                    if let Some(rpc_req_id) = val.get("id").filter(|v| !v.is_null()) {
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc_req_id,
+                            "error": {
+                                "code": -32601,
+                                "message": "server-to-client requests are declined during context compaction"
+                            }
+                        });
+                        if let Err(err) = send_codex_json(
+                            &mut ws,
+                            &reply,
+                            remaining.min(cfg.request_timeout),
+                            &secret_refs,
+                        )
+                        .await
+                        {
+                            break Err(err);
+                        }
+                        continue;
+                    }
+
+                    let params = val.get("params").cloned().unwrap_or_else(|| json!({}));
+                    let notif_thread_id = params
+                        .get("threadId")
+                        .or_else(|| params.get("thread_id"))
+                        .or_else(|| {
+                            params
+                                .get("turn")
+                                .and_then(|t| t.get("threadId").or_else(|| t.get("thread_id")))
+                        })
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(ntid) = notif_thread_id
+                        && ntid != resolved_thread_id
+                    {
+                        continue;
+                    }
+
+                    match method {
+                        "turn/started" => {
+                            if let Some(rtid) = params
+                                .get("turn")
+                                .and_then(|t| t.get("id"))
+                                .or_else(|| params.get("turnId"))
+                                .or_else(|| params.get("turn_id"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                compact_turn_id = Some(rtid.to_string());
+                            }
+                        }
+                        "item/completed" => {
+                            if params
+                                .get("item")
+                                .and_then(|i| i.get("type"))
+                                .and_then(Value::as_str)
+                                .is_some_and(|t| {
+                                    t.eq_ignore_ascii_case("contextCompaction")
+                                        || t.eq_ignore_ascii_case("context_compaction")
+                                })
+                            {
+                                saw_compaction_marker = true;
+                            }
+                        }
+                        "thread/compacted" => {
+                            saw_compaction_marker = true;
+                        }
+                        "thread/tokenUsage/updated" => {
+                            let notif_turn_id = params
+                                .get("turnId")
+                                .or_else(|| params.get("turn_id"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            if let (Some(ctid), Some(ntid)) =
+                                (compact_turn_id.as_deref(), notif_turn_id)
+                                && ntid != ctid
+                            {
+                                continue;
+                            }
+                            if let Some((u, m_opt)) = extract_codex_token_usage(&params) {
+                                let is_exact_turn_match = compact_turn_id.is_some()
+                                    && notif_turn_id == compact_turn_id.as_deref();
+                                if is_exact_turn_match || !matched_turn_usage {
+                                    used_tokens = Some(u);
+                                    if let Some(m) = m_opt {
+                                        max_tokens = Some(m);
+                                    }
+                                    if is_exact_turn_match {
+                                        matched_turn_usage = true;
+                                    }
+                                }
+                            }
+                        }
+                        "turn/completed" => {
+                            let notif_turn_id = params
+                                .get("turn")
+                                .and_then(|t| t.get("id"))
+                                .or_else(|| params.get("turnId"))
+                                .or_else(|| params.get("turn_id"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            if let (Some(ctid), Some(ntid)) =
+                                (compact_turn_id.as_deref(), notif_turn_id)
+                                && ntid != ctid
+                            {
+                                continue;
+                            }
+                            let status = params
+                                .get("turn")
+                                .and_then(|t| t.get("status"))
+                                .or_else(|| params.get("status"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("completed");
+                            let turn_error = params
+                                .get("turn")
+                                .and_then(|t| t.get("error"))
+                                .or_else(|| params.get("error"))
+                                .filter(|v| !v.is_null());
+                            let outcome =
+                                if matches!(status, "failed" | "interrupted" | "cancelled")
+                                    || turn_error.is_some()
+                                {
+                                    let err_msg = turn_error
+                                        .and_then(|e| {
+                                            e.as_str().or_else(|| {
+                                                e.get("message").and_then(Value::as_str)
+                                            })
+                                        })
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| {
+                                            format!("codex compaction turn {status}")
+                                        });
+                                    Err(ChatProviderError::Unavailable {
+                                        reason: sanitize_provider_text(&err_msg, &secret_refs),
+                                        retryable: true,
+                                    })
+                                } else {
+                                    Ok(())
+                                };
+                            if compact_rpc_acked {
+                                break outcome;
+                            }
+                            pending_completed_outcome = Some(outcome);
+                        }
+                        "turn/failed" | "turn/interrupted" => {
+                            let notif_turn_id = params
+                                .get("turn")
+                                .and_then(|t| t.get("id"))
+                                .or_else(|| params.get("turnId"))
+                                .or_else(|| params.get("turn_id"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            if let (Some(ctid), Some(ntid)) =
+                                (compact_turn_id.as_deref(), notif_turn_id)
+                                && ntid != ctid
+                            {
+                                continue;
+                            }
+                            let msg = params
+                                .get("error")
+                                .or_else(|| params.get("reason"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("codex compaction turn failed");
+                            let outcome = Err(ChatProviderError::Unavailable {
+                                reason: sanitize_provider_text(msg, &secret_refs),
+                                retryable: true,
+                            });
+                            if compact_rpc_acked {
+                                break outcome;
+                            }
+                            pending_completed_outcome = Some(outcome);
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(Some(Ok(_))) => {}
+            }
+        };
+
+        let _ = timeout(Duration::from_secs(1), ws.close(None)).await;
+        compact_outcome?;
+
+        let mut updated_handle = req.existing_handle;
+        if let Value::Object(ref mut map) = updated_handle {
+            map.insert("thread_id".to_string(), json!(resolved_thread_id));
+        }
+        Ok(ChatSessionCompactOutput {
+            updated_handle: Some(updated_handle),
+            used_tokens,
+            max_tokens,
+        })
+    }
+}
+
+fn is_codex_handle_expired_error(err: &Value) -> bool {
+    if err.get("code").and_then(Value::as_i64) == Some(-32601) {
+        return false;
+    }
+    let Some(msg) = err.get("message").and_then(Value::as_str) else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("method not found") {
+        return false;
+    }
+    lower.contains("not found")
+        || lower.contains("expired")
+        || lower.contains("unknown thread")
+        || lower.contains("no rollout found")
+        || lower.contains("does not exist")
 }
 
 async fn read_codex_rpc_response<S>(
@@ -20937,10 +21501,7 @@ where
                         .get("message")
                         .and_then(Value::as_str)
                         .unwrap_or("codex RPC error");
-                    let lower = msg.to_ascii_lowercase();
-                    if allow_handle_expired
-                        && (lower.contains("not found") || lower.contains("expired"))
-                    {
+                    if allow_handle_expired && is_codex_handle_expired_error(err) {
                         return Err(ChatProviderError::HandleExpired {
                             reason: redact_secrets(msg, secrets),
                         });
@@ -21071,6 +21632,49 @@ fn extract_codex_failure_summary(
     sanitize_failure_summary_uncapped(&raw, secrets)
 }
 
+fn extract_codex_token_usage(params: &Value) -> Option<(u64, Option<u64>)> {
+    let usage_obj = params
+        .get("tokenUsage")
+        .or_else(|| params.get("token_usage"))
+        .unwrap_or(params);
+    let used_tokens = usage_obj
+        .get("last")
+        .and_then(|l| l.get("totalTokens").or_else(|| l.get("total_tokens")))
+        .or_else(|| {
+            usage_obj
+                .get("total")
+                .and_then(|t| t.get("totalTokens").or_else(|| t.get("total_tokens")))
+        })
+        .or_else(|| usage_obj.get("usedTokens"))
+        .or_else(|| usage_obj.get("used_tokens"))
+        .or_else(|| usage_obj.get("totalTokens"))
+        .or_else(|| usage_obj.get("total_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            let input = usage_obj
+                .get("inputTokens")
+                .or_else(|| usage_obj.get("input_tokens"))
+                .and_then(Value::as_u64)?;
+            let output = usage_obj
+                .get("outputTokens")
+                .or_else(|| usage_obj.get("output_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            Some(input.saturating_add(output))
+        })?;
+    let max_tokens = usage_obj
+        .get("modelContextWindow")
+        .or_else(|| usage_obj.get("model_context_window"))
+        .or_else(|| params.get("modelContextWindow"))
+        .or_else(|| params.get("model_context_window"))
+        .or_else(|| usage_obj.get("maxContextTokens"))
+        .or_else(|| usage_obj.get("max_tokens"))
+        .or_else(|| usage_obj.get("contextWindow"))
+        .and_then(Value::as_u64)
+        .filter(|v| *v > 0);
+    Some((used_tokens, max_tokens))
+}
+
 /// Normalizes a Codex `app-server` v2 JSON-RPC notification into a [`ChatTurnEvent`].
 pub fn normalize_codex_notification(method: &str, params: &Value) -> Option<ChatTurnEvent> {
     normalize_codex_notification_with_secrets(method, params, &[])
@@ -21183,46 +21787,8 @@ fn normalize_codex_notification_with_secrets(
             })
         }
         "thread/tokenUsage/updated" => {
-            let usage_obj = params
-                .get("tokenUsage")
-                .or_else(|| params.get("token_usage"))
-                .unwrap_or(params);
-            let used_tokens = usage_obj
-                .get("last")
-                .and_then(|l| l.get("totalTokens").or_else(|| l.get("total_tokens")))
-                .or_else(|| {
-                    usage_obj
-                        .get("total")
-                        .and_then(|t| t.get("totalTokens").or_else(|| t.get("total_tokens")))
-                })
-                .or_else(|| usage_obj.get("usedTokens"))
-                .or_else(|| usage_obj.get("used_tokens"))
-                .or_else(|| usage_obj.get("totalTokens"))
-                .or_else(|| usage_obj.get("total_tokens"))
-                .and_then(Value::as_u64)
-                .or_else(|| {
-                    let input = usage_obj
-                        .get("inputTokens")
-                        .or_else(|| usage_obj.get("input_tokens"))
-                        .and_then(Value::as_u64)?;
-                    let output = usage_obj
-                        .get("outputTokens")
-                        .or_else(|| usage_obj.get("output_tokens"))
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    Some(input.saturating_add(output))
-                })?;
-            let max_tokens = usage_obj
-                .get("modelContextWindow")
-                .or_else(|| usage_obj.get("model_context_window"))
-                .or_else(|| params.get("modelContextWindow"))
-                .or_else(|| params.get("model_context_window"))
-                .or_else(|| usage_obj.get("maxContextTokens"))
-                .or_else(|| usage_obj.get("max_tokens"))
-                .or_else(|| usage_obj.get("contextWindow"))
-                .and_then(Value::as_u64)
-                .filter(|v| *v > 0)
-                .unwrap_or(200_000);
+            let (used_tokens, explicit_max_tokens) = extract_codex_token_usage(params)?;
+            let max_tokens = explicit_max_tokens.unwrap_or(200_000);
             Some(ChatTurnEvent::ContextUsageUpdated {
                 used_tokens,
                 max_tokens,
@@ -21355,6 +21921,7 @@ impl CursorCloudChatProvider {
         supports_steer: false,
         supports_interrupt: true,
         supports_worktree_edits: false,
+        supports_native_compact: false,
     };
 }
 
@@ -22384,6 +22951,25 @@ pub struct RecordedMockTurnCall {
     pub mcp_extra_env: BTreeMap<String, String>,
 }
 
+/// Scripted native-compaction behavior for [`MockHarnessProvider`].
+#[derive(Debug, Clone)]
+pub enum MockCompactBehavior {
+    Succeed(ChatSessionCompactOutput),
+    Unsupported,
+    HandleExpired { reason: String },
+    Unavailable { reason: String, retryable: bool },
+    Unconfigured,
+}
+
+/// Recorded invocation of [`MockHarnessProvider::compact_session`].
+#[derive(Debug, Clone)]
+pub struct RecordedMockCompactCall {
+    pub org_id: OrgId,
+    pub session_id: ChatSessionId,
+    pub existing_handle: Value,
+    pub working_directory: Option<String>,
+}
+
 enum MockControl {
     Steer(String),
     Interrupt(String),
@@ -22399,6 +22985,9 @@ pub struct MockHarnessProvider {
     calls: Arc<StdMutex<Vec<RecordedMockTurnCall>>>,
     steers: Arc<StdMutex<Vec<(ChatSessionId, ChatTurnId, String)>>>,
     active_controls: ActiveMockControls,
+    compact_script: Arc<StdMutex<VecDeque<MockCompactBehavior>>>,
+    compact_calls: Arc<StdMutex<Vec<RecordedMockCompactCall>>>,
+    evicted_sessions: Arc<StdMutex<Vec<(OrgId, ChatSessionId)>>>,
 }
 
 impl fmt::Debug for MockHarnessProvider {
@@ -22427,6 +23016,9 @@ impl MockHarnessProvider {
             calls: Arc::new(StdMutex::new(Vec::new())),
             steers: Arc::new(StdMutex::new(Vec::new())),
             active_controls: Arc::new(StdMutex::new(HashMap::new())),
+            compact_script: Arc::new(StdMutex::new(VecDeque::new())),
+            compact_calls: Arc::new(StdMutex::new(Vec::new())),
+            evicted_sessions: Arc::new(StdMutex::new(Vec::new())),
         }
     }
 
@@ -22437,8 +23029,29 @@ impl MockHarnessProvider {
             .push_back(behavior);
     }
 
+    pub fn push_compact_behavior(&self, behavior: MockCompactBehavior) {
+        self.compact_script
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(behavior);
+    }
+
     pub fn calls(&self) -> Vec<RecordedMockTurnCall> {
         self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn compact_calls(&self) -> Vec<RecordedMockCompactCall> {
+        self.compact_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn evicted_sessions(&self) -> Vec<(OrgId, ChatSessionId)> {
+        self.evicted_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn recorded_steers(&self) -> Vec<(ChatSessionId, ChatTurnId, String)> {
@@ -22689,6 +23302,54 @@ impl HarnessProvider for MockHarnessProvider {
         tx.send(MockControl::Interrupt(reason.to_string()))
             .map_err(|_| ChatProviderError::TurnNotRunning)
     }
+
+    async fn compact_session(
+        &self,
+        req: ChatSessionCompactRequest,
+    ) -> Result<ChatSessionCompactOutput, ChatProviderError> {
+        self.compact_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(RecordedMockCompactCall {
+                org_id: req.org_id,
+                session_id: req.session_id,
+                existing_handle: req.existing_handle.clone(),
+                working_directory: req.working_directory,
+            });
+        if !self.capabilities.supports_native_compact {
+            return Err(ChatProviderError::UnsupportedCapability("compact_session"));
+        }
+        let behavior = self
+            .compact_script
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front();
+        match behavior {
+            Some(MockCompactBehavior::Succeed(out)) => Ok(out),
+            Some(MockCompactBehavior::Unsupported) => {
+                Err(ChatProviderError::UnsupportedCapability("compact_session"))
+            }
+            Some(MockCompactBehavior::HandleExpired { reason }) => {
+                Err(ChatProviderError::HandleExpired { reason })
+            }
+            Some(MockCompactBehavior::Unavailable { reason, retryable }) => {
+                Err(ChatProviderError::Unavailable { reason, retryable })
+            }
+            Some(MockCompactBehavior::Unconfigured) => Err(ChatProviderError::Unconfigured),
+            None => Ok(ChatSessionCompactOutput {
+                updated_handle: Some(req.existing_handle),
+                used_tokens: None,
+                max_tokens: None,
+            }),
+        }
+    }
+
+    async fn evict_session(&self, org_id: &OrgId, session_id: &ChatSessionId) {
+        self.evicted_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((org_id.clone(), session_id.clone()));
+    }
 }
 
 #[cfg(test)]
@@ -22709,6 +23370,7 @@ mod tests {
         assert!(codex.capabilities.supports_steer);
         assert!(codex.capabilities.supports_interrupt);
         assert!(codex.capabilities.supports_worktree_edits);
+        assert!(codex.capabilities.supports_native_compact);
 
         let cursor = reg.get(RuntimeKind::CursorCloud).unwrap().descriptor();
         assert!(!cursor.configured);
@@ -22718,6 +23380,7 @@ mod tests {
         assert!(!cursor.capabilities.supports_steer);
         assert!(cursor.capabilities.supports_interrupt);
         assert!(!cursor.capabilities.supports_worktree_edits);
+        assert!(!cursor.capabilities.supports_native_compact);
 
         let agy = reg.get(RuntimeKind::Antigravity).unwrap().descriptor();
         assert!(!agy.configured);
@@ -22727,6 +23390,7 @@ mod tests {
         assert!(agy.capabilities.supports_steer);
         assert!(agy.capabilities.supports_interrupt);
         assert!(agy.capabilities.supports_worktree_edits);
+        assert!(!agy.capabilities.supports_native_compact);
 
         let cursor_acp = AcpChatProvider::cursor_local_unconfigured().descriptor();
         assert!(!cursor_acp.configured);
@@ -22736,6 +23400,7 @@ mod tests {
         assert!(cursor_acp.capabilities.supports_steer);
         assert!(cursor_acp.capabilities.supports_interrupt);
         assert!(cursor_acp.capabilities.supports_worktree_edits);
+        assert!(!cursor_acp.capabilities.supports_native_compact);
     }
 
     #[test]
@@ -54142,6 +54807,621 @@ done
                 "{autonomy:?}: decline reason must mention autonomy mode: {:?}",
                 declined_reasons[0]
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_compact_session_resumes_compacts_ignores_pre_usage_and_preserves_handle_metadata()
+     {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let observed_methods = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let observed_methods_srv = Arc::clone(&observed_methods);
+        let observed_resume_params = Arc::new(StdMutex::new(Value::Null));
+        let observed_resume_params_srv = Arc::clone(&observed_resume_params);
+        let observed_init_params = Arc::new(StdMutex::new(Value::Null));
+        let observed_init_params_srv = Arc::clone(&observed_init_params);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+            // 1. initialize
+            let init_txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let init_val: Value = serde_json::from_str(&init_txt).unwrap();
+            observed_methods_srv
+                .lock()
+                .unwrap()
+                .push(init_val["method"].as_str().unwrap().to_string());
+            *observed_init_params_srv.lock().unwrap() = init_val["params"].clone();
+            ws.send(Message::Text(
+                json!({ "jsonrpc": "2.0", "id": 1, "result": {} })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 2. initialized notification
+            let initd_txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let initd_val: Value = serde_json::from_str(&initd_txt).unwrap();
+            observed_methods_srv
+                .lock()
+                .unwrap()
+                .push(initd_val["method"].as_str().unwrap().to_string());
+
+            // 3. thread/resume — emit stale pre-compaction token usage before responding!
+            let resume_txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let resume_val: Value = serde_json::from_str(&resume_txt).unwrap();
+            observed_methods_srv
+                .lock()
+                .unwrap()
+                .push(resume_val["method"].as_str().unwrap().to_string());
+            *observed_resume_params_srv.lock().unwrap() = resume_val["params"].clone();
+            ws.send(Message::Text(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "thread/tokenUsage/updated",
+                    "params": {
+                        "threadId": "thr_codex_resolved_42",
+                        "tokenUsage": {
+                            "last": { "totalTokens": 185_000 },
+                            "modelContextWindow": 200_000
+                        }
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "result": { "thread": { "id": "thr_codex_resolved_42" } }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 4. thread/compact/start
+            let cmp_txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let cmp_val: Value = serde_json::from_str(&cmp_txt).unwrap();
+            observed_methods_srv
+                .lock()
+                .unwrap()
+                .push(cmp_val["method"].as_str().unwrap().to_string());
+            assert_eq!(cmp_val["params"]["threadId"], "thr_codex_resolved_42");
+            ws.send(Message::Text(
+                json!({ "jsonrpc": "2.0", "id": 3, "result": {} })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 5. Stream compaction notifications (including noise from another thread).
+            for frame in [
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "turn/started",
+                    "params": {
+                        "threadId": "thr_codex_resolved_42",
+                        "turn": { "id": "turn_cmp_1" }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "item/started",
+                    "params": {
+                        "threadId": "thr_codex_resolved_42",
+                        "item": { "id": "item_cmp_1", "type": "contextCompaction" }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "thread/tokenUsage/updated",
+                    "params": {
+                        "threadId": "thr_other_unrelated",
+                        "tokenUsage": {
+                            "last": { "totalTokens": 999_999 },
+                            "modelContextWindow": 1_000_000
+                        }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "thread/tokenUsage/updated",
+                    "params": {
+                        "threadId": "thr_codex_resolved_42",
+                        "turnId": "turn_cmp_1",
+                        "tokenUsage": {
+                            "last": { "totalTokens": 28_400 },
+                            "modelContextWindow": 258_400
+                        }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
+                    "params": {
+                        "threadId": "thr_codex_resolved_42",
+                        "item": { "id": "item_cmp_1", "type": "contextCompaction" }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {
+                        "threadId": "thr_codex_resolved_42",
+                        "turn": { "id": "turn_cmp_1", "status": "completed", "error": null }
+                    }
+                }),
+            ] {
+                ws.send(Message::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            let _ = ws.next().await;
+        });
+
+        let cfg = CodexAdapterConfig::new(format!("ws://{addr}")).with_enforce_public_ws_ip(false);
+        let provider = CodexChatProvider::new(cfg).unwrap();
+
+        let existing_handle = json!({
+            "provider": "codex",
+            "thread_id": "thr_codex_initial_42",
+            "cwd": null,
+            "has_mcp": true,
+            "autonomy": "approval_required",
+            "comms_room_scoped": false
+        });
+        let out = provider
+            .compact_session(ChatSessionCompactRequest {
+                org_id: OrgId::new("org_cmp_ws").unwrap(),
+                session_id: ChatSessionId::new("cses_cmp_ws").unwrap(),
+                existing_handle,
+                working_directory: None,
+                timeout: Duration::from_secs(5),
+            })
+            .await
+            .expect("native codex compact must succeed");
+
+        server.await.unwrap();
+
+        assert_eq!(
+            *observed_methods.lock().unwrap(),
+            vec![
+                "initialize",
+                "initialized",
+                "thread/resume",
+                "thread/compact/start"
+            ]
+        );
+        let init_params = observed_init_params.lock().unwrap().clone();
+        assert_eq!(init_params["capabilities"]["experimentalApi"], true);
+
+        let resume_params = observed_resume_params.lock().unwrap().clone();
+        assert_eq!(resume_params["threadId"], "thr_codex_initial_42");
+        assert_eq!(resume_params["sandbox"], "read-only");
+        assert_eq!(resume_params["approvalPolicy"], "untrusted");
+        let ephemeral_cwd = resume_params["cwd"].as_str().expect("ephemeral cwd passed");
+        assert!(!ephemeral_cwd.is_empty());
+        assert!(
+            !std::path::Path::new(ephemeral_cwd).exists(),
+            "ephemeral sandbox dir must be cleaned up on Drop"
+        );
+
+        assert_eq!(out.used_tokens, Some(28_400));
+        assert_eq!(out.max_tokens, Some(258_400));
+        let updated = out.updated_handle.expect("updated_handle returned");
+        assert_eq!(updated["thread_id"], "thr_codex_resolved_42");
+        assert_eq!(updated["provider"], "codex");
+        assert_eq!(updated["cwd"], Value::Null);
+        assert_eq!(updated["has_mcp"], true);
+        assert_eq!(updated["autonomy"], "approval_required");
+        assert_eq!(updated["comms_room_scoped"], false);
+    }
+
+    #[tokio::test]
+    async fn codex_compact_session_does_not_drop_notifications_arriving_before_rpc_ack() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+            let _ = ws.next().await.unwrap().unwrap();
+            ws.send(Message::Text(
+                json!({ "jsonrpc": "2.0", "id": 1, "result": {} })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "result": { "thread": { "id": "thr_race_1" } }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // Receive `thread/compact/start`, then send ALL notifications BEFORE the id: 3 ack!
+            let _ = ws.next().await.unwrap().unwrap();
+            for frame in [
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "turn/started",
+                    "params": { "threadId": "thr_race_1", "turn": { "id": "turn_race_1" } }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "thread/tokenUsage/updated",
+                    "params": {
+                        "threadId": "thr_race_1",
+                        "turnId": "turn_race_1",
+                        "tokenUsage": {
+                            "last": { "totalTokens": 12_345 },
+                            "modelContextWindow": 200_000
+                        }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
+                    "params": {
+                        "threadId": "thr_race_1",
+                        "item": { "id": "c1", "type": "contextCompaction" }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {
+                        "threadId": "thr_race_1",
+                        "turn": { "id": "turn_race_1", "status": "completed" }
+                    }
+                }),
+                json!({ "jsonrpc": "2.0", "id": 3, "result": {} }),
+            ] {
+                ws.send(Message::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            let _ = ws.next().await;
+        });
+
+        let cfg = CodexAdapterConfig::new(format!("ws://{addr}")).with_enforce_public_ws_ip(false);
+        let provider = CodexChatProvider::new(cfg).unwrap();
+        let out = provider
+            .compact_session(ChatSessionCompactRequest {
+                org_id: OrgId::new("org_cmp_race").unwrap(),
+                session_id: ChatSessionId::new("cses_cmp_race").unwrap(),
+                existing_handle: json!({ "provider": "codex", "thread_id": "thr_race_1" }),
+                working_directory: Some("/tmp".to_string()),
+                timeout: Duration::from_secs(5),
+            })
+            .await
+            .expect("notifications arriving before id:3 ack must not be dropped");
+        server.await.unwrap();
+
+        assert_eq!(out.used_tokens, Some(12_345));
+        assert_eq!(out.max_tokens, Some(200_000));
+        assert_eq!(out.updated_handle.unwrap()["thread_id"], "thr_race_1");
+    }
+
+    #[tokio::test]
+    async fn codex_compact_session_error_mapping_and_fail_closed_server_requests() {
+        use tokio::net::TcpListener;
+
+        // 0. Missing thread_id maps to HandleExpired without opening WS.
+        let dummy_cfg =
+            CodexAdapterConfig::new("ws://127.0.0.1:9").with_enforce_public_ws_ip(false);
+        let dummy_provider = CodexChatProvider::new(dummy_cfg).unwrap();
+        let missing_err = dummy_provider
+            .compact_session(ChatSessionCompactRequest {
+                org_id: OrgId::new("org_cmp_err").unwrap(),
+                session_id: ChatSessionId::new("cses_cmp_err").unwrap(),
+                existing_handle: json!({ "provider": "codex" }),
+                working_directory: None,
+                timeout: Duration::from_secs(2),
+            })
+            .await
+            .expect_err("missing thread_id must fail with HandleExpired");
+        assert!(matches!(
+            missing_err,
+            ChatProviderError::HandleExpired { .. }
+        ));
+
+        // 1. -32601 ("Method not found") on thread/compact/start maps to UnsupportedCapability
+        //    (must NOT be misclassified as HandleExpired!).
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 1, "result": {} })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 2, "result": { "thread": { "id": "thr_1" } } })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "error": { "code": -32601, "message": "Method not found" }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            });
+            let provider = CodexChatProvider::new(
+                CodexAdapterConfig::new(format!("ws://{addr}")).with_enforce_public_ws_ip(false),
+            )
+            .unwrap();
+            let err = provider
+                .compact_session(ChatSessionCompactRequest {
+                    org_id: OrgId::new("org_cmp_32601").unwrap(),
+                    session_id: ChatSessionId::new("cses_cmp_32601").unwrap(),
+                    existing_handle: json!({ "thread_id": "thr_1" }),
+                    working_directory: None,
+                    timeout: Duration::from_secs(5),
+                })
+                .await
+                .expect_err("-32601 must map to UnsupportedCapability");
+            srv.await.unwrap();
+            assert_eq!(
+                err,
+                ChatProviderError::UnsupportedCapability("thread/compact/start")
+            );
+        }
+
+        // 2. Thread not found on thread/compact/start maps to HandleExpired.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 1, "result": {} })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 2, "result": { "thread": { "id": "thr_gone" } } })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "error": { "code": -32000, "message": "Thread not found: thr_gone" }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            });
+            let provider = CodexChatProvider::new(
+                CodexAdapterConfig::new(format!("ws://{addr}")).with_enforce_public_ws_ip(false),
+            )
+            .unwrap();
+            let err = provider
+                .compact_session(ChatSessionCompactRequest {
+                    org_id: OrgId::new("org_cmp_gone").unwrap(),
+                    session_id: ChatSessionId::new("cses_cmp_gone").unwrap(),
+                    existing_handle: json!({ "thread_id": "thr_gone" }),
+                    working_directory: None,
+                    timeout: Duration::from_secs(5),
+                })
+                .await
+                .expect_err("unknown thread must map to HandleExpired");
+            srv.await.unwrap();
+            assert!(matches!(err, ChatProviderError::HandleExpired { .. }));
+        }
+
+        // 3. Failed compaction turn maps to retryable Unavailable.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 1, "result": {} })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 2, "result": { "thread": { "id": "thr_fail" } } })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 3, "result": {} })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "thr_fail",
+                            "turn": { "id": "turn_f1", "status": "failed", "error": { "message": "upstream rate limit" } }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            });
+            let provider = CodexChatProvider::new(
+                CodexAdapterConfig::new(format!("ws://{addr}")).with_enforce_public_ws_ip(false),
+            )
+            .unwrap();
+            let err = provider
+                .compact_session(ChatSessionCompactRequest {
+                    org_id: OrgId::new("org_cmp_fail").unwrap(),
+                    session_id: ChatSessionId::new("cses_cmp_fail").unwrap(),
+                    existing_handle: json!({ "thread_id": "thr_fail" }),
+                    working_directory: None,
+                    timeout: Duration::from_secs(5),
+                })
+                .await
+                .expect_err("failed turn must map to Unavailable");
+            srv.await.unwrap();
+            assert!(matches!(
+                err,
+                ChatProviderError::Unavailable {
+                    retryable: true,
+                    ref reason
+                } if reason.contains("upstream rate limit")
+            ));
+        }
+
+        // 4. Unexpected server-to-client RPC request during compaction fails closed immediately
+        //    with a JSON-RPC error reply without hanging!
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let received_decline = Arc::new(StdMutex::new(Value::Null));
+            let received_decline_srv = Arc::clone(&received_decline);
+            let srv = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 1, "result": {} })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 2, "result": { "thread": { "id": "thr_req" } } })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 3, "result": {} })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                // Server unexpectedly asks client for approval during compaction.
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 99,
+                        "method": "item/commandExecution/requestApproval",
+                        "params": { "command": "rm -rf /" }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                let reply_txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let reply_val: Value = serde_json::from_str(&reply_txt).unwrap();
+                *received_decline_srv.lock().unwrap() = reply_val;
+                // After receiving fail-closed rejection, server completes compaction cleanly.
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "thread/compacted",
+                        "params": { "threadId": "thr_req" }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.close(None).await;
+            });
+            let provider = CodexChatProvider::new(
+                CodexAdapterConfig::new(format!("ws://{addr}")).with_enforce_public_ws_ip(false),
+            )
+            .unwrap();
+            let out = provider
+                .compact_session(ChatSessionCompactRequest {
+                    org_id: OrgId::new("org_cmp_req").unwrap(),
+                    session_id: ChatSessionId::new("cses_cmp_req").unwrap(),
+                    existing_handle: json!({ "thread_id": "thr_req" }),
+                    working_directory: None,
+                    timeout: Duration::from_secs(5),
+                })
+                .await
+                .expect(
+                    "legacy thread/compacted + fail-closed decline must succeed without hanging",
+                );
+            srv.await.unwrap();
+            let reply = received_decline.lock().unwrap().clone();
+            assert_eq!(reply["id"], 99);
+            assert!(
+                reply.get("error").is_some(),
+                "unexpected server-to-client request must be rejected with JSON-RPC error: {reply}"
+            );
+            assert_eq!(out.updated_handle.unwrap()["thread_id"], "thr_req");
         }
     }
 }

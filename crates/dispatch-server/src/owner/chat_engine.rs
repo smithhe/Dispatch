@@ -24,9 +24,9 @@ use crate::auth::{AuthService, OwnerPrincipal};
 use crate::hosts::{HostService, HostSlotAcquireOutcome, HostSlotPermit, effective_agent_host_id};
 use crate::runtime::{
     CancelApprovalOutcome, ChatApprovalBridge, ChatApprovalDecision, ChatApprovalRequest,
-    ChatProviderError, ChatProviderTurnRequest, ChatTurnEvent, HarnessProvider,
-    HarnessProviderDescriptor, HarnessProviderRegistry, McpBridgeConfig, PendingChatApproval,
-    RuntimeSecret,
+    ChatProviderError, ChatProviderTurnRequest, ChatSessionCompactOutput,
+    ChatSessionCompactRequest, ChatTurnEvent, HarnessProvider, HarnessProviderDescriptor,
+    HarnessProviderRegistry, McpBridgeConfig, PendingChatApproval, RuntimeSecret,
 };
 use crate::storage::Redactor;
 
@@ -1600,8 +1600,10 @@ impl ChatRuntimeEngine {
     }
 
     /// `POST /api/v1/chat/sessions/{session_id}/compact` — acquires the exclusive per-session slot,
-    /// resets the persisted runtime handle + evicts any live pooled session, records a durable
-    /// `context_compacted` boundary event, and broadcasts updated context telemetry over SSE.
+    /// invokes harness-native context compaction when supported by the active provider (falling
+    /// back automatically to server-side summary compaction + eviction when unsupported or expired),
+    /// records a durable `context_compacted` boundary event, and broadcasts updated context
+    /// telemetry over SSE.
     pub async fn compact_session(
         &self,
         owner: &OwnerService,
@@ -1631,10 +1633,11 @@ impl ChatRuntimeEngine {
                 "cannot compact a chat session under an archived product",
             ));
         }
-        if let Some(agent) = owner
+        let agent = owner
             .backend()
             .get_agent(&org_id, &session_rec.agent_id)
-            .await?
+            .await?;
+        if let Some(ref agent) = agent
             && agent.status() == dispatch_core::AgentStatus::Disabled
         {
             return Err(OwnerError::Conflict(
@@ -1690,13 +1693,113 @@ impl ChatRuntimeEngine {
             .map(|u| u.max_tokens)
             .filter(|m| *m > 0)
             .unwrap_or(200_000);
-        let compacted_used = (prev_used / 3).min(prev_used);
+
+        // Attempt harness-native compaction first when a live runtime handle exists and the
+        // resolved provider declares `supports_native_compact`.
+        let existing_handle = owner
+            .backend()
+            .get_chat_runtime_handle(&org_id, session_id)
+            .await?;
+        let mut native_compaction: Option<(
+            ChatSessionCompactOutput,
+            AgentChatRuntimeHandleRecord,
+        )> = None;
+        if let Some(ref agent) = agent
+            && let Some(handle_rec) = existing_handle
+            && handle_rec.runtime_kind == agent.runtime()
+        {
+            let runtime_kind = agent.runtime();
+            let resolved_provider = if let Some(ref hosts) = self.hosts {
+                match hosts
+                    .resolve_harness_provider_for_agent(owner, &org_id, agent)
+                    .await
+                {
+                    crate::hosts::ResolvedAgentHarness::Resolved(p) => Some(p),
+                    crate::hosts::ResolvedAgentHarness::AuthRequired(_) => None,
+                    crate::hosts::ResolvedAgentHarness::LegacyFallback => {
+                        self.configured_provider_for_org(&org_id, runtime_kind)
+                    }
+                }
+            } else {
+                self.configured_provider_for_org(&org_id, runtime_kind)
+            };
+
+            if let Some(provider) = resolved_provider
+                && provider.capabilities().supports_native_compact
+            {
+                match provider
+                    .compact_session(ChatSessionCompactRequest {
+                        org_id: org_id.clone(),
+                        session_id: session_id.clone(),
+                        existing_handle: handle_rec.handle_json.clone(),
+                        working_directory: session_rec.worktree_path.clone(),
+                        timeout: Duration::from_secs(60),
+                    })
+                    .await
+                {
+                    Ok(native_out) => {
+                        native_compaction = Some((native_out, handle_rec));
+                    }
+                    Err(ChatProviderError::UnsupportedCapability(cap)) => {
+                        tracing::debug!(
+                            org_id = %org_id,
+                            session_id = %session_id,
+                            capability = cap,
+                            "harness does not support native compaction; falling back to server-side summary compaction"
+                        );
+                    }
+                    Err(ChatProviderError::HandleExpired { reason }) => {
+                        tracing::info!(
+                            org_id = %org_id,
+                            session_id = %session_id,
+                            reason = %reason,
+                            "persisted runtime handle expired during native compaction; falling back to server-side summary compaction"
+                        );
+                    }
+                    Err(ChatProviderError::Unconfigured) => {
+                        tracing::warn!(
+                            org_id = %org_id,
+                            session_id = %session_id,
+                            "harness provider unconfigured during native compaction; preserving runtime handle"
+                        );
+                        return Err(OwnerError::ServiceUnavailable(
+                            "chat harness provider is not configured for context compaction",
+                        ));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            org_id = %org_id,
+                            session_id = %session_id,
+                            error = %err,
+                            "native context compaction failed; preserving runtime handle for retry"
+                        );
+                        return Err(OwnerError::ServiceUnavailable(
+                            "chat harness is temporarily unavailable for context compaction",
+                        ));
+                    }
+                }
+            }
+        }
+
+        let (compacted_used, effective_max_tokens) = match native_compaction.as_ref() {
+            Some((native_out, _)) => (
+                native_out
+                    .used_tokens
+                    .unwrap_or((prev_used / 3).min(prev_used)),
+                native_out
+                    .max_tokens
+                    .filter(|m| *m > 0)
+                    .unwrap_or(max_tokens),
+            ),
+            None => ((prev_used / 3).min(prev_used), max_tokens),
+        };
         let compacted_at = Utc::now();
-        let percent_used =
-            ((compacted_used as f64 / max_tokens as f64) * 100.0).clamp(0.0, 100.0) as f32;
+        let percent_used = ((compacted_used as f64 / effective_max_tokens as f64) * 100.0)
+            .clamp(0.0, 100.0) as f32;
 
         // Retain the last 4 messages verbatim while summarizing everything earlier into a
-        // bounded, secret-redacted compaction summary so subsequent turns keep continuity.
+        // bounded, secret-redacted compaction summary so subsequent turns keep continuity
+        // (and act as a durable safety net if a natively compacted thread later expires).
         const COMPACT_RETAIN_TRAILING_MESSAGES: usize = 4;
         let (to_compact, retained_count) = if all_messages.len() > COMPACT_RETAIN_TRAILING_MESSAGES
         {
@@ -1709,11 +1812,11 @@ impl ChatRuntimeEngine {
         let compaction_summary =
             build_compaction_summary(to_compact, retained_count, compacted_through_message_seq);
 
-        // Persist `context_compacted` BEFORE evicting/deleting the runtime handle so a failed
+        // Persist `context_compacted` BEFORE updating or deleting the runtime handle so a failed
         // event append never destroys the live runtime handle without recording the boundary.
         let event = ChatTurnEvent::ContextCompacted {
             used_tokens: compacted_used,
-            max_tokens,
+            max_tokens: effective_max_tokens,
             compacted_at,
             summary: Some(compaction_summary),
             compacted_through_message_seq,
@@ -1730,25 +1833,55 @@ impl ChatRuntimeEngine {
             })
             .await?;
 
-        // Reset the persisted runtime handle and evict any live pooled provider process so the
-        // next turn begins with a fresh provider thread context seeded by the compaction summary.
-        self.evict_session_runtime(&org_id, session_id).await;
-        if let Some(ref hosts) = self.hosts {
-            hosts
-                .evict_session_for_agent(owner, &org_id, &session_rec.agent_id, session_id)
-                .await;
-        }
-        if let Err(err) = owner
-            .backend()
-            .delete_chat_runtime_handle(&org_id, session_id)
-            .await
-        {
-            tracing::warn!(
-                org_id = %org_id,
-                session_id = %session_id,
-                error = ?err,
-                "failed to delete persisted runtime handle after recording context_compacted"
-            );
+        if let Some((native_out, handle_rec)) = native_compaction {
+            // Preserve the live runtime handle across native compaction without evicting pooled
+            // sessions, refreshing `updated_at` strictly past `persisted.created_at` so the next
+            // turn resumes the compacted handle instead of treating it as stale pre-compaction.
+            let preserved_handle = native_out
+                .updated_handle
+                .filter(|v| v.is_object())
+                .unwrap_or(handle_rec.handle_json);
+            let refreshed_at =
+                Utc::now().max(persisted.created_at + chrono::TimeDelta::milliseconds(1));
+            if let Err(err) = owner
+                .backend()
+                .upsert_chat_runtime_handle(&AgentChatRuntimeHandleRecord {
+                    org_id: org_id.clone(),
+                    session_id: session_id.clone(),
+                    runtime_kind: handle_rec.runtime_kind,
+                    handle_json: preserved_handle,
+                    updated_at: refreshed_at,
+                })
+                .await
+            {
+                tracing::warn!(
+                    org_id = %org_id,
+                    session_id = %session_id,
+                    error = ?err,
+                    "failed to refresh persisted runtime handle after native context_compacted"
+                );
+            }
+        } else {
+            // Reset the persisted runtime handle and evict any live pooled provider process so the
+            // next turn begins with a fresh provider thread context seeded by the compaction summary.
+            self.evict_session_runtime(&org_id, session_id).await;
+            if let Some(ref hosts) = self.hosts {
+                hosts
+                    .evict_session_for_agent(owner, &org_id, &session_rec.agent_id, session_id)
+                    .await;
+            }
+            if let Err(err) = owner
+                .backend()
+                .delete_chat_runtime_handle(&org_id, session_id)
+                .await
+            {
+                tracing::warn!(
+                    org_id = %org_id,
+                    session_id = %session_id,
+                    error = ?err,
+                    "failed to delete persisted runtime handle after recording context_compacted"
+                );
+            }
         }
 
         let item = format_chat_event(persisted);
@@ -1780,7 +1913,7 @@ impl ChatRuntimeEngine {
             session: summary,
             context_usage: ChatContextUsage {
                 used_tokens: compacted_used,
-                max_tokens,
+                max_tokens: effective_max_tokens,
                 percent_used,
                 compacted_at: Some(compacted_at),
             },
@@ -6101,6 +6234,7 @@ mod tests {
                         supports_interrupt: true,
                         supports_mcp: false,
                         supports_worktree_edits: false,
+                        supports_native_compact: false,
                     },
                 }
             }
@@ -6578,6 +6712,7 @@ mod tests {
                         supports_interrupt: true,
                         supports_mcp: false,
                         supports_worktree_edits: false,
+                        supports_native_compact: false,
                     },
                 }
             }
@@ -6923,6 +7058,7 @@ mod tests {
                         supports_interrupt: true,
                         supports_mcp: false,
                         supports_worktree_edits: false,
+                        supports_native_compact: false,
                     },
                 }
             }
@@ -7670,6 +7806,7 @@ mod tests {
                         supports_steer: false,
                         supports_interrupt: false,
                         supports_worktree_edits: false,
+                        supports_native_compact: false,
                     },
                 }
             }
@@ -8469,6 +8606,7 @@ mod tests {
                         supports_steer: false,
                         supports_interrupt: false,
                         supports_worktree_edits: false,
+                        supports_native_compact: false,
                     },
                 }
             }

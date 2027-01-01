@@ -8,15 +8,18 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use dispatch_core::{ChatSessionId, ChatTurnId, DecisionCardId, HostId, OrgId, RuntimeKind};
+use dispatch_core::{
+    AgentId, ChatSessionId, ChatTurnId, DecisionCardId, HostId, OrgId, RuntimeKind,
+};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use crate::owner::providers::{capabilities_for_mode, display_name_for};
 use crate::runtime::{
     CancelApprovalOutcome, ChatApprovalBridge, ChatApprovalDecision, ChatApprovalRequest,
-    ChatProviderError, ChatProviderTurnOutput, ChatProviderTurnRequest, ChatTurnEvent,
-    HarnessCapabilities, HarnessProvider, HarnessProviderDescriptor, PendingChatApproval,
+    ChatProviderError, ChatProviderTurnOutput, ChatProviderTurnRequest, ChatSessionCompactOutput,
+    ChatSessionCompactRequest, ChatTurnEvent, HarnessCapabilities, HarnessProvider,
+    HarnessProviderDescriptor, PendingChatApproval,
 };
 
 use super::protocol::{
@@ -190,6 +193,7 @@ async fn finalize_approval_response_frame(
 pub struct RemoteHostProviderConfig {
     pub host_id: HostId,
     pub host_name: String,
+    pub agent_id: AgentId,
     pub runtime_kind: RuntimeKind,
     pub mode: String,
     pub binary_path: Option<String>,
@@ -204,6 +208,7 @@ impl fmt::Debug for RemoteHostProviderConfig {
         f.debug_struct("RemoteHostProviderConfig")
             .field("host_id", &self.host_id)
             .field("host_name", &self.host_name)
+            .field("agent_id", &self.agent_id)
             .field("runtime_kind", &self.runtime_kind)
             .field("mode", &self.mode)
             .field("has_api_secret", &self.api_secret.is_some())
@@ -272,6 +277,7 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                 supports_steer: mode_caps.supports_steer,
                 supports_interrupt: mode_caps.supports_interrupt,
                 supports_worktree_edits: mode_caps.supports_worktree_edits,
+                supports_native_compact: mode_caps.supports_native_compact,
             },
         }
     }
@@ -995,6 +1001,73 @@ impl HarnessProvider for RemoteHostHarnessProvider {
         }
     }
 
+    async fn compact_session(
+        &self,
+        req: ChatSessionCompactRequest,
+    ) -> Result<ChatSessionCompactOutput, ChatProviderError> {
+        if !self.capabilities().supports_native_compact {
+            return Err(ChatProviderError::UnsupportedCapability("compact_session"));
+        }
+        let rpc_timeout = req
+            .timeout
+            .saturating_add(self.rpc_timeout_grace)
+            .max(CONTROL_RPC_TIMEOUT);
+        let res = self
+            .registry
+            .call_rpc(
+                &self.config.host_id,
+                HostRpcRequest::SessionNativeCompact {
+                    org_id: req.org_id,
+                    session_id: req.session_id,
+                    agent_id: self.config.agent_id.clone(),
+                    runtime_kind: self.config.runtime_kind,
+                    mode: self.config.mode.clone(),
+                    binary_path: self.config.binary_path.clone(),
+                    ws_url: self.config.ws_url.clone(),
+                    api_base_url: self.config.api_base_url.clone(),
+                    api_secret: self.config.api_secret.clone(),
+                    existing_handle: req.existing_handle,
+                    timeout_ms: req.timeout.as_millis().min(u64::MAX as u128) as u64,
+                },
+                rpc_timeout,
+            )
+            .await;
+        match res {
+            Ok(HostRpcResponse::SessionNativeCompacted {
+                updated_handle,
+                used_tokens,
+                max_tokens,
+            }) => Ok(ChatSessionCompactOutput {
+                updated_handle,
+                used_tokens,
+                max_tokens,
+            }),
+            Ok(_) => Err(ChatProviderError::Unavailable {
+                reason: "Remote host returned an unexpected response for native session compaction"
+                    .to_string(),
+                retryable: true,
+            }),
+            Err(HostRegistryError::Remote {
+                code: HostRpcErrorCode::UnsupportedCapability,
+                ..
+            }) => Err(ChatProviderError::UnsupportedCapability("compact_session")),
+            Err(HostRegistryError::Remote {
+                code: HostRpcErrorCode::BadRequest,
+                message,
+                ..
+            }) if {
+                let lower = message.to_ascii_lowercase();
+                lower.contains("session_native_compact")
+                    || lower.contains("sessionnativecompact")
+                    || lower.contains("unknown variant")
+            } =>
+            {
+                Err(ChatProviderError::UnsupportedCapability("compact_session"))
+            }
+            Err(err) => Err(map_registry_err_to_chat_err(&self.config.host_name, err)),
+        }
+    }
+
     async fn evict_session(&self, org_id: &OrgId, session_id: &ChatSessionId) {
         let _ = self
             .registry
@@ -1126,6 +1199,7 @@ mod tests {
             RemoteHostProviderConfig {
                 host_id: host_id.clone(),
                 host_name: "Worker".to_string(),
+                agent_id: AgentId::new("agent_worker_test").unwrap(),
                 runtime_kind: RuntimeKind::Codex,
                 mode: "managed_local".to_string(),
                 binary_path: None,
@@ -1355,6 +1429,7 @@ mod tests {
             RemoteHostProviderConfig {
                 host_id: host_id.clone(),
                 host_name: "Worker".to_string(),
+                agent_id: AgentId::new("agent_worker_test").unwrap(),
                 runtime_kind: RuntimeKind::Codex,
                 mode: "managed_local".to_string(),
                 binary_path: None,
@@ -1710,6 +1785,7 @@ mod tests {
             RemoteHostProviderConfig {
                 host_id: host_id.clone(),
                 host_name: "Worker Pause".to_string(),
+                agent_id: AgentId::new("agent_worker_pause").unwrap(),
                 runtime_kind: RuntimeKind::Codex,
                 mode: "managed_local".to_string(),
                 binary_path: None,
@@ -1972,6 +2048,7 @@ mod tests {
             RemoteHostProviderConfig {
                 host_id: host_id.clone(),
                 host_name: "Worker Resume".to_string(),
+                agent_id: AgentId::new("agent_worker_resume").unwrap(),
                 runtime_kind: RuntimeKind::Codex,
                 mode: "managed_local".to_string(),
                 binary_path: None,
@@ -2292,6 +2369,7 @@ mod tests {
             RemoteHostProviderConfig {
                 host_id: host_id.clone(),
                 host_name: "Worker CAS Lost".to_string(),
+                agent_id: AgentId::new("agent_worker_cas_lost").unwrap(),
                 runtime_kind: RuntimeKind::Codex,
                 mode: "managed_local".to_string(),
                 binary_path: None,
@@ -2518,6 +2596,7 @@ mod tests {
             RemoteHostProviderConfig {
                 host_id: host_id.clone(),
                 host_name: "Worker Timeout Finished".to_string(),
+                agent_id: AgentId::new("agent_worker_timeout_finished").unwrap(),
                 runtime_kind: RuntimeKind::Codex,
                 mode: "managed_local".to_string(),
                 binary_path: None,
@@ -2851,5 +2930,171 @@ mod tests {
             .await;
         let out = run_handle.await.unwrap().expect("turn should complete");
         assert_eq!(out.final_text.as_deref(), Some("timed out finished ok"));
+    }
+
+    #[tokio::test]
+    async fn remote_host_compact_session_short_circuits_acp_and_maps_mixed_version_errors() {
+        let registry = HostRegistry::new();
+        let org_id = OrgId::new("org_test_remote_cmp").unwrap();
+        let host_id = HostId::new("host_test_remote_cmp").unwrap();
+        let now = Utc::now();
+        let mut registered = registry.register_connection(
+            host_id.clone(),
+            LiveHostMetadata {
+                org_id: org_id.clone(),
+                hostname: Some("worker".to_string()),
+                os: Some("linux".to_string()),
+                arch: Some("x86_64".to_string()),
+                daemon_version: Some("0.1.0".to_string()),
+                installed_runtimes: InstalledRuntimesSummary::default(),
+                connected_at: now,
+                last_seen_at: now,
+            },
+        );
+        let conn_id = registered.connection_id;
+
+        // 1. Remote Antigravity ACP agent short-circuits without sending ANY tunnel RPC frame.
+        let acp_provider = RemoteHostHarnessProvider::new(
+            RemoteHostProviderConfig {
+                host_id: host_id.clone(),
+                host_name: "Worker".to_string(),
+                agent_id: AgentId::new("agent_remote_acp").unwrap(),
+                runtime_kind: RuntimeKind::Antigravity,
+                mode: "local_acp".to_string(),
+                binary_path: None,
+                ws_url: None,
+                api_base_url: None,
+                api_secret: None,
+            },
+            registry.clone(),
+        );
+        assert!(!acp_provider.capabilities().supports_native_compact);
+        let acp_err = acp_provider
+            .compact_session(ChatSessionCompactRequest {
+                org_id: org_id.clone(),
+                session_id: ChatSessionId::new("cses_acp_sc").unwrap(),
+                existing_handle: serde_json::json!({ "session_id": "acp_1" }),
+                working_directory: None,
+                timeout: Duration::from_secs(5),
+            })
+            .await
+            .expect_err("remote ACP must short-circuit with UnsupportedCapability");
+        assert_eq!(
+            acp_err,
+            ChatProviderError::UnsupportedCapability("compact_session")
+        );
+        assert!(
+            registered.outbound_rx.try_recv().is_err(),
+            "remote ACP short-circuit must not send any tunnel frame"
+        );
+
+        // 2. Remote Codex agent maps mixed-version BadRequest ("unknown variant `session_native_compact`")
+        //    to UnsupportedCapability and HandleExpired to HandleExpired.
+        let codex_provider = RemoteHostHarnessProvider::new(
+            RemoteHostProviderConfig {
+                host_id: host_id.clone(),
+                host_name: "Worker".to_string(),
+                agent_id: AgentId::new("agent_remote_codex").unwrap(),
+                runtime_kind: RuntimeKind::Codex,
+                mode: "managed_local".to_string(),
+                binary_path: None,
+                ws_url: None,
+                api_base_url: None,
+                api_secret: None,
+            },
+            registry.clone(),
+        );
+        assert!(codex_provider.capabilities().supports_native_compact);
+
+        let cp1 = codex_provider.clone();
+        let org1 = org_id.clone();
+        let h1 = tokio::spawn(async move {
+            cp1.compact_session(ChatSessionCompactRequest {
+                org_id: org1,
+                session_id: ChatSessionId::new("cses_codex_mv").unwrap(),
+                existing_handle: serde_json::json!({ "thread_id": "thr_1" }),
+                working_directory: None,
+                timeout: Duration::from_secs(5),
+            })
+            .await
+        });
+        let req1_id =
+            match tokio::time::timeout(Duration::from_secs(2), registered.outbound_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                TunnelFrame::RpcRequest {
+                    request_id,
+                    payload,
+                } => {
+                    assert!(matches!(
+                        payload,
+                        HostRpcRequest::SessionNativeCompact { .. }
+                    ));
+                    request_id
+                }
+                other => panic!("expected RpcRequest::SessionNativeCompact, got {other:?}"),
+            };
+        registry
+            .handle_inbound_frame(
+                &host_id,
+                conn_id,
+                TunnelFrame::RpcResponse {
+                    request_id: req1_id,
+                    result: HostRpcResult::Err {
+                        code: HostRpcErrorCode::BadRequest,
+                        message: "unknown variant `session_native_compact`, expected one of ..."
+                            .to_string(),
+                        partial_text: None,
+                        retryable: false,
+                    },
+                },
+            )
+            .await;
+        assert_eq!(
+            h1.await.unwrap().unwrap_err(),
+            ChatProviderError::UnsupportedCapability("compact_session")
+        );
+
+        let cp2 = codex_provider.clone();
+        let h2 = tokio::spawn(async move {
+            cp2.compact_session(ChatSessionCompactRequest {
+                org_id,
+                session_id: ChatSessionId::new("cses_codex_exp").unwrap(),
+                existing_handle: serde_json::json!({ "thread_id": "thr_2" }),
+                working_directory: None,
+                timeout: Duration::from_secs(5),
+            })
+            .await
+        });
+        let req2_id =
+            match tokio::time::timeout(Duration::from_secs(2), registered.outbound_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                TunnelFrame::RpcRequest { request_id, .. } => request_id,
+                other => panic!("expected RpcRequest, got {other:?}"),
+            };
+        registry
+            .handle_inbound_frame(
+                &host_id,
+                conn_id,
+                TunnelFrame::RpcResponse {
+                    request_id: req2_id,
+                    result: HostRpcResult::Err {
+                        code: HostRpcErrorCode::HandleExpired,
+                        message: "thread not found".to_string(),
+                        partial_text: None,
+                        retryable: true,
+                    },
+                },
+            )
+            .await;
+        assert!(matches!(
+            h2.await.unwrap().unwrap_err(),
+            ChatProviderError::HandleExpired { .. }
+        ));
     }
 }

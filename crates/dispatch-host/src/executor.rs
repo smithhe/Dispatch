@@ -36,13 +36,13 @@ use dispatch_server::runtime::cursor_cloud::DEFAULT_CURSOR_CLOUD_API_URL;
 use dispatch_server::runtime::{
     AcpChatProvider, AntigravityChatProvider, CancelApprovalOutcome, ChatApprovalBridge,
     ChatApprovalDecision, ChatApprovalRequest, ChatProviderError, ChatProviderTurnRequest,
-    ChatTurnEvent, CodexAdapterConfig, CodexChatProvider, CursorCloudAdapterConfig,
-    CursorCloudChatProvider, DEFAULT_ACP_CHAT_HANDSHAKE_TIMEOUT, DEFAULT_CURSOR_ACP_ARGS,
-    HarnessProvider, ManagedCodexChatProvider, ManagedCodexConfig, ManagedCodexSupervisor,
-    ManagedCodexTransport, McpBridgeConfig, PendingChatApproval, ProviderAuthError,
-    ProviderAuthManager, ProviderCliTransport, RuntimeSecret, StdManagedCodexTransport,
-    build_official_login_spec, build_official_status_spec, ensure_persistent_restricted_dir_under,
-    extract_account_hint, is_cli_authenticated,
+    ChatSessionCompactRequest, ChatTurnEvent, CodexAdapterConfig, CodexChatProvider,
+    CursorCloudAdapterConfig, CursorCloudChatProvider, DEFAULT_ACP_CHAT_HANDSHAKE_TIMEOUT,
+    DEFAULT_CURSOR_ACP_ARGS, HarnessProvider, ManagedCodexChatProvider, ManagedCodexConfig,
+    ManagedCodexSupervisor, ManagedCodexTransport, McpBridgeConfig, PendingChatApproval,
+    ProviderAuthError, ProviderAuthManager, ProviderCliTransport, RuntimeSecret,
+    StdManagedCodexTransport, build_official_login_spec, build_official_status_spec,
+    ensure_persistent_restricted_dir_under, extract_account_hint, is_cli_authenticated,
 };
 use dispatch_server::writing::config::{AcpHarnessConfig, DEFAULT_ACP_ARGS};
 
@@ -525,6 +525,34 @@ impl HostRuntimeExecutor {
             }
             HostRpcRequest::SessionCompact { org_id, session_id } => {
                 self.handle_session_compact(&org_id, &session_id).await
+            }
+            HostRpcRequest::SessionNativeCompact {
+                org_id,
+                session_id,
+                agent_id,
+                runtime_kind,
+                mode,
+                binary_path,
+                ws_url,
+                api_base_url,
+                api_secret,
+                existing_handle,
+                timeout_ms,
+            } => {
+                self.handle_session_native_compact(
+                    org_id,
+                    session_id,
+                    agent_id,
+                    runtime_kind,
+                    mode,
+                    binary_path,
+                    ws_url,
+                    api_base_url,
+                    api_secret,
+                    existing_handle,
+                    timeout_ms,
+                )
+                .await
             }
             HostRpcRequest::SkillsList { agent_id } => self.handle_skills_list(&agent_id).await,
             HostRpcRequest::ModelsList {
@@ -1645,6 +1673,114 @@ impl HostRuntimeExecutor {
         }
         HostRpcResult::Ok {
             payload: HostRpcResponse::Ack,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_session_native_compact(
+        &self,
+        org_id: OrgId,
+        session_id: ChatSessionId,
+        agent_id: AgentId,
+        runtime_kind: RuntimeKind,
+        mode: String,
+        binary_path: Option<String>,
+        ws_url: Option<String>,
+        api_base_url: Option<String>,
+        api_secret: Option<String>,
+        existing_handle: serde_json::Value,
+        timeout_ms: u64,
+    ) -> HostRpcResult {
+        let Ok(synthetic_turn_id) = ChatTurnId::new("cturn_native_compact") else {
+            return HostRpcResult::Err {
+                code: HostRpcErrorCode::Internal,
+                message: "failed constructing internal compaction turn id".to_string(),
+                partial_text: None,
+                retryable: false,
+            };
+        };
+        let resolve_req = RemoteTurnStartPayload {
+            org_id: org_id.clone(),
+            session_id: session_id.clone(),
+            turn_id: synthetic_turn_id,
+            turn_seq: 0,
+            agent_id: agent_id.clone(),
+            agent_name: String::new(),
+            agent_role: String::new(),
+            runtime_kind,
+            mode,
+            binary_path,
+            ws_url,
+            api_base_url,
+            api_secret,
+            model: None,
+            profile: None,
+            prompt: String::new(),
+            workspace_context: String::new(),
+            history: Vec::new(),
+            effective_autonomy: dispatch_core::ChatAutonomyMode::PlanReadOnly,
+            working_directory: None,
+            repository: None,
+            base_ref: None,
+            existing_handle: Some(existing_handle.clone()),
+            mcp_bridge: None,
+            timeout_ms,
+            approval_timeout_ms: None,
+        };
+        let provider = match self.resolve_provider_for_turn(&resolve_req).await {
+            Ok(p) => p,
+            Err(err) => return err.into_rpc_result(),
+        };
+        if !provider.capabilities().supports_native_compact {
+            return HostRpcResult::Err {
+                code: HostRpcErrorCode::UnsupportedCapability,
+                message: "compact_session".to_string(),
+                partial_text: None,
+                retryable: false,
+            };
+        }
+
+        // Always provision a host-local isolated workspace directory under `<data_dir>` and never
+        // accept a control-plane filesystem path over the tunnel.
+        let workspace_dir =
+            match agent_session_workspace_dir(&self.data_dir, &agent_id, &session_id) {
+                Ok(dir) => {
+                    if let Err(err) = ensure_persistent_restricted_dir_under(&self.data_dir, &dir) {
+                        return HostRpcResult::Err {
+                            code: HostRpcErrorCode::Internal,
+                            message: format!("failed securing isolated session workspace: {err}"),
+                            partial_text: None,
+                            retryable: false,
+                        };
+                    }
+                    dir.to_string_lossy().to_string()
+                }
+                Err(msg) => {
+                    return HostRpcResult::Err {
+                        code: HostRpcErrorCode::BadRequest,
+                        message: msg.to_string(),
+                        partial_text: None,
+                        retryable: false,
+                    };
+                }
+            };
+
+        let compact_req = ChatSessionCompactRequest {
+            org_id,
+            session_id,
+            existing_handle,
+            working_directory: Some(workspace_dir),
+            timeout: Duration::from_millis(timeout_ms.max(100)),
+        };
+        match provider.compact_session(compact_req).await {
+            Ok(out) => HostRpcResult::Ok {
+                payload: HostRpcResponse::SessionNativeCompacted {
+                    updated_handle: out.updated_handle,
+                    used_tokens: out.used_tokens,
+                    max_tokens: out.max_tokens,
+                },
+            },
+            Err(err) => map_chat_err_to_rpc(err),
         }
     }
 

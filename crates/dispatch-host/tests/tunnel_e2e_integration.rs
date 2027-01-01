@@ -38,10 +38,10 @@ use dispatch_server::hosts::agent_isolated_home_dir;
 use dispatch_server::owner::{InMemoryOwnerBackend, OwnerBackend};
 use dispatch_server::runtime::{
     AcpChatConnection, AcpChatTransport, AntigravityChatProvider, ChatApprovalRequest,
-    ChatProviderError, ChatProviderTurnOutput, ChatProviderTurnRequest, ChatTurnEvent,
-    CliCommandOutput, CliCommandSpec, CliLoginSpec, HarnessCapabilities, HarnessProvider,
-    HarnessProviderDescriptor, ProviderAuthError, ProviderAuthKiller, ProviderAuthManager,
-    ProviderAuthProcess, ProviderCliTransport,
+    ChatProviderError, ChatProviderTurnOutput, ChatProviderTurnRequest, ChatSessionCompactOutput,
+    ChatSessionCompactRequest, ChatTurnEvent, CliCommandOutput, CliCommandSpec, CliLoginSpec,
+    HarnessCapabilities, HarnessProvider, HarnessProviderDescriptor, ProviderAuthError,
+    ProviderAuthKiller, ProviderAuthManager, ProviderAuthProcess, ProviderCliTransport,
 };
 use dispatch_server::writing::config::AcpHarnessConfig;
 use dispatch_server::{AppState, build_router};
@@ -233,6 +233,7 @@ impl HarnessProvider for ScriptedRemoteHarness {
                 supports_steer: true,
                 supports_interrupt: true,
                 supports_worktree_edits: true,
+                supports_native_compact: false,
             },
         }
     }
@@ -2252,6 +2253,520 @@ async fn remote_host_warm_pools_mcp_attached_acp_process_and_rotates_token_file_
     assert!(
         warm_transport.terminated_flags.lock().unwrap()[0].load(Ordering::SeqCst),
         "remote session compact/evict must terminate the pooled ACP process"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), tunnel_task).await;
+    server_handle.abort();
+}
+
+struct ScriptedRemoteNativeCompactCodex {
+    turn_handles_seen: Arc<StdMutex<Vec<Option<Value>>>>,
+    compact_calls: Arc<StdMutex<Vec<Value>>>,
+    evicted_sessions: Arc<StdMutex<Vec<String>>>,
+}
+
+impl ScriptedRemoteNativeCompactCodex {
+    fn new() -> Self {
+        Self {
+            turn_handles_seen: Arc::new(StdMutex::new(Vec::new())),
+            compact_calls: Arc::new(StdMutex::new(Vec::new())),
+            evicted_sessions: Arc::new(StdMutex::new(Vec::new())),
+        }
+    }
+}
+
+#[async_trait]
+impl HarnessProvider for ScriptedRemoteNativeCompactCodex {
+    fn runtime_kind(&self) -> RuntimeKind {
+        RuntimeKind::Codex
+    }
+
+    fn descriptor(&self) -> HarnessProviderDescriptor {
+        HarnessProviderDescriptor {
+            runtime_kind: RuntimeKind::Codex,
+            provider_id: "scripted-remote-codex".to_string(),
+            display_name: "Scripted Remote Codex".to_string(),
+            configured: true,
+            models: vec!["gpt-5.3-codex".to_string()],
+            capabilities: HarnessCapabilities {
+                supports_streaming: true,
+                supports_session_resume: true,
+                supports_mcp: true,
+                supports_steer: true,
+                supports_interrupt: true,
+                supports_worktree_edits: true,
+                supports_native_compact: true,
+            },
+        }
+    }
+
+    async fn run_turn(
+        &self,
+        req: ChatProviderTurnRequest,
+        event_tx: mpsc::Sender<ChatTurnEvent>,
+    ) -> Result<ChatProviderTurnOutput, ChatProviderError> {
+        self.turn_handles_seen
+            .lock()
+            .unwrap()
+            .push(req.existing_handle.clone());
+        let _ = event_tx
+            .send(ChatTurnEvent::TurnStarted {
+                runtime_kind: RuntimeKind::Codex,
+                model: Some("gpt-5.3-codex".to_string()),
+                resumed_session: req.existing_handle.is_some(),
+            })
+            .await;
+        let _ = event_tx
+            .send(ChatTurnEvent::ContextUsageUpdated {
+                used_tokens: 132_000,
+                max_tokens: 258_400,
+            })
+            .await;
+        let _ = event_tx
+            .send(ChatTurnEvent::DeltaText {
+                delta: "Remote codex reply.".to_string(),
+            })
+            .await;
+        let handle = req.existing_handle.unwrap_or_else(|| {
+            json!({
+                "provider": "codex",
+                "thread_id": "thr_remote_codex_77",
+                "autonomy": "approval_required"
+            })
+        });
+        Ok(ChatProviderTurnOutput {
+            new_handle: Some(handle),
+            final_text: Some("Remote codex reply.".to_string()),
+            model: Some("gpt-5.3-codex".to_string()),
+            interrupted: false,
+        })
+    }
+
+    async fn steer_turn(
+        &self,
+        _session_id: &ChatSessionId,
+        _turn_id: &ChatTurnId,
+        _guidance: &str,
+    ) -> Result<(), ChatProviderError> {
+        Ok(())
+    }
+
+    async fn interrupt_turn(
+        &self,
+        _session_id: &ChatSessionId,
+        _turn_id: &ChatTurnId,
+        _reason: &str,
+    ) -> Result<(), ChatProviderError> {
+        Ok(())
+    }
+
+    async fn compact_session(
+        &self,
+        req: ChatSessionCompactRequest,
+    ) -> Result<ChatSessionCompactOutput, ChatProviderError> {
+        assert!(
+            req.working_directory.is_some(),
+            "dispatch-host must pass a host-local isolated workspace directory to compact_session"
+        );
+        self.compact_calls
+            .lock()
+            .unwrap()
+            .push(req.existing_handle.clone());
+        let mut updated = req.existing_handle;
+        if let Some(obj) = updated.as_object_mut() {
+            obj.insert("compacted_natively".to_string(), json!(true));
+        }
+        Ok(ChatSessionCompactOutput {
+            updated_handle: Some(updated),
+            used_tokens: Some(19_500),
+            max_tokens: Some(258_400),
+        })
+    }
+
+    async fn evict_session(&self, _org_id: &OrgId, session_id: &ChatSessionId) {
+        self.evicted_sessions
+            .lock()
+            .unwrap()
+            .push(session_id.as_str().to_string());
+    }
+}
+
+#[tokio::test]
+async fn remote_host_tunnel_native_compact_preserves_codex_thread_and_short_circuits_acp() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server_data_dir = tmp.path().join("server-data");
+    let host_data_dir = tmp.path().join("host-data");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let mut env = HashMap::new();
+    env.insert("OBJECT_STORE_BACKEND".into(), "memory".into());
+    env.insert("DISPATCH_PUBLIC_BASE_URL".into(), base_url.clone());
+    let cfg = Arc::new(ServerConfig::from_map(&env).unwrap());
+    let session_store = Arc::new(InMemorySessionStore::new());
+    let worker_store = Arc::new(InMemoryWorkerTokenStore::new());
+    let owner_token = format!("{NATIVE_OWNER_TOKEN_PREFIX}native_compact_e2e_tok");
+    let now = Utc::now();
+    session_store
+        .create(OwnerSession::new(
+            "sess_native_cmp_1".into(),
+            hash_native_owner_token(&owner_token),
+            SessionKind::NativeBearer,
+            "owner_native_cmp".into(),
+            Some("owner@example.com".into()),
+            Some("Owner".into()),
+            None,
+            now,
+            now + ChronoDuration::hours(8),
+        ))
+        .await
+        .unwrap();
+    let auth = AuthService::new(
+        Arc::clone(&cfg),
+        session_store,
+        worker_store,
+        AuthPolicy::default(),
+        system_clock(),
+    );
+
+    let backend = Arc::new(InMemoryOwnerBackend::new());
+    let org_id = OrgId::new("org_remote_cmp").unwrap();
+    let team_id = TeamId::new("team_remote_cmp").unwrap();
+    backend
+        .seed_organization(Organization::new(org_id.clone(), "Remote Org", "remote-org").unwrap())
+        .await
+        .unwrap();
+    backend
+        .seed_team(Team::new(team_id.clone(), org_id.clone(), "Core", "CORE").unwrap())
+        .await
+        .unwrap();
+
+    let providers = dispatch_server::owner::ProviderSetupService::in_memory_default()
+        .with_data_dir(server_data_dir);
+    let state = AppState::with_auth(cfg, auth)
+        .with_owner_backend(Arc::clone(&backend) as Arc<dyn OwnerBackend>)
+        .with_provider_setup_service(providers);
+
+    let router = build_router(state).unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let http = reqwest::Client::new();
+    let pair_resp: Value = http
+        .post(format!("{base_url}/api/v1/hosts/pairing-tokens"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "label": "Native Compact Worker" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pairing_token = pair_resp["token"].as_str().unwrap().to_string();
+
+    let remote_codex = Arc::new(ScriptedRemoteNativeCompactCodex::new());
+    let remote_acp = Arc::new(ScriptedRemoteHarness::new(RuntimeKind::Antigravity));
+    let codex_for_factory = Arc::clone(&remote_codex);
+    let acp_for_factory = Arc::clone(&remote_acp);
+    let factory: CustomHarnessFactory = Arc::new(move |req| match req.runtime_kind {
+        RuntimeKind::Codex => Some(Arc::clone(&codex_for_factory) as Arc<dyn HarnessProvider>),
+        RuntimeKind::Antigravity => Some(Arc::clone(&acp_for_factory) as Arc<dyn HarnessProvider>),
+        _ => None,
+    });
+
+    let executor =
+        HostRuntimeExecutor::new(host_data_dir.clone()).with_custom_harness_factory(factory);
+    let creds = link_to_server(
+        &base_url,
+        &pairing_token,
+        Some("Native Compact Worker".to_string()),
+        &host_data_dir,
+        None,
+        &executor,
+    )
+    .await
+    .expect("host link succeeds");
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let tunnel_creds = creds.clone();
+    let tunnel_exec = executor.clone();
+    let tunnel_task =
+        tokio::spawn(
+            async move { run_tunnel_loop(tunnel_creds, tunnel_exec, None, shutdown_rx).await },
+        );
+
+    let mut online = false;
+    for _ in 0..40 {
+        let hosts_resp: Value = http
+            .get(format!("{base_url}/api/v1/hosts"))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if hosts_resp["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["id"] == creds.host_id.as_str() && h["connection_status"] == "online")
+        {
+            online = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(online, "remote host must register online over tunnel");
+
+    // 1. Remote Codex agent: native compact over tunnel preserves thread_id & updates tokens!
+    let codex_agent: Value = http
+        .post(format!("{base_url}/api/v1/agents"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "team_id": team_id.as_str(),
+            "name": "Remote Codex Engineer",
+            "role": "Engineer",
+            "runtime_kind": "codex",
+            "host_id": creds.host_id.as_str(),
+            "chat_autonomy_mode": "approval_required"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let codex_agent_id = codex_agent["id"].as_str().unwrap().to_string();
+
+    let codex_sess: Value = http
+        .post(format!("{base_url}/api/v1/chat/sessions"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "agent_id": codex_agent_id,
+            "scope_kind": "workspace",
+            "title": "Remote Codex Native Compact"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let codex_sid = codex_sess["session"]["id"].as_str().unwrap().to_string();
+
+    // Run Turn 1 so the persisted handle (`thr_remote_codex_77`) is saved.
+    let t1: Value = http
+        .post(format!("{base_url}/api/v1/chat/sessions/{codex_sid}/turns"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "content": "Remote turn 1" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let t1_id = t1["turn"]["id"].as_str().unwrap().to_string();
+    let mut t1_done = false;
+    for _ in 0..40 {
+        let turns: Value = http
+            .get(format!("{base_url}/api/v1/chat/sessions/{codex_sid}/turns"))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if turns["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == t1_id && t["status"] == "completed")
+        {
+            t1_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(t1_done, "remote codex turn 1 must complete");
+
+    // Trigger `/compact` over the tunnel!
+    let cmp_resp: Value = http
+        .post(format!(
+            "{base_url}/api/v1/chat/sessions/{codex_sid}/compact"
+        ))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cmp_resp["context_usage"]["used_tokens"], 19_500);
+    assert_eq!(cmp_resp["context_usage"]["max_tokens"], 258_400);
+    assert_eq!(
+        remote_codex.compact_calls.lock().unwrap().len(),
+        1,
+        "HostRpcRequest::SessionNativeCompact must invoke remote Codex provider"
+    );
+    assert!(
+        remote_codex.evicted_sessions.lock().unwrap().is_empty(),
+        "native compaction must NOT evict the remote Codex session"
+    );
+    let stored_handle = backend
+        .get_chat_runtime_handle(&org_id, &ChatSessionId::new(&codex_sid).unwrap())
+        .await
+        .unwrap()
+        .expect("persisted Codex handle must be preserved after native compaction");
+    assert_eq!(
+        stored_handle.handle_json["thread_id"],
+        "thr_remote_codex_77"
+    );
+    assert_eq!(stored_handle.handle_json["compacted_natively"], true);
+
+    // Run Turn 2 and confirm the exact preserved handle is resumed over the tunnel!
+    let t2: Value = http
+        .post(format!("{base_url}/api/v1/chat/sessions/{codex_sid}/turns"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "content": "Remote turn 2 after compact" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let t2_id = t2["turn"]["id"].as_str().unwrap().to_string();
+    let mut t2_done = false;
+    for _ in 0..40 {
+        let turns: Value = http
+            .get(format!("{base_url}/api/v1/chat/sessions/{codex_sid}/turns"))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if turns["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == t2_id && t["status"] == "completed")
+        {
+            t2_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(t2_done, "remote codex turn 2 must complete");
+    let seen = remote_codex.turn_handles_seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].is_none());
+    assert_eq!(
+        seen[1].as_ref().unwrap()["thread_id"],
+        "thr_remote_codex_77",
+        "Turn 2 must resume the natively compacted remote Codex thread"
+    );
+
+    // 2. Remote ACP agent: short-circuits with UnsupportedCapability (no native compact RPC)
+    //    and falls back to server-side summary compaction + eviction.
+    let acp_agent: Value = http
+        .post(format!("{base_url}/api/v1/agents"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "team_id": team_id.as_str(),
+            "name": "Remote ACP Engineer",
+            "role": "Engineer",
+            "runtime_kind": "antigravity",
+            "host_id": creds.host_id.as_str(),
+            "chat_autonomy_mode": "approval_required"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let acp_agent_id = acp_agent["id"].as_str().unwrap().to_string();
+
+    let acp_sess: Value = http
+        .post(format!("{base_url}/api/v1/chat/sessions"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "agent_id": acp_agent_id,
+            "scope_kind": "workspace",
+            "title": "Remote ACP Fallback Compact"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let acp_sid = acp_sess["session"]["id"].as_str().unwrap().to_string();
+    let acp_t1: Value = http
+        .post(format!("{base_url}/api/v1/chat/sessions/{acp_sid}/turns"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "content": "Remote ACP turn 1" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let acp_t1_id = acp_t1["turn"]["id"].as_str().unwrap().to_string();
+    let mut acp_done = false;
+    for _ in 0..40 {
+        let turns: Value = http
+            .get(format!("{base_url}/api/v1/chat/sessions/{acp_sid}/turns"))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if turns["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == acp_t1_id && t["status"] == "completed")
+        {
+            acp_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(acp_done, "remote ACP turn 1 must complete");
+
+    let acp_cmp_status = http
+        .post(format!("{base_url}/api/v1/chat/sessions/{acp_sid}/compact"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(acp_cmp_status, reqwest::StatusCode::OK);
+    assert!(
+        backend
+            .get_chat_runtime_handle(&org_id, &ChatSessionId::new(&acp_sid).unwrap())
+            .await
+            .unwrap()
+            .is_none(),
+        "remote ACP compaction must fall back to server-side compaction and delete handle"
+    );
+    assert!(
+        remote_acp
+            .evicted_sessions
+            .lock()
+            .unwrap()
+            .contains(&acp_sid),
+        "remote ACP fallback compaction must evict the remote pooled session"
     );
 
     let _ = shutdown_tx.send(true);

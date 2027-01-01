@@ -2868,6 +2868,7 @@ impl HostService {
                 RemoteHostProviderConfig {
                     host_id,
                     host_name,
+                    agent_id: agent.id().clone(),
                     runtime_kind,
                     mode,
                     binary_path: cfg.binary_path,
