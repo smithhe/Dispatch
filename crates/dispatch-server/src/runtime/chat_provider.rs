@@ -21149,238 +21149,56 @@ impl HarnessProvider for CodexChatProvider {
 
         const COMPACT_UNCORRELATED_GRACE: Duration = Duration::from_millis(300);
 
-        let mut compact_rpc_acked = false;
-        let mut compact_turn_id: Option<String> = None;
-        let mut compact_turn_id_authoritative = false;
-        let mut saw_compaction_marker: Option<Option<String>> = None;
-        let mut buffered_turn_outcomes: HashMap<Option<String>, Result<(), ChatProviderError>> =
-            HashMap::new();
-        let mut buffered_token_usage: HashMap<Option<String>, (u64, Option<u64>)> = HashMap::new();
-        let mut post_ack_uncorrelated_failure: Option<(Option<String>, ChatProviderError)> = None;
+        let mut tracker = CodexCompactTracker::default();
         let mut grace_deadline: Option<tokio::time::Instant> = None;
 
-        let marker_matches_active_turn =
-            |marker: &Option<Option<String>>, active_turn: &Option<String>| -> bool {
-                match marker {
-                    None => false,
-                    Some(None) => true,
-                    Some(Some(m)) => active_turn.as_deref().is_none_or(|t| t == m),
-                }
-            };
-
-        let set_authoritative_turn_id = |auth_id: String,
-                                         compact_turn_id: &mut Option<String>,
-                                         compact_turn_id_authoritative: &mut bool,
-                                         grace_deadline: &mut Option<tokio::time::Instant>,
-                                         saw_compaction_marker: &mut Option<Option<String>>,
-                                         post_ack_uncorrelated_failure: &mut Option<(
-            Option<String>,
-            ChatProviderError,
-        )>| {
-            if matches!(
-                saw_compaction_marker,
-                Some(Some(marker_tid)) if marker_tid != &auth_id
-            ) {
-                *saw_compaction_marker = None;
-            }
-            if matches!(
-                post_ack_uncorrelated_failure,
-                Some((Some(fail_tid), _)) if fail_tid != &auth_id
-            ) {
-                *post_ack_uncorrelated_failure = None;
-            }
-            *compact_turn_id = Some(auth_id);
-            *compact_turn_id_authoritative = true;
-            *grace_deadline = None;
-        };
-
-        let record_turn_outcome =
-            |notif_turn_id: Option<String>,
-             outcome: Result<(), ChatProviderError>,
-             compact_rpc_acked: bool,
-             compact_turn_id: &mut Option<String>,
-             compact_turn_id_authoritative: bool,
-             saw_compaction_marker: &Option<Option<String>>,
-             buffered_turn_outcomes: &mut HashMap<
-                Option<String>,
-                Result<(), ChatProviderError>,
-            >,
-             post_ack_uncorrelated_failure: &mut Option<(Option<String>, ChatProviderError)>|
-             -> Option<Result<(), ChatProviderError>> {
-                if let Some(ref ctid) = *compact_turn_id {
-                    if notif_turn_id.as_deref() == Some(ctid.as_str()) {
-                        if compact_rpc_acked && compact_turn_id_authoritative {
-                            return Some(outcome);
-                        }
-                        buffered_turn_outcomes.insert(notif_turn_id, outcome);
-                    } else if compact_turn_id_authoritative {
-                        if compact_rpc_acked
-                            && notif_turn_id.is_none()
-                            && let Err(ref err) = outcome
-                        {
-                            *post_ack_uncorrelated_failure = Some((None, err.clone()));
-                        }
-                    } else {
-                        let tentative_is_finished_stray = buffered_turn_outcomes
-                            .contains_key(&Some(ctid.clone()))
-                            && !marker_matches_active_turn(saw_compaction_marker, compact_turn_id);
-                        if compact_rpc_acked
-                            && let Err(ref err) = outcome
-                            && (notif_turn_id.is_none() || tentative_is_finished_stray)
-                        {
-                            if tentative_is_finished_stray {
-                                *compact_turn_id = None;
-                            }
-                            *post_ack_uncorrelated_failure =
-                                Some((notif_turn_id.clone(), err.clone()));
-                        }
-                        buffered_turn_outcomes.insert(notif_turn_id, outcome);
-                    }
-                } else {
-                    if compact_rpc_acked && let Err(ref err) = outcome {
-                        *post_ack_uncorrelated_failure = Some((notif_turn_id.clone(), err.clone()));
-                    }
-                    buffered_turn_outcomes.insert(notif_turn_id, outcome);
-                }
-                None
-            };
-
-        let resolve_unconfirmed_exit =
-            |compact_rpc_acked: bool,
-             compact_turn_id: &Option<String>,
-             compact_turn_id_authoritative: bool,
-             saw_compaction_marker: &Option<Option<String>>,
-             buffered_turn_outcomes: &mut HashMap<
-                Option<String>,
-                Result<(), ChatProviderError>,
-            >,
-             post_ack_uncorrelated_failure: &mut Option<(Option<String>, ChatProviderError)>,
-             allow_authoritative_marker_on_close: bool|
-             -> Option<Result<(), ChatProviderError>> {
-                if !compact_rpc_acked {
-                    return None;
-                }
-                let buffered_outcome = compact_turn_id
-                    .as_ref()
-                    .and_then(|ctid| buffered_turn_outcomes.remove(&Some(ctid.clone())));
-                if let Some(Err(err)) = buffered_outcome {
-                    return Some(Err(err));
-                }
-                let marker_matches =
-                    marker_matches_active_turn(saw_compaction_marker, compact_turn_id);
-                if !compact_turn_id_authoritative {
-                    if let Some((_, err)) = post_ack_uncorrelated_failure.take() {
-                        return Some(Err(err));
-                    }
-                    if marker_matches {
-                        return Some(Ok(()));
-                    }
-                } else {
-                    if let Some(Ok(())) = buffered_outcome {
-                        return Some(Ok(()));
-                    }
-                    if let Some((_, err)) = post_ack_uncorrelated_failure.take() {
-                        return Some(Err(err));
-                    }
-                    if allow_authoritative_marker_on_close && marker_matches {
-                        return Some(Ok(()));
-                    }
-                }
-                None
-            };
-
         let compact_outcome: Result<(), ChatProviderError> = loop {
-            let has_non_auth_buffered_failure = !compact_turn_id_authoritative
-                && compact_turn_id.as_ref().is_some_and(|ctid| {
-                    matches!(
-                        buffered_turn_outcomes.get(&Some(ctid.clone())),
-                        Some(Err(_))
-                    )
+            if tracker.should_arm_grace() {
+                grace_deadline.get_or_insert_with(|| {
+                    (tokio::time::Instant::now() + COMPACT_UNCORRELATED_GRACE).min(deadline)
                 });
-            if compact_turn_id_authoritative && compact_turn_id.is_some() {
+            } else {
                 grace_deadline = None;
-            } else if compact_rpc_acked
-                && (has_non_auth_buffered_failure
-                    || marker_matches_active_turn(&saw_compaction_marker, &compact_turn_id)
-                    || post_ack_uncorrelated_failure.is_some())
-                && grace_deadline.is_none()
-            {
-                grace_deadline =
-                    Some((tokio::time::Instant::now() + COMPACT_UNCORRELATED_GRACE).min(deadline));
             }
 
             let effective_deadline = grace_deadline.map_or(deadline, |g| g.min(deadline));
             let remaining =
                 effective_deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                if let Some(res) = resolve_unconfirmed_exit(
-                    compact_rpc_acked,
-                    &compact_turn_id,
-                    compact_turn_id_authoritative,
-                    &saw_compaction_marker,
-                    &mut buffered_turn_outcomes,
-                    &mut post_ack_uncorrelated_failure,
+                break tracker.resolve_on_exit(
                     false,
-                ) {
-                    break res;
-                }
-                break Err(ChatProviderError::Unavailable {
-                    reason: "codex compaction timed out".to_string(),
-                    retryable: true,
-                });
+                    ChatProviderError::Unavailable {
+                        reason: "codex compaction timed out".to_string(),
+                        retryable: true,
+                    },
+                );
             }
             match tokio::time::timeout_at(effective_deadline, ws.next()).await {
                 Err(_) => {
-                    if let Some(res) = resolve_unconfirmed_exit(
-                        compact_rpc_acked,
-                        &compact_turn_id,
-                        compact_turn_id_authoritative,
-                        &saw_compaction_marker,
-                        &mut buffered_turn_outcomes,
-                        &mut post_ack_uncorrelated_failure,
+                    break tracker.resolve_on_exit(
                         false,
-                    ) {
-                        break res;
-                    }
-                    break Err(ChatProviderError::Unavailable {
-                        reason: "codex compaction timed out".to_string(),
-                        retryable: true,
-                    });
+                        ChatProviderError::Unavailable {
+                            reason: "codex compaction timed out".to_string(),
+                            retryable: true,
+                        },
+                    );
                 }
                 Ok(None) | Ok(Some(Ok(Message::Close(_)))) => {
-                    if let Some(res) = resolve_unconfirmed_exit(
-                        compact_rpc_acked,
-                        &compact_turn_id,
-                        compact_turn_id_authoritative,
-                        &saw_compaction_marker,
-                        &mut buffered_turn_outcomes,
-                        &mut post_ack_uncorrelated_failure,
+                    break tracker.resolve_on_exit(
                         true,
-                    ) {
-                        break res;
-                    }
-                    break Err(ChatProviderError::Unavailable {
-                        reason: "codex compaction stream closed before completion".to_string(),
-                        retryable: true,
-                    });
+                        ChatProviderError::Unavailable {
+                            reason: "codex compaction stream closed before completion".to_string(),
+                            retryable: true,
+                        },
+                    );
                 }
                 Ok(Some(Err(err))) => {
-                    if compact_rpc_acked {
-                        if !compact_turn_id_authoritative
-                            && let Some(ref ctid) = compact_turn_id
-                            && let Some(Err(buf_err)) =
-                                buffered_turn_outcomes.remove(&Some(ctid.clone()))
-                        {
-                            break Err(buf_err);
-                        }
-                        if let Some((_, post_err)) = post_ack_uncorrelated_failure.take() {
-                            break Err(post_err);
-                        }
-                    }
-                    break Err(ChatProviderError::Unavailable {
-                        reason: sanitize_provider_text(&err.to_string(), &secret_refs),
-                        retryable: true,
-                    });
+                    break Err(tracker.resolve_on_transport_error(
+                        ChatProviderError::Unavailable {
+                            reason: sanitize_provider_text(&err.to_string(), &secret_refs),
+                            retryable: true,
+                        },
+                    ));
                 }
                 Ok(Some(Ok(Message::Ping(payload)))) => {
                     let _ = timeout(
@@ -21417,7 +21235,6 @@ impl HarnessProvider for CodexChatProvider {
                                 retryable: true,
                             });
                         }
-                        compact_rpc_acked = true;
                         let ack_turn_id = val
                             .get("result")
                             .and_then(|r| {
@@ -21430,20 +21247,7 @@ impl HarnessProvider for CodexChatProvider {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(str::to_string);
-                        if let Some(id) = ack_turn_id {
-                            set_authoritative_turn_id(
-                                id,
-                                &mut compact_turn_id,
-                                &mut compact_turn_id_authoritative,
-                                &mut grace_deadline,
-                                &mut saw_compaction_marker,
-                                &mut post_ack_uncorrelated_failure,
-                            );
-                        }
-                        if compact_turn_id_authoritative
-                            && let Some(ref ctid) = compact_turn_id
-                            && let Some(res) = buffered_turn_outcomes.remove(&Some(ctid.clone()))
-                        {
+                        if let Some(res) = tracker.on_compact_ack(ack_turn_id) {
                             break res;
                         }
                         continue;
@@ -21497,166 +21301,32 @@ impl HarnessProvider for CodexChatProvider {
 
                     match method {
                         "turn/started" => {
-                            let tentative_already_finished = !compact_turn_id_authoritative
-                                && compact_turn_id.as_ref().is_some_and(|ctid| {
-                                    buffered_turn_outcomes.contains_key(&Some(ctid.clone()))
-                                        || matches!(
-                                            saw_compaction_marker,
-                                            Some(Some(ref m)) if m == ctid
-                                        )
-                                });
-                            if compact_rpc_acked
-                                && (compact_turn_id.is_none() || tentative_already_finished)
-                                && let Some(id) = extract_codex_notif_turn_id(&params)
-                            {
-                                if matches!(
-                                    post_ack_uncorrelated_failure,
-                                    Some((Some(ref fail_tid), _)) if fail_tid != &id
-                                ) {
-                                    post_ack_uncorrelated_failure = None;
-                                }
-                                if matches!(
-                                    saw_compaction_marker,
-                                    Some(Some(ref m)) if m != &id
-                                ) {
-                                    saw_compaction_marker = None;
-                                }
-                                if saw_compaction_marker.is_none() {
-                                    grace_deadline = None;
-                                }
-                                compact_turn_id = Some(id);
+                            if let Some(id) = extract_codex_notif_turn_id(&params) {
+                                tracker.on_turn_started(id);
                             }
                         }
                         "item/started" => {
                             if is_codex_context_compaction_item(&params)
-                                && !compact_turn_id_authoritative
+                                && let Some(res) = tracker
+                                    .on_compaction_item(false, extract_codex_notif_turn_id(&params))
                             {
-                                if let Some(id) = extract_codex_notif_turn_id(&params) {
-                                    set_authoritative_turn_id(
-                                        id,
-                                        &mut compact_turn_id,
-                                        &mut compact_turn_id_authoritative,
-                                        &mut grace_deadline,
-                                        &mut saw_compaction_marker,
-                                        &mut post_ack_uncorrelated_failure,
-                                    );
-                                    if compact_rpc_acked
-                                        && let Some(ref ctid) = compact_turn_id
-                                        && let Some(res) =
-                                            buffered_turn_outcomes.remove(&Some(ctid.clone()))
-                                    {
-                                        break res;
-                                    }
-                                } else if let Some(tentative) = compact_turn_id.clone() {
-                                    if buffered_turn_outcomes.contains_key(&Some(tentative.clone()))
-                                    {
-                                        compact_turn_id = None;
-                                        grace_deadline = None;
-                                    } else {
-                                        set_authoritative_turn_id(
-                                            tentative,
-                                            &mut compact_turn_id,
-                                            &mut compact_turn_id_authoritative,
-                                            &mut grace_deadline,
-                                            &mut saw_compaction_marker,
-                                            &mut post_ack_uncorrelated_failure,
-                                        );
-                                    }
-                                }
+                                break res;
                             }
                         }
                         "item/completed" => {
-                            if is_codex_context_compaction_item(&params) {
-                                let notif_tid = extract_codex_notif_turn_id(&params);
-                                if !compact_turn_id_authoritative {
-                                    if let Some(ref id) = notif_tid {
-                                        set_authoritative_turn_id(
-                                            id.clone(),
-                                            &mut compact_turn_id,
-                                            &mut compact_turn_id_authoritative,
-                                            &mut grace_deadline,
-                                            &mut saw_compaction_marker,
-                                            &mut post_ack_uncorrelated_failure,
-                                        );
-                                    } else if let Some(tentative) = compact_turn_id.clone() {
-                                        if buffered_turn_outcomes
-                                            .contains_key(&Some(tentative.clone()))
-                                        {
-                                            compact_turn_id = None;
-                                            grace_deadline = None;
-                                        } else {
-                                            set_authoritative_turn_id(
-                                                tentative,
-                                                &mut compact_turn_id,
-                                                &mut compact_turn_id_authoritative,
-                                                &mut grace_deadline,
-                                                &mut saw_compaction_marker,
-                                                &mut post_ack_uncorrelated_failure,
-                                            );
-                                        }
-                                    }
-                                }
-                                if !compact_turn_id_authoritative
-                                    || notif_tid.is_none()
-                                    || notif_tid == compact_turn_id
-                                {
-                                    saw_compaction_marker =
-                                        Some(notif_tid.or_else(|| compact_turn_id.clone()));
-                                }
-                                if compact_rpc_acked
-                                    && compact_turn_id_authoritative
-                                    && let Some(ref ctid) = compact_turn_id
-                                    && let Some(res) =
-                                        buffered_turn_outcomes.remove(&Some(ctid.clone()))
-                                {
-                                    break res;
-                                }
+                            if is_codex_context_compaction_item(&params)
+                                && let Some(res) = tracker
+                                    .on_compaction_item(true, extract_codex_notif_turn_id(&params))
+                            {
+                                break res;
                             }
                         }
                         "thread/compacted" => {
-                            let notif_tid = extract_codex_notif_turn_id(&params);
-                            if !compact_turn_id_authoritative {
-                                if let Some(ref id) = notif_tid {
-                                    if matches!(
-                                        post_ack_uncorrelated_failure,
-                                        Some((Some(ref fail_tid), _)) if fail_tid != id
-                                    ) {
-                                        post_ack_uncorrelated_failure = None;
-                                    }
-                                    compact_turn_id = Some(id.clone());
-                                    saw_compaction_marker = Some(Some(id.clone()));
-                                    if compact_rpc_acked
-                                        && let Some(outcome) =
-                                            buffered_turn_outcomes.remove(&Some(id.clone()))
-                                    {
-                                        break outcome;
-                                    }
-                                } else {
-                                    if compact_turn_id.as_ref().is_some_and(|tentative| {
-                                        buffered_turn_outcomes
-                                            .contains_key(&Some(tentative.clone()))
-                                    }) {
-                                        compact_turn_id = None;
-                                    }
-                                    saw_compaction_marker = Some(compact_turn_id.clone());
-                                }
-                            } else if notif_tid.is_none() || notif_tid == compact_turn_id {
-                                saw_compaction_marker =
-                                    Some(notif_tid.or_else(|| compact_turn_id.clone()));
-                            }
+                            tracker.on_thread_compacted(extract_codex_notif_turn_id(&params));
                         }
                         "thread/tokenUsage/updated" => {
-                            let notif_turn_id = extract_codex_notif_turn_id(&params);
-                            if let Some((u, m_opt)) = extract_codex_token_usage(&params) {
-                                buffered_token_usage
-                                    .entry(notif_turn_id)
-                                    .and_modify(|(prev_u, prev_m)| {
-                                        *prev_u = u;
-                                        if let Some(m) = m_opt {
-                                            *prev_m = Some(m);
-                                        }
-                                    })
-                                    .or_insert((u, m_opt));
+                            if let Some(usage) = extract_codex_token_usage(&params) {
+                                tracker.on_token_usage(extract_codex_notif_turn_id(&params), usage);
                             }
                         }
                         "turn/completed" => {
@@ -21695,16 +21365,7 @@ impl HarnessProvider for CodexChatProvider {
                                 } else {
                                     Ok(())
                                 };
-                            if let Some(res) = record_turn_outcome(
-                                notif_turn_id,
-                                outcome,
-                                compact_rpc_acked,
-                                &mut compact_turn_id,
-                                compact_turn_id_authoritative,
-                                &saw_compaction_marker,
-                                &mut buffered_turn_outcomes,
-                                &mut post_ack_uncorrelated_failure,
-                            ) {
+                            if let Some(res) = tracker.on_turn_outcome(notif_turn_id, outcome) {
                                 break res;
                             }
                         }
@@ -21719,16 +21380,7 @@ impl HarnessProvider for CodexChatProvider {
                                 reason: sanitize_provider_text(msg, &secret_refs),
                                 retryable: true,
                             });
-                            if let Some(res) = record_turn_outcome(
-                                notif_turn_id,
-                                outcome,
-                                compact_rpc_acked,
-                                &mut compact_turn_id,
-                                compact_turn_id_authoritative,
-                                &saw_compaction_marker,
-                                &mut buffered_turn_outcomes,
-                                &mut post_ack_uncorrelated_failure,
-                            ) {
+                            if let Some(res) = tracker.on_turn_outcome(notif_turn_id, outcome) {
                                 break res;
                             }
                         }
@@ -21742,11 +21394,7 @@ impl HarnessProvider for CodexChatProvider {
         let _ = timeout(Duration::from_secs(1), ws.close(None)).await;
         compact_outcome?;
 
-        let (used_tokens, max_tokens) = compact_turn_id
-            .as_ref()
-            .and_then(|ctid| buffered_token_usage.get(&Some(ctid.clone())).copied())
-            .map(|(u, m)| (Some(u), m))
-            .unwrap_or((None, None));
+        let (used_tokens, max_tokens) = tracker.resolved_usage();
 
         let mut updated_handle = req.existing_handle;
         if let Value::Object(ref mut map) = updated_handle {
@@ -21757,6 +21405,460 @@ impl HarnessProvider for CodexChatProvider {
             used_tokens,
             max_tokens,
         })
+    }
+}
+
+#[derive(Default)]
+struct CompactTurnRecord {
+    saw_turn_started: bool,
+    saw_compaction_item_completed: bool,
+    saw_thread_compacted: bool,
+    outcome: Option<Result<(), ChatProviderError>>,
+    outcome_post_ack: bool,
+    usage: Option<(u64, Option<u64>)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CompactTarget {
+    /// Confirmed by `id: 3` ack `turnId` or a tagged `contextCompaction` item (`Some(tid)`).
+    Authoritative(String),
+    /// Promoted from a live post-ack `turn/started` when an untagged `contextCompaction` item arrived.
+    InferredFromUntaggedItem(String),
+    /// Tentative turn latched from a post-ack `turn/started` (not yet confirmed by compaction item).
+    TentativeFromTurnStarted(String),
+    /// Legacy tagged `thread/compacted` (no `Authoritative` or live `TentativeFromTurnStarted` turn).
+    LegacyCompactedMarker(String),
+}
+
+impl CompactTarget {
+    fn turn_id(&self) -> &str {
+        match self {
+            Self::Authoritative(id)
+            | Self::InferredFromUntaggedItem(id)
+            | Self::TentativeFromTurnStarted(id)
+            | Self::LegacyCompactedMarker(id) => id.as_str(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct CodexCompactTracker {
+    ack_received: bool,
+    turns: HashMap<String, CompactTurnRecord>,
+    target: Option<CompactTarget>,
+    untagged_compaction_completed: bool,
+    untagged_failure: Option<ChatProviderError>,
+}
+
+impl CodexCompactTracker {
+    fn on_compact_ack(
+        &mut self,
+        ack_turn_id: Option<String>,
+    ) -> Option<Result<(), ChatProviderError>> {
+        self.ack_received = true;
+        if let Some(id) = ack_turn_id {
+            self.target = Some(CompactTarget::Authoritative(id.clone()));
+            self.untagged_compaction_completed = false;
+            return self.turns.get_mut(&id).and_then(|r| r.outcome.take());
+        }
+        if let Some(CompactTarget::Authoritative(id)) = self.target.as_ref() {
+            return self.turns.get_mut(id).and_then(|r| r.outcome.take());
+        }
+        None
+    }
+
+    fn on_turn_started(&mut self, id: String) {
+        if !self.ack_received {
+            return;
+        }
+        self.turns.entry(id.clone()).or_default().saw_turn_started = true;
+        let should_latch = match &self.target {
+            None | Some(CompactTarget::LegacyCompactedMarker(_)) => true,
+            Some(CompactTarget::TentativeFromTurnStarted(old)) => self
+                .turns
+                .get(old)
+                .is_some_and(|r| r.outcome.is_some() && !r.saw_thread_compacted),
+            Some(CompactTarget::Authoritative(_) | CompactTarget::InferredFromUntaggedItem(_)) => {
+                false
+            }
+        };
+        if should_latch {
+            for (k, rec) in &mut self.turns {
+                if k != &id {
+                    rec.outcome_post_ack = false;
+                }
+            }
+            self.target = Some(CompactTarget::TentativeFromTurnStarted(id));
+        }
+    }
+
+    fn on_compaction_item(
+        &mut self,
+        is_completed: bool,
+        notif_tid: Option<String>,
+    ) -> Option<Result<(), ChatProviderError>> {
+        if let Some(id) = notif_tid {
+            let rec = self.turns.entry(id.clone()).or_default();
+            if is_completed {
+                rec.saw_compaction_item_completed = true;
+            }
+            if !matches!(self.target, Some(CompactTarget::Authoritative(_))) {
+                self.target = Some(CompactTarget::Authoritative(id.clone()));
+            }
+            if self.ack_received
+                && matches!(self.target, Some(CompactTarget::Authoritative(ref t)) if t == &id)
+            {
+                return self.turns.get_mut(&id).and_then(|r| r.outcome.take());
+            }
+            return None;
+        }
+
+        if !self.ack_received {
+            if let Some(CompactTarget::Authoritative(auth_id)) = self.target.as_ref()
+                && is_completed
+            {
+                self.turns
+                    .entry(auth_id.clone())
+                    .or_default()
+                    .saw_compaction_item_completed = true;
+            }
+            return None;
+        }
+
+        match self.target.clone() {
+            Some(
+                CompactTarget::Authoritative(auth_id)
+                | CompactTarget::InferredFromUntaggedItem(auth_id),
+            ) => {
+                if is_completed {
+                    self.turns
+                        .entry(auth_id)
+                        .or_default()
+                        .saw_compaction_item_completed = true;
+                }
+            }
+            Some(CompactTarget::TentativeFromTurnStarted(tid)) => {
+                match self.turns.get(&tid).and_then(|r| r.outcome.as_ref()) {
+                    None => {
+                        self.target = Some(CompactTarget::InferredFromUntaggedItem(tid.clone()));
+                        if is_completed {
+                            self.turns
+                                .entry(tid)
+                                .or_default()
+                                .saw_compaction_item_completed = true;
+                        }
+                    }
+                    Some(Ok(())) => {
+                        self.target = None;
+                        if is_completed {
+                            self.untagged_compaction_completed = true;
+                        }
+                    }
+                    Some(Err(_)) => {
+                        if !is_completed {
+                            self.target = None;
+                        }
+                    }
+                }
+            }
+            Some(CompactTarget::LegacyCompactedMarker(_)) => {
+                self.target = None;
+                if is_completed {
+                    self.untagged_compaction_completed = true;
+                }
+            }
+            None => {
+                if is_completed {
+                    self.untagged_compaction_completed = true;
+                }
+            }
+        }
+        None
+    }
+
+    fn on_thread_compacted(&mut self, notif_tid: Option<String>) {
+        if let Some(id) = notif_tid {
+            self.turns
+                .entry(id.clone())
+                .or_default()
+                .saw_thread_compacted = true;
+            if !self.ack_received {
+                return;
+            }
+            let should_bind_legacy = match &self.target {
+                None | Some(CompactTarget::LegacyCompactedMarker(_)) => true,
+                Some(CompactTarget::TentativeFromTurnStarted(old)) => self
+                    .turns
+                    .get(old)
+                    .is_some_and(|r| matches!(r.outcome, Some(Ok(()))) && !r.saw_thread_compacted),
+                Some(
+                    CompactTarget::Authoritative(_) | CompactTarget::InferredFromUntaggedItem(_),
+                ) => false,
+            };
+            if should_bind_legacy {
+                self.target = Some(CompactTarget::LegacyCompactedMarker(id));
+            }
+            return;
+        }
+
+        if !self.ack_received {
+            match self.target.as_ref() {
+                Some(CompactTarget::Authoritative(auth_id)) => {
+                    self.turns
+                        .entry(auth_id.clone())
+                        .or_default()
+                        .saw_thread_compacted = true;
+                }
+                None if self.turns.is_empty() => {
+                    self.untagged_compaction_completed = true;
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match self.target.clone() {
+            Some(
+                CompactTarget::Authoritative(auth_id)
+                | CompactTarget::InferredFromUntaggedItem(auth_id),
+            ) => {
+                self.turns.entry(auth_id).or_default().saw_thread_compacted = true;
+            }
+            Some(CompactTarget::TentativeFromTurnStarted(old)) => {
+                match self.turns.get(&old).and_then(|r| r.outcome.as_ref()) {
+                    None => {
+                        self.turns.entry(old).or_default().saw_thread_compacted = true;
+                    }
+                    Some(Ok(())) => {
+                        if self
+                            .turns
+                            .get(&old)
+                            .is_some_and(|r| !r.saw_thread_compacted)
+                        {
+                            self.target = None;
+                        }
+                        self.untagged_compaction_completed = true;
+                    }
+                    Some(Err(_)) => {}
+                }
+            }
+            Some(CompactTarget::LegacyCompactedMarker(_)) | None => {
+                self.untagged_compaction_completed = true;
+            }
+        }
+    }
+
+    fn on_token_usage(&mut self, notif_tid: Option<String>, usage: (u64, Option<u64>)) {
+        let Some(id) = notif_tid else {
+            return;
+        };
+        let rec = self.turns.entry(id).or_default();
+        match &mut rec.usage {
+            Some((prev_u, prev_m)) => {
+                *prev_u = usage.0;
+                if let Some(m) = usage.1 {
+                    *prev_m = Some(m);
+                }
+            }
+            None => {
+                rec.usage = Some(usage);
+            }
+        }
+    }
+
+    fn on_turn_outcome(
+        &mut self,
+        notif_tid: Option<String>,
+        outcome: Result<(), ChatProviderError>,
+    ) -> Option<Result<(), ChatProviderError>> {
+        if let Some(id) = notif_tid {
+            let rec = self.turns.entry(id.clone()).or_default();
+            rec.outcome = Some(outcome);
+            rec.outcome_post_ack = self.ack_received;
+            if self.ack_received
+                && matches!(
+                    self.target,
+                    Some(
+                        CompactTarget::Authoritative(ref t)
+                        | CompactTarget::InferredFromUntaggedItem(ref t)
+                    ) if t == &id
+                )
+            {
+                return self.turns.get_mut(&id).and_then(|r| r.outcome.take());
+            }
+            return None;
+        }
+        if self.ack_received
+            && let Err(err) = outcome
+        {
+            self.untagged_failure = Some(err);
+        }
+        None
+    }
+
+    fn has_unstarted_post_ack_error(&self, exclude_tid: Option<&str>) -> bool {
+        self.turns.iter().any(|(tid, rec)| {
+            exclude_tid.is_none_or(|ex| tid.as_str() != ex)
+                && rec.outcome_post_ack
+                && !rec.saw_turn_started
+                && matches!(rec.outcome, Some(Err(_)))
+        })
+    }
+
+    fn take_unstarted_post_ack_error(
+        &mut self,
+        exclude_tid: Option<&str>,
+    ) -> Option<ChatProviderError> {
+        let key = self
+            .turns
+            .iter()
+            .filter(|(tid, rec)| {
+                exclude_tid.is_none_or(|ex| tid.as_str() != ex)
+                    && rec.outcome_post_ack
+                    && !rec.saw_turn_started
+                    && matches!(rec.outcome, Some(Err(_)))
+            })
+            .map(|(tid, _)| tid.clone())
+            .min()?;
+        match self.turns.get_mut(&key).and_then(|r| r.outcome.take()) {
+            Some(Err(err)) => Some(err),
+            _ => None,
+        }
+    }
+
+    fn should_arm_grace(&self) -> bool {
+        if !self.ack_received {
+            return false;
+        }
+        match &self.target {
+            Some(CompactTarget::Authoritative(_)) => false,
+            Some(CompactTarget::InferredFromUntaggedItem(_)) => self.untagged_failure.is_some(),
+            Some(CompactTarget::TentativeFromTurnStarted(tid)) => {
+                let rec = self.turns.get(tid);
+                let has_err = rec.is_some_and(|r| matches!(r.outcome, Some(Err(_))));
+                let has_marker = rec.is_some_and(|r| r.saw_thread_compacted)
+                    || self.untagged_compaction_completed;
+                let has_other_unstarted_err = rec
+                    .is_some_and(|r| matches!(r.outcome, Some(Ok(()))))
+                    && !has_marker
+                    && self.has_unstarted_post_ack_error(Some(tid.as_str()));
+                has_err || has_marker || self.untagged_failure.is_some() || has_other_unstarted_err
+            }
+            Some(CompactTarget::LegacyCompactedMarker(_)) => true,
+            None => {
+                self.untagged_compaction_completed
+                    || self.untagged_failure.is_some()
+                    || self.has_unstarted_post_ack_error(None)
+            }
+        }
+    }
+
+    fn resolve_on_exit(
+        &mut self,
+        is_close: bool,
+        fallback_err: ChatProviderError,
+    ) -> Result<(), ChatProviderError> {
+        if !self.ack_received {
+            return Err(fallback_err);
+        }
+        match self.target.clone() {
+            Some(
+                CompactTarget::Authoritative(tid) | CompactTarget::InferredFromUntaggedItem(tid),
+            ) => {
+                if let Some(res) = self.turns.get_mut(&tid).and_then(|r| r.outcome.take()) {
+                    return res;
+                }
+                if let Some(err) = self.untagged_failure.take() {
+                    return Err(err);
+                }
+                if is_close
+                    && self
+                        .turns
+                        .get(&tid)
+                        .is_some_and(|r| r.saw_compaction_item_completed || r.saw_thread_compacted)
+                {
+                    return Ok(());
+                }
+                Err(fallback_err)
+            }
+            Some(CompactTarget::TentativeFromTurnStarted(tid)) => {
+                if let Some(Err(err)) = self.turns.get_mut(&tid).and_then(|r| r.outcome.take()) {
+                    return Err(err);
+                }
+                if let Some(err) = self.untagged_failure.take() {
+                    return Err(err);
+                }
+                if self.turns.get(&tid).is_some_and(|r| r.saw_thread_compacted)
+                    || self.untagged_compaction_completed
+                {
+                    return Ok(());
+                }
+                if let Some(err) = self.take_unstarted_post_ack_error(Some(&tid)) {
+                    return Err(err);
+                }
+                Err(fallback_err)
+            }
+            Some(CompactTarget::LegacyCompactedMarker(tid)) => {
+                if let Some(Err(err)) = self.turns.get_mut(&tid).and_then(|r| r.outcome.take()) {
+                    return Err(err);
+                }
+                if let Some(err) = self.untagged_failure.take() {
+                    return Err(err);
+                }
+                Ok(())
+            }
+            None => {
+                if let Some(err) = self.untagged_failure.take() {
+                    return Err(err);
+                }
+                if let Some(err) = self.take_unstarted_post_ack_error(None) {
+                    return Err(err);
+                }
+                if self.untagged_compaction_completed {
+                    return Ok(());
+                }
+                Err(fallback_err)
+            }
+        }
+    }
+
+    fn resolve_on_transport_error(
+        &mut self,
+        transport_err: ChatProviderError,
+    ) -> ChatProviderError {
+        if !self.ack_received {
+            return transport_err;
+        }
+        if let Some(target) = self.target.as_ref()
+            && let Some(Err(err)) = self
+                .turns
+                .get_mut(target.turn_id())
+                .and_then(|r| r.outcome.take())
+        {
+            return err;
+        }
+        if let Some(err) = self.untagged_failure.take() {
+            return err;
+        }
+        if matches!(
+            self.target,
+            None | Some(CompactTarget::TentativeFromTurnStarted(_))
+        ) {
+            let exclude_tid = self.target.as_ref().map(|t| t.turn_id().to_string());
+            if let Some(err) = self.take_unstarted_post_ack_error(exclude_tid.as_deref()) {
+                return err;
+            }
+        }
+        transport_err
+    }
+
+    fn resolved_usage(&self) -> (Option<u64>, Option<u64>) {
+        self.target
+            .as_ref()
+            .and_then(|target| self.turns.get(target.turn_id()))
+            .and_then(|rec| rec.usage)
+            .map(|(used, max)| (Some(used), max))
+            .unwrap_or((None, None))
     }
 }
 
@@ -58578,6 +58680,731 @@ done
             ),
             "expected stray-preceded failure error, got {err:?}"
         );
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn codex_compact_session_failed_tentative_turn_not_masked_by_untagged_markers() {
+        use tokio::net::TcpListener;
+
+        for (case_name, trailing_marker) in [
+            (
+                "untagged_thread_compacted",
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "thread/compacted",
+                    "params": { "threadId": "thr_tent_fail" }
+                }),
+            ),
+            (
+                "untagged_item_completed",
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
+                    "params": {
+                        "threadId": "thr_tent_fail",
+                        "item": { "id": "ic_after_fail", "type": "contextCompaction" }
+                    }
+                }),
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 1, "result": {} })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 2, "result": { "thread": { "id": "thr_tent_fail" } } })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await; // thread/compact/start
+
+                for frame in [
+                    json!({ "jsonrpc": "2.0", "id": 3, "result": {} }),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/started",
+                        "params": { "threadId": "thr_tent_fail", "turn": { "id": "t1" } }
+                    }),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/failed",
+                        "params": {
+                            "threadId": "thr_tent_fail",
+                            "turnId": "t1",
+                            "error": "tentative turn failed"
+                        }
+                    }),
+                    trailing_marker,
+                ] {
+                    ws.send(Message::Text(frame.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(10), ws.next()).await;
+            });
+
+            let provider = CodexChatProvider::new(
+                CodexAdapterConfig::new(format!("ws://{addr}")).with_enforce_public_ws_ip(false),
+            )
+            .unwrap();
+            let started = std::time::Instant::now();
+            let err = provider
+                .compact_session(ChatSessionCompactRequest {
+                    org_id: OrgId::new("org_tent_fail").unwrap(),
+                    session_id: ChatSessionId::new("cses_tent_fail").unwrap(),
+                    existing_handle: json!({ "provider": "codex", "thread_id": "thr_tent_fail" }),
+                    working_directory: None,
+                    timeout: Duration::from_secs(10),
+                })
+                .await
+                .expect_err("failed tentative turn must return Err rather than Ok");
+            assert!(
+                matches!(
+                    err,
+                    ChatProviderError::Unavailable {
+                        retryable: true,
+                        ref reason
+                    } if reason.contains("tentative turn failed")
+                ),
+                "{case_name}: failed tentative turn must surface Err, got {err:?}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "{case_name}: failed tentative turn must resolve within grace window"
+            );
+            srv.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_compact_session_tagged_thread_compacted_waits_grace_and_preserves_live_turn() {
+        use tokio::net::TcpListener;
+
+        // 1. Tagged `thread/compacted("old")` with an already-buffered `Ok` outcome must wait the
+        //    grace window so a subsequent `turn/started("real")` supersedes it cleanly.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let real_done_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let real_done_sent_srv = Arc::clone(&real_done_sent);
+
+            let srv = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 1, "result": {} })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 2, "result": { "thread": { "id": "thr_tc_grace" } } })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await; // thread/compact/start
+
+                for frame in [
+                    // Prior turn's `Ok` outcome already buffered before ack.
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "thr_tc_grace",
+                            "turn": { "id": "old", "status": "completed" }
+                        }
+                    }),
+                    json!({ "jsonrpc": "2.0", "id": 3, "result": {} }),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "thread/compacted",
+                        "params": { "threadId": "thr_tc_grace", "turnId": "old" }
+                    }),
+                ] {
+                    ws.send(Message::Text(frame.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/started",
+                        "params": { "threadId": "thr_tc_grace", "turn": { "id": "real" } }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+
+                tokio::time::sleep(Duration::from_millis(360)).await;
+                for frame in [
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/started",
+                        "params": {
+                            "threadId": "thr_tc_grace",
+                            "turnId": "real",
+                            "item": { "id": "ic_real", "type": "contextCompaction" }
+                        }
+                    }),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "thread/tokenUsage/updated",
+                        "params": {
+                            "threadId": "thr_tc_grace",
+                            "turnId": "real",
+                            "tokenUsage": {
+                                "last": { "totalTokens": 11_400 },
+                                "modelContextWindow": 258_400
+                            }
+                        }
+                    }),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": "thr_tc_grace",
+                            "turnId": "real",
+                            "item": { "id": "ic_real", "type": "contextCompaction" }
+                        }
+                    }),
+                ] {
+                    ws.send(Message::Text(frame.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+                real_done_sent_srv.store(true, Ordering::SeqCst);
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "thr_tc_grace",
+                            "turn": { "id": "real", "status": "completed" }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+            });
+
+            let provider = CodexChatProvider::new(
+                CodexAdapterConfig::new(format!("ws://{addr}")).with_enforce_public_ws_ip(false),
+            )
+            .unwrap();
+            let out = provider
+                .compact_session(ChatSessionCompactRequest {
+                    org_id: OrgId::new("org_tc_grace").unwrap(),
+                    session_id: ChatSessionId::new("cses_tc_grace").unwrap(),
+                    existing_handle: json!({ "provider": "codex", "thread_id": "thr_tc_grace" }),
+                    working_directory: None,
+                    timeout: Duration::from_secs(5),
+                })
+                .await
+                .expect("subsequent turn/started must supersede buffered-Ok thread/compacted");
+            assert!(
+                real_done_sent.load(Ordering::SeqCst),
+                "tagged thread/compacted returned prematurely on buffered Ok before real turn"
+            );
+            assert_eq!(out.used_tokens, Some(11_400));
+            assert_eq!(out.max_tokens, Some(258_400));
+            srv.await.unwrap();
+        }
+
+        // 2. Tagged `thread/compacted("old")` must NOT overwrite a live unfinished
+        //    `turn/started("live")` or falsely confirm it via grace timeout.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let live_done_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let live_done_sent_srv = Arc::clone(&live_done_sent);
+
+            let srv = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 1, "result": {} })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+                let _ = ws.next().await;
+                ws.send(Message::Text(
+                    json!({ "jsonrpc": "2.0", "id": 2, "result": { "thread": { "id": "thr_tc_live" } } })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await; // thread/compact/start
+
+                for frame in [
+                    json!({ "jsonrpc": "2.0", "id": 3, "result": {} }),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/started",
+                        "params": { "threadId": "thr_tc_live", "turn": { "id": "live" } }
+                    }),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "thread/compacted",
+                        "params": { "threadId": "thr_tc_live", "turnId": "old" }
+                    }),
+                ] {
+                    ws.send(Message::Text(frame.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+
+                // Sleep past the 300ms grace window to prove `live` was neither overwritten nor
+                // prematurely confirmed by `thread/compacted("old")`.
+                tokio::time::sleep(Duration::from_millis(360)).await;
+                for frame in [
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/started",
+                        "params": {
+                            "threadId": "thr_tc_live",
+                            "item": { "id": "ic_live", "type": "contextCompaction" }
+                        }
+                    }),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "thread/tokenUsage/updated",
+                        "params": {
+                            "threadId": "thr_tc_live",
+                            "turnId": "live",
+                            "tokenUsage": {
+                                "last": { "totalTokens": 12_900 },
+                                "modelContextWindow": 258_400
+                            }
+                        }
+                    }),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": "thr_tc_live",
+                            "item": { "id": "ic_live", "type": "contextCompaction" }
+                        }
+                    }),
+                ] {
+                    ws.send(Message::Text(frame.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+                live_done_sent_srv.store(true, Ordering::SeqCst);
+                ws.send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "thr_tc_live",
+                            "turn": { "id": "live", "status": "completed" }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+            });
+
+            let provider = CodexChatProvider::new(
+                CodexAdapterConfig::new(format!("ws://{addr}")).with_enforce_public_ws_ip(false),
+            )
+            .unwrap();
+            let out = provider
+                .compact_session(ChatSessionCompactRequest {
+                    org_id: OrgId::new("org_tc_live").unwrap(),
+                    session_id: ChatSessionId::new("cses_tc_live").unwrap(),
+                    existing_handle: json!({ "provider": "codex", "thread_id": "thr_tc_live" }),
+                    working_directory: None,
+                    timeout: Duration::from_secs(5),
+                })
+                .await
+                .expect("live turn must not be overwritten by stale tagged thread/compacted");
+            assert!(live_done_sent.load(Ordering::SeqCst));
+            assert_eq!(out.used_tokens, Some(12_900));
+            assert_eq!(out.max_tokens, Some(258_400));
+            srv.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_compact_session_live_turn_with_matching_thread_compacted_not_replaced_by_other()
+    {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await;
+            ws.send(Message::Text(
+                json!({ "jsonrpc": "2.0", "id": 1, "result": {} })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.next().await;
+            let _ = ws.next().await;
+            ws.send(Message::Text(
+                json!({ "jsonrpc": "2.0", "id": 2, "result": { "thread": { "id": "thr_live_keep" } } })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.next().await; // thread/compact/start
+
+            for frame in [
+                json!({ "jsonrpc": "2.0", "id": 3, "result": {} }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "turn/started",
+                    "params": { "threadId": "thr_live_keep", "turn": { "id": "live" } }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "thread/tokenUsage/updated",
+                    "params": {
+                        "threadId": "thr_live_keep",
+                        "turnId": "live",
+                        "tokenUsage": {
+                            "last": { "totalTokens": 17_500 },
+                            "modelContextWindow": 258_400
+                        }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "thread/compacted",
+                    "params": { "threadId": "thr_live_keep", "turnId": "live" }
+                }),
+                // Second unrelated turn/started while `live` is still unfinished must NOT replace `live`.
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "turn/started",
+                    "params": { "threadId": "thr_live_keep", "turn": { "id": "other" } }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "thread/tokenUsage/updated",
+                    "params": {
+                        "threadId": "thr_live_keep",
+                        "turnId": "other",
+                        "tokenUsage": {
+                            "last": { "totalTokens": 99_999 },
+                            "modelContextWindow": 258_400
+                        }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "turn/failed",
+                    "params": {
+                        "threadId": "thr_live_keep",
+                        "turnId": "other",
+                        "error": "unrelated turn failed"
+                    }
+                }),
+            ] {
+                ws.send(Message::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(10), ws.next()).await;
+        });
+
+        let provider = CodexChatProvider::new(
+            CodexAdapterConfig::new(format!("ws://{addr}")).with_enforce_public_ws_ip(false),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let out = provider
+            .compact_session(ChatSessionCompactRequest {
+                org_id: OrgId::new("org_live_keep").unwrap(),
+                session_id: ChatSessionId::new("cses_live_keep").unwrap(),
+                existing_handle: json!({ "provider": "codex", "thread_id": "thr_live_keep" }),
+                working_directory: None,
+                timeout: Duration::from_secs(10),
+            })
+            .await
+            .expect("live turn with matching thread/compacted must not be replaced by other turn");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(out.used_tokens, Some(17_500));
+        assert_eq!(out.max_tokens, Some(258_400));
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn codex_compact_session_untagged_turn_failed_after_inferred_promotion_resolves_on_open_ws()
+     {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await;
+            ws.send(Message::Text(
+                json!({ "jsonrpc": "2.0", "id": 1, "result": {} })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.next().await;
+            let _ = ws.next().await;
+            ws.send(Message::Text(
+                json!({ "jsonrpc": "2.0", "id": 2, "result": { "thread": { "id": "thr_inf_open" } } })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.next().await; // thread/compact/start
+
+            for frame in [
+                json!({ "jsonrpc": "2.0", "id": 3, "result": {} }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "turn/started",
+                    "params": { "threadId": "thr_inf_open", "turn": { "id": "turn_inf" } }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "item/started",
+                    "params": {
+                        "threadId": "thr_inf_open",
+                        "item": { "id": "ic_inf", "type": "contextCompaction" }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
+                    "params": {
+                        "threadId": "thr_inf_open",
+                        "item": { "id": "ic_inf", "type": "contextCompaction" }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "turn/failed",
+                    "params": {
+                        "threadId": "thr_inf_open",
+                        "error": "inferred compaction failed on open ws"
+                    }
+                }),
+            ] {
+                ws.send(Message::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            // Keep WS intentionally open to verify the 300ms grace deadline fires promptly.
+            let _ = tokio::time::timeout(Duration::from_secs(10), ws.next()).await;
+        });
+
+        let provider = CodexChatProvider::new(
+            CodexAdapterConfig::new(format!("ws://{addr}")).with_enforce_public_ws_ip(false),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let err = provider
+            .compact_session(ChatSessionCompactRequest {
+                org_id: OrgId::new("org_inf_open").unwrap(),
+                session_id: ChatSessionId::new("cses_inf_open").unwrap(),
+                existing_handle: json!({ "provider": "codex", "thread_id": "thr_inf_open" }),
+                working_directory: None,
+                timeout: Duration::from_secs(10),
+            })
+            .await
+            .expect_err("untagged turn/failed after inferred promotion must fail on open WS");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "untagged turn/failed after inferred promotion must resolve within grace window, took {elapsed:?}"
+        );
+        assert!(
+            matches!(
+                err,
+                ChatProviderError::Unavailable {
+                    retryable: true,
+                    ref reason
+                } if reason.contains("inferred compaction failed on open ws")
+            ),
+            "expected inferred compaction failure, got {err:?}"
+        );
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn codex_compact_session_untagged_compaction_item_clears_stale_legacy_marker() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let real_done_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let real_done_sent_srv = Arc::clone(&real_done_sent);
+
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await;
+            ws.send(Message::Text(
+                json!({ "jsonrpc": "2.0", "id": 1, "result": {} })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.next().await;
+            let _ = ws.next().await;
+            ws.send(Message::Text(
+                json!({ "jsonrpc": "2.0", "id": 2, "result": { "thread": { "id": "thr_leg_clr" } } })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.next().await; // thread/compact/start
+
+            for frame in [
+                json!({ "jsonrpc": "2.0", "id": 3, "result": {} }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "thread/tokenUsage/updated",
+                    "params": {
+                        "threadId": "thr_leg_clr",
+                        "turnId": "old_leg",
+                        "tokenUsage": {
+                            "last": { "totalTokens": 180_000 },
+                            "modelContextWindow": 200_000
+                        }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "thread/compacted",
+                    "params": { "threadId": "thr_leg_clr", "turnId": "old_leg" }
+                }),
+                // Untagged item/started clears stale LegacyCompactedMarker("old_leg") and disarms grace.
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "item/started",
+                    "params": {
+                        "threadId": "thr_leg_clr",
+                        "item": { "id": "ic_new_leg", "type": "contextCompaction" }
+                    }
+                }),
+            ] {
+                ws.send(Message::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+
+            // Sleep past 300ms to confirm stale LegacyCompactedMarker grace was cleared.
+            tokio::time::sleep(Duration::from_millis(360)).await;
+            for frame in [
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "turn/started",
+                    "params": { "threadId": "thr_leg_clr", "turn": { "id": "real_leg" } }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "thread/tokenUsage/updated",
+                    "params": {
+                        "threadId": "thr_leg_clr",
+                        "turnId": "real_leg",
+                        "tokenUsage": {
+                            "last": { "totalTokens": 13_300 },
+                            "modelContextWindow": 258_400
+                        }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
+                    "params": {
+                        "threadId": "thr_leg_clr",
+                        "item": { "id": "ic_new_leg", "type": "contextCompaction" }
+                    }
+                }),
+            ] {
+                ws.send(Message::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            real_done_sent_srv.store(true, Ordering::SeqCst);
+            ws.send(Message::Text(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {
+                        "threadId": "thr_leg_clr",
+                        "turn": { "id": "real_leg", "status": "completed" }
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.next().await;
+        });
+
+        let provider = CodexChatProvider::new(
+            CodexAdapterConfig::new(format!("ws://{addr}")).with_enforce_public_ws_ip(false),
+        )
+        .unwrap();
+        let out = provider
+            .compact_session(ChatSessionCompactRequest {
+                org_id: OrgId::new("org_leg_clr").unwrap(),
+                session_id: ChatSessionId::new("cses_leg_clr").unwrap(),
+                existing_handle: json!({ "provider": "codex", "thread_id": "thr_leg_clr" }),
+                working_directory: None,
+                timeout: Duration::from_secs(5),
+            })
+            .await
+            .expect("untagged item/started must clear stale LegacyCompactedMarker for real turn");
+        assert!(real_done_sent.load(Ordering::SeqCst));
+        assert_eq!(out.used_tokens, Some(13_300));
+        assert_eq!(out.max_tokens, Some(258_400));
         srv.await.unwrap();
     }
 }
