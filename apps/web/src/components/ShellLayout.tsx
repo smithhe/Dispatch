@@ -20,6 +20,13 @@ import {
   snapshotRoom,
   type CommsStreamListener,
 } from "../lib/globalCommsStream";
+import {
+  CHAT_WORKSPACE_TITLES,
+  chatWorkspaceSection,
+  DEFAULT_RETURN_TARGET,
+  returnTargetFor,
+  ShellWorkspaceContext,
+} from "../lib/chatWorkspace";
 import { roomNeedsAttention } from "../lib/commsRooms";
 import { initialAiDrawerOpen } from "../lib/layout";
 import { isServerMeta } from "../lib/meta";
@@ -27,6 +34,8 @@ import { createQueryRefresher } from "../lib/queryRefresher";
 import { createStreamGreeting } from "../lib/streamGreeting";
 import type { NavSection, OrgChatStreamEvent } from "../types";
 import { AiDrawer } from "./AiDrawer";
+import { BrandMark } from "./BrandMark";
+import { ChatWorkspaceHeader } from "./ChatWorkspace";
 import { GlobalSearch } from "./GlobalSearch";
 import { QuickAddModal } from "./QuickAddModal";
 
@@ -37,7 +46,6 @@ const NAV_ITEMS: readonly {
     | "/dashboard"
     | "/board"
     | "/chat"
-    | "/comms"
     | "/inbox"
     | "/agents"
     | "/routines"
@@ -48,7 +56,6 @@ const NAV_ITEMS: readonly {
   { id: "dashboard", label: "Dashboard", to: "/dashboard" },
   { id: "board", label: "Board", to: "/board" },
   { id: "chat", label: "Chat", to: "/chat" },
-  { id: "comms", label: "Agent Comms", to: "/comms" },
   { id: "inbox", label: "Inbox", to: "/inbox" },
   { id: "agents", label: "Agents & Teams", to: "/agents" },
   { id: "routines", label: "Routines", to: "/routines" },
@@ -103,6 +110,23 @@ export function ShellLayout() {
   const locationSearch = useRouterState({
     select: (state) => state.location.search as Record<string, unknown>,
   });
+
+  const chatSection = chatWorkspaceSection(pathname, locationSearch);
+  const workspaceTitle = chatSection ? CHAT_WORKSPACE_TITLES[chatSection] : null;
+  useEffect(() => {
+    if (!workspaceTitle) return;
+    const previousTitle = document.title;
+    document.title = workspaceTitle;
+    return () => {
+      document.title = previousTitle;
+    };
+  }, [workspaceTitle]);
+
+  const [backTarget, setBackTarget] = useState(DEFAULT_RETURN_TARGET);
+  useEffect(() => {
+    const target = returnTargetFor(pathname, locationSearch);
+    if (target) setBackTarget(target);
+  }, [locationSearch, pathname]);
 
   const [aiOpen, setAiOpen] = useState(() =>
     initialAiDrawerOpen(
@@ -464,7 +488,7 @@ export function ShellLayout() {
       chatSessionsBadgeQuery.isFetched &&
       commsRoomsBadgeQuery.isFetched);
 
-  // Single org-wide `/api/v1/comms/events/stream` connection shared by the sidebar badges
+  // Single org-wide `/api/v1/comms/events/stream` connection shared by the shell badges
   // and AgentCommsView.
   useEffect(() => {
     if (
@@ -717,154 +741,154 @@ export function ShellLayout() {
   const serverMeta =
     metaQuery.data && isServerMeta(metaQuery.data) ? metaQuery.data : null;
   const attentionCount = dashboard?.attention.total_attention_count ?? 0;
+  const conversationAttentionCount = chatAttentionCount + commsAttentionCount;
+  const orgName = dashboard?.org_name;
+
+  const shellWorkspaceValue = useMemo(
+    () => ({
+      chatAttentionCount,
+      commsAttentionCount,
+      inboxAttentionCount: attentionCount,
+      orgName,
+      backTarget,
+    }),
+    [
+      attentionCount,
+      backTarget,
+      chatAttentionCount,
+      commsAttentionCount,
+      orgName,
+    ],
+  );
 
   return (
-    <div className="app-shell">
-      <header className="topbar">
-        <Link to="/dashboard" className="brand">
-          <span className="brand-mark" aria-hidden="true">
-            <svg width="30" height="30" viewBox="0 0 32 32" fill="none">
-              <path
-                d="M4.2 6.8 L6.8 4.2 H16.0 L20.0 6.2 L17.4 7.7 L15.2 6.8 H7.6 L7.1 7.3 V24.5 L7.6 25.0 H15.4 L22.8 20.8 V15.6 L25.8 11.8 V22.4 L16.2 27.8 H6.8 L4.2 25.2 Z"
-                fill="#8DA4BE"
-              />
-              <path
-                d="M28.2 4.6 L14.4 16.2 L13.7 20.3 L16.6 17.7 Z"
-                fill="#3B72D9"
-              />
-              <path
-                d="M28.2 4.6 L9.6 14.4 L14.4 16.2 Z"
-                fill="#6EA8FE"
-              />
-              <path
-                d="M28.2 4.6 L16.1 17.2 L18.4 21.3 Z"
-                fill="#EEF5FF"
-              />
-            </svg>
-          </span>
-          <span className="brand-name">Dispatch</span>
-          {dashboard?.org_name ? (
-            <>
-              <span className="brand-sep" aria-hidden="true" />
-              <span className="brand-org" title={dashboard.org_name}>
-                {dashboard.org_name}
-              </span>
-            </>
-          ) : null}
-        </Link>
+    <div className={`app-shell${chatSection ? " is-chat-workspace" : ""}`}>
+      {chatSection ? null : (
+        <header className="topbar">
+          <Link to="/dashboard" className="brand">
+            <BrandMark />
+            <span className="brand-name">Dispatch</span>
+            {dashboard?.org_name ? (
+              <>
+                <span className="brand-sep" aria-hidden="true" />
+                <span className="brand-org" title={dashboard.org_name}>
+                  {dashboard.org_name}
+                </span>
+              </>
+            ) : null}
+          </Link>
 
-        <GlobalSearch />
+          <GlobalSearch />
 
-        <div className="topbar-actions">
-          <button
-            type="button"
-            className="btn topbar-btn"
-            onClick={() => setQuickAddOpen(true)}
-          >
-            + Quick Add
-          </button>
-          <button
-            type="button"
-            className={`btn topbar-btn btn-ai${aiOpen ? " is-active" : ""}`}
-            aria-expanded={aiOpen}
-            aria-controls="ai-assistant-drawer"
-            onClick={() => setAiOpen((open) => !open)}
-          >
-            <svg
-              width="13"
-              height="13"
-              viewBox="0 0 16 16"
-              fill="none"
-              aria-hidden="true"
+          <div className="topbar-actions">
+            <button
+              type="button"
+              className="btn topbar-btn"
+              onClick={() => setQuickAddOpen(true)}
             >
-              <path
-                d="M8 2.25 9.35 6.65 13.75 8 9.35 9.35 8 13.75 6.65 9.35 2.25 8 6.65 6.65 8 2.25Z"
-                stroke="currentColor"
-                strokeWidth="1.35"
-                strokeLinejoin="round"
-              />
-            </svg>
-            <span>AI</span>
-          </button>
-        </div>
-      </header>
+              + Quick Add
+            </button>
+            <button
+              type="button"
+              className={`btn topbar-btn btn-ai${aiOpen ? " is-active" : ""}`}
+              aria-expanded={aiOpen}
+              aria-controls="ai-assistant-drawer"
+              onClick={() => setAiOpen((open) => !open)}
+            >
+              <svg
+                width="13"
+                height="13"
+                viewBox="0 0 16 16"
+                fill="none"
+                aria-hidden="true"
+              >
+                <path
+                  d="M8 2.25 9.35 6.65 13.75 8 9.35 9.35 8 13.75 6.65 9.35 2.25 8 6.65 6.65 8 2.25Z"
+                  stroke="currentColor"
+                  strokeWidth="1.35"
+                  strokeLinejoin="round"
+                />
+              </svg>
+              <span>AI</span>
+            </button>
+          </div>
+        </header>
+      )}
 
       <div className="workspace-body">
-        <aside className="sidebar">
-          <nav className="nav-list" aria-label="Primary navigation">
-            {NAV_ITEMS.map((item) => {
-              const isActive =
-                pathname === item.to ||
-                (item.to === "/board" && pathname === "/");
-              return (
-                <Link
-                  key={item.id}
-                  to={item.to}
-                  className={`nav-item${isActive ? " active" : ""}`}
-                  aria-current={isActive ? "page" : undefined}
-                >
-                  <span>{item.label}</span>
-                  {item.id === "chat" && chatAttentionCount > 0 ? (
-                    <span
-                      className="nav-badge"
-                      aria-label={`${chatAttentionCount} chat threads need attention`}
-                    >
-                      {chatAttentionCount}
-                    </span>
-                  ) : null}
-                  {item.id === "comms" && commsAttentionCount > 0 ? (
-                    <span
-                      className="nav-badge"
-                      aria-label={`${commsAttentionCount} agent comms rooms need attention`}
-                    >
-                      {commsAttentionCount}
-                    </span>
-                  ) : null}
-                  {item.id === "inbox" && attentionCount > 0 ? (
-                    <span className="nav-badge">{attentionCount}</span>
-                  ) : null}
-                </Link>
-              );
-            })}
-          </nav>
+        {chatSection ? null : (
+          <aside className="sidebar">
+            <nav className="nav-list" aria-label="Primary navigation">
+              {NAV_ITEMS.map((item) => {
+                const isActive =
+                  pathname === item.to ||
+                  (item.to === "/board" && pathname === "/");
+                return (
+                  <Link
+                    key={item.id}
+                    to={item.to}
+                    className={`nav-item${isActive ? " active" : ""}`}
+                    aria-current={isActive ? "page" : undefined}
+                  >
+                    <span>{item.label}</span>
+                    {item.id === "chat" && conversationAttentionCount > 0 ? (
+                      <span
+                        className="nav-badge"
+                        aria-label={`${conversationAttentionCount} need attention: ${chatAttentionCount} in Direct, ${commsAttentionCount} in Rooms`}
+                      >
+                        {conversationAttentionCount}
+                      </span>
+                    ) : null}
+                    {item.id === "inbox" && attentionCount > 0 ? (
+                      <span className="nav-badge">{attentionCount}</span>
+                    ) : null}
+                  </Link>
+                );
+              })}
+            </nav>
 
-          <div className="sidebar-status">
-            <div className="status-row">
-              <span
-                className={`status-dot${serverMeta ? " online" : ""}`}
-                aria-hidden="true"
-              />
-              <span>
-                {serverMeta
-                  ? `API v${serverMeta.version}`
-                  : "API offline (fallback)"}
-              </span>
+            <div className="sidebar-status">
+              <div className="status-row">
+                <span
+                  className={`status-dot${serverMeta ? " online" : ""}`}
+                  aria-hidden="true"
+                />
+                <span>
+                  {serverMeta
+                    ? `API v${serverMeta.version}`
+                    : "API offline (fallback)"}
+                </span>
+              </div>
+              {serverMeta ? (
+                <span>
+                  Store: {serverMeta.object_store_backend} · OIDC:{" "}
+                  {serverMeta.oidc_configured ? "configured" : "pending"}
+                </span>
+              ) : (
+                <span>Connect dispatch-server on :8080</span>
+              )}
             </div>
-            {serverMeta ? (
-              <span>
-                Store: {serverMeta.object_store_backend} · OIDC:{" "}
-                {serverMeta.oidc_configured ? "configured" : "pending"}
-              </span>
-            ) : (
-              <span>Connect dispatch-server on :8080</span>
-            )}
-          </div>
-        </aside>
+          </aside>
+        )}
 
+        {/* Keeps its place in the tree on every route, so views and streams never remount. */}
         <main
           className={`main-pane${
-            pathname === "/chat" || pathname === "/comms" ? " is-chat-hub" : ""
+            chatSection ? ` chat-workspace is-${chatSection}` : ""
           }`}
         >
-          <GlobalChatStreamContext.Provider value={globalChatStreamValue}>
-            <GlobalCommsStreamContext.Provider value={globalCommsStreamValue}>
-              <Outlet />
-            </GlobalCommsStreamContext.Provider>
-          </GlobalChatStreamContext.Provider>
+          <ShellWorkspaceContext.Provider value={shellWorkspaceValue}>
+            {chatSection ? <ChatWorkspaceHeader section={chatSection} /> : null}
+            <GlobalChatStreamContext.Provider value={globalChatStreamValue}>
+              <GlobalCommsStreamContext.Provider value={globalCommsStreamValue}>
+                <Outlet />
+              </GlobalCommsStreamContext.Provider>
+            </GlobalChatStreamContext.Provider>
+          </ShellWorkspaceContext.Provider>
         </main>
 
         <AiDrawer
-          open={aiOpen}
+          open={aiOpen && !chatSection}
           onClose={() => setAiOpen(false)}
           serverMeta={serverMeta}
           dashboard={dashboard}

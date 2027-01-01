@@ -988,16 +988,14 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
 
     render(<App apiClient={client} history={history} />);
 
-    // Sidebar nav has Agent Comms right below Chat with attention badge (1 paused room)
+    // The workspace header marks Rooms as current, with an attention badge (1 paused room)
     const nav = await screen.findByRole("navigation", {
-      name: "Primary navigation",
+      name: "Chat workspace sections",
     });
-    const commsLink = within(nav).getByRole("link", { name: /Agent Comms/ });
-    expect(commsLink).toHaveAttribute("aria-current", "page");
+    const roomsLink = within(nav).getByRole("link", { name: /^Rooms/ });
+    expect(roomsLink).toHaveAttribute("aria-current", "page");
     expect(
-      await within(commsLink).findByLabelText(
-        "1 agent comms rooms need attention",
-      ),
+      await within(roomsLink).findByLabelText("1 room needs attention"),
     ).toHaveTextContent("1");
 
     // Left rail grouped sections: Needs Input / Paused, Active (with running spinner), collapsible Closed footer
@@ -1049,7 +1047,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     // + New Room modal creates room and auto-focuses the room composer
     await user.click(screen.getByRole("button", { name: "New Room" }));
     const dialog = screen.getByRole("dialog", {
-      name: "New Agent Comms Room",
+      name: "New Agent Room",
     });
     await user.type(
       within(dialog).getByLabelText("Room Title"),
@@ -2541,8 +2539,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     expect(history.location.pathname).toBe("/comms");
 
     // Navigate to Decision Inbox and verify "Open in Comms →" link
-    const nav = screen.getByRole("navigation", { name: "Primary navigation" });
-    await user.click(within(nav).getByRole("link", { name: /Inbox/ }));
+    await user.click(screen.getByRole("link", { name: /^Inbox/ }));
 
     await user.click(
       await screen.findByRole("link", { name: "Open in Comms" }),
@@ -3539,12 +3536,12 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       within(needsGroup).getByText("Older Production Escalation"),
     ).toBeInTheDocument();
 
-    const nav = screen.getByRole("navigation", { name: "Primary navigation" });
-    const commsLink = within(nav).getByRole("link", { name: /Agent Comms/ });
+    const nav = screen.getByRole("navigation", {
+      name: "Chat workspace sections",
+    });
+    const roomsLink = within(nav).getByRole("link", { name: /^Rooms/ });
     expect(
-      await within(commsLink).findByLabelText(
-        "2 agent comms rooms need attention",
-      ),
+      await within(roomsLink).findByLabelText("2 rooms need attention"),
     ).toHaveTextContent("2");
 
     expect(harness.client.listCommsRooms).toHaveBeenCalledWith(
@@ -3569,12 +3566,12 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     // Open + New Room modal and dismiss via Escape
     await user.click(screen.getByRole("button", { name: "New Room" }));
     expect(
-      screen.getByRole("dialog", { name: "New Agent Comms Room" }),
+      screen.getByRole("dialog", { name: "New Agent Room" }),
     ).toBeInTheDocument();
     await user.keyboard("{Escape}");
     await waitFor(() => {
       expect(
-        screen.queryByRole("dialog", { name: "New Agent Comms Room" }),
+        screen.queryByRole("dialog", { name: "New Agent Room" }),
       ).not.toBeInTheDocument();
     });
 
@@ -4128,7 +4125,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     const newRoom = await screen.findByRole("button", { name: "New Room" });
     await waitFor(() => expect(newRoom).toBeEnabled());
     await user.click(newRoom);
-    const dialog = screen.getByRole("dialog", { name: "New Agent Comms Room" });
+    const dialog = screen.getByRole("dialog", { name: "New Agent Room" });
     const picker = within(dialog).getByRole("group", {
       name: "Select room participants",
     });
@@ -4887,7 +4884,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     );
     for (const name of ["Rename", /^(Pin|Unpin)$/, "Snooze", "Archive"]) {
       expect(await screen.findByRole("button", { name })).toHaveClass(
-        "header-action",
+        "agent-chat-dock-btn",
       );
     }
     expect(screen.getByRole("button", { name: "New Chat" })).toHaveClass(
@@ -5128,7 +5125,7 @@ describe("Shared comms event stream", () => {
 
   function navLink(name: RegExp) {
     return within(
-      screen.getByRole("navigation", { name: "Primary navigation" }),
+      document.querySelector<HTMLElement>(".chat-workspace-header")!,
     ).getByRole("link", { name });
   }
 
@@ -5137,8 +5134,8 @@ describe("Shared comms event stream", () => {
     // Well under the 20s poll, so only the stream can explain the change.
     await waitFor(
       () => {
-        expect(navLink(/^Agent Comms/)).toHaveTextContent(
-          new RegExp(`^Agent Comms${suffix}$`),
+        expect(navLink(/^Rooms/)).toHaveTextContent(
+          new RegExp(`^Rooms${suffix}$`),
         );
         expect(navLink(/^Inbox/)).toHaveTextContent(
           new RegExp(`^Inbox${suffix}$`),
@@ -5164,7 +5161,7 @@ describe("Shared comms event stream", () => {
       { status: "closed" },
     ],
   ] as const)(
-    "updates both sidebar badges on %s and clears them on %s while on /chat",
+    "updates both header badges on %s and clears them on %s while on /chat",
     async (raised, cleared, raisedRoom, clearedRoom) => {
       const shell = renderShell("/chat");
       await streamOpened(shell.client);
@@ -5231,7 +5228,7 @@ describe("Shared comms event stream", () => {
     await streamOpened(shell.client);
 
     const visitComms = async (reply: string) => {
-      await user.click(navLink(/^Agent Comms/));
+      await user.click(navLink(/^Rooms/));
       await screen.findByRole("textbox", { name: /message/i });
       const turnId = `rturn_${reply}`;
       shell.emit("turn_started", {
@@ -5248,7 +5245,7 @@ describe("Shared comms event stream", () => {
     };
 
     await visitComms("first-visit-reply");
-    await user.click(navLink(/^Chat/));
+    await user.click(navLink(/^Direct/));
     await waitFor(() => expect(shell.history.location.pathname).toBe("/chat"));
 
     // Changed while no comms view was listening; the cached room must not hide it.
@@ -5306,7 +5303,7 @@ describe("Shared comms event stream", () => {
     shell.emitSnapshot();
     shell.emit("message_posted");
 
-    await userEvent.setup().click(navLink(/^Agent Comms/));
+    await userEvent.setup().click(navLink(/^Rooms/));
     await screen.findByRole("textbox", { name: /message/i });
     const { mock } = vi.mocked(shell.client.getCommsRoomDetail);
     const before = mock.calls.length;
@@ -5319,7 +5316,7 @@ describe("Shared comms event stream", () => {
     const shell = renderShell("/chat");
     await streamOpened(shell.client);
     act(() => shell.harness.emitCommsState("error"));
-    await userEvent.setup().click(navLink(/^Agent Comms/));
+    await userEvent.setup().click(navLink(/^Rooms/));
     await waitFor(() =>
       expect(shell.client.openCommsEventsStream).toHaveBeenCalledTimes(2),
     );

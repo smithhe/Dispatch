@@ -337,7 +337,6 @@ export type NavSection =
   | "dashboard"
   | "board"
   | "chat"
-  | "comms"
   | "inbox"
   | "agents"
   | "routines"

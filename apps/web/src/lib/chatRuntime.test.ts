@@ -85,6 +85,70 @@ describe("chatRuntime state machine & helpers", () => {
     });
   });
 
+  it.each([
+    "auto_approved",
+    "auto_approved_read_only_inspection",
+    "auto_approved_workspace_command",
+    "auto_approved_dispatch_mcp",
+    "auto_approved_full_access",
+  ])("creates no approval card for a cardless %s resolution", (resolution) => {
+    const state = deriveChatRuntimeState(
+      [],
+      [
+        makeEvent(
+          1,
+          "approval_resolved",
+          { approved: true, resolution, reason: "Allowed automatically." },
+          "turn_1",
+        ),
+      ],
+    );
+    expect(state.approvals).toEqual([]);
+  });
+
+  it("keeps one card for a command the owner approved, among auto-approvals", () => {
+    const events = [
+      makeEvent(
+        1,
+        "approval_resolved",
+        { approved: true, resolution: "auto_approved_workspace_command" },
+        "turn_1",
+      ),
+      makeEvent(
+        2,
+        "approval_requested",
+        {
+          decision_card_id: "card_1",
+          action: "run_command",
+          summary: "Run the release script",
+        },
+        "turn_1",
+      ),
+      makeEvent(
+        3,
+        "approval_resolved",
+        { decision_card_id: "card_1", approved: true, resolution: "approved" },
+        "turn_1",
+      ),
+    ];
+
+    const pending = deriveChatRuntimeState([], events.slice(0, 2));
+    expect(pending.approvals).toHaveLength(1);
+    expect(pending.approvals[0]).toMatchObject({
+      decisionCardId: "card_1",
+      status: "pending",
+    });
+
+    const resolved = deriveChatRuntimeState([], events);
+    expect(resolved.approvals).toHaveLength(1);
+    expect(resolved.approvals[0]).toMatchObject({
+      decisionCardId: "card_1",
+      summary: "Run the release script",
+      status: "approved",
+      resolution: "approved",
+    });
+  });
+
   it("expires orphaned pending approvals on terminal turns and keeps multi-approval turns awaiting until all resolve", () => {
     // 1. Multi-approval turn stays awaiting_approval when only 1 of 2 cards resolves.
     const multiEvents = [

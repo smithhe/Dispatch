@@ -1053,8 +1053,8 @@ export function deriveChatRuntimeState(
             resolution,
             reason,
           });
-        } else {
-          // Surface cardless/policy-blocked approval resolutions explicitly rather than dropping them.
+        } else if (decisionCardId || !approved) {
+          // Without a card, only blocked actions are shown; auto-approvals never asked the owner.
           if (!approvalsByKey.has(key)) {
             approvalOrder.push(key);
           }
