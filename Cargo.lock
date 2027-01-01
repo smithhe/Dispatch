@@ -675,6 +675,7 @@ dependencies = [
  "futures-util",
  "http",
  "image",
+ "libc",
  "object_store",
  "openidconnect",
  "rand 0.9.5",
