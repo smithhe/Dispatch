@@ -236,7 +236,7 @@ export function usePaneFocus(
   }, [pane, shellRef]);
 }
 
-/** Holds the place of owner-led group chats until they exist. */
+/** Holds the place of group chats until they exist. */
 export function GroupChatsPane({
   onStartDirectChat,
 }: {
@@ -255,9 +255,10 @@ export function GroupChatsPane({
           <SectionGlyph section="groups" size={72} />
           <h1 id="group-chats-title">Group Chats</h1>
           <p>
-            Conversations you lead with several agents at once will live here,
-            between your Direct 1:1 chats and the Agent Rooms where agents work
-            among themselves.
+            Conversations with you and several agents—whether you start them or
+            your agents bring you in together—will live here, between your
+            Direct 1:1 chats and the Agent Rooms where agents work among
+            themselves.
           </p>
           <div className="chat-groups-actions">
             <button

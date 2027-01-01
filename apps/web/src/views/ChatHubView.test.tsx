@@ -1711,7 +1711,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
 
     await user.type(composer, "Then summarize results");
     await user.click(
-      within(mainPane).getByRole("button", { name: "Queue Follow-up" }),
+      within(mainPane).getByRole("button", { name: "Queue" }),
     );
     await waitFor(() => {
       expect(mock.client.createChatTurn).toHaveBeenCalledWith(
@@ -1939,6 +1939,177 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       mock.activeSessionStreams.get("chat_pinned_2")!.close;
     rendered.unmount();
     expect(secondStreamClose).toHaveBeenCalled();
+  });
+
+  it("keeps turn status and Stop inside the composer, and offers Steer and Queue only once there is text", async () => {
+    const user = userEvent.setup();
+    const mock = createChatHubMockClient();
+    const { container } = render(
+      <App
+        apiClient={mock.client}
+        history={createMemoryHistory({
+          initialEntries: ["/chat?session=chat_attn_1"],
+        })}
+      />,
+    );
+    const mainPane = await screen.findByLabelText("Active chat thread");
+    const composer = await within(mainPane).findByLabelText(
+      "Message Codex Builder",
+    );
+    const footer = container.querySelector<HTMLElement>(
+      ".agent-chat-composer-footer",
+    )!;
+    const button = (name: string) =>
+      within(footer).queryByRole("button", { name });
+
+    // Idle: Send as usual, no turn status.
+    expect(button("Send")).toBeDisabled();
+    expect(button("Stop")).toBeNull();
+    expect(within(footer).queryByRole("status")).toBeNull();
+
+    await waitFor(() => expect(composer).toBeEnabled());
+    await user.type(composer, "Run test suite{Enter}");
+
+    // Running with an empty composer: only Stop on the right.
+    const stop = await within(footer).findByRole("button", { name: "Stop" });
+    expect(container.querySelector(".chat-turn-controls-bar")).toBeNull();
+    const status = within(footer).getByRole("status");
+    expect(status).toHaveTextContent("Running");
+    expect(status.previousElementSibling).toBe(button("Compact"));
+    for (const name of ["Send", "Queue", "Steer"]) {
+      expect(button(name)).toBeNull();
+    }
+
+    // Whitespace is nothing to send; text reveals both, left of Stop.
+    await user.type(composer, "  ");
+    expect(button("Queue")).toBeNull();
+    await user.type(composer, "Then summarize");
+    const actions = stop.parentElement!;
+    expect(
+      within(actions)
+        .getAllByRole("button")
+        .map((el) => el.textContent),
+    ).toEqual(["Steer", "Queue", "Stop"]);
+    expect(button("Queue")).toHaveAttribute("type", "submit");
+    expect(stop).toHaveAttribute("type", "button");
+
+    // Enter queues the follow-up and returns to Stop alone.
+    await user.type(composer, "{Enter}");
+    await waitFor(() => {
+      expect(mock.client.createChatTurn).toHaveBeenLastCalledWith(
+        "chat_attn_1",
+        { content: "Then summarize", mode: "send" },
+        { orgId: undefined },
+      );
+    });
+    expect(await within(footer).findByText("1 queued")).toBeInTheDocument();
+    expect(button("Queue")).toBeNull();
+    expect(mock.client.interruptChatTurn).not.toHaveBeenCalled();
+
+    await user.click(stop);
+    await waitFor(() => {
+      expect(mock.client.interruptChatTurn).toHaveBeenCalledWith(
+        "chat_attn_1",
+        "turn_chat_attn_1_2",
+        { reason: "Interrupted by operator" },
+        { orgId: undefined },
+      );
+    });
+  });
+
+  it("hides Steer while a turn runs on a harness that cannot be steered", async () => {
+    const user = userEvent.setup();
+    const mock = createChatHubMockClient();
+    const { providers } = await mock.client.listChatProviders();
+    vi.mocked(mock.client.listChatProviders).mockResolvedValue({
+      providers: providers.map((provider) => ({
+        ...provider,
+        capabilities: { ...provider.capabilities, supports_steer: false },
+      })),
+    });
+    render(
+      <App
+        apiClient={mock.client}
+        history={createMemoryHistory({
+          initialEntries: ["/chat?session=chat_attn_1"],
+        })}
+      />,
+    );
+    const composer = await screen.findByLabelText("Message Codex Builder");
+    await waitFor(() => expect(composer).toBeEnabled());
+    await user.type(composer, "Run test suite{Enter}");
+    await screen.findByRole("button", { name: "Stop" });
+    await user.type(composer, "Then summarize");
+    expect(screen.getByRole("button", { name: "Queue" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Steer" })).toBeNull();
+  });
+
+  it("runs the session actions from the dock beside the composer", async () => {
+    const user = userEvent.setup();
+    const mock = createChatHubMockClient();
+    const { container } = render(
+      <App
+        apiClient={mock.client}
+        history={createMemoryHistory({
+          initialEntries: ["/chat?session=chat_attn_1"],
+        })}
+      />,
+    );
+    const dock = await screen.findByRole("group", { name: "Chat actions" });
+    const header = container.querySelector<HTMLElement>(
+      ".agent-chat-session-bar",
+    )!;
+    expect(dock.closest(".agent-chat-dock")).not.toBeNull();
+    expect(within(header).queryAllByRole("button")).toHaveLength(0);
+    const expectUpdate = (body: object) =>
+      waitFor(() => {
+        expect(mock.client.updateChatSession).toHaveBeenLastCalledWith(
+          "chat_attn_1",
+          expect.objectContaining(body),
+          expect.anything(),
+        );
+      });
+
+    // Rename edits in the header; pressing it again keeps the edit and refocuses it.
+    const rename = within(dock).getByRole("button", { name: "Rename" });
+    expect(rename).toHaveAttribute("title", "Rename");
+    await user.click(rename);
+    const input = within(header).getByLabelText("Rename chat session");
+    expect(input).toHaveFocus();
+    await user.clear(input);
+    await user.type(input, "Auth review");
+    await user.click(rename);
+    expect(input).toHaveFocus();
+    expect(input).toHaveValue("Auth review");
+    await user.keyboard("{Enter}");
+    await expectUpdate({ title: "Auth review" });
+    expect(
+      await within(header).findByRole("heading", { name: "Auth review" }),
+    ).toBeInTheDocument();
+
+    await user.click(within(dock).getByRole("button", { name: "Unpin" }));
+    await expectUpdate({ pinned: false });
+
+    await user.click(
+      await within(dock).findByRole("button", { name: "Snooze" }),
+    );
+    await user.click(
+      within(within(dock).getByRole("menu", { name: "Snooze thread" })).getByRole(
+        "menuitem",
+        { name: "1 hour" },
+      ),
+    );
+    await expectUpdate({ snoozed_until: expect.any(String) });
+    expect(
+      await within(dock).findByRole("button", { name: "Snoozed" }),
+    ).toBeInTheDocument();
+
+    await user.click(within(dock).getByRole("button", { name: "Archive" }));
+    await expectUpdate({ status: "archived" });
+    await user.click(
+      await within(dock).findByRole("button", { name: "Restore" }),
+    );
+    await expectUpdate({ status: "active" });
   });
 
   it("loads latest 30 messages first, paginates older history via Load earlier messages without scroll jump, and hydrates running spinner from session_snapshot", async () => {

@@ -7265,24 +7265,17 @@ a {
   background: var(--bg-surface);
 }
 
+/* One line: the title keeps its space first, then details ellipsize before status does. */
 .agent-chat-session-bar {
-  overflow-wrap: anywhere;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px 16px;
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--border-subtle);
-  flex-wrap: wrap;
-  flex-shrink: 0;
-}
-
-.agent-chat-session-bar-info {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-width: 0;
-  flex: 1 1 260px;
+  min-height: 42px;
+  padding: 4px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  box-sizing: border-box;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .agent-chat-avatar {
@@ -7300,49 +7293,65 @@ a {
   flex-shrink: 0;
 }
 
-.agent-chat-session-bar-copy {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-  flex: 1;
-}
-
-.agent-chat-session-bar-title-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
 .agent-chat-session-bar-title {
   margin: 0;
-  font-size: 15px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 14px;
   font-weight: 600;
   color: var(--text-primary);
 }
 
-.agent-chat-session-bar-sub {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 4px;
-  font-size: 11.5px;
+.agent-chat-session-bar-meta {
+  margin: 0;
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12px;
   color: var(--text-muted);
 }
 
-.agent-chat-rename-form {
-  flex-wrap: wrap;
+.agent-chat-session-bar-status {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-shrink: 0;
+}
+
+.agent-chat-rename-form {
+  display: flex;
+  align-items: center;
+  flex: 0 1 460px;
+  min-width: 0;
+  gap: 6px;
+}
+
+.agent-chat-rename-form .header-action {
+  min-height: 30px;
+  padding-block: 0;
 }
 
 .agent-chat-rename-input {
   min-width: 0;
+  height: 30px;
   flex: 1 1 160px;
   padding: 4px 8px;
   font-size: 13px;
+}
+
+/* Phones give the whole line to the title being edited. */
+@media (max-width: 640px) {
+  .agent-chat-rename-form {
+    flex-grow: 1;
+  }
+
+  .agent-chat-rename-form ~ * {
+    display: none;
+  }
 }
 
 .agent-chat-inline-alert {
@@ -7664,6 +7673,143 @@ a {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+/* Composer plus session actions. The outer columns keep the composer centered at reading
+   width; the actions use the right one, which only takes from the composer when it must. */
+.agent-chat-dock {
+  position: relative;
+  flex-shrink: 0;
+  display: grid;
+  grid-template-columns: minmax(18px, 1fr) minmax(0, 1080px) minmax(50px, 1fr);
+  align-items: end;
+  padding: 12px 0 16px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.agent-chat-dock > .agent-chat-composer-wrap {
+  grid-column: 2;
+  padding: 0;
+  border-top: none;
+}
+
+.agent-chat-dock .chat-slash-palette {
+  right: 0;
+  bottom: calc(100% + 6px);
+  left: 0;
+}
+
+/* Narrow composers shorten their tools, so Steer and Queue can join Stop without a new row. */
+.agent-chat-dock .agent-chat-composer {
+  container: chat-composer / inline-size;
+}
+
+.agent-chat-dock .agent-chat-composer-btns {
+  margin-left: auto;
+}
+
+@container chat-composer (max-width: 720px) {
+  .chat-composer-commands-btn > span:not(.chat-composer-slash-glyph),
+  .chat-context-label.is-optional,
+  .chat-context-label .is-optional {
+    display: none;
+  }
+}
+
+/* Four buttons stack to the height of an empty composer. */
+.agent-chat-dock-actions {
+  position: relative;
+  grid-column: 3;
+  justify-self: start;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-left: 8px;
+}
+
+.agent-chat-dock-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  width: 30px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.agent-chat-dock-btn:hover:not(:disabled),
+.agent-chat-dock-btn[aria-expanded="true"] {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.agent-chat-dock-btn.is-on {
+  color: var(--accent-primary-text);
+}
+
+.agent-chat-dock-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.agent-chat-dock-btn:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 1px;
+}
+
+.agent-chat-dock-btn-label {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .agent-chat-dock {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+    padding: 10px 12px 6px;
+  }
+
+  .agent-chat-dock > .agent-chat-composer-wrap,
+  .agent-chat-dock-actions {
+    grid-column: 1;
+  }
+
+  .agent-chat-dock-actions {
+    flex-direction: row;
+    gap: 2px;
+    max-width: 100%;
+    margin-left: 0;
+  }
+
+  .agent-chat-dock-btn {
+    width: auto;
+    height: 32px;
+    padding: 0 8px;
+  }
+
+  .agent-chat-dock-btn-label {
+    display: inline;
+  }
+}
+
+@media (max-width: 360px) {
+  .agent-chat-dock-btn-label {
+    display: none;
+  }
+
+  .agent-chat-dock-btn {
+    min-width: 40px;
+  }
 }
 
 .agent-chat-notice {
@@ -9056,7 +9202,7 @@ a {
 
 .chat-stream-pill.is-live {
   background: rgba(34, 197, 94, 0.14);
-  color: #4ade80;
+  color: var(--status-done);
   border: 1px solid rgba(34, 197, 94, 0.35);
 }
 
@@ -9070,10 +9216,6 @@ a {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-}
-
-.chat-snooze-wrap {
-  position: relative;
 }
 
 .chat-snooze-menu,
@@ -9093,22 +9235,21 @@ a {
   gap: 2px;
 }
 
-/* Actions wrap here, so Snooze can sit anywhere in the row: anchor its menu to the row. */
-@media (max-width: 960px) {
-  .agent-chat-session-bar-actions {
-    position: relative;
-  }
+/* Opens upward from the whole action group, so it never covers the buttons beside it. */
+.chat-snooze-menu {
+  top: auto;
+  bottom: calc(100% + 6px);
+  max-width: calc(100vw - 24px);
+  max-height: max(160px, calc(100dvh - 240px));
+  overflow-y: auto;
+  box-sizing: border-box;
+}
 
-  .chat-snooze-wrap {
-    position: static;
-  }
-
+/* The narrow-screen strip starts at the left edge, so its menu does too. */
+@media (max-width: 900px) {
   .chat-snooze-menu {
-    left: 0;
     right: auto;
-    min-width: min(210px, 100%);
-    max-width: 100%;
-    box-sizing: border-box;
+    left: 0;
   }
 }
 
@@ -9472,27 +9613,10 @@ a {
   color: var(--accent-primary-text);
 }
 
-.chat-turn-controls-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 8px 18px;
-  border-top: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
-  font-size: 12.5px;
-}
-
-.chat-turn-controls-status,
-.chat-turn-controls-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.chat-turn-controls-hint {
+.chat-queued-count {
+  font-size: 12px;
   color: var(--text-muted);
+  white-space: nowrap;
 }
 
 .agent-chat-composer-btns {
@@ -9858,7 +9982,7 @@ a {
 .chat-workspace :is(
     .agent-chat-transcript,
     .comms-transcript,
-    .agent-chat-composer-wrap
+    .comms-bottom-dock > .agent-chat-composer-wrap
   ) {
   padding-inline: max(18px, calc(50% - 540px));
 }
@@ -9867,7 +9991,7 @@ a {
   margin-inline: max(18px, calc(50% - 540px));
 }
 
-.chat-workspace .chat-slash-palette {
+.comms-bottom-dock .chat-slash-palette {
   right: max(18px, calc(50% - 540px));
   left: max(18px, calc(50% - 540px));
 }

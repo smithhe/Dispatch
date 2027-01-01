@@ -72,6 +72,10 @@ export interface ChatComposerProps {
   tools?: ReactNode;
   /** Extra actions rendered before the Send button. */
   secondaryActions?: ReactNode;
+  /** Hides the Send button, e.g. while there is nothing to send. Defaults to true. */
+  showSend?: boolean;
+  /** Extra actions rendered after the Send button. */
+  trailingActions?: ReactNode;
 }
 
 const PALETTE_MAX_HEIGHT = 310;
@@ -238,6 +242,8 @@ export function ChatComposer({
   notices,
   tools,
   secondaryActions,
+  showSend = true,
+  trailingActions,
 }: ChatComposerProps) {
   const baseId = useId();
   const palette = slash.open
@@ -385,13 +391,16 @@ export function ChatComposer({
             </div>
             <div className="agent-chat-composer-btns">
               {secondaryActions}
-              <button
-                type="submit"
-                className="inbox-btn inbox-btn-primary agent-chat-send-btn"
-                disabled={sendDisabled}
-              >
-                {sendLabel}
-              </button>
+              {showSend ? (
+                <button
+                  type="submit"
+                  className="inbox-btn inbox-btn-primary agent-chat-send-btn"
+                  disabled={sendDisabled}
+                >
+                  {sendLabel}
+                </button>
+              ) : null}
+              {trailingActions}
             </div>
           </div>
         </div>

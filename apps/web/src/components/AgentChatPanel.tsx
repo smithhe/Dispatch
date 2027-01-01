@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ComponentPropsWithoutRef,
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
@@ -78,7 +79,7 @@ import {
   formatAgentAuthStatusLabel,
   formatProviderStatusLabel,
 } from "../lib/agentAuth";
-import { ActionIcon } from "./ActionIcon";
+import { ActionIcon, type ActionIconName } from "./ActionIcon";
 import { ChatComposer, type SlashPaletteEntry } from "./ChatComposer";
 import { CopyErrorButton } from "./CopyErrorButton";
 import { ErrorBanner } from "./ErrorBanner";
@@ -214,6 +215,31 @@ function formatTurnStatusLabel(status: DerivedTurnStatus): string {
     case "unavailable":
       return "Unavailable";
   }
+}
+
+/** Session action beside the composer: icon-only there, labelled in the narrow-screen strip. */
+function DockAction({
+  icon,
+  label,
+  isOn = false,
+  ...button
+}: {
+  icon: ActionIconName;
+  label: string;
+  isOn?: boolean;
+} & Omit<ComponentPropsWithoutRef<"button">, "children" | "className">) {
+  return (
+    <button
+      {...button}
+      type="button"
+      className={`agent-chat-dock-btn${isOn ? " is-on" : ""}`}
+      aria-label={label}
+      title={label}
+    >
+      <ActionIcon name={icon} />
+      <span className="agent-chat-dock-btn-label">{label}</span>
+    </button>
+  );
 }
 
 function turnStatusPillClass(status: DerivedTurnStatus): string {
@@ -930,6 +956,7 @@ export function AgentChatPanel({
   >(() => new Set());
   // When the live stream gave up; null once it recovers or the owner dismisses it.
   const [streamErrorAt, setStreamErrorAt] = useState<string | null>(null);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
   const snoozeWrapRef = useRef<HTMLDivElement | null>(null);
   const drawerRef = useRef<HTMLElement | null>(null);
 
@@ -2122,6 +2149,7 @@ export function AgentChatPanel({
   );
   const activeTurn = runtimeState.activeTurn;
   const hasActiveTurn = activeTurn !== null;
+  const hasDraft = messageDraft.trim().length > 0;
 
   // Coalesced auto mark-read: strictly gated on transcript ready, not creatingNew,
   // active (not archived/snoozed), and visible tab. Immediate on idle view; debounced
@@ -3266,6 +3294,23 @@ export function AgentChatPanel({
   );
 
   const isSessionArchived = activeSession?.status === "archived";
+  const sessionMeta = activeSession
+    ? [
+        activeSession.agent_name,
+        formatRuntimeLabel(activeSession.agent_runtime_kind),
+        activeSession.agent_model
+          ? formatModelDisplayLabel(activeSession.agent_model)
+          : null,
+        activeSession.effective_autonomy_mode
+          ? formatAutonomyModeLabel(activeSession.effective_autonomy_mode)
+          : null,
+        activeSession.repository
+          ? `${activeSession.repository}${activeSession.base_ref ? `@${activeSession.base_ref}` : ""}`
+          : null,
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : "";
   const isAgentDisabled = activeSession?.agent_status === "disabled";
   // Composer stays enabled during active turns so operator can queue follow-ups or steer,
   // but locks briefly while a synchronous send/steer HTTP call is in flight.
@@ -4694,297 +4739,98 @@ export function AgentChatPanel({
             <>
               {/* Active session toolbar */}
               <div className="agent-chat-session-bar">
-                <div className="agent-chat-session-bar-info">
-                  <span className="agent-chat-avatar" aria-hidden="true">
-                    {formatAgentInitials(activeSession.agent_name)}
-                  </span>
-                  <div className="agent-chat-session-bar-copy">
-                    {renaming ? (
-                      <form
-                        className="agent-chat-rename-form"
-                        onSubmit={handleRenameSubmit}
-                      >
-                        <input
-                          aria-label="Rename chat session"
-                          className="field-input inbox-field-control agent-chat-rename-input"
-                          value={renameDraft}
-                          maxLength={160}
-                          disabled={isScopeArchived || isUpdatePendingForActive}
-                          autoFocus
-                          onChange={(e) => setRenameDraft(e.target.value)}
-                        />
-                        <button
-                          type="submit"
-                          className="header-action is-primary"
-                          disabled={isScopeArchived || isUpdatePendingForActive}
-                        >
-                          Save
-                        </button>
-                        <button
-                          type="button"
-                          className="header-action"
-                          onClick={() => {
-                            setRenaming(false);
-                            setRenameDraft("");
-                            clearActionError("rename");
-                          }}
-                        >
-                          Cancel
-                        </button>
-                      </form>
-                    ) : (
-                      <div className="agent-chat-session-bar-title-row">
-                        <h3 className="agent-chat-session-bar-title">
-                          {activeSession.title}
-                        </h3>
-                        {activeSession.pinned ? (
-                          <span className="agent-chat-pin-badge">Pinned</span>
-                        ) : null}
-                        {isSnoozed ? (
-                          <span className="pill pill-blocked">Snoozed</span>
-                        ) : null}
-                        {activeSession.status === "archived" ? (
-                          <span className="pill">Archived</span>
-                        ) : null}
-                        {streamState === "open" ? (
-                          <span
-                            className="chat-stream-pill is-live"
-                            title="Live SSE stream connected"
-                          >
-                            Live
-                          </span>
-                        ) : streamState === "reconnecting" ? (
-                          <span className="chat-stream-pill is-reconnecting">
-                            Reconnecting
-                          </span>
-                        ) : streamState === "error" ? (
-                          <span className="chat-stream-error-group">
-                            <span
-                              className="pill pill-stopped"
-                              role="status"
-                              title="Live SSE stream disconnected"
-                            >
-                              Disconnected
-                            </span>
-                            {streamErrorAt ? null : (
-                              <button
-                                type="button"
-                                className="roster-inline-link"
-                                onClick={handleManualReconnect}
-                              >
-                                Reconnect
-                              </button>
-                            )}
-                          </span>
-                        ) : null}
-                      </div>
-                    )}
-                    <div className="agent-chat-session-bar-sub">
-                      <span>{activeSession.agent_name}</span>
-                      <span>·</span>
-                      <span>
-                        {formatAgentRoleLabel(activeSession.agent_role)}
-                      </span>
-                      <span>·</span>
-                      <span>
-                        {formatRuntimeLabel(activeSession.agent_runtime_kind)}
-                      </span>
-                      {activeSession.agent_model ? (
-                        <>
-                          <span>·</span>
-                          <span className="mono-ref">
-                            {formatModelDisplayLabel(activeSession.agent_model)}
-                          </span>
-                        </>
-                      ) : null}
-                      {activeSession.effective_autonomy_mode ? (
-                        <>
-                          <span>·</span>
-                          <span className="pill">
-                            {formatAutonomyModeLabel(
-                              activeSession.effective_autonomy_mode,
-                            )}
-                          </span>
-                        </>
-                      ) : null}
-                      {activeSession.repository ? (
-                        <>
-                          <span>·</span>
-                          <code className="mono-ref">
-                            {activeSession.repository}
-                            {activeSession.base_ref
-                              ? `@${activeSession.base_ref}`
-                              : ""}
-                          </code>
-                        </>
-                      ) : null}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="agent-chat-session-bar-actions header-actions">
-                  {!renaming ? (
+                <span className="agent-chat-avatar" aria-hidden="true">
+                  {formatAgentInitials(activeSession.agent_name)}
+                </span>
+                {renaming ? (
+                  <form
+                    className="agent-chat-rename-form"
+                    onSubmit={handleRenameSubmit}
+                  >
+                    <input
+                      ref={renameInputRef}
+                      aria-label="Rename chat session"
+                      className="field-input inbox-field-control agent-chat-rename-input"
+                      value={renameDraft}
+                      maxLength={160}
+                      disabled={isScopeArchived || isUpdatePendingForActive}
+                      autoFocus
+                      onChange={(e) => setRenameDraft(e.target.value)}
+                    />
+                    <button
+                      type="submit"
+                      className="header-action is-primary"
+                      disabled={isScopeArchived || isUpdatePendingForActive}
+                    >
+                      Save
+                    </button>
                     <button
                       type="button"
                       className="header-action"
-                      disabled={isScopeArchived || isUpdatePendingForActive}
                       onClick={() => {
-                        setRenameDraft(activeSession.title);
-                        setRenaming(true);
+                        setRenaming(false);
+                        setRenameDraft("");
+                        clearActionError("rename");
                       }}
                     >
-                      <ActionIcon name="rename" />
-                      Rename
+                      Cancel
                     </button>
-                  ) : null}
-                  <button
-                    type="button"
-                    className="header-action"
-                    disabled={isScopeArchived || isUpdatePendingForActive}
-                    onClick={() => {
-                      updateSessionMutation.mutate({
-                        epoch: interactionEpochRef.current,
-                        requestOrgId: orgId ?? null,
-                        sessionId: activeSession.id,
-                        pinned: !activeSession.pinned,
-                      });
-                    }}
+                  </form>
+                ) : (
+                  <h3
+                    className="agent-chat-session-bar-title"
+                    title={activeSession.title}
                   >
-                    <ActionIcon name="pin" />
-                    {activeSession.pinned ? "Unpin" : "Pin"}
-                  </button>
-                  {activeSession.status === "active" && !isScopeArchived ? (
-                    <div className="chat-snooze-wrap" ref={snoozeWrapRef}>
-                      <button
-                        type="button"
-                        className="header-action"
-                        aria-haspopup="menu"
-                        aria-expanded={snoozeMenuOpen}
-                        disabled={isUpdatePendingForActive}
-                        onClick={() => {
-                          setCustomSnoozeError(null);
-                          setCustomSnoozeDraft(defaultCustomSnoozeInputValue());
-                          setSnoozeMenuOpen((open) => !open);
-                        }}
+                    {activeSession.title}
+                  </h3>
+                )}
+                <p
+                  className="agent-chat-session-bar-meta"
+                  title={sessionMeta}
+                >
+                  {sessionMeta}
+                </p>
+                <div className="agent-chat-session-bar-status">
+                  {activeSession.pinned ? (
+                    <span className="agent-chat-pin-badge">Pinned</span>
+                  ) : null}
+                  {isSnoozed ? (
+                    <span className="pill pill-blocked">Snoozed</span>
+                  ) : null}
+                  {activeSession.status === "archived" ? (
+                    <span className="pill">Archived</span>
+                  ) : null}
+                  {streamState === "open" ? (
+                    <span
+                      className="chat-stream-pill is-live"
+                      title="Live SSE stream connected"
+                    >
+                      Live
+                    </span>
+                  ) : streamState === "reconnecting" ? (
+                    <span className="chat-stream-pill is-reconnecting">
+                      Reconnecting
+                    </span>
+                  ) : streamState === "error" ? (
+                    <span className="chat-stream-error-group">
+                      <span
+                        className="pill pill-stopped"
+                        role="status"
+                        title="Live SSE stream disconnected"
                       >
-                        <ActionIcon name="snooze" />
-                        {isSnoozed ? "Snoozed" : "Snooze"}
-                      </button>
-                      {snoozeMenuOpen ? (
-                        <div
-                          className="chat-snooze-menu"
-                          role="menu"
-                          aria-label="Snooze thread"
+                        Disconnected
+                      </span>
+                      {streamErrorAt ? null : (
+                        <button
+                          type="button"
+                          className="roster-inline-link"
+                          onClick={handleManualReconnect}
                         >
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="chat-snooze-item"
-                            onClick={() => applySnooze("1h")}
-                          >
-                            1 hour
-                          </button>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="chat-snooze-item"
-                            onClick={() => applySnooze("4h")}
-                          >
-                            4 hours
-                          </button>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="chat-snooze-item"
-                            onClick={() => applySnooze("tomorrow")}
-                          >
-                            Tomorrow (9:00 AM)
-                          </button>
-                          <div className="chat-menu-divider" role="separator" />
-                          <form
-                            className="chat-snooze-custom-form"
-                            onSubmit={applyCustomSnooze}
-                          >
-                            <label
-                              htmlFor={`${headingId}-custom-snooze`}
-                              className="chat-snooze-custom-label"
-                            >
-                              Custom time
-                            </label>
-                            <input
-                              id={`${headingId}-custom-snooze`}
-                              type="datetime-local"
-                              className="field-input inbox-field-control chat-snooze-custom-input"
-                              value={customSnoozeDraft}
-                              onChange={(e) => {
-                                setCustomSnoozeDraft(e.target.value);
-                                setCustomSnoozeError(null);
-                              }}
-                            />
-                            {customSnoozeError ? (
-                              <div className="form-error" role="alert">
-                                {customSnoozeError}
-                              </div>
-                            ) : null}
-                            <button
-                              type="submit"
-                              className="inbox-btn inbox-btn-primary roster-btn-sm"
-                              disabled={isUpdatePendingForActive}
-                            >
-                              Set Snooze
-                            </button>
-                          </form>
-                          {isSnoozed ? (
-                            <>
-                              <div
-                                className="chat-menu-divider"
-                                role="separator"
-                              />
-                              <button
-                                type="button"
-                                role="menuitem"
-                                className="chat-snooze-item is-clear"
-                                onClick={clearSnooze}
-                              >
-                                Clear snooze
-                              </button>
-                            </>
-                          ) : null}
-                        </div>
-                      ) : null}
-                    </div>
+                          Reconnect
+                        </button>
+                      )}
+                    </span>
                   ) : null}
-                  <button
-                    type="button"
-                    className="header-action"
-                    disabled={
-                      isUpdatePendingForActive ||
-                      isTurnBusy ||
-                      (isScopeArchived && activeSession.status === "archived")
-                    }
-                    onClick={() => {
-                      updateSessionMutation.mutate({
-                        epoch: interactionEpochRef.current,
-                        requestOrgId: orgId ?? null,
-                        sessionId: activeSession.id,
-                        status:
-                          activeSession.status === "archived"
-                            ? "active"
-                            : "archived",
-                      });
-                    }}
-                  >
-                    <ActionIcon
-                      name={
-                        activeSession.status === "archived"
-                          ? "restore"
-                          : "archive"
-                      }
-                    />
-                    {activeSession.status === "archived"
-                      ? "Restore"
-                      : "Archive"}
-                  </button>
                 </div>
               </div>
 
@@ -5711,47 +5557,6 @@ export function AgentChatPanel({
                 </section>
               ) : null}
 
-              {/* Active Turn Controls Bar */}
-              {activeTurn ? (
-                <div
-                  className="chat-turn-controls-bar"
-                  role="status"
-                  aria-label="Active turn controls"
-                >
-                  <div className="chat-turn-controls-status">
-                    <span className={turnStatusPillClass(activeTurn.status)}>
-                      {formatTurnStatusLabel(activeTurn.status)}
-                    </span>
-                    <span className="chat-turn-controls-hint">
-                      {runtimeState.queuedTurns.length > 0
-                        ? `${runtimeState.queuedTurns.length} follow-up ${
-                            runtimeState.queuedTurns.length === 1
-                              ? "turn"
-                              : "turns"
-                          } queued`
-                        : "Sending while active queues a follow-up turn."}
-                    </span>
-                  </div>
-                  <div className="chat-turn-controls-actions">
-                    <button
-                      type="button"
-                      className="inbox-btn inbox-btn-warning roster-btn-sm"
-                      disabled={isInterruptPendingForActive}
-                      onClick={() => {
-                        setHasInteractedWithSession(true);
-                        interruptTurnMutation.mutate({
-                          requestOrgId: orgId ?? null,
-                          sessionId: activeSession.id,
-                          turnId: activeTurn.id,
-                        });
-                      }}
-                    >
-                      {isInterruptPendingForActive ? "Stopping..." : "Stop"}
-                    </button>
-                  </div>
-                </div>
-              ) : null}
-
               {/* Sub-agents visibility strip (shown only when sub-agents are active or recorded) */}
               {runtimeState.subAgents.length > 0 ? (() => {
                 const runningSubAgentsCount = runtimeState.subAgents.filter(
@@ -5863,229 +5668,430 @@ export function AgentChatPanel({
                 />
               )}
 
-              <ChatComposer
-                wrapRef={composerWrapRef}
-                textareaRef={composerTextareaRef}
-                textareaLabel={`Message ${activeSession.agent_name}`}
-                placeholder={
-                  isScopeArchived
-                    ? "Product is archived — messaging disabled"
-                    : isSessionArchived
-                      ? "Session is archived — restore to reply"
-                      : isAgentDisabled
-                        ? "Agent is disabled — messaging disabled"
-                        : hasActiveTurn
-                          ? canSteerNow
-                            ? `Queue a follow-up or Steer ${activeSession.agent_name} mid-turn...`
-                            : `Queue a follow-up for ${activeSession.agent_name}...`
-                          : `Message ${activeSession.agent_name}... (Type / for commands & skills, Shift+Enter for newline)`
-                }
-                value={messageDraft}
-                disabled={composerDisabled}
-                onValueChange={(nextVal) => {
-                  setMessageDraft(nextVal);
-                  if (slashDismissedDraft !== null) {
-                    setSlashDismissedDraft(null);
+              <div className="agent-chat-dock">
+                <ChatComposer
+                  wrapRef={composerWrapRef}
+                  textareaRef={composerTextareaRef}
+                  textareaLabel={`Message ${activeSession.agent_name}`}
+                  placeholder={
+                    isScopeArchived
+                      ? "Product is archived — messaging disabled"
+                      : isSessionArchived
+                        ? "Session is archived — restore to reply"
+                        : isAgentDisabled
+                          ? "Agent is disabled — messaging disabled"
+                          : hasActiveTurn
+                            ? canSteerNow
+                              ? `Queue a follow-up or Steer ${activeSession.agent_name} mid-turn...`
+                              : `Queue a follow-up for ${activeSession.agent_name}...`
+                            : `Message ${activeSession.agent_name}... (Type / for commands & skills, Shift+Enter for newline)`
                   }
-                  if (
-                    slashPaletteManualOpen &&
-                    !/(?:^|\s)\/[a-zA-Z0-9_.:-]*$/.test(nextVal)
-                  ) {
-                    setSlashPaletteManualOpen(false);
-                  }
-                }}
-                onKeyDown={handleComposerKeyDown}
-                onSubmit={handleSendSubmit}
-                slash={{
-                  open: slashPaletteOpen,
-                  query: slashQuery,
-                  entries: filteredSlashEntries,
-                  activeIndex: slashActiveIndex,
-                  onActiveIndexChange: setSlashActiveIndex,
-                  onSelect: applySlashEntry,
-                  onToggle: () => {
-                    if (slashPaletteOpen) {
-                      setSlashPaletteManualOpen(false);
-                      setSlashDismissedDraft(messageDraft);
-                    } else {
+                  value={messageDraft}
+                  disabled={composerDisabled}
+                  onValueChange={(nextVal) => {
+                    setMessageDraft(nextVal);
+                    if (slashDismissedDraft !== null) {
                       setSlashDismissedDraft(null);
-                      setSlashPaletteManualOpen(true);
                     }
-                    composerTextareaRef.current?.focus();
-                  },
-                }}
-                sendLabel={
-                  isClientSendPending
-                    ? "Sending..."
-                    : hasActiveTurn
-                      ? "Queue Follow-up"
-                      : "Send"
-                }
-                sendDisabled={
-                  composerDisabled || messageDraft.trim().length === 0
-                }
-                notices={
-                  <>
-                    {isSessionArchived && !isScopeArchived ? (
-                      <div className="agent-chat-notice" role="status">
-                        This chat session is archived. Restore it to send new
-                        messages.
-                      </div>
-                    ) : null}
-                    {isAgentDisabled ? (
-                      <div className="agent-chat-notice" role="status">
-                        {activeSession.agent_name} is disabled. Existing transcripts
-                        remain readable, but new messages are disabled.
-                      </div>
-                    ) : null}
-                    {failedSend ? (
-                      <ErrorBanner
-                        details={{
-                          title: "Send message failed",
-                          message:
-                            failedSend.error instanceof ApiError
-                              ? failedSend.error.message
-                              : "Failed to send message to agent.",
-                          sessionId: activeSession.id,
-                          timestamp: new Date(
-                            failedSend.submittedAt,
-                          ).toISOString(),
-                        }}
-                        retryDisabled={
-                          !isTranscriptReady ||
-                          isSteerPendingForActive ||
-                          isScopeArchived ||
-                          isSessionArchived ||
-                          isAgentDisabled
-                        }
-                        onRetry={() =>
-                          // The draft may be an edit of the failed message.
-                          messageDraft.trim()
-                            ? handleSendSubmit()
-                            : sendMessage(failedSend.content)
-                        }
-                        onDismiss={() =>
-                          setDismissedSendErrorIds((prev) =>
-                            new Set(prev).add(failedSend.id),
-                          )
-                        }
-                      />
-                    ) : null}
-                  </>
-                }
-                tools={
-                  <>
-                    {(() => {
-                      const usage = runtimeState.contextUsage;
-                      const pct =
-                        usage?.percent_used !== undefined &&
-                        usage?.percent_used !== null
-                          ? Math.max(0, Math.min(100, usage.percent_used))
-                          : null;
-                      const tone =
-                        pct === null
-                          ? "is-unknown"
-                          : pct >= 90
-                            ? "is-danger"
-                            : pct >= 70
-                              ? "is-warn"
-                              : "is-ok";
-                      const radius = 6.5;
-                      const circumference = 2 * Math.PI * radius;
-                      const dashOffset =
-                        pct === null
-                          ? circumference
-                          : circumference * (1 - pct / 100);
-                      const tokenText =
-                        usage?.used_tokens !== undefined &&
-                        usage?.max_tokens !== undefined
-                          ? `${formatCompactTokens(usage.used_tokens)} / ${formatCompactTokens(usage.max_tokens)}`
-                          : usage?.used_tokens !== undefined
-                            ? `${formatCompactTokens(usage.used_tokens)} tokens`
-                            : null;
-                      const meterLabel =
-                        pct !== null
-                          ? tokenText
-                            ? `${Math.round(pct)}% · ${tokenText}`
-                            : `${Math.round(pct)}%`
-                          : usage?.compacted_at
-                            ? "Context · Compacted"
-                            : "Context · Ready";
-                      const meterTitle =
-                        pct !== null
-                          ? `Context window: ${Math.round(pct)}% used${tokenText ? ` (${tokenText})` : ""}${usage?.compacted_at ? ` · Last compacted ${formatRelativeTime(usage.compacted_at)}` : ""}`
-                          : "Context window telemetry updates as provider token usage is reported.";
-                      return (
-                        <div
-                          className={`chat-context-meter ${tone}`}
-                          title={meterTitle}
-                          aria-label={`Context window ${meterLabel}`}
-                        >
-                          <svg
-                            className="chat-context-ring"
-                            width="16"
-                            height="16"
-                            viewBox="0 0 16 16"
-                            aria-hidden="true"
-                          >
-                            <circle
-                              className="chat-context-ring-track"
-                              cx="8"
-                              cy="8"
-                              r={radius}
-                              fill="none"
-                              strokeWidth="2"
-                            />
-                            <circle
-                              className="chat-context-ring-fill"
-                              cx="8"
-                              cy="8"
-                              r={radius}
-                              fill="none"
-                              strokeWidth="2"
-                              strokeDasharray={circumference}
-                              strokeDashoffset={dashOffset}
-                              strokeLinecap="round"
-                              transform="rotate(-90 8 8)"
-                            />
-                          </svg>
-                          <span className="chat-context-label">
-                            {meterLabel}
-                          </span>
-                        </div>
-                      );
-                    })()}
-
-                    <button
-                      type="button"
-                      className="chat-composer-tool-btn"
-                      disabled={!canCompactNow}
-                      title="Compact conversation context (/compact)"
-                      onClick={triggerCompactSession}
-                    >
-                      {isCompactPendingForActive
-                        ? "Compacting..."
-                        : "Compact"}
-                    </button>
-                  </>
-                }
-                secondaryActions={
-                  canSteerNow ? (
-                    <button
-                      type="button"
-                      className="inbox-btn agent-chat-send-btn"
-                      disabled={
-                        composerDisabled ||
-                        messageDraft.trim().length === 0 ||
-                        isSteerPendingForActive
+                    if (
+                      slashPaletteManualOpen &&
+                      !/(?:^|\s)\/[a-zA-Z0-9_.:-]*$/.test(nextVal)
+                    ) {
+                      setSlashPaletteManualOpen(false);
+                    }
+                  }}
+                  onKeyDown={handleComposerKeyDown}
+                  onSubmit={handleSendSubmit}
+                  slash={{
+                    open: slashPaletteOpen,
+                    query: slashQuery,
+                    entries: filteredSlashEntries,
+                    activeIndex: slashActiveIndex,
+                    onActiveIndexChange: setSlashActiveIndex,
+                    onSelect: applySlashEntry,
+                    onToggle: () => {
+                      if (slashPaletteOpen) {
+                        setSlashPaletteManualOpen(false);
+                        setSlashDismissedDraft(messageDraft);
+                      } else {
+                        setSlashDismissedDraft(null);
+                        setSlashPaletteManualOpen(true);
                       }
-                      onClick={handleSteerClick}
-                    >
-                      {isSteerPendingForActive ? "Steering..." : "Steer"}
-                    </button>
-                  ) : null
-                }
-              />
+                      composerTextareaRef.current?.focus();
+                    },
+                  }}
+                  sendLabel={
+                    isClientSendPending
+                      ? "Sending..."
+                      : hasActiveTurn
+                        ? "Queue"
+                        : "Send"
+                  }
+                  sendDisabled={composerDisabled || !hasDraft}
+                  notices={
+                    <>
+                      {isSessionArchived && !isScopeArchived ? (
+                        <div className="agent-chat-notice" role="status">
+                          This chat session is archived. Restore it to send new
+                          messages.
+                        </div>
+                      ) : null}
+                      {isAgentDisabled ? (
+                        <div className="agent-chat-notice" role="status">
+                          {activeSession.agent_name} is disabled. Existing transcripts
+                          remain readable, but new messages are disabled.
+                        </div>
+                      ) : null}
+                      {failedSend ? (
+                        <ErrorBanner
+                          details={{
+                            title: "Send message failed",
+                            message:
+                              failedSend.error instanceof ApiError
+                                ? failedSend.error.message
+                                : "Failed to send message to agent.",
+                            sessionId: activeSession.id,
+                            timestamp: new Date(
+                              failedSend.submittedAt,
+                            ).toISOString(),
+                          }}
+                          retryDisabled={
+                            !isTranscriptReady ||
+                            isSteerPendingForActive ||
+                            isScopeArchived ||
+                            isSessionArchived ||
+                            isAgentDisabled
+                          }
+                          onRetry={() =>
+                            // The draft may be an edit of the failed message.
+                            messageDraft.trim()
+                              ? handleSendSubmit()
+                              : sendMessage(failedSend.content)
+                          }
+                          onDismiss={() =>
+                            setDismissedSendErrorIds((prev) =>
+                              new Set(prev).add(failedSend.id),
+                            )
+                          }
+                        />
+                      ) : null}
+                    </>
+                  }
+                  tools={
+                    <>
+                      {(() => {
+                        const usage = runtimeState.contextUsage;
+                        const pct =
+                          usage?.percent_used !== undefined &&
+                          usage?.percent_used !== null
+                            ? Math.max(0, Math.min(100, usage.percent_used))
+                            : null;
+                        const tone =
+                          pct === null
+                            ? "is-unknown"
+                            : pct >= 90
+                              ? "is-danger"
+                              : pct >= 70
+                                ? "is-warn"
+                                : "is-ok";
+                        const radius = 6.5;
+                        const circumference = 2 * Math.PI * radius;
+                        const dashOffset =
+                          pct === null
+                            ? circumference
+                            : circumference * (1 - pct / 100);
+                        const tokenText =
+                          usage?.used_tokens !== undefined &&
+                          usage?.max_tokens !== undefined
+                            ? `${formatCompactTokens(usage.used_tokens)} / ${formatCompactTokens(usage.max_tokens)}`
+                            : usage?.used_tokens !== undefined
+                              ? `${formatCompactTokens(usage.used_tokens)} tokens`
+                              : null;
+                        const meterLabel =
+                          pct !== null
+                            ? tokenText
+                              ? `${Math.round(pct)}% · ${tokenText}`
+                              : `${Math.round(pct)}%`
+                            : usage?.compacted_at
+                              ? "Context · Compacted"
+                              : "Context · Ready";
+                        const meterTitle =
+                          pct !== null
+                            ? `Context window: ${Math.round(pct)}% used${tokenText ? ` (${tokenText})` : ""}${usage?.compacted_at ? ` · Last compacted ${formatRelativeTime(usage.compacted_at)}` : ""}`
+                            : "Context window telemetry updates as provider token usage is reported.";
+                        return (
+                          <div
+                            className={`chat-context-meter ${tone}`}
+                            title={meterTitle}
+                            aria-label={`Context window ${meterLabel}`}
+                          >
+                            <svg
+                              className="chat-context-ring"
+                              width="16"
+                              height="16"
+                              viewBox="0 0 16 16"
+                              aria-hidden="true"
+                            >
+                              <circle
+                                className="chat-context-ring-track"
+                                cx="8"
+                                cy="8"
+                                r={radius}
+                                fill="none"
+                                strokeWidth="2"
+                              />
+                              <circle
+                                className="chat-context-ring-fill"
+                                cx="8"
+                                cy="8"
+                                r={radius}
+                                fill="none"
+                                strokeWidth="2"
+                                strokeDasharray={circumference}
+                                strokeDashoffset={dashOffset}
+                                strokeLinecap="round"
+                                transform="rotate(-90 8 8)"
+                              />
+                            </svg>
+                            <span
+                              className={`chat-context-label${pct === null ? " is-optional" : ""}`}
+                            >
+                              {pct !== null && tokenText ? (
+                                <>
+                                  {Math.round(pct)}%
+                                  <span className="is-optional">
+                                    {" "}
+                                    · {tokenText}
+                                  </span>
+                                </>
+                              ) : (
+                                meterLabel
+                              )}
+                            </span>
+                          </div>
+                        );
+                      })()}
+
+                      <button
+                        type="button"
+                        className="chat-composer-tool-btn"
+                        disabled={!canCompactNow}
+                        title="Compact conversation context (/compact)"
+                        onClick={triggerCompactSession}
+                      >
+                        {isCompactPendingForActive
+                          ? "Compacting..."
+                          : "Compact"}
+                      </button>
+
+                      {activeTurn ? (
+                        <span
+                          className={turnStatusPillClass(activeTurn.status)}
+                          role="status"
+                        >
+                          {formatTurnStatusLabel(activeTurn.status)}
+                        </span>
+                      ) : null}
+                      {runtimeState.queuedTurns.length > 0 ? (
+                        <span className="chat-queued-count">
+                          {runtimeState.queuedTurns.length} queued
+                        </span>
+                      ) : null}
+                    </>
+                  }
+                  // While a turn runs, Stop stands alone until there is something to send.
+                  showSend={!hasActiveTurn || hasDraft}
+                  secondaryActions={
+                    canSteerNow && hasDraft ? (
+                      <button
+                        type="button"
+                        className="inbox-btn agent-chat-send-btn"
+                        disabled={
+                          composerDisabled ||
+                          !hasDraft ||
+                          isSteerPendingForActive
+                        }
+                        onClick={handleSteerClick}
+                      >
+                        {isSteerPendingForActive ? "Steering..." : "Steer"}
+                      </button>
+                    ) : null
+                  }
+                  trailingActions={
+                    activeTurn ? (
+                      <button
+                        type="button"
+                        className="inbox-btn inbox-btn-warning agent-chat-send-btn"
+                        disabled={isInterruptPendingForActive}
+                        onClick={() => {
+                          setHasInteractedWithSession(true);
+                          interruptTurnMutation.mutate({
+                            requestOrgId: orgId ?? null,
+                            sessionId: activeSession.id,
+                            turnId: activeTurn.id,
+                          });
+                        }}
+                      >
+                        {isInterruptPendingForActive ? "Stopping..." : "Stop"}
+                      </button>
+                    ) : null
+                  }
+                />
+
+                <div
+                  className="agent-chat-dock-actions"
+                  role="group"
+                  aria-label="Chat actions"
+                >
+                  <DockAction
+                    icon="rename"
+                    label="Rename"
+                    disabled={isScopeArchived || isUpdatePendingForActive}
+                    onClick={() => {
+                      if (renaming) {
+                        // Keep what was typed so far.
+                        renameInputRef.current?.focus();
+                        return;
+                      }
+                      setRenameDraft(activeSession.title);
+                      setRenaming(true);
+                    }}
+                  />
+                  <DockAction
+                    icon="pin"
+                    label={activeSession.pinned ? "Unpin" : "Pin"}
+                    isOn={activeSession.pinned}
+                    disabled={isScopeArchived || isUpdatePendingForActive}
+                    onClick={() => {
+                      updateSessionMutation.mutate({
+                        epoch: interactionEpochRef.current,
+                        requestOrgId: orgId ?? null,
+                        sessionId: activeSession.id,
+                        pinned: !activeSession.pinned,
+                      });
+                    }}
+                  />
+                  {activeSession.status === "active" && !isScopeArchived ? (
+                    <div className="chat-snooze-wrap" ref={snoozeWrapRef}>
+                      <DockAction
+                        icon="snooze"
+                        label={isSnoozed ? "Snoozed" : "Snooze"}
+                        isOn={isSnoozed}
+                        aria-haspopup="menu"
+                        aria-expanded={snoozeMenuOpen}
+                        disabled={isUpdatePendingForActive}
+                        onClick={() => {
+                          setCustomSnoozeError(null);
+                          setCustomSnoozeDraft(defaultCustomSnoozeInputValue());
+                          setSnoozeMenuOpen((open) => !open);
+                        }}
+                      />
+                      {snoozeMenuOpen ? (
+                        <div
+                          className="chat-snooze-menu"
+                          role="menu"
+                          aria-label="Snooze thread"
+                        >
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="chat-snooze-item"
+                            onClick={() => applySnooze("1h")}
+                          >
+                            1 hour
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="chat-snooze-item"
+                            onClick={() => applySnooze("4h")}
+                          >
+                            4 hours
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="chat-snooze-item"
+                            onClick={() => applySnooze("tomorrow")}
+                          >
+                            Tomorrow (9:00 AM)
+                          </button>
+                          <div className="chat-menu-divider" role="separator" />
+                          <form
+                            className="chat-snooze-custom-form"
+                            onSubmit={applyCustomSnooze}
+                          >
+                            <label
+                              htmlFor={`${headingId}-custom-snooze`}
+                              className="chat-snooze-custom-label"
+                            >
+                              Custom time
+                            </label>
+                            <input
+                              id={`${headingId}-custom-snooze`}
+                              type="datetime-local"
+                              className="field-input inbox-field-control chat-snooze-custom-input"
+                              value={customSnoozeDraft}
+                              onChange={(e) => {
+                                setCustomSnoozeDraft(e.target.value);
+                                setCustomSnoozeError(null);
+                              }}
+                            />
+                            {customSnoozeError ? (
+                              <div className="form-error" role="alert">
+                                {customSnoozeError}
+                              </div>
+                            ) : null}
+                            <button
+                              type="submit"
+                              className="inbox-btn inbox-btn-primary roster-btn-sm"
+                              disabled={isUpdatePendingForActive}
+                            >
+                              Set Snooze
+                            </button>
+                          </form>
+                          {isSnoozed ? (
+                            <>
+                              <div
+                                className="chat-menu-divider"
+                                role="separator"
+                              />
+                              <button
+                                type="button"
+                                role="menuitem"
+                                className="chat-snooze-item is-clear"
+                                onClick={clearSnooze}
+                              >
+                                Clear snooze
+                              </button>
+                            </>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+                  <DockAction
+                    icon={isSessionArchived ? "restore" : "archive"}
+                    label={isSessionArchived ? "Restore" : "Archive"}
+                    disabled={
+                      isUpdatePendingForActive ||
+                      isTurnBusy ||
+                      (isScopeArchived && activeSession.status === "archived")
+                    }
+                    onClick={() => {
+                      updateSessionMutation.mutate({
+                        epoch: interactionEpochRef.current,
+                        requestOrgId: orgId ?? null,
+                        sessionId: activeSession.id,
+                        status:
+                          activeSession.status === "archived"
+                            ? "active"
+                            : "archived",
+                      });
+                    }}
+                  />
+                </div>
+              </div>
             </>
           ) : activeSessionId && detailQuery.isLoading ? (
             <div className="agent-chat-empty-state" role="status">

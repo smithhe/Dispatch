@@ -4884,7 +4884,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     );
     for (const name of ["Rename", /^(Pin|Unpin)$/, "Snooze", "Archive"]) {
       expect(await screen.findByRole("button", { name })).toHaveClass(
-        "header-action",
+        "agent-chat-dock-btn",
       );
     }
     expect(screen.getByRole("button", { name: "New Chat" })).toHaveClass(
