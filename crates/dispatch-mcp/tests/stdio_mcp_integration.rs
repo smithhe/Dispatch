@@ -1028,3 +1028,24 @@ async fn stdio_mcp_end_to_end_exercises_all_six_comms_room_tools() {
     drop(client_to_srv);
     server_task.await.unwrap().unwrap();
 }
+
+#[test]
+fn dispatch_mcp_binary_print_capabilities_succeeds_without_worker_token() {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_dispatch-mcp"));
+    cmd.arg("--print-capabilities").env_clear();
+    if let Some(path_env) = std::env::var_os("PATH") {
+        cmd.env("PATH", path_env);
+    }
+    let output = cmd
+        .output()
+        .expect("spawn dispatch-mcp --print-capabilities");
+    assert!(
+        output.status.success(),
+        "expected exit 0 from --print-capabilities, got status {:?}, stderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&output.stdout)
+        .expect("--print-capabilities stdout must be valid JSON");
+    assert_eq!(parsed["dynamic_token_file"], json!(true));
+}

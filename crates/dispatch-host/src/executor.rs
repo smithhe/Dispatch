@@ -57,8 +57,29 @@ type PendingRegistrationMap =
 type PendingCancelAckMap = Arc<StdMutex<HashMap<String, oneshot::Sender<CancelApprovalOutcome>>>>;
 type CardToApprovalMap = Arc<StdMutex<HashMap<DecisionCardId, String>>>;
 type CardServerClaimedMap = Arc<StdMutex<HashMap<DecisionCardId, Arc<AtomicBool>>>>;
-type CachedProviderMap =
-    Arc<StdMutex<HashMap<(AgentId, RuntimeKind, String), Arc<dyn HarnessProvider>>>>;
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AgentAcpProviderFingerprint {
+    runtime_kind: RuntimeKind,
+    mode: String,
+    binary: String,
+}
+
+struct CachedAgentAcpProvider {
+    fingerprint: AgentAcpProviderFingerprint,
+    provider: Arc<dyn HarnessProvider>,
+}
+
+#[derive(Default)]
+struct CachedProviderState {
+    entries: HashMap<AgentId, CachedAgentAcpProvider>,
+    agent_epochs: HashMap<AgentId, u64>,
+    acp_mode_epochs: HashMap<AgentId, u64>,
+    codex_mode_epochs: HashMap<AgentId, u64>,
+    shutdown_epoch: u64,
+    shutting_down: bool,
+}
+
+type CachedProviderMap = Arc<StdMutex<CachedProviderState>>;
 
 const APPROVAL_REGISTER_TIMEOUT: Duration = Duration::from_secs(15);
 const APPROVAL_CANCEL_ACK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -69,9 +90,11 @@ struct ActiveRemoteTurn {
     provider: Arc<dyn HarnessProvider>,
 }
 
+#[derive(Debug)]
 struct ResolveProviderError {
     code: HostRpcErrorCode,
     message: String,
+    retryable: bool,
 }
 
 impl ResolveProviderError {
@@ -79,6 +102,15 @@ impl ResolveProviderError {
         Self {
             code,
             message: message.into(),
+            retryable: false,
+        }
+    }
+
+    fn retryable(code: HostRpcErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            retryable: true,
         }
     }
 
@@ -87,7 +119,7 @@ impl ResolveProviderError {
             code: self.code,
             message: self.message,
             partial_text: None,
-            retryable: false,
+            retryable: self.retryable,
         }
     }
 }
@@ -139,7 +171,7 @@ impl HostRuntimeExecutor {
             codex_transport: Arc::new(StdManagedCodexTransport),
             managed_codex_agents: Arc::new(StdMutex::new(HashMap::new())),
             active_managed_ports: Arc::new(StdMutex::new(HashMap::new())),
-            cached_providers: Arc::new(StdMutex::new(HashMap::new())),
+            cached_providers: Arc::new(StdMutex::new(CachedProviderState::default())),
             active_turns: Arc::new(StdMutex::new(HashMap::new())),
             active_turn_count: Arc::new(AtomicUsize::new(0)),
             turns_drained_notify: Arc::new(Notify::new()),
@@ -342,6 +374,16 @@ impl HostRuntimeExecutor {
     /// window), drains pooled ACP providers, and shuts down managed Codex supervisors during
     /// graceful daemon shutdown.
     pub async fn shutdown(&self) {
+        // Latch sticky `shutting_down` and bump `shutdown_epoch` up front so no new `TurnStart`
+        // can pass `snapshot_provider_epochs` during the turn interruption grace window.
+        {
+            let mut cache = self
+                .cached_providers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.shutting_down = true;
+            cache.shutdown_epoch = cache.shutdown_epoch.saturating_add(1);
+        }
         self.fail_pending_approvals_on_disconnect();
         let active: Vec<(ChatTurnId, ChatSessionId, Arc<dyn HarnessProvider>)> = {
             let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
@@ -378,22 +420,34 @@ impl HostRuntimeExecutor {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        // Drain cached providers so pooled ACP subprocesses terminate synchronously on drop.
-        let providers: Vec<Arc<dyn HarnessProvider>> = {
+        // Atomically drain cached ACP providers and managed Codex supervisors under the strict
+        // `cached_providers` -> `managed_codex_agents` lock order, then await async teardown
+        // outside the locks.
+        let (providers, supervisors): (
+            Vec<Arc<dyn HarnessProvider>>,
+            Vec<Arc<ManagedCodexSupervisor>>,
+        ) = {
             let mut cache = self
                 .cached_providers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            cache.drain().map(|(_, p)| p).collect()
-        };
-        drop(providers);
-        let supervisors: Vec<Arc<ManagedCodexSupervisor>> = {
-            let mut map = self
+            let providers = cache
+                .entries
+                .drain()
+                .map(|(_, entry)| entry.provider)
+                .collect();
+            let supervisors = self
                 .managed_codex_agents
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            map.drain().map(|(_, s)| s).collect()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain()
+                .map(|(_, s)| s)
+                .collect();
+            (providers, supervisors)
         };
+        for provider in providers {
+            provider.evict_all_sessions().await;
+        }
         for sup in supervisors {
             sup.shutdown().await;
         }
@@ -718,6 +772,270 @@ impl HostRuntimeExecutor {
         }
     }
 
+    /// Atomically bumps `agent_epochs[agent_id]` and removes both any cached ACP provider and
+    /// any managed Codex supervisor under the strict `cached_providers` -> `managed_codex_agents`
+    /// lock order, then awaits async teardown outside both locks.
+    async fn evict_agent_runtime_caches(&self, agent_id: &AgentId) {
+        let (old_acp, old_codex) = {
+            let mut cache = self
+                .cached_providers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let epoch = cache.agent_epochs.entry(agent_id.clone()).or_insert(0);
+            *epoch = epoch.saturating_add(1);
+            let old_acp = cache.entries.remove(agent_id);
+            let old_codex = self
+                .managed_codex_agents
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(agent_id);
+            (old_acp, old_codex)
+        };
+        if let Some(entry) = old_acp {
+            entry.provider.evict_all_sessions().await;
+        }
+        if let Some(sup) = old_codex {
+            sup.shutdown().await;
+        }
+    }
+
+    async fn remove_cached_provider_for_agent(
+        &self,
+        agent_id: &AgentId,
+        expected_shutdown_epoch: u64,
+        expected_agent_epoch: u64,
+        expected_codex_mode_epoch: Option<u64>,
+        evict_managed_codex: bool,
+    ) -> Result<(), ResolveProviderError> {
+        let (removed, removed_codex) = {
+            let mut cache = self
+                .cached_providers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let current_agent_epoch = cache.agent_epochs.get(agent_id).copied().unwrap_or(0);
+            let current_codex_mode_epoch =
+                cache.codex_mode_epochs.get(agent_id).copied().unwrap_or(0);
+            if cache.shutting_down
+                || cache.shutdown_epoch != expected_shutdown_epoch
+                || current_agent_epoch != expected_agent_epoch
+                || expected_codex_mode_epoch.is_some_and(|exp| current_codex_mode_epoch != exp)
+            {
+                return Err(ResolveProviderError::retryable(
+                    HostRpcErrorCode::Unavailable,
+                    "agent runtime configuration or authentication changed; retry turn",
+                ));
+            }
+            let acp_mode_epoch = cache.acp_mode_epochs.entry(agent_id.clone()).or_insert(0);
+            *acp_mode_epoch = acp_mode_epoch.saturating_add(1);
+            let removed = cache.entries.remove(agent_id);
+            let removed_codex = if evict_managed_codex {
+                let codex_mode_epoch = cache.codex_mode_epochs.entry(agent_id.clone()).or_insert(0);
+                *codex_mode_epoch = codex_mode_epoch.saturating_add(1);
+                self.managed_codex_agents
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(agent_id)
+            } else {
+                None
+            };
+            (removed, removed_codex)
+        };
+        if let Some(entry) = removed {
+            entry.provider.evict_all_sessions().await;
+        }
+        if let Some(sup) = removed_codex {
+            sup.shutdown().await;
+        }
+        Ok(())
+    }
+
+    fn snapshot_provider_epochs(
+        &self,
+        agent_id: &AgentId,
+    ) -> Result<(u64, u64, u64, u64), ResolveProviderError> {
+        let cache = self
+            .cached_providers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.shutting_down {
+            return Err(ResolveProviderError::retryable(
+                HostRpcErrorCode::Unavailable,
+                "dispatch-host is shutting down",
+            ));
+        }
+        let agent_epoch = cache.agent_epochs.get(agent_id).copied().unwrap_or(0);
+        let acp_mode_epoch = cache.acp_mode_epochs.get(agent_id).copied().unwrap_or(0);
+        let codex_mode_epoch = cache.codex_mode_epochs.get(agent_id).copied().unwrap_or(0);
+        Ok((
+            cache.shutdown_epoch,
+            agent_epoch,
+            acp_mode_epoch,
+            codex_mode_epoch,
+        ))
+    }
+
+    fn ensure_provider_epochs_current(
+        &self,
+        agent_id: &AgentId,
+        expected_shutdown_epoch: u64,
+        expected_agent_epoch: u64,
+        expected_codex_mode_epoch: Option<u64>,
+    ) -> Result<(), ResolveProviderError> {
+        let cache = self
+            .cached_providers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let current_agent_epoch = cache.agent_epochs.get(agent_id).copied().unwrap_or(0);
+        let current_codex_mode_epoch = cache.codex_mode_epochs.get(agent_id).copied().unwrap_or(0);
+        if cache.shutting_down
+            || cache.shutdown_epoch != expected_shutdown_epoch
+            || current_agent_epoch != expected_agent_epoch
+            || expected_codex_mode_epoch.is_some_and(|exp| current_codex_mode_epoch != exp)
+        {
+            return Err(ResolveProviderError::retryable(
+                HostRpcErrorCode::Unavailable,
+                "agent runtime configuration or authentication changed; retry turn",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn lookup_cached_agent_acp_provider(
+        &self,
+        agent_id: &AgentId,
+        expected_shutdown_epoch: u64,
+        expected_agent_epoch: u64,
+        expected_acp_mode_epoch: u64,
+        fingerprint: &AgentAcpProviderFingerprint,
+    ) -> Result<Option<Arc<dyn HarnessProvider>>, ResolveProviderError> {
+        let (matched, stale_codex) = {
+            let mut cache = self
+                .cached_providers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let current_agent_epoch = cache.agent_epochs.get(agent_id).copied().unwrap_or(0);
+            let current_acp_mode_epoch = cache.acp_mode_epochs.get(agent_id).copied().unwrap_or(0);
+            if cache.shutting_down
+                || cache.shutdown_epoch != expected_shutdown_epoch
+                || current_agent_epoch != expected_agent_epoch
+                || current_acp_mode_epoch != expected_acp_mode_epoch
+            {
+                return Err(ResolveProviderError::retryable(
+                    HostRpcErrorCode::Unavailable,
+                    "agent runtime configuration or authentication changed; retry turn",
+                ));
+            }
+            let codex_mode_epoch = cache.codex_mode_epochs.entry(agent_id.clone()).or_insert(0);
+            *codex_mode_epoch = codex_mode_epoch.saturating_add(1);
+            let stale_codex = self
+                .managed_codex_agents
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(agent_id);
+            let matched = cache
+                .entries
+                .get(agent_id)
+                .filter(|entry| &entry.fingerprint == fingerprint)
+                .map(|entry| Arc::clone(&entry.provider));
+            (matched, stale_codex)
+        };
+        if let Some(sup) = stale_codex {
+            sup.shutdown().await;
+            let cache = self
+                .cached_providers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let current_agent_epoch = cache.agent_epochs.get(agent_id).copied().unwrap_or(0);
+            let current_acp_mode_epoch = cache.acp_mode_epochs.get(agent_id).copied().unwrap_or(0);
+            if cache.shutting_down
+                || cache.shutdown_epoch != expected_shutdown_epoch
+                || current_agent_epoch != expected_agent_epoch
+                || current_acp_mode_epoch != expected_acp_mode_epoch
+            {
+                return Err(ResolveProviderError::retryable(
+                    HostRpcErrorCode::Unavailable,
+                    "agent runtime configuration or authentication changed; retry turn",
+                ));
+            }
+        }
+        Ok(matched)
+    }
+
+    async fn cache_agent_acp_provider(
+        &self,
+        agent_id: &AgentId,
+        expected_shutdown_epoch: u64,
+        expected_agent_epoch: u64,
+        expected_acp_mode_epoch: u64,
+        fingerprint: AgentAcpProviderFingerprint,
+        candidate: Arc<dyn HarnessProvider>,
+    ) -> Result<Arc<dyn HarnessProvider>, ResolveProviderError> {
+        let (resolved, displaced, displaced_codex) = {
+            let mut cache = self
+                .cached_providers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let current_agent_epoch = cache.agent_epochs.get(agent_id).copied().unwrap_or(0);
+            let current_acp_mode_epoch = cache.acp_mode_epochs.get(agent_id).copied().unwrap_or(0);
+            if cache.shutting_down
+                || cache.shutdown_epoch != expected_shutdown_epoch
+                || current_agent_epoch != expected_agent_epoch
+                || current_acp_mode_epoch != expected_acp_mode_epoch
+            {
+                return Err(ResolveProviderError::retryable(
+                    HostRpcErrorCode::Unavailable,
+                    "agent runtime configuration or authentication changed; retry turn",
+                ));
+            }
+            let codex_mode_epoch = cache.codex_mode_epochs.entry(agent_id.clone()).or_insert(0);
+            *codex_mode_epoch = codex_mode_epoch.saturating_add(1);
+            let displaced_codex = self
+                .managed_codex_agents
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(agent_id);
+            if let Some(existing) = cache.entries.get(agent_id)
+                && existing.fingerprint == fingerprint
+            {
+                (Arc::clone(&existing.provider), None, displaced_codex)
+            } else {
+                let prev = cache.entries.insert(
+                    agent_id.clone(),
+                    CachedAgentAcpProvider {
+                        fingerprint,
+                        provider: Arc::clone(&candidate),
+                    },
+                );
+                (candidate, prev.map(|entry| entry.provider), displaced_codex)
+            }
+        };
+        if displaced.is_some() || displaced_codex.is_some() {
+            if let Some(old_provider) = displaced {
+                old_provider.evict_all_sessions().await;
+            }
+            if let Some(old_codex) = displaced_codex {
+                old_codex.shutdown().await;
+            }
+            let cache = self
+                .cached_providers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let current_agent_epoch = cache.agent_epochs.get(agent_id).copied().unwrap_or(0);
+            let current_acp_mode_epoch = cache.acp_mode_epochs.get(agent_id).copied().unwrap_or(0);
+            if cache.shutting_down
+                || cache.shutdown_epoch != expected_shutdown_epoch
+                || current_agent_epoch != expected_agent_epoch
+                || current_acp_mode_epoch != expected_acp_mode_epoch
+            {
+                return Err(ResolveProviderError::retryable(
+                    HostRpcErrorCode::Unavailable,
+                    "agent runtime configuration or authentication changed; retry turn",
+                ));
+            }
+        }
+        Ok(resolved)
+    }
+
     async fn handle_auth_logout(
         &self,
         agent_id: &AgentId,
@@ -728,25 +1046,7 @@ impl HostRuntimeExecutor {
             .auth_manager
             .cancel_scoped(&agent_auth_scope_key(agent_id), runtime_kind, None)
             .await;
-        if runtime_kind == RuntimeKind::Codex {
-            let sup = {
-                let mut map = self
-                    .managed_codex_agents
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                map.remove(agent_id)
-            };
-            if let Some(sup) = sup {
-                sup.shutdown().await;
-            }
-        }
-        {
-            let mut cache = self
-                .cached_providers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            cache.retain(|(aid, _, _), _| aid != agent_id);
-        }
+        self.evict_agent_runtime_caches(agent_id).await;
 
         let binary = match self.resolve_binary(runtime_kind, binary_path.as_deref()) {
             Ok(b) => b,
@@ -777,6 +1077,9 @@ impl HostRuntimeExecutor {
             let error = clear_isolated_home_contents(&self.data_dir, &isolated_home)
                 .err()
                 .map(|e| format!("failed clearing isolated agent home: {e}"));
+            // Re-evict and bump generation after clearing credentials to close any concurrent turn
+            // window while logout was executing.
+            self.evict_agent_runtime_caches(agent_id).await;
             return HostRpcResult::Ok {
                 payload: HostRpcResponse::AuthLogout {
                     signed_out: error.is_none(),
@@ -793,6 +1096,9 @@ impl HostRuntimeExecutor {
             &binary,
         )
         .await;
+        // Re-evict and bump generation after CLI logout completes to close any concurrent turn
+        // window while logout was executing.
+        self.evict_agent_runtime_caches(agent_id).await;
         HostRpcResult::Ok {
             payload: HostRpcResponse::AuthLogout {
                 signed_out,
@@ -806,18 +1112,49 @@ impl HostRuntimeExecutor {
         &self,
         req: &RemoteTurnStartPayload,
     ) -> Result<Arc<dyn HarnessProvider>, ResolveProviderError> {
+        let (snap_shutdown_epoch, snap_agent_epoch, snap_acp_mode_epoch, snap_codex_mode_epoch) =
+            self.snapshot_provider_epochs(&req.agent_id)?;
+
         if let Some(ref factory) = self.custom_harness_factory
             && let Some(custom) = factory(req)
         {
-            let cache_key = (
-                req.agent_id.clone(),
-                req.runtime_kind,
-                format!("custom:{}", req.mode),
-            );
-            self.cached_providers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(cache_key, Arc::clone(&custom));
+            if matches!(
+                (req.runtime_kind, req.mode.as_str()),
+                (
+                    RuntimeKind::Antigravity | RuntimeKind::CursorCloud,
+                    MODE_LOCAL_ACP
+                )
+            ) {
+                let fingerprint = AgentAcpProviderFingerprint {
+                    runtime_kind: req.runtime_kind,
+                    mode: req.mode.clone(),
+                    binary: "custom".to_string(),
+                };
+                return self
+                    .cache_agent_acp_provider(
+                        &req.agent_id,
+                        snap_shutdown_epoch,
+                        snap_agent_epoch,
+                        snap_acp_mode_epoch,
+                        fingerprint,
+                        custom,
+                    )
+                    .await;
+            }
+            self.remove_cached_provider_for_agent(
+                &req.agent_id,
+                snap_shutdown_epoch,
+                snap_agent_epoch,
+                None,
+                true,
+            )
+            .await?;
+            self.ensure_provider_epochs_current(
+                &req.agent_id,
+                snap_shutdown_epoch,
+                snap_agent_epoch,
+                None,
+            )?;
             return Ok(custom);
         }
 
@@ -826,12 +1163,6 @@ impl HostRuntimeExecutor {
         let binary = self
             .resolve_binary(req.runtime_kind, req.binary_path.as_deref())
             .map_err(|msg| ResolveProviderError::new(HostRpcErrorCode::BadRequest, msg))?;
-
-        let cache_key = (
-            req.agent_id.clone(),
-            req.runtime_kind,
-            format!("{}:{binary}", req.mode),
-        );
 
         match (req.runtime_kind, req.mode.as_str()) {
             (RuntimeKind::Codex, MODE_MANAGED_LOCAL) => {
@@ -849,7 +1180,36 @@ impl HostRuntimeExecutor {
                     mcp_bin: self.mcp_bin.clone(),
                     ..ManagedCodexConfig::default()
                 };
+                self.remove_cached_provider_for_agent(
+                    &req.agent_id,
+                    snap_shutdown_epoch,
+                    snap_agent_epoch,
+                    Some(snap_codex_mode_epoch),
+                    false,
+                )
+                .await?;
                 let (supervisor, prev) = {
+                    let cache = self
+                        .cached_providers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let current_agent_epoch =
+                        cache.agent_epochs.get(&req.agent_id).copied().unwrap_or(0);
+                    let current_codex_mode_epoch = cache
+                        .codex_mode_epochs
+                        .get(&req.agent_id)
+                        .copied()
+                        .unwrap_or(0);
+                    if cache.shutting_down
+                        || cache.shutdown_epoch != snap_shutdown_epoch
+                        || current_agent_epoch != snap_agent_epoch
+                        || current_codex_mode_epoch != snap_codex_mode_epoch
+                    {
+                        return Err(ResolveProviderError::retryable(
+                            HostRpcErrorCode::Unavailable,
+                            "agent runtime configuration or authentication changed; retry turn",
+                        ));
+                    }
                     let mut map = self
                         .managed_codex_agents
                         .lock()
@@ -872,14 +1232,14 @@ impl HostRuntimeExecutor {
                 };
                 if let Some(old) = prev {
                     old.shutdown().await;
+                    self.ensure_provider_epochs_current(
+                        &req.agent_id,
+                        snap_shutdown_epoch,
+                        snap_agent_epoch,
+                        Some(snap_codex_mode_epoch),
+                    )?;
                 }
-                let provider: Arc<dyn HarnessProvider> =
-                    Arc::new(ManagedCodexChatProvider::new(supervisor));
-                self.cached_providers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(cache_key, Arc::clone(&provider));
-                Ok(provider)
+                Ok(Arc::new(ManagedCodexChatProvider::new(supervisor)))
             }
             (RuntimeKind::Codex, MODE_EXTERNAL_WS) => {
                 let Some(ref ws_url) = req.ws_url else {
@@ -895,19 +1255,42 @@ impl HostRuntimeExecutor {
                 if let Some(ref secret) = req.api_secret {
                     cfg = cfg.with_auth_token(RuntimeSecret::new(secret.clone()));
                 }
-                CodexChatProvider::new(cfg)
+                let provider: Arc<dyn HarnessProvider> = CodexChatProvider::new(cfg)
                     .map(|p| Arc::new(p) as Arc<dyn HarnessProvider>)
                     .map_err(|err| {
                         ResolveProviderError::new(HostRpcErrorCode::Unavailable, err.to_string())
-                    })
+                    })?;
+                self.remove_cached_provider_for_agent(
+                    &req.agent_id,
+                    snap_shutdown_epoch,
+                    snap_agent_epoch,
+                    None,
+                    true,
+                )
+                .await?;
+                self.ensure_provider_epochs_current(
+                    &req.agent_id,
+                    snap_shutdown_epoch,
+                    snap_agent_epoch,
+                    None,
+                )?;
+                Ok(provider)
             }
             (RuntimeKind::Antigravity, MODE_LOCAL_ACP) => {
+                let fingerprint = AgentAcpProviderFingerprint {
+                    runtime_kind: req.runtime_kind,
+                    mode: req.mode.clone(),
+                    binary: binary.clone(),
+                };
                 if let Some(cached) = self
-                    .cached_providers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&cache_key)
-                    .cloned()
+                    .lookup_cached_agent_acp_provider(
+                        &req.agent_id,
+                        snap_shutdown_epoch,
+                        snap_agent_epoch,
+                        snap_acp_mode_epoch,
+                        &fingerprint,
+                    )
+                    .await?
                 {
                     return Ok(cached);
                 }
@@ -932,19 +1315,31 @@ impl HostRuntimeExecutor {
                     .map_err(|err| {
                         ResolveProviderError::new(HostRpcErrorCode::Unavailable, err.to_string())
                     })?;
-                self.cached_providers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(cache_key, Arc::clone(&provider));
-                Ok(provider)
+                self.cache_agent_acp_provider(
+                    &req.agent_id,
+                    snap_shutdown_epoch,
+                    snap_agent_epoch,
+                    snap_acp_mode_epoch,
+                    fingerprint,
+                    provider,
+                )
+                .await
             }
             (RuntimeKind::CursorCloud, MODE_LOCAL_ACP) => {
+                let fingerprint = AgentAcpProviderFingerprint {
+                    runtime_kind: req.runtime_kind,
+                    mode: req.mode.clone(),
+                    binary: binary.clone(),
+                };
                 if let Some(cached) = self
-                    .cached_providers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&cache_key)
-                    .cloned()
+                    .lookup_cached_agent_acp_provider(
+                        &req.agent_id,
+                        snap_shutdown_epoch,
+                        snap_agent_epoch,
+                        snap_acp_mode_epoch,
+                        &fingerprint,
+                    )
+                    .await?
                 {
                     return Ok(cached);
                 }
@@ -972,11 +1367,15 @@ impl HostRuntimeExecutor {
                     .map_err(|err| {
                         ResolveProviderError::new(HostRpcErrorCode::Unavailable, err.to_string())
                     })?;
-                self.cached_providers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(cache_key, Arc::clone(&provider));
-                Ok(provider)
+                self.cache_agent_acp_provider(
+                    &req.agent_id,
+                    snap_shutdown_epoch,
+                    snap_agent_epoch,
+                    snap_acp_mode_epoch,
+                    fingerprint,
+                    provider,
+                )
+                .await
             }
             (RuntimeKind::CursorCloud, MODE_CLOUD_API) => {
                 let Some(ref api_key) = req.api_secret else {
@@ -991,11 +1390,26 @@ impl HostRuntimeExecutor {
                     .unwrap_or(DEFAULT_CURSOR_CLOUD_API_URL);
                 let cfg = CursorCloudAdapterConfig::new(base, RuntimeSecret::new(api_key.clone()))
                     .with_enforce_public_api_ip(!self.allow_insecure_local_urls);
-                CursorCloudChatProvider::new(cfg)
+                let provider: Arc<dyn HarnessProvider> = CursorCloudChatProvider::new(cfg)
                     .map(|p| Arc::new(p) as Arc<dyn HarnessProvider>)
                     .map_err(|err| {
                         ResolveProviderError::new(HostRpcErrorCode::Unavailable, err.to_string())
-                    })
+                    })?;
+                self.remove_cached_provider_for_agent(
+                    &req.agent_id,
+                    snap_shutdown_epoch,
+                    snap_agent_epoch,
+                    None,
+                    true,
+                )
+                .await?;
+                self.ensure_provider_epochs_current(
+                    &req.agent_id,
+                    snap_shutdown_epoch,
+                    snap_agent_epoch,
+                    None,
+                )?;
+                Ok(provider)
             }
             _ => Err(ResolveProviderError::new(
                 HostRpcErrorCode::Unconfigured,
@@ -1065,6 +1479,23 @@ impl HostRuntimeExecutor {
             turn_cards: Arc::clone(&turn_cards),
             turn_id: turn_id.clone(),
         };
+
+        // Re-check `shutting_down` after registering `active_turns` / `active_turn_count` so a
+        // `shutdown()` that began between `resolve_provider_for_turn` and here cannot miss this
+        // turn while draining; returning early drops `_active_turn_guard` cleanly.
+        if self
+            .cached_providers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shutting_down
+        {
+            return HostRpcResult::Err {
+                code: HostRpcErrorCode::Unavailable,
+                message: "dispatch-host is shutting down".to_string(),
+                partial_text: None,
+                retryable: true,
+            };
+        }
 
         let (event_tx, mut event_rx) = mpsc::channel::<ChatTurnEvent>(64);
         let fwd_tx = outbound_tx.clone();
@@ -1203,7 +1634,11 @@ impl HostRuntimeExecutor {
                 .cached_providers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            cache.values().cloned().collect()
+            cache
+                .entries
+                .values()
+                .map(|entry| Arc::clone(&entry.provider))
+                .collect()
         };
         for provider in providers {
             provider.evict_session(org_id, session_id).await;
@@ -1894,5 +2329,665 @@ mod tests {
         assert!(pending_approvals.lock().unwrap().is_empty());
         assert!(card_to_approval.lock().unwrap().is_empty());
         assert!(card_server_claimed.lock().unwrap().is_empty());
+    }
+
+    struct SpyCachedProvider {
+        evict_all_calls: Arc<AtomicUsize>,
+        on_evict_all: Option<Arc<dyn Fn() + Send + Sync>>,
+    }
+
+    impl SpyCachedProvider {
+        fn new(evict_all_calls: Arc<AtomicUsize>) -> Self {
+            Self {
+                evict_all_calls,
+                on_evict_all: None,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl HarnessProvider for SpyCachedProvider {
+        fn runtime_kind(&self) -> RuntimeKind {
+            RuntimeKind::Antigravity
+        }
+
+        fn descriptor(&self) -> dispatch_server::runtime::HarnessProviderDescriptor {
+            dispatch_server::runtime::HarnessProviderDescriptor {
+                runtime_kind: RuntimeKind::Antigravity,
+                provider_id: "spy-host-acp".to_string(),
+                display_name: "Spy Host ACP".to_string(),
+                configured: true,
+                models: vec![],
+                capabilities: dispatch_server::runtime::HarnessCapabilities::default(),
+            }
+        }
+
+        async fn run_turn(
+            &self,
+            _req: ChatProviderTurnRequest,
+            _event_tx: mpsc::Sender<ChatTurnEvent>,
+        ) -> Result<dispatch_server::runtime::ChatProviderTurnOutput, ChatProviderError> {
+            Err(ChatProviderError::Unconfigured)
+        }
+
+        async fn steer_turn(
+            &self,
+            _session_id: &ChatSessionId,
+            _turn_id: &ChatTurnId,
+            _guidance: &str,
+        ) -> Result<(), ChatProviderError> {
+            Err(ChatProviderError::TurnNotRunning)
+        }
+
+        async fn interrupt_turn(
+            &self,
+            _session_id: &ChatSessionId,
+            _turn_id: &ChatTurnId,
+            _reason: &str,
+        ) -> Result<(), ChatProviderError> {
+            Err(ChatProviderError::TurnNotRunning)
+        }
+
+        async fn evict_all_sessions(&self) {
+            self.evict_all_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(ref hook) = self.on_evict_all {
+                hook();
+            }
+        }
+    }
+
+    struct LogoutHookCliTransport {
+        on_logout: Arc<dyn Fn() + Send + Sync>,
+    }
+
+    #[async_trait]
+    impl ProviderCliTransport for LogoutHookCliTransport {
+        fn binary_exists(&self, _binary: &str) -> bool {
+            true
+        }
+
+        async fn run_command(
+            &self,
+            _spec: dispatch_server::runtime::CliCommandSpec,
+        ) -> Result<dispatch_server::runtime::CliCommandOutput, ProviderAuthError> {
+            (self.on_logout)();
+            Ok(dispatch_server::runtime::CliCommandOutput {
+                exit_code: Some(0),
+                stdout: "logged out".to_string(),
+                stderr: String::new(),
+            })
+        }
+
+        async fn spawn_login(
+            &self,
+            _spec: dispatch_server::runtime::CliLoginSpec,
+        ) -> Result<Box<dyn dispatch_server::runtime::ProviderAuthProcess>, ProviderAuthError>
+        {
+            Err(ProviderAuthError::CommandFailed(
+                "not used in test".to_string(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_cache_generation_fence_and_post_logout_re_eviction() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let agent_id = AgentId::new("agt_fence_1").unwrap();
+        let fp_a = AgentAcpProviderFingerprint {
+            runtime_kind: RuntimeKind::Antigravity,
+            mode: MODE_LOCAL_ACP.to_string(),
+            binary: "agy".to_string(),
+        };
+        let fp_b = AgentAcpProviderFingerprint {
+            runtime_kind: RuntimeKind::Antigravity,
+            mode: MODE_LOCAL_ACP.to_string(),
+            binary: "/custom/agy".to_string(),
+        };
+
+        let mid_logout_evictions = Arc::new(AtomicUsize::new(0));
+        let mid_logout_provider: Arc<dyn HarnessProvider> =
+            Arc::new(SpyCachedProvider::new(Arc::clone(&mid_logout_evictions)));
+        let mid_logout_slot: Arc<StdMutex<Option<CachedProviderMap>>> =
+            Arc::new(StdMutex::new(None));
+        type ManagedCodexMap = Arc<StdMutex<HashMap<AgentId, Arc<ManagedCodexSupervisor>>>>;
+        let codex_slot: Arc<StdMutex<Option<ManagedCodexMap>>> = Arc::new(StdMutex::new(None));
+        let slot_for_hook = Arc::clone(&mid_logout_slot);
+        let codex_for_hook = Arc::clone(&codex_slot);
+        let aid_for_hook = agent_id.clone();
+        let fp_for_hook = fp_a.clone();
+        let provider_for_hook = Arc::clone(&mid_logout_provider);
+
+        let transport = Arc::new(LogoutHookCliTransport {
+            on_logout: Arc::new(move || {
+                // Simulate concurrent turns populating `cached_providers` & `managed_codex_agents`
+                // while CLI logout runs.
+                if let Some(map) = slot_for_hook.lock().unwrap().as_ref() {
+                    map.lock().unwrap().entries.insert(
+                        aid_for_hook.clone(),
+                        CachedAgentAcpProvider {
+                            fingerprint: fp_for_hook.clone(),
+                            provider: Arc::clone(&provider_for_hook),
+                        },
+                    );
+                }
+                if let Some(codex_map) = codex_for_hook.lock().unwrap().as_ref() {
+                    let sup = Arc::new(ManagedCodexSupervisor::new(ManagedCodexConfig::default()));
+                    codex_map.lock().unwrap().insert(aid_for_hook.clone(), sup);
+                }
+            }),
+        });
+        let auth_mgr = Arc::new(ProviderAuthManager::with_transport(
+            transport,
+            Duration::from_secs(5),
+        ));
+        let executor =
+            HostRuntimeExecutor::new(tmp.path().to_path_buf()).with_auth_manager(auth_mgr);
+        *mid_logout_slot.lock().unwrap() = Some(Arc::clone(&executor.cached_providers));
+        *codex_slot.lock().unwrap() = Some(Arc::clone(&executor.managed_codex_agents));
+
+        // 1. Concurrent insert with the same fingerprint reuses the existing entry without
+        //    overwriting it.
+        let (snap_shutdown, snap_agent, snap_acp_mode, _) = executor
+            .snapshot_provider_epochs(&agent_id)
+            .expect("not shutting down");
+        let pre_logout_evictions = Arc::new(AtomicUsize::new(0));
+        let pre_provider: Arc<dyn HarnessProvider> =
+            Arc::new(SpyCachedProvider::new(Arc::clone(&pre_logout_evictions)));
+        let inserted = executor
+            .cache_agent_acp_provider(
+                &agent_id,
+                snap_shutdown,
+                snap_agent,
+                snap_acp_mode,
+                fp_a.clone(),
+                Arc::clone(&pre_provider),
+            )
+            .await
+            .expect("initial insert succeeds");
+        assert!(Arc::ptr_eq(&inserted, &pre_provider));
+
+        let racing_provider: Arc<dyn HarnessProvider> =
+            Arc::new(SpyCachedProvider::new(Arc::new(AtomicUsize::new(0))));
+        let reused = executor
+            .cache_agent_acp_provider(
+                &agent_id,
+                snap_shutdown,
+                snap_agent,
+                snap_acp_mode,
+                fp_a.clone(),
+                Arc::clone(&racing_provider),
+            )
+            .await
+            .expect("same-fingerprint concurrent insert reuses existing");
+        assert!(
+            Arc::ptr_eq(&reused, &pre_provider),
+            "concurrent insert must return Arc::clone(&existing) instead of overwriting"
+        );
+
+        // 2. `handle_auth_logout` bumps `agent_epochs` and evicts BEFORE logout AND re-evicts +
+        //    bumps a second time AFTER logout completes (catching both ACP and managed Codex
+        //    entries inserted mid-logout).
+        let res = executor
+            .handle_auth_logout(&agent_id, RuntimeKind::Antigravity, None)
+            .await;
+        assert!(matches!(
+            res,
+            HostRpcResult::Ok {
+                payload: HostRpcResponse::AuthLogout {
+                    signed_out: true,
+                    ..
+                }
+            }
+        ));
+        assert_eq!(
+            pre_logout_evictions.load(Ordering::SeqCst),
+            1,
+            "pre-logout provider must be evicted before CLI logout"
+        );
+        assert_eq!(
+            mid_logout_evictions.load(Ordering::SeqCst),
+            1,
+            "provider inserted during logout must be evicted by post-logout pass"
+        );
+        assert!(
+            executor.managed_codex_agents.lock().unwrap().is_empty(),
+            "post-logout pass must re-remove and shut down managed Codex supervisors inserted mid-logout"
+        );
+        let (_, post_logout_agent_epoch, _, _) = executor
+            .snapshot_provider_epochs(&agent_id)
+            .expect("not shutting down");
+        assert_eq!(
+            post_logout_agent_epoch,
+            snap_agent + 2,
+            "handle_auth_logout must bump agent epoch both before and after logout"
+        );
+        assert!(executor.cached_providers.lock().unwrap().entries.is_empty());
+
+        // 3. Stale snapshot taken before logout fails closed with retryable `Unavailable` and
+        //    does NOT insert into `entries`.
+        let stale_err = executor
+            .cache_agent_acp_provider(
+                &agent_id,
+                snap_shutdown,
+                snap_agent,
+                snap_acp_mode,
+                fp_a.clone(),
+                Arc::clone(&racing_provider),
+            )
+            .await
+            .err()
+            .expect("stale agent epoch must fail closed");
+        assert_eq!(stale_err.code, HostRpcErrorCode::Unavailable);
+        assert!(
+            stale_err.retryable,
+            "epoch mismatch error must be retryable"
+        );
+        assert!(executor.cached_providers.lock().unwrap().entries.is_empty());
+
+        // 4. Fingerprint displacement awaits `old.evict_all_sessions()` and fails closed if an epoch
+        //    change happens during displacement teardown.
+        let (ep_s, ep_a, ep_m, _) = executor
+            .snapshot_provider_epochs(&agent_id)
+            .expect("not shutting down");
+        let displaced_evictions = Arc::new(AtomicUsize::new(0));
+        let cache_for_race = Arc::clone(&executor.cached_providers);
+        let aid_for_race = agent_id.clone();
+        let displaced_provider: Arc<dyn HarnessProvider> = Arc::new(SpyCachedProvider {
+            evict_all_calls: Arc::clone(&displaced_evictions),
+            on_evict_all: Some(Arc::new(move || {
+                let mut cache = cache_for_race.lock().unwrap();
+                let entry = cache.agent_epochs.entry(aid_for_race.clone()).or_insert(0);
+                *entry = entry.saturating_add(1);
+            })),
+        });
+        executor
+            .cache_agent_acp_provider(
+                &agent_id,
+                ep_s,
+                ep_a,
+                ep_m,
+                fp_a.clone(),
+                displaced_provider,
+            )
+            .await
+            .expect("seed before displacement race");
+        let race_err = executor
+            .cache_agent_acp_provider(
+                &agent_id,
+                ep_s,
+                ep_a,
+                ep_m,
+                fp_b,
+                Arc::clone(&racing_provider),
+            )
+            .await
+            .err()
+            .expect("epoch change during displacement teardown must fail closed");
+        assert_eq!(race_err.code, HostRpcErrorCode::Unavailable);
+        assert!(race_err.retryable);
+        assert_eq!(displaced_evictions.load(Ordering::SeqCst), 1);
+
+        // 5. Invalid/unconfigured non-ACP requests do NOT evict an existing cached ACP entry,
+        //    while a valid uncached mode (`CursorCloud` `MODE_CLOUD_API`) evicts any cached ACP
+        //    entry, bumps `acp_mode_epochs` so a racing ACP resolve cannot repopulate it, and
+        //    does NOT insert into `cached_providers`.
+        let (ep_s2, ep_a2, ep_m2, _) = executor
+            .snapshot_provider_epochs(&agent_id)
+            .expect("not shutting down");
+        let mode_switch_evictions = Arc::new(AtomicUsize::new(0));
+        let mode_switch_provider: Arc<dyn HarnessProvider> =
+            Arc::new(SpyCachedProvider::new(Arc::clone(&mode_switch_evictions)));
+        executor
+            .cache_agent_acp_provider(
+                &agent_id,
+                ep_s2,
+                ep_a2,
+                ep_m2,
+                fp_a.clone(),
+                mode_switch_provider,
+            )
+            .await
+            .expect("seed before mode switch");
+        let base_req = |runtime_kind: RuntimeKind, mode: &str, api_secret: Option<String>| {
+            RemoteTurnStartPayload {
+                org_id: OrgId::new("org_switch").unwrap(),
+                session_id: ChatSessionId::new("chat_switch").unwrap(),
+                turn_id: ChatTurnId::new("cturn_switch").unwrap(),
+                turn_seq: 1,
+                agent_id: agent_id.clone(),
+                agent_name: "Switcher".to_string(),
+                agent_role: "Engineer".to_string(),
+                runtime_kind,
+                mode: mode.to_string(),
+                binary_path: None,
+                ws_url: None,
+                api_base_url: None,
+                api_secret,
+                model: None,
+                profile: None,
+                prompt: "hi".to_string(),
+                workspace_context: String::new(),
+                history: vec![],
+                effective_autonomy: dispatch_core::ChatAutonomyMode::PlanReadOnly,
+                working_directory: None,
+                repository: None,
+                base_ref: None,
+                existing_handle: None,
+                mcp_bridge: None,
+                timeout_ms: 5_000,
+                approval_timeout_ms: None,
+            }
+        };
+        assert!(
+            executor
+                .resolve_provider_for_turn(&base_req(
+                    RuntimeKind::CursorCloud,
+                    MODE_CLOUD_API,
+                    None
+                ))
+                .await
+                .is_err()
+        );
+        assert!(
+            executor
+                .resolve_provider_for_turn(&base_req(
+                    RuntimeKind::CursorCloud,
+                    "unsupported_mode",
+                    None
+                ))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            mode_switch_evictions.load(Ordering::SeqCst),
+            0,
+            "invalid/unconfigured non-ACP requests must not evict cached ACP entry"
+        );
+        assert!(
+            executor
+                .cached_providers
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&agent_id)
+        );
+        let _ = executor
+            .resolve_provider_for_turn(&base_req(
+                RuntimeKind::CursorCloud,
+                MODE_CLOUD_API,
+                Some("sk_test_dummy".to_string()),
+            ))
+            .await
+            .expect("cloud_api resolves without caching");
+        assert_eq!(mode_switch_evictions.load(Ordering::SeqCst), 1);
+        assert!(executor.cached_providers.lock().unwrap().entries.is_empty());
+        let stale_acp_err = executor
+            .cache_agent_acp_provider(
+                &agent_id,
+                ep_s2,
+                ep_a2,
+                ep_m2,
+                fp_a.clone(),
+                Arc::clone(&racing_provider),
+            )
+            .await
+            .err()
+            .expect("in-flight ACP turn must not repopulate cache after non-ACP mode switch");
+        assert_eq!(stale_acp_err.code, HostRpcErrorCode::Unavailable);
+        assert!(stale_acp_err.retryable);
+        assert!(executor.cached_providers.lock().unwrap().entries.is_empty());
+
+        // Stale epochs passed to `remove_cached_provider_for_agent` fail closed without bumping
+        // `acp_mode_epochs` or evicting a newer cached entry.
+        let (ep_s3, ep_a3, ep_m3, _) = executor
+            .snapshot_provider_epochs(&agent_id)
+            .expect("not shutting down");
+        let fresh_evictions = Arc::new(AtomicUsize::new(0));
+        let fresh_provider: Arc<dyn HarnessProvider> =
+            Arc::new(SpyCachedProvider::new(Arc::clone(&fresh_evictions)));
+        executor
+            .cache_agent_acp_provider(&agent_id, ep_s3, ep_a3, ep_m3, fp_a.clone(), fresh_provider)
+            .await
+            .expect("seed before stale remove check");
+        let stale_remove_err = executor
+            .remove_cached_provider_for_agent(&agent_id, ep_s3, ep_a3.saturating_sub(1), None, true)
+            .await
+            .expect_err("stale remove_cached_provider_for_agent must fail closed");
+        assert_eq!(stale_remove_err.code, HostRpcErrorCode::Unavailable);
+        assert!(stale_remove_err.retryable);
+        assert_eq!(fresh_evictions.load(Ordering::SeqCst), 0);
+        assert!(
+            executor
+                .cached_providers
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&agent_id)
+        );
+        assert_eq!(
+            executor
+                .cached_providers
+                .lock()
+                .unwrap()
+                .acp_mode_epochs
+                .get(&agent_id)
+                .copied()
+                .unwrap_or(0),
+            ep_m3,
+            "stale remove_cached_provider_for_agent must not bump acp_mode_epochs"
+        );
+        executor.evict_agent_runtime_caches(&agent_id).await;
+        assert_eq!(fresh_evictions.load(Ordering::SeqCst), 1);
+
+        // 5b. `MODE_MANAGED_LOCAL` preserves its pooled Codex supervisor without bumping
+        //     `codex_mode_epochs`, while switching to `MODE_CLOUD_API` or `MODE_LOCAL_ACP`
+        //     (insert, cache hit, and lookup hit) evicts any stale `managed_codex_agents` entry
+        //     and bumps `codex_mode_epochs` to fence racing `MODE_MANAGED_LOCAL` resolutions.
+        let (_, _, _, pre_codex_mode_epoch) = executor
+            .snapshot_provider_epochs(&agent_id)
+            .expect("not shutting down");
+        let _ = executor
+            .resolve_provider_for_turn(&base_req(RuntimeKind::Codex, MODE_MANAGED_LOCAL, None))
+            .await
+            .expect("first MODE_MANAGED_LOCAL resolve succeeds");
+        let first_sup = Arc::clone(
+            executor
+                .managed_codex_agents
+                .lock()
+                .unwrap()
+                .get(&agent_id)
+                .expect("managed Codex supervisor pooled"),
+        );
+        let _ = executor
+            .resolve_provider_for_turn(&base_req(RuntimeKind::Codex, MODE_MANAGED_LOCAL, None))
+            .await
+            .expect("second MODE_MANAGED_LOCAL resolve reuses pooled supervisor");
+        let second_sup = Arc::clone(
+            executor
+                .managed_codex_agents
+                .lock()
+                .unwrap()
+                .get(&agent_id)
+                .expect("managed Codex supervisor still pooled"),
+        );
+        assert!(
+            Arc::ptr_eq(&first_sup, &second_sup),
+            "MODE_MANAGED_LOCAL must keep its pooled Codex supervisor intact"
+        );
+        let (ep_s_codex, ep_a_codex, _, post_same_mode_codex_epoch) = executor
+            .snapshot_provider_epochs(&agent_id)
+            .expect("not shutting down");
+        assert_eq!(
+            post_same_mode_codex_epoch, pre_codex_mode_epoch,
+            "same-mode MODE_MANAGED_LOCAL turns must not bump codex_mode_epochs"
+        );
+        let _ = executor
+            .resolve_provider_for_turn(&base_req(
+                RuntimeKind::CursorCloud,
+                MODE_CLOUD_API,
+                Some("sk_test_dummy".to_string()),
+            ))
+            .await
+            .expect("MODE_CLOUD_API switch succeeds");
+        assert!(
+            executor.managed_codex_agents.lock().unwrap().is_empty(),
+            "switching to MODE_CLOUD_API must evict stale managed_codex_agents entry"
+        );
+        let (_, _, acp_ep_after_cloud, codex_ep_after_cloud) = executor
+            .snapshot_provider_epochs(&agent_id)
+            .expect("not shutting down");
+        assert_eq!(
+            codex_ep_after_cloud,
+            post_same_mode_codex_epoch + 1,
+            "switching to MODE_CLOUD_API must bump codex_mode_epochs"
+        );
+        assert!(
+            executor
+                .remove_cached_provider_for_agent(
+                    &agent_id,
+                    ep_s_codex,
+                    ep_a_codex,
+                    Some(post_same_mode_codex_epoch),
+                    false,
+                )
+                .await
+                .is_err(),
+            "stale MODE_MANAGED_LOCAL codex_mode_epoch must fail closed"
+        );
+        assert_eq!(
+            executor
+                .snapshot_provider_epochs(&agent_id)
+                .expect("not shutting down")
+                .2,
+            acp_ep_after_cloud,
+            "stale MODE_MANAGED_LOCAL check must not bump acp_mode_epochs"
+        );
+        executor
+            .managed_codex_agents
+            .lock()
+            .unwrap()
+            .insert(agent_id.clone(), Arc::clone(&first_sup));
+        let (ep_s4, ep_a4, ep_m4, ep_c4) = executor
+            .snapshot_provider_epochs(&agent_id)
+            .expect("not shutting down");
+        executor
+            .cache_agent_acp_provider(
+                &agent_id,
+                ep_s4,
+                ep_a4,
+                ep_m4,
+                fp_a.clone(),
+                Arc::clone(&racing_provider),
+            )
+            .await
+            .expect("ACP insert evicts stale managed Codex supervisor");
+        assert!(
+            executor.managed_codex_agents.lock().unwrap().is_empty(),
+            "cache_agent_acp_provider insert must evict stale managed_codex_agents entry"
+        );
+        assert_eq!(
+            executor.snapshot_provider_epochs(&agent_id).unwrap().3,
+            ep_c4 + 1,
+            "cache_agent_acp_provider insert must bump codex_mode_epochs"
+        );
+        executor
+            .managed_codex_agents
+            .lock()
+            .unwrap()
+            .insert(agent_id.clone(), Arc::clone(&first_sup));
+        executor
+            .cache_agent_acp_provider(
+                &agent_id,
+                ep_s4,
+                ep_a4,
+                ep_m4,
+                fp_a.clone(),
+                Arc::clone(&racing_provider),
+            )
+            .await
+            .expect("ACP cache hit evicts stale managed Codex supervisor");
+        assert!(
+            executor.managed_codex_agents.lock().unwrap().is_empty(),
+            "cache_agent_acp_provider cache hit must evict stale managed_codex_agents entry"
+        );
+        assert_eq!(
+            executor.snapshot_provider_epochs(&agent_id).unwrap().3,
+            ep_c4 + 2,
+            "cache_agent_acp_provider hit must bump codex_mode_epochs"
+        );
+        executor
+            .managed_codex_agents
+            .lock()
+            .unwrap()
+            .insert(agent_id.clone(), Arc::clone(&first_sup));
+        assert!(
+            executor
+                .lookup_cached_agent_acp_provider(&agent_id, ep_s4, ep_a4, ep_m4, &fp_a)
+                .await
+                .expect("ACP lookup hit succeeds")
+                .is_some()
+        );
+        assert!(
+            executor.managed_codex_agents.lock().unwrap().is_empty(),
+            "lookup_cached_agent_acp_provider hit must evict stale managed_codex_agents entry"
+        );
+        assert_eq!(
+            executor.snapshot_provider_epochs(&agent_id).unwrap().3,
+            ep_c4 + 3,
+            "lookup_cached_agent_acp_provider hit must bump codex_mode_epochs"
+        );
+        executor.evict_agent_runtime_caches(&agent_id).await;
+
+        // 6. `shutdown()` sets sticky `shutting_down`, bumps `shutdown_epoch`, drains all entries,
+        //    awaits `evict_all_sessions`, and fails closed for both pre-shutdown AND post-shutdown
+        //    calls.
+        let (pre_shutdown_epoch, current_agent_epoch, current_acp_mode_epoch, _) = executor
+            .snapshot_provider_epochs(&agent_id)
+            .expect("not shutting down");
+        let shutdown_evictions = Arc::new(AtomicUsize::new(0));
+        let shutdown_provider: Arc<dyn HarnessProvider> =
+            Arc::new(SpyCachedProvider::new(Arc::clone(&shutdown_evictions)));
+        executor
+            .cache_agent_acp_provider(
+                &agent_id,
+                pre_shutdown_epoch,
+                current_agent_epoch,
+                current_acp_mode_epoch,
+                fp_a.clone(),
+                shutdown_provider,
+            )
+            .await
+            .expect("fresh epoch insert succeeds");
+
+        executor.shutdown().await;
+        assert_eq!(shutdown_evictions.load(Ordering::SeqCst), 1);
+        assert!(executor.cached_providers.lock().unwrap().entries.is_empty());
+        assert!(executor.snapshot_provider_epochs(&agent_id).is_err());
+
+        let post_shutdown_epoch = executor.cached_providers.lock().unwrap().shutdown_epoch;
+        let post_shutdown_err = executor
+            .cache_agent_acp_provider(
+                &agent_id,
+                post_shutdown_epoch,
+                current_agent_epoch,
+                current_acp_mode_epoch,
+                fp_a,
+                racing_provider,
+            )
+            .await
+            .err()
+            .expect("sticky shutting_down must fail closed even with fresh shutdown_epoch");
+        assert_eq!(post_shutdown_err.code, HostRpcErrorCode::Unavailable);
+        assert!(post_shutdown_err.retryable);
+        assert!(executor.cached_providers.lock().unwrap().entries.is_empty());
+
+        let codex_after_shutdown = executor
+            .resolve_provider_for_turn(&base_req(RuntimeKind::Codex, MODE_MANAGED_LOCAL, None))
+            .await
+            .err()
+            .expect("Codex MODE_MANAGED_LOCAL must fail closed after shutdown");
+        assert_eq!(codex_after_shutdown.code, HostRpcErrorCode::Unavailable);
+        assert!(codex_after_shutdown.retryable);
+        assert!(executor.managed_codex_agents.lock().unwrap().is_empty());
     }
 }

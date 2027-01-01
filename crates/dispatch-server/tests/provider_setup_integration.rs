@@ -242,14 +242,26 @@ async fn acp_chat_provider_cursor_local_supports_streaming_resume_worktree_mcp_a
                 }
             }),
             json!({ "jsonrpc": "2.0", "id": 4, "result": { "stopReason": "end_turn", "model": "claude-4.5-sonnet" } }),
+            // Turn 2 warm reuse on the same pooled connection (prompt id = 5).
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "Warm pooled turn 2." }
+                    }
+                }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 5, "result": { "stopReason": "end_turn" } }),
         ]),
         alive: Arc::new(AtomicBool::new(true)),
         terminated: Arc::new(AtomicBool::new(false)),
     };
 
-    let sent_turn2 = Arc::new(Mutex::new(Vec::new()));
+    let sent_turn3 = Arc::new(Mutex::new(Vec::new()));
     let conn2 = MockAcpConn {
-        sent: Arc::clone(&sent_turn2),
+        sent: Arc::clone(&sent_turn3),
         scripted: VecDeque::from(vec![
             json!({ "jsonrpc": "2.0", "id": 1, "result": { "agentCapabilities": { "loadSession": true } } }),
             json!({ "jsonrpc": "2.0", "id": 2, "result": { "sessionId": "cur_sess_42" } }),
@@ -260,7 +272,7 @@ async fn acp_chat_provider_cursor_local_supports_streaming_resume_worktree_mcp_a
                 "params": {
                     "update": {
                         "sessionUpdate": "agent_message_chunk",
-                        "content": { "type": "text", "text": "Resumed turn 2." }
+                        "content": { "type": "text", "text": "Cold resumed turn 3." }
                     }
                 }
             }),
@@ -347,11 +359,29 @@ async fn acp_chat_provider_cursor_local_supports_streaming_resume_worktree_mcp_a
 
     // Verify live approval bridge was invoked and ACP permission response was sent back.
     assert_eq!(approval_bridge.requests.lock().unwrap().len(), 1);
-    {
+    let token_file_path = {
         let sent1 = sent_turn1.lock().unwrap();
-        assert!(sent1.iter().any(|f| f.get("method").and_then(Value::as_str)
-            == Some("session/new")
-            && f["params"]["mcpServers"][0]["command"] == "/usr/local/bin/dispatch-mcp"));
+        let snew = sent1
+            .iter()
+            .find(|f| f.get("method").and_then(Value::as_str) == Some("session/new"))
+            .expect("session/new frame");
+        assert_eq!(
+            snew["params"]["mcpServers"][0]["command"],
+            "/usr/local/bin/dispatch-mcp"
+        );
+        let mcp_env = snew["params"]["mcpServers"][0]["env"]
+            .as_array()
+            .expect("mcp env array");
+        assert!(
+            !mcp_env.iter().any(|e| e["name"] == "DISPATCH_WORKER_TOKEN"),
+            "ACP mcpServers must use DISPATCH_WORKER_TOKEN_FILE"
+        );
+        let tf = mcp_env
+            .iter()
+            .find(|e| e["name"] == "DISPATCH_WORKER_TOKEN_FILE")
+            .and_then(|e| e["value"].as_str())
+            .expect("DISPATCH_WORKER_TOKEN_FILE must be injected")
+            .to_string();
         assert!(sent1.iter().any(|f| f.get("method").and_then(Value::as_str)
             == Some("session/set_config_option")
             && f["params"]["configId"] == "model"
@@ -362,7 +392,13 @@ async fn acp_chat_provider_cursor_local_supports_streaming_resume_worktree_mcp_a
                 .any(|f| f.get("id").and_then(Value::as_u64) == Some(99)
                     && f["result"]["outcome"]["optionId"] == "allow_once")
         );
-    }
+        tf
+    };
+    assert_eq!(
+        std::fs::read(&token_file_path).expect("idle token file after turn 1"),
+        b"",
+        "token file must be wiped to 0 bytes while idle in pool"
+    );
 
     // Verify TurnStarted + DeltaText events emitted with RuntimeKind::CursorCloud.
     let mut saw_started = false;
@@ -385,19 +421,62 @@ async fn acp_chat_provider_cursor_local_supports_streaming_resume_worktree_mcp_a
     assert!(saw_started);
     assert_eq!(deltas, "Cursor ACP streaming parity!");
 
-    // Turn 2 resumes via `session/load` with the `cursor_acp` handle!
-    let mut req2 = req1;
+    // Turn 2 reuses the warm pooled Cursor ACP process directly (still only 1 connection)!
+    let mut req2 = req1.clone();
     req2.turn_id = ChatTurnId::new("turn_2").unwrap();
     req2.turn_seq = 2;
-    req2.existing_handle = Some(handle);
+    req2.existing_handle = Some(handle.clone());
+    req2.mcp_bridge = Some(McpBridgeConfig::new(
+        "http://127.0.0.1:8080",
+        RuntimeSecret::new("dsp_wrk_cursor_ephemeral_token_2"),
+    ));
     let (tx2, mut rx2) = mpsc::channel(32);
     let out2 = provider
         .run_turn(req2, tx2)
         .await
-        .expect("turn 2 resume should succeed");
-    assert_eq!(out2.final_text.as_deref(), Some("Resumed turn 2."));
+        .expect("turn 2 warm reuse should succeed");
+    assert_eq!(out2.final_text.as_deref(), Some("Warm pooled turn 2."));
+    assert_eq!(
+        transport.observed_cwds.lock().unwrap().len(),
+        1,
+        "turn 2 must reuse warm pooled Cursor ACP process"
+    );
+    assert_eq!(
+        std::fs::read(&token_file_path).expect("idle token file after turn 2"),
+        b""
+    );
+    let mut saw_warm_resumed = false;
+    while let Ok(ev) = rx2.try_recv() {
+        if let ChatTurnEvent::TurnStarted {
+            resumed_session: true,
+            ..
+        } = ev
+        {
+            saw_warm_resumed = true;
+        }
+    }
+    assert!(saw_warm_resumed);
+
+    // Evicting the pooled session cleans up the token dir, and Turn 3 cold-resumes via `session/load`!
+    provider.evict_session(&req1.org_id, &req1.session_id).await;
+    assert!(!std::path::Path::new(&token_file_path).exists());
+
+    let mut req3 = req1;
+    req3.turn_id = ChatTurnId::new("turn_3").unwrap();
+    req3.turn_seq = 3;
+    req3.existing_handle = Some(handle);
+    req3.mcp_bridge = Some(McpBridgeConfig::new(
+        "http://127.0.0.1:8080",
+        RuntimeSecret::new("dsp_wrk_cursor_ephemeral_token_3"),
+    ));
+    let (tx3, mut rx3) = mpsc::channel(32);
+    let out3 = provider
+        .run_turn(req3, tx3)
+        .await
+        .expect("turn 3 cold session/load resume should succeed");
+    assert_eq!(out3.final_text.as_deref(), Some("Cold resumed turn 3."));
     assert!(
-        sent_turn2
+        sent_turn3
             .lock()
             .unwrap()
             .iter()
@@ -407,7 +486,7 @@ async fn acp_chat_provider_cursor_local_supports_streaming_resume_worktree_mcp_a
             )
     );
     let mut saw_resumed = false;
-    while let Ok(ev) = rx2.try_recv() {
+    while let Ok(ev) = rx3.try_recv() {
         if let ChatTurnEvent::TurnStarted {
             resumed_session: true,
             ..
