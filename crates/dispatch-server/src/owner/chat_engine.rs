@@ -1735,7 +1735,7 @@ impl ChatRuntimeEngine {
         self.evict_session_runtime(&org_id, session_id).await;
         if let Some(ref hosts) = self.hosts {
             hosts
-                .evict_remote_session_for_agent(owner, &org_id, &session_rec.agent_id, session_id)
+                .evict_session_for_agent(owner, &org_id, &session_rec.agent_id, session_id)
                 .await;
         }
         if let Err(err) = owner
@@ -1968,7 +1968,7 @@ impl ChatRuntimeEngine {
         self.evict_session_runtime(&org_id, session_id).await;
         if let Some(ref hosts) = self.hosts {
             hosts
-                .evict_remote_session_for_agent(owner, &org_id, &session.agent_id, session_id)
+                .evict_session_for_agent(owner, &org_id, &session.agent_id, session_id)
                 .await;
         }
 

@@ -300,6 +300,23 @@ impl AgentAuthProbeContext {
 
 type HostLockMap = Arc<StdMutex<HashMap<(OrgId, HostId), Arc<AsyncMutex<()>>>>>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocalAcpProviderFingerprint {
+    runtime_kind: RuntimeKind,
+    mode: String,
+    binary: String,
+    args: Vec<String>,
+    isolated_home_dir: PathBuf,
+    mcp_bin: String,
+}
+
+struct CachedLocalAcpProvider {
+    fingerprint: LocalAcpProviderFingerprint,
+    provider: Arc<dyn HarnessProvider>,
+}
+
+type LocalAcpProviderCache = Arc<StdMutex<HashMap<(OrgId, AgentId), CachedLocalAcpProvider>>>;
+
 /// Coordinates linked remote hosts, live WebSocket tunnels, per-agent single-harness auth
 /// (for both `Local Host` and remote hosts), and per-agent live [`HarnessProvider`] resolution.
 #[derive(Clone)]
@@ -317,6 +334,7 @@ pub struct HostService {
     allowed_cursor_api_hosts: Vec<String>,
     allowed_codex_ws_hosts: Vec<String>,
     managed_codex_agents: Arc<StdMutex<HashMap<AgentId, Arc<ManagedCodexSupervisor>>>>,
+    local_acp_providers: LocalAcpProviderCache,
     active_managed_ports: Arc<StdMutex<HashMap<u16, usize>>>,
     op_locks: Arc<StdMutex<HashMap<AgentId, Arc<AsyncMutex<()>>>>>,
     host_locks: HostLockMap,
@@ -356,6 +374,7 @@ impl HostService {
             allowed_cursor_api_hosts: Vec::new(),
             allowed_codex_ws_hosts: Vec::new(),
             managed_codex_agents: Arc::new(StdMutex::new(HashMap::new())),
+            local_acp_providers: Arc::new(StdMutex::new(HashMap::new())),
             active_managed_ports: Arc::new(StdMutex::new(HashMap::new())),
             op_locks: Arc::new(StdMutex::new(HashMap::new())),
             host_locks: Arc::new(StdMutex::new(HashMap::new())),
@@ -452,9 +471,17 @@ impl HostService {
         &self.data_dir
     }
 
-    /// Gracefully shuts down per-agent managed Codex supervisors, active local login sessions,
-    /// and all connected remote host WebSocket tunnels.
+    /// Gracefully shuts down per-agent managed Codex supervisors, cached local ACP providers,
+    /// active local login sessions, and all connected remote host WebSocket tunnels.
     pub async fn shutdown_all(&self) {
+        let local_acp: Vec<CachedLocalAcpProvider> = {
+            let mut map = self
+                .local_acp_providers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.drain().map(|(_, p)| p).collect()
+        };
+        drop(local_acp);
         let supervisors: Vec<Arc<ManagedCodexSupervisor>> = {
             let mut map = self
                 .managed_codex_agents
@@ -469,9 +496,38 @@ impl HostService {
         self.registry.disconnect_all();
     }
 
+    /// Evicts any cached local ACP provider for `(org_id, agent_id)`, dropping it outside the lock.
+    pub fn evict_local_acp_provider(&self, org_id: &OrgId, agent_id: &AgentId) {
+        let removed = {
+            let mut map = self
+                .local_acp_providers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.remove(&(org_id.clone(), agent_id.clone()))
+        };
+        drop(removed);
+    }
+
+    /// Evicts all cached local ACP providers for `agent_id`, dropping them outside the lock.
+    pub fn evict_local_acp_providers_for_agent(&self, agent_id: &AgentId) {
+        let removed: Vec<CachedLocalAcpProvider> = {
+            let mut map = self
+                .local_acp_providers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<(OrgId, AgentId)> = map
+                .keys()
+                .filter(|(_, aid)| aid == agent_id)
+                .cloned()
+                .collect();
+            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+        };
+        drop(removed);
+    }
+
     /// Cancels active local auth sessions and shuts down any per-agent managed Codex supervisor
-    /// when an agent changes host or harness. Acquires [`Self::lock_for_agent`] to serialize
-    /// with concurrent auth mutations and probes.
+    /// and cached local ACP provider when an agent changes host or harness. Acquires
+    /// [`Self::lock_for_agent`] to serialize with concurrent auth mutations and probes.
     pub async fn cleanup_agent_runtime(&self, agent_id: &AgentId) {
         let lock = self.lock_for_agent(agent_id);
         let _guard = lock.lock().await;
@@ -479,13 +535,14 @@ impl HostService {
     }
 
     /// Cancels active local auth sessions and shuts down any per-agent managed Codex supervisor
-    /// while the caller already holds [`Self::lock_for_agent`].
+    /// and cached local ACP provider while the caller already holds [`Self::lock_for_agent`].
     pub async fn cleanup_agent_runtime_locked(&self, agent_id: &AgentId) {
         self.bump_agent_auth_mutation_epoch(agent_id);
         let scope = agent_auth_scope_key(agent_id);
         for kind in RuntimeKind::ALL {
             let _ = self.auth_manager.cancel_scoped(&scope, kind, None).await;
         }
+        self.evict_local_acp_providers_for_agent(agent_id);
         let sup = {
             let mut map = self
                 .managed_codex_agents
@@ -1496,6 +1553,8 @@ impl HostService {
         self.bump_agent_auth_mutation_epoch(agent_id);
         if mode_changed || binary_changed {
             self.cleanup_agent_runtime_locked(agent_id).await;
+        } else {
+            self.evict_local_acp_provider(&org_id, agent_id);
         }
         drop(_guard);
 
@@ -2072,6 +2131,9 @@ impl HostService {
                 last_error.clone(),
             )
             .await;
+        if status != AgentHarnessAuthStatus::Connected && persisted.is_some() {
+            self.evict_local_acp_provider(&org_id, agent_id);
+        }
 
         let binary_found = status != AgentHarnessAuthStatus::BinaryMissing
             && status != AgentHarnessAuthStatus::HostOffline;
@@ -2233,6 +2295,7 @@ impl HostService {
             updated_at: now,
         };
         let saved = owner.backend().upsert_agent_harness_auth(&record).await?;
+        self.evict_local_acp_providers_for_agent(agent_id);
         self.bump_agent_auth_mutation_epoch(agent_id);
         drop(_guard);
 
@@ -2458,6 +2521,7 @@ impl HostService {
         });
 
         if !host_id.is_local() {
+            self.evict_local_acp_provider(org_id, agent.id());
             let host_name = owner
                 .backend()
                 .get_linked_host(org_id, &host_id)
@@ -2491,9 +2555,11 @@ impl HostService {
         // shared org/env credentials. Reserve `LegacyFallback` strictly for unmigrated or mock
         // legacy local agents with no per-agent auth record at all.
         let Some(ref rec) = auth_rec else {
+            self.evict_local_acp_provider(org_id, agent.id());
             return ResolvedAgentHarness::LegacyFallback;
         };
         if rec.last_status.as_deref() != Some(AgentHarnessAuthStatus::Connected.as_str()) {
+            self.evict_local_acp_provider(org_id, agent.id());
             let harness_name = display_name_for(runtime_kind);
             return ResolvedAgentHarness::AuthRequired(format!(
                 "{harness_name} is not authenticated for {} on Local Host. Open Agent Settings to sign in.",
@@ -2514,6 +2580,7 @@ impl HostService {
 
         match (runtime_kind, mode.as_str()) {
             (RuntimeKind::Codex, MODE_MANAGED_LOCAL) => {
+                self.evict_local_acp_provider(org_id, agent.id());
                 if ensure_persistent_restricted_dir_under(&self.data_dir, &isolated_home).is_err() {
                     return ResolvedAgentHarness::AuthRequired(
                         "Unable to secure isolated home directory for Codex on Local Host."
@@ -2553,6 +2620,7 @@ impl HostService {
                 ResolvedAgentHarness::Resolved(Arc::new(ManagedCodexChatProvider::new(supervisor)))
             }
             (RuntimeKind::Codex, MODE_EXTERNAL_WS) => {
+                self.evict_local_acp_provider(org_id, agent.id());
                 let Some(ws_url) = cfg.ws_url else {
                     return ResolvedAgentHarness::AuthRequired(
                         "Codex external WebSocket URL is not configured for this agent."
@@ -2574,14 +2642,35 @@ impl HostService {
             }
             (RuntimeKind::Antigravity, MODE_LOCAL_ACP) => {
                 if ensure_persistent_restricted_dir_under(&self.data_dir, &isolated_home).is_err() {
+                    self.evict_local_acp_provider(org_id, agent.id());
                     return ResolvedAgentHarness::AuthRequired(
                         "Unable to secure isolated home directory for Antigravity on Local Host."
                             .to_string(),
                     );
                 }
+                let args: Vec<String> = DEFAULT_ACP_ARGS.iter().map(|s| (*s).to_string()).collect();
+                let fingerprint = LocalAcpProviderFingerprint {
+                    runtime_kind,
+                    mode: mode.clone(),
+                    binary: binary.clone(),
+                    args: args.clone(),
+                    isolated_home_dir: isolated_home.clone(),
+                    mcp_bin: self.mcp_bin.clone(),
+                };
+                let cache_key = (org_id.clone(), agent.id().clone());
+                if let Some(cached) = self
+                    .local_acp_providers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&cache_key)
+                    .filter(|entry| entry.fingerprint == fingerprint)
+                    .map(|entry| Arc::clone(&entry.provider))
+                {
+                    return ResolvedAgentHarness::Resolved(cached);
+                }
                 let acp_cfg = AcpHarnessConfig {
                     binary,
-                    args: DEFAULT_ACP_ARGS.iter().map(|s| (*s).to_string()).collect(),
+                    args,
                     inherit_user_home: false,
                     isolated_home_dir: Some(isolated_home),
                     handshake_timeout: DEFAULT_ACP_CHAT_HANDSHAKE_TIMEOUT,
@@ -2589,24 +2678,64 @@ impl HostService {
                 };
                 match AntigravityChatProvider::new(acp_cfg) {
                     Ok(p) => {
-                        ResolvedAgentHarness::Resolved(Arc::new(p.with_mcp_bin(&self.mcp_bin)))
+                        let provider: Arc<dyn HarnessProvider> =
+                            Arc::new(p.with_mcp_bin(&self.mcp_bin));
+                        let prev = {
+                            let mut map = self
+                                .local_acp_providers
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            map.insert(
+                                cache_key,
+                                CachedLocalAcpProvider {
+                                    fingerprint,
+                                    provider: Arc::clone(&provider),
+                                },
+                            )
+                        };
+                        drop(prev);
+                        ResolvedAgentHarness::Resolved(provider)
                     }
-                    Err(err) => ResolvedAgentHarness::AuthRequired(sanitize_msg(&err.to_string())),
+                    Err(err) => {
+                        self.evict_local_acp_provider(org_id, agent.id());
+                        ResolvedAgentHarness::AuthRequired(sanitize_msg(&err.to_string()))
+                    }
                 }
             }
             (RuntimeKind::CursorCloud, MODE_LOCAL_ACP) => {
                 if ensure_persistent_restricted_dir_under(&self.data_dir, &isolated_home).is_err() {
+                    self.evict_local_acp_provider(org_id, agent.id());
                     return ResolvedAgentHarness::AuthRequired(
                         "Unable to secure isolated home directory for Cursor on Local Host."
                             .to_string(),
                     );
                 }
+                let args: Vec<String> = DEFAULT_CURSOR_ACP_ARGS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+                let fingerprint = LocalAcpProviderFingerprint {
+                    runtime_kind,
+                    mode: mode.clone(),
+                    binary: binary.clone(),
+                    args: args.clone(),
+                    isolated_home_dir: isolated_home.clone(),
+                    mcp_bin: self.mcp_bin.clone(),
+                };
+                let cache_key = (org_id.clone(), agent.id().clone());
+                if let Some(cached) = self
+                    .local_acp_providers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&cache_key)
+                    .filter(|entry| entry.fingerprint == fingerprint)
+                    .map(|entry| Arc::clone(&entry.provider))
+                {
+                    return ResolvedAgentHarness::Resolved(cached);
+                }
                 let acp_cfg = AcpHarnessConfig {
                     binary,
-                    args: DEFAULT_CURSOR_ACP_ARGS
-                        .iter()
-                        .map(|s| (*s).to_string())
-                        .collect(),
+                    args,
                     inherit_user_home: false,
                     isolated_home_dir: Some(isolated_home),
                     handshake_timeout: DEFAULT_ACP_CHAT_HANDSHAKE_TIMEOUT,
@@ -2614,12 +2743,32 @@ impl HostService {
                 };
                 match AcpChatProvider::cursor_local(acp_cfg) {
                     Ok(p) => {
-                        ResolvedAgentHarness::Resolved(Arc::new(p.with_mcp_bin(&self.mcp_bin)))
+                        let provider: Arc<dyn HarnessProvider> =
+                            Arc::new(p.with_mcp_bin(&self.mcp_bin));
+                        let prev = {
+                            let mut map = self
+                                .local_acp_providers
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            map.insert(
+                                cache_key,
+                                CachedLocalAcpProvider {
+                                    fingerprint,
+                                    provider: Arc::clone(&provider),
+                                },
+                            )
+                        };
+                        drop(prev);
+                        ResolvedAgentHarness::Resolved(provider)
                     }
-                    Err(err) => ResolvedAgentHarness::AuthRequired(sanitize_msg(&err.to_string())),
+                    Err(err) => {
+                        self.evict_local_acp_provider(org_id, agent.id());
+                        ResolvedAgentHarness::AuthRequired(sanitize_msg(&err.to_string()))
+                    }
                 }
             }
             (RuntimeKind::CursorCloud, MODE_CLOUD_API) => {
+                self.evict_local_acp_provider(org_id, agent.id());
                 let Some(api_key) = decrypted_secret else {
                     return ResolvedAgentHarness::AuthRequired(
                         "Cursor Cloud API key is not configured for this agent.".to_string(),
@@ -2640,20 +2789,37 @@ impl HostService {
                     Err(err) => ResolvedAgentHarness::AuthRequired(sanitize_msg(&err.to_string())),
                 }
             }
-            _ => ResolvedAgentHarness::AuthRequired(format!(
-                "Unsupported harness mode `{mode}` configured for this agent."
-            )),
+            _ => {
+                self.evict_local_acp_provider(org_id, agent.id());
+                ResolvedAgentHarness::AuthRequired(format!(
+                    "Unsupported harness mode `{mode}` configured for this agent."
+                ))
+            }
         }
     }
 
-    /// Sends `session/compact` over the tunnel if the session's agent runs on a linked remote host.
-    pub async fn evict_remote_session_for_agent(
+    /// Evicts any pooled live session for `(org_id, session_id)` on the agent's host:
+    /// - If a cached local ACP provider exists for `(org_id, agent_id)`, calls
+    ///   `provider.evict_session(org_id, session_id).await`.
+    /// - If the agent runs on a linked online remote host, sends `session/compact` over the tunnel.
+    pub async fn evict_session_for_agent(
         &self,
         owner: &OwnerService,
         org_id: &OrgId,
         agent_id: &AgentId,
         session_id: &dispatch_core::ChatSessionId,
     ) {
+        let local_provider = {
+            let map = self
+                .local_acp_providers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.get(&(org_id.clone(), agent_id.clone()))
+                .map(|entry| Arc::clone(&entry.provider))
+        };
+        if let Some(provider) = local_provider {
+            provider.evict_session(org_id, session_id).await;
+        }
         let Ok(Some(agent)) = owner.backend().get_agent(org_id, agent_id).await else {
             return;
         };
@@ -2671,6 +2837,19 @@ impl HostService {
                 )
                 .await;
         }
+    }
+
+    /// Evicts a pooled session for `(org_id, agent_id, session_id)` across cached local ACP
+    /// providers and linked remote hosts.
+    pub async fn evict_remote_session_for_agent(
+        &self,
+        owner: &OwnerService,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+        session_id: &dispatch_core::ChatSessionId,
+    ) {
+        self.evict_session_for_agent(owner, org_id, agent_id, session_id)
+            .await;
     }
 
     /// Queries available skills on a connected remote host via `skills/list` confined to
@@ -3900,5 +4079,286 @@ mod tests {
             .unwrap();
         assert_eq!(remote_cleared.name, "Gaming Rig");
         assert_eq!(remote_cleared.max_concurrent_runs, None);
+    }
+
+    #[tokio::test]
+    async fn local_acp_provider_cache_reuses_arc_and_evicts_on_config_logout_cleanup_and_session_eviction()
+     {
+        use crate::owner::backend::OwnerBackend as _;
+        use crate::runtime::{
+            ChatProviderError, ChatProviderTurnOutput, ChatProviderTurnRequest, ChatTurnEvent,
+            HarnessCapabilities, HarnessProviderDescriptor,
+        };
+        use dispatch_core::{ChatSessionId, ChatTurnId};
+        use tokio::sync::mpsc;
+
+        struct SpyLocalAcpProvider {
+            runtime_kind: RuntimeKind,
+            evicted: Arc<StdMutex<Vec<(OrgId, ChatSessionId)>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl HarnessProvider for SpyLocalAcpProvider {
+            fn runtime_kind(&self) -> RuntimeKind {
+                self.runtime_kind
+            }
+
+            fn descriptor(&self) -> HarnessProviderDescriptor {
+                HarnessProviderDescriptor {
+                    runtime_kind: self.runtime_kind,
+                    provider_id: "spy-acp".to_string(),
+                    display_name: "Spy ACP".to_string(),
+                    configured: true,
+                    models: Vec::new(),
+                    capabilities: HarnessCapabilities::default(),
+                }
+            }
+
+            async fn run_turn(
+                &self,
+                _req: ChatProviderTurnRequest,
+                _event_tx: mpsc::Sender<ChatTurnEvent>,
+            ) -> Result<ChatProviderTurnOutput, ChatProviderError> {
+                Err(ChatProviderError::Unconfigured)
+            }
+
+            async fn steer_turn(
+                &self,
+                _session_id: &ChatSessionId,
+                _turn_id: &ChatTurnId,
+                _guidance: &str,
+            ) -> Result<(), ChatProviderError> {
+                Err(ChatProviderError::TurnNotRunning)
+            }
+
+            async fn interrupt_turn(
+                &self,
+                _session_id: &ChatSessionId,
+                _turn_id: &ChatTurnId,
+                _reason: &str,
+            ) -> Result<(), ChatProviderError> {
+                Err(ChatProviderError::TurnNotRunning)
+            }
+
+            async fn evict_session(&self, org_id: &OrgId, session_id: &ChatSessionId) {
+                self.evicted
+                    .lock()
+                    .unwrap()
+                    .push((org_id.clone(), session_id.clone()));
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(InMemoryOwnerBackend::new());
+        let org_id = OrgId::new("org_local_acp_cache").unwrap();
+        backend
+            .seed_organization(Organization::new(org_id.clone(), "Cache Org", "cache-org").unwrap())
+            .await
+            .unwrap();
+        let team_id = TeamId::new("team_local_acp_cache").unwrap();
+        backend
+            .seed_team(Team::new(team_id.clone(), org_id.clone(), "Eng", "ENG").unwrap())
+            .await
+            .unwrap();
+
+        let cfg = Arc::new(ServerConfig::from_map(&HashMap::new()).unwrap());
+        let owner = OwnerService::new(backend.clone(), cfg);
+        let hosts = HostService::in_memory_default()
+            .with_data_dir(tmp.path().to_path_buf())
+            .with_allow_custom_binaries(true);
+
+        for runtime in [RuntimeKind::Antigravity, RuntimeKind::CursorCloud] {
+            let agent_id = AgentId::new(format!("agent_local_{}", runtime.as_str())).unwrap();
+            let agent = Agent::new(
+                agent_id.clone(),
+                org_id.clone(),
+                team_id.clone(),
+                "Local ACP Agent",
+                "Engineer",
+                runtime,
+            )
+            .unwrap();
+            backend.seed_agent(agent.clone()).await.unwrap();
+
+            let now = Utc::now();
+            let connected_record = |binary_path: Option<&str>| AgentHarnessAuthRecord {
+                agent_id: agent_id.clone(),
+                org_id: org_id.clone(),
+                runtime_kind: runtime,
+                mode: MODE_LOCAL_ACP.to_string(),
+                config_json: serde_json::to_value(StoredAgentHarnessConfigJson {
+                    binary_path: binary_path.map(str::to_string),
+                    ..StoredAgentHarnessConfigJson::default()
+                })
+                .unwrap(),
+                encrypted_secret_blob: None,
+                secret_nonce: None,
+                account_hint: Some("acct@example.test".to_string()),
+                last_verified_at: Some(now),
+                last_status: Some(AgentHarnessAuthStatus::Connected.as_str().to_string()),
+                last_error: None,
+                created_at: now,
+                updated_at: now,
+            };
+
+            backend
+                .upsert_agent_harness_auth(&connected_record(None))
+                .await
+                .unwrap();
+
+            // 1. Two consecutive resolves return the EXACT same Arc (preserving the warm pool).
+            let p1 = match hosts
+                .resolve_harness_provider_for_agent(&owner, &org_id, &agent)
+                .await
+            {
+                ResolvedAgentHarness::Resolved(p) => p,
+                _ => panic!("expected Resolved for {runtime:?}"),
+            };
+            let p2 = match hosts
+                .resolve_harness_provider_for_agent(&owner, &org_id, &agent)
+                .await
+            {
+                ResolvedAgentHarness::Resolved(p) => p,
+                _ => panic!("expected Resolved for {runtime:?}"),
+            };
+            assert!(
+                Arc::ptr_eq(&p1, &p2),
+                "consecutive resolves for local {runtime:?} ACP agent must reuse the same cached Arc"
+            );
+
+            // 2. Fingerprint change (e.g. custom binary path) replaces the cached provider with a new Arc.
+            let custom_bin = tmp.path().join(format!("fake-{}-bin", runtime.as_str()));
+            std::fs::write(&custom_bin, "#!/bin/sh\nexit 0\n").unwrap();
+            let custom_bin_str = custom_bin.to_string_lossy().to_string();
+            backend
+                .upsert_agent_harness_auth(&connected_record(Some(&custom_bin_str)))
+                .await
+                .unwrap();
+            let p3 = match hosts
+                .resolve_harness_provider_for_agent(&owner, &org_id, &agent)
+                .await
+            {
+                ResolvedAgentHarness::Resolved(p) => p,
+                _ => panic!("expected Resolved after binary change"),
+            };
+            assert!(
+                !Arc::ptr_eq(&p1, &p3),
+                "changing local ACP binary fingerprint must replace cached Arc"
+            );
+
+            // 3. Updating provider config via `update_agent_auth` evicts the cached provider.
+            hosts
+                .update_agent_auth(
+                    &owner,
+                    Some(org_id.as_str()),
+                    &agent_id,
+                    UpdateAgentHarnessAuthRequest {
+                        mode: Some(MODE_LOCAL_ACP.to_string()),
+                        binary_path: None,
+                        clear_binary_path: true,
+                        ..UpdateAgentHarnessAuthRequest::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(
+                !hosts
+                    .local_acp_providers
+                    .lock()
+                    .unwrap()
+                    .contains_key(&(org_id.clone(), agent_id.clone())),
+                "updating agent auth config must evict cached local ACP provider"
+            );
+
+            // Re-seed connected & populate cache again.
+            backend
+                .upsert_agent_harness_auth(&connected_record(None))
+                .await
+                .unwrap();
+            let p4 = match hosts
+                .resolve_harness_provider_for_agent(&owner, &org_id, &agent)
+                .await
+            {
+                ResolvedAgentHarness::Resolved(p) => p,
+                _ => panic!("expected Resolved after re-connect"),
+            };
+            assert!(!Arc::ptr_eq(&p3, &p4));
+
+            // 4. Logout evicts the cached local ACP provider.
+            hosts
+                .sign_out_agent_auth(&owner, Some(org_id.as_str()), &agent_id)
+                .await
+                .unwrap();
+            assert!(
+                !hosts
+                    .local_acp_providers
+                    .lock()
+                    .unwrap()
+                    .contains_key(&(org_id.clone(), agent_id.clone())),
+                "logout must evict cached local ACP provider"
+            );
+
+            // 5. Cleanup (host reassignment / runtime change / deletion) evicts the cached provider.
+            backend
+                .upsert_agent_harness_auth(&connected_record(None))
+                .await
+                .unwrap();
+            let _p5 = match hosts
+                .resolve_harness_provider_for_agent(&owner, &org_id, &agent)
+                .await
+            {
+                ResolvedAgentHarness::Resolved(p) => p,
+                _ => panic!("expected Resolved before cleanup"),
+            };
+            assert!(
+                hosts
+                    .local_acp_providers
+                    .lock()
+                    .unwrap()
+                    .contains_key(&(org_id.clone(), agent_id.clone()))
+            );
+            hosts.cleanup_agent_runtime(&agent_id).await;
+            assert!(
+                !hosts
+                    .local_acp_providers
+                    .lock()
+                    .unwrap()
+                    .contains_key(&(org_id.clone(), agent_id.clone())),
+                "cleanup_agent_runtime must evict cached local ACP provider"
+            );
+
+            // 6. `evict_session_for_agent` forwards `evict_session(org_id, session_id)` to the
+            //    cached local ACP provider.
+            let evicted_log: Arc<StdMutex<Vec<(OrgId, ChatSessionId)>>> =
+                Arc::new(StdMutex::new(Vec::new()));
+            let spy = Arc::new(SpyLocalAcpProvider {
+                runtime_kind: runtime,
+                evicted: Arc::clone(&evicted_log),
+            });
+            hosts.local_acp_providers.lock().unwrap().insert(
+                (org_id.clone(), agent_id.clone()),
+                CachedLocalAcpProvider {
+                    fingerprint: LocalAcpProviderFingerprint {
+                        runtime_kind: runtime,
+                        mode: MODE_LOCAL_ACP.to_string(),
+                        binary: default_binary_for(runtime).to_string(),
+                        args: Vec::new(),
+                        isolated_home_dir: tmp.path().to_path_buf(),
+                        mcp_bin: "dispatch-mcp".to_string(),
+                    },
+                    provider: spy,
+                },
+            );
+            let sid = ChatSessionId::new("chat_local_evict_1").unwrap();
+            hosts
+                .evict_session_for_agent(&owner, &org_id, &agent_id, &sid)
+                .await;
+            assert_eq!(
+                *evicted_log.lock().unwrap(),
+                vec![(org_id.clone(), sid)],
+                "evict_session_for_agent must invoke evict_session on cached local ACP provider"
+            );
+            hosts.evict_local_acp_provider(&org_id, &agent_id);
+        }
     }
 }

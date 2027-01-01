@@ -3191,7 +3191,7 @@ impl AcpMcpTokenFile {
         &self.path_str
     }
 
-    fn atomic_replace_bytes(&self, bytes: &[u8]) -> Result<(), ChatProviderError> {
+    fn atomic_replace_bytes_io(&self, bytes: &[u8]) -> std::io::Result<()> {
         let tmp_path = self
             .dir
             .path()
@@ -3216,30 +3216,37 @@ impl AcpMcpTokenFile {
             std::fs::rename(&tmp_path, &self.path)?;
             Ok(())
         })();
-        if let Err(err) = write_result {
+        if write_result.is_err() {
             let _ = std::fs::remove_file(&tmp_path);
-            return Err(ChatProviderError::Unavailable {
-                reason: format!("failed to update ACP MCP token file: {err}"),
-                retryable: false,
-            });
         }
-        Ok(())
+        write_result
     }
 
     fn write_token(&self, token: &str) -> Result<(), ChatProviderError> {
-        self.atomic_replace_bytes(token.as_bytes())
+        self.atomic_replace_bytes_io(token.as_bytes())
+            .map_err(|err| ChatProviderError::Unavailable {
+                reason: format!("failed to update ACP MCP token file: {err}"),
+                retryable: false,
+            })
     }
 
-    fn clear(&self) {
-        if self.atomic_replace_bytes(b"").is_err() {
-            let _ = std::fs::remove_file(&self.path);
+    /// Atomically replaces the token file with 0 bytes, falling back to `remove_file` if atomic
+    /// replacement fails. Succeeds ONLY if the token file is guaranteed empty or absent on disk.
+    fn clear(&self) -> Result<(), std::io::Error> {
+        match self.atomic_replace_bytes_io(b"") {
+            Ok(()) => Ok(()),
+            Err(_replace_err) => match std::fs::remove_file(&self.path) {
+                Ok(()) => Ok(()),
+                Err(rm_err) if rm_err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(rm_err) => Err(rm_err),
+            },
         }
     }
 }
 
 impl Drop for AcpMcpTokenFile {
     fn drop(&mut self) {
-        self.clear();
+        let _ = self.clear();
         let _ = std::fs::remove_file(&self.path);
     }
 }
@@ -3258,17 +3265,183 @@ impl ActiveAcpMcpTokenGuard {
         })
     }
 
-    fn clear_now(&mut self) {
+    /// Clears the token file and disarms the guard so [`Drop`] does not double-clear.
+    fn clear_and_disarm(mut self) -> Result<(), std::io::Error> {
         if let Some(tf) = self.token_file.take() {
-            tf.clear();
+            tf.clear()?;
         }
+        Ok(())
     }
 }
 
 impl Drop for ActiveAcpMcpTokenGuard {
     fn drop(&mut self) {
-        self.clear_now();
+        if let Some(tf) = self.token_file.take() {
+            let _ = tf.clear();
+        }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct McpCapabilityCacheKey {
+    canonical_path: PathBuf,
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+}
+
+fn resolve_mcp_executable_path(mcp_bin: &str) -> Option<PathBuf> {
+    let trimmed = mcp_bin.trim();
+    let bin = if trimmed.is_empty() {
+        "dispatch-mcp"
+    } else {
+        trimmed
+    };
+    let path = Path::new(bin);
+    if path.components().count() > 1 {
+        return path.is_file().then(|| path.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                if std::fs::metadata(&candidate)
+                    .map(|m| (m.permissions().mode() & 0o111) != 0)
+                    .unwrap_or(false)
+                {
+                    return Some(candidate);
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn probe_mcp_dynamic_token_file_blocking(mcp_bin: &str) -> bool {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<StdMutex<HashMap<McpCapabilityCacheKey, bool>>> = OnceLock::new();
+
+    let resolved_bin = {
+        let trimmed = mcp_bin.trim();
+        if trimmed.is_empty() {
+            "dispatch-mcp"
+        } else {
+            trimmed
+        }
+    };
+    let resolved_path = resolve_mcp_executable_path(resolved_bin);
+    let cache_key = resolved_path.as_ref().and_then(|path| {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let canonical_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        Some(McpCapabilityCacheKey {
+            canonical_path,
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        })
+    });
+
+    if let Some(ref key) = cache_key {
+        let map = CACHE
+            .get_or_init(|| StdMutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(&cached) = map.get(key) {
+            return cached;
+        }
+    }
+
+    let exec_target = resolved_path
+        .as_deref()
+        .unwrap_or_else(|| Path::new(resolved_bin));
+    let mut cmd = Command::new(exec_target);
+    cmd.arg("--print-capabilities")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .env_clear();
+    if let Some(path_env) = std::env::var_os("PATH") {
+        cmd.env("PATH", path_env);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+
+    let supported = match cmd.spawn() {
+        Ok(mut child) => {
+            let pgid = child.id();
+            let stdout_handle = child.stdout.take().map(|stdout| {
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = stdout.take(4096).read_to_end(&mut buf);
+                    buf
+                })
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let exit_status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Some(status),
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            let _ = signal_acp_process_group(pgid, "KILL");
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break None;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => {
+                        let _ = signal_acp_process_group(pgid, "KILL");
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                }
+            };
+            if exit_status.is_some_and(|s| s.success()) {
+                let stdout_buf = stdout_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                serde_json::from_slice::<Value>(&stdout_buf)
+                    .ok()
+                    .and_then(|v| v.get("dynamic_token_file").and_then(Value::as_bool))
+                    .unwrap_or(false)
+            } else {
+                false
+            }
+        }
+        Err(_) => false,
+    };
+
+    if let Some(key) = cache_key {
+        let mut map = CACHE
+            .get_or_init(|| StdMutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 64 {
+            map.clear();
+        }
+        map.insert(key, supported);
+    }
+
+    supported
+}
+
+async fn probe_mcp_dynamic_token_file(mcp_bin: &str) -> bool {
+    let bin = mcp_bin.to_string();
+    tokio::task::spawn_blocking(move || probe_mcp_dynamic_token_file_blocking(&bin))
+        .await
+        .unwrap_or(false)
 }
 
 struct LiveAcpSession {
@@ -3280,6 +3453,7 @@ struct LiveAcpSession {
     has_mcp: bool,
     autonomy: ChatAutonomyMode,
     mcp_fingerprint: Option<[u8; 32]>,
+    requested_model: Option<String>,
     active_model: Option<String>,
     supports_model_config_option: bool,
     active_mode: Option<String>,
@@ -3663,7 +3837,7 @@ fn build_acp_chat_client_capabilities(runtime_kind: RuntimeKind) -> Value {
 
 fn build_acp_chat_mcp_servers(
     mcp_bin: &str,
-    bridge: Option<(&McpBridgeConfig, &AcpMcpTokenFile)>,
+    bridge: Option<(&McpBridgeConfig, Option<&AcpMcpTokenFile>)>,
 ) -> Value {
     let Some((bridge, token_file)) = bridge else {
         return json!([]);
@@ -3678,10 +3852,17 @@ fn build_acp_chat_mcp_servers(
         "name": "DISPATCH_SERVER_URL",
         "value": bridge.endpoint_url,
     }));
-    env_entries.push(json!({
-        "name": "DISPATCH_WORKER_TOKEN_FILE",
-        "value": token_file.path_str(),
-    }));
+    if let Some(token_file) = token_file {
+        env_entries.push(json!({
+            "name": "DISPATCH_WORKER_TOKEN_FILE",
+            "value": token_file.path_str(),
+        }));
+    } else {
+        env_entries.push(json!({
+            "name": "DISPATCH_WORKER_TOKEN",
+            "value": bridge.worker_token.expose(),
+        }));
+    }
     let resolved_bin = {
         let trimmed = mcp_bin.trim();
         if trimmed.is_empty() {
@@ -14707,10 +14888,13 @@ pub struct AcpChatProvider {
     config: Option<AcpHarnessConfig>,
     transport: Option<Arc<dyn AcpChatTransport>>,
     mcp_bin: String,
+    probe_mcp_capabilities: bool,
     models: Vec<String>,
     active_cancels: ActiveReasonCancels,
     active_steers: ActiveAcpSteers,
     live_sessions: LiveAcpSessionPool,
+    sweep_task_active: Arc<AtomicBool>,
+    sweep_shutdown: Arc<tokio::sync::Notify>,
     max_live_sessions: usize,
     live_session_idle_ttl: Duration,
     steer_cancel_timeout: Duration,
@@ -14784,10 +14968,13 @@ impl AcpChatProvider {
             config: None,
             transport: None,
             mcp_bin: "dispatch-mcp".to_string(),
+            probe_mcp_capabilities: false,
             models,
             active_cancels: Arc::new(StdMutex::new(HashMap::new())),
             active_steers: Arc::new(StdMutex::new(HashMap::new())),
             live_sessions: Arc::new(StdMutex::new(HashMap::new())),
+            sweep_task_active: Arc::new(AtomicBool::new(false)),
+            sweep_shutdown: Arc::new(tokio::sync::Notify::new()),
             max_live_sessions: DEFAULT_MAX_LIVE_ACP_SESSIONS,
             live_session_idle_ttl: DEFAULT_LIVE_ACP_SESSION_IDLE_TTL,
             steer_cancel_timeout: DEFAULT_ACP_STEER_CANCEL_TIMEOUT,
@@ -14810,7 +14997,9 @@ impl AcpChatProvider {
         let transport: Arc<dyn AcpChatTransport> = Arc::new(
             StdAcpChatTransport::with_diagnostic_label(config.clone(), diagnostic_label),
         );
-        Ok(Self::with_transport(runtime_kind, config, transport))
+        let mut provider = Self::with_transport(runtime_kind, config, transport);
+        provider.probe_mcp_capabilities = true;
+        Ok(provider)
     }
 
     /// Constructs a configured [`AcpChatProvider`] backed by a custom [`AcpChatTransport`]
@@ -14831,10 +15020,13 @@ impl AcpChatProvider {
             config: Some(config),
             transport: Some(transport),
             mcp_bin: "dispatch-mcp".to_string(),
+            probe_mcp_capabilities: false,
             models,
             active_cancels: Arc::new(StdMutex::new(HashMap::new())),
             active_steers: Arc::new(StdMutex::new(HashMap::new())),
             live_sessions: Arc::new(StdMutex::new(HashMap::new())),
+            sweep_task_active: Arc::new(AtomicBool::new(false)),
+            sweep_shutdown: Arc::new(tokio::sync::Notify::new()),
             max_live_sessions: DEFAULT_MAX_LIVE_ACP_SESSIONS,
             live_session_idle_ttl: DEFAULT_LIVE_ACP_SESSION_IDLE_TTL,
             steer_cancel_timeout: DEFAULT_ACP_STEER_CANCEL_TIMEOUT,
@@ -14900,6 +15092,100 @@ impl AcpChatProvider {
     fn with_steer_cancel_timeout(mut self, timeout: Duration) -> Self {
         self.steer_cancel_timeout = timeout;
         self
+    }
+
+    /// Enables or disables live `dispatch-mcp --print-capabilities` probing in tests.
+    #[cfg(test)]
+    fn with_mcp_capability_probing(mut self, enabled: bool) -> Self {
+        self.probe_mcp_capabilities = enabled;
+        self
+    }
+
+    /// Spawns a single lightweight background sweep task (holding only a [`std::sync::Weak`]
+    /// reference to [`Self::live_sessions`]) so idle pooled ACP processes expire and terminate
+    /// independently of subsequent turns without keeping [`AcpChatProvider`] alive after drop.
+    fn ensure_idle_sweep_scheduled(&self) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        if self
+            .sweep_task_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let weak_pool = Arc::downgrade(&self.live_sessions);
+        let active_flag = Arc::clone(&self.sweep_task_active);
+        let shutdown = Arc::clone(&self.sweep_shutdown);
+        let idle_ttl = self.live_session_idle_ttl;
+        let slack = idle_ttl.min(Duration::from_millis(25));
+        tokio::spawn(async move {
+            loop {
+                let next_wait = {
+                    let Some(pool_arc) = weak_pool.upgrade() else {
+                        active_flag.store(false, Ordering::Release);
+                        return;
+                    };
+                    let now = Instant::now();
+                    let (evicted, earliest_expiry) = {
+                        let mut pool = pool_arc.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut expired_keys = Vec::new();
+                        let mut earliest: Option<Duration> = None;
+                        for (k, v) in pool.iter() {
+                            let elapsed = now.saturating_duration_since(v.last_used);
+                            if !v.conn.is_alive() || elapsed >= idle_ttl {
+                                expired_keys.push(k.clone());
+                            } else {
+                                let rem = idle_ttl.saturating_sub(elapsed);
+                                earliest = Some(match earliest {
+                                    Some(prev) => prev.min(rem),
+                                    None => rem,
+                                });
+                            }
+                        }
+                        let mut evicted = Vec::with_capacity(expired_keys.len());
+                        for k in expired_keys {
+                            if let Some(s) = pool.remove(&k) {
+                                evicted.push(s);
+                            }
+                        }
+                        (evicted, earliest)
+                    };
+                    for mut stale in evicted {
+                        stale.conn.terminate().await;
+                    }
+                    earliest_expiry
+                };
+
+                match next_wait {
+                    Some(rem) => {
+                        let wait = rem.saturating_add(slack);
+                        tokio::select! {
+                            _ = tokio::time::sleep(wait) => {}
+                            _ = shutdown.notified() => {}
+                        }
+                    }
+                    None => {
+                        active_flag.store(false, Ordering::Release);
+                        let needs_rearm = weak_pool.upgrade().is_some_and(|pool_arc| {
+                            !pool_arc
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .is_empty()
+                        });
+                        if needs_rearm
+                            && active_flag
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                        {
+                            continue;
+                        }
+                        return;
+                    }
+                }
+            }
+        });
     }
 
     /// Evicts expired or dead entries from the live session pool, optionally extracting `take_key`.
@@ -14975,6 +15261,7 @@ impl AcpChatProvider {
         for mut stale in evicted {
             stale.conn.terminate().await;
         }
+        self.ensure_idle_sweep_scheduled();
     }
 
     /// Honest capabilities reflecting persistent streaming ACP v1 stdio execution.
@@ -15051,6 +15338,8 @@ impl HarnessProvider for AcpChatProvider {
         } else {
             req.mcp_bridge.as_ref()
         };
+        let is_comms_room_scoped_turn =
+            req.mcp_bridge.as_ref().is_some_and(|b| b.comms_room_scoped);
         let expected_comms_room_id =
             effective_mcp_bridge.and_then(comms_room_scoped_bridge_room_id);
         let is_comms_room_scoped_mcp = expected_comms_room_id.is_some();
@@ -15065,6 +15354,26 @@ impl HarnessProvider for AcpChatProvider {
                     )));
         let desired_has_mcp = effective_mcp_bridge.is_some();
         let current_mcp_fp = fingerprint_mcp_bridge(&self.mcp_bin, effective_mcp_bridge);
+        let requested_model = req
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mcp_supports_dynamic_token_file = if desired_has_mcp {
+            if self.probe_mcp_capabilities {
+                probe_mcp_dynamic_token_file(&self.mcp_bin).await
+            } else {
+                true
+            }
+        } else {
+            true
+        };
+        if desired_has_mcp && !mcp_supports_dynamic_token_file {
+            tracing::warn!(
+                provider = self.diagnostic_label,
+                "dispatch-mcp does not advertise dynamic_token_file capability; falling back to static DISPATCH_WORKER_TOKEN without warm pooling"
+            );
+        }
 
         // Validate whether an existing handle is eligible for resume (`cwd`, `has_mcp`, and
         // `autonomy` must all match fail-closed so PlanReadOnly and AutoEdit/ApprovalRequired
@@ -15106,8 +15415,11 @@ impl HarnessProvider for AcpChatProvider {
                     && existing.has_mcp == desired_has_mcp
                     && existing.autonomy == req.effective_autonomy
                     && existing.mcp_fingerprint == current_mcp_fp
+                    && !(existing.requested_model.is_some() && requested_model.is_none())
                     && existing.conn.is_alive()
-                    && (!desired_has_mcp || existing.mcp_token_file.is_some()) =>
+                    && (!desired_has_mcp
+                        || (mcp_supports_dynamic_token_file
+                            && existing.mcp_token_file.is_some())) =>
             {
                 let token_guard = if let Some(bridge) = effective_mcp_bridge {
                     let tf = existing
@@ -15133,7 +15445,9 @@ impl HarnessProvider for AcpChatProvider {
                 if let Some(mut stale) = other {
                     stale.conn.terminate().await;
                 }
-                let (mcp_token_file, token_guard) = if let Some(bridge) = effective_mcp_bridge {
+                let (mcp_token_file, token_guard) = if let Some(bridge) = effective_mcp_bridge
+                    && mcp_supports_dynamic_token_file
+                {
                     let tf = Arc::new(AcpMcpTokenFile::create()?);
                     let guard =
                         ActiveAcpMcpTokenGuard::arm(Arc::clone(&tf), bridge.worker_token.expose())?;
@@ -15241,7 +15555,7 @@ impl HarnessProvider for AcpChatProvider {
                 next_rpc_id += 1;
                 let mcp_servers = build_acp_chat_mcp_servers(
                     &self.mcp_bin,
-                    effective_mcp_bridge.zip(mcp_token_file.as_deref()),
+                    effective_mcp_bridge.map(|b| (b, mcp_token_file.as_deref())),
                 );
                 let (acp_session_id, session_res, resumed) =
                     if agent_supports_load_session && let Some(prev_sid) = candidate_session_id {
@@ -15360,6 +15674,7 @@ impl HarnessProvider for AcpChatProvider {
                         has_mcp: desired_has_mcp,
                         autonomy: req.effective_autonomy,
                         mcp_fingerprint: current_mcp_fp,
+                        requested_model: None,
                         active_model,
                         supports_model_config_option,
                         active_mode,
@@ -15385,11 +15700,6 @@ impl HarnessProvider for AcpChatProvider {
         //     - For other ACP harnesses (e.g. Antigravity), call `session/set_model` with fallback
         //       to `session/set_config_option`. Fail closed if rejected so Dispatch NEVER silently
         //       runs `auto` while reporting the requested model.
-        let requested_model = req
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
         if let Some(requested) = requested_model
             && live.active_model.as_deref() != Some(requested)
         {
@@ -15961,6 +16271,9 @@ impl HarnessProvider for AcpChatProvider {
                     }
                 }
             }
+        }
+        if let Some(requested) = requested_model {
+            live.requested_model = Some(requested.to_string());
         }
 
         // 2c. Synchronize native ACP session mode with effective autonomy:
@@ -17769,11 +18082,31 @@ impl HarnessProvider for AcpChatProvider {
                         });
                         // Wipe the per-turn MCP token file to 0 bytes BEFORE returning the live
                         // process to the pool so idle `dispatch-mcp` processes never hold valid
-                        // credentials on disk between turns.
-                        if let Some(guard) = active_mcp_token_guard.as_mut() {
-                            guard.clear_now();
-                        }
-                        if !had_steer_cancel && live.conn.is_alive() {
+                        // credentials on disk between turns. Fail closed: if wiping fails, never
+                        // return the session to the pool and terminate it immediately.
+                        let token_cleared_ok = if let Some(guard) = active_mcp_token_guard.take() {
+                            match guard.clear_and_disarm() {
+                                Ok(()) => true,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        provider = self.diagnostic_label,
+                                        error_kind = ?err.kind(),
+                                        "failed to clear ACP MCP token file after turn; terminating session instead of pooling"
+                                    );
+                                    false
+                                }
+                            }
+                        } else {
+                            true
+                        };
+                        let can_pool = token_cleared_ok
+                            && !had_steer_cancel
+                            && !is_comms_room_scoped_turn
+                            && (!desired_has_mcp
+                                || (mcp_supports_dynamic_token_file
+                                    && live.mcp_token_file.is_some()))
+                            && live.conn.is_alive();
+                        if can_pool {
                             self.return_to_pool(session_pool_key, live).await;
                         } else {
                             live.conn.terminate().await;
@@ -18030,6 +18363,7 @@ impl Drop for AcpChatProvider {
             pool.drain().map(|(_, s)| s).collect()
         };
         drop(sessions);
+        self.sweep_shutdown.notify_waiters();
     }
 }
 
@@ -31419,10 +31753,9 @@ done
             seen_active_token.lock().unwrap().as_deref(),
             Some("tok_room_scoped_keep")
         );
-        assert_eq!(
-            std::fs::read(token_file_path).expect("cleared room token file"),
-            b"",
-            "room-scoped token file must be wiped to 0 bytes after turn completes"
+        assert!(
+            !Path::new(token_file_path).exists(),
+            "non-pooled room-scoped token file must be cleaned up immediately after turn completes"
         );
         assert!(
             env_entries
@@ -50908,26 +51241,25 @@ done
             Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
         );
 
-        let make_room_bridge = |tok: &str, room_id: &str| {
-            let mut b = McpBridgeConfig::new("http://127.0.0.1:8080", RuntimeSecret::new(tok))
-                .with_comms_room_scoped(true);
+        let make_chat_bridge = |tok: &str, scope_id: &str| {
+            let mut b = McpBridgeConfig::new("http://127.0.0.1:8080", RuntimeSecret::new(tok));
             b.extra_env
-                .insert("DISPATCH_COMMS_ROOM_ID".to_string(), room_id.to_string());
+                .insert("DISPATCH_CHAT_SESSION_ID".to_string(), scope_id.to_string());
             b
         };
 
-        // 1. Baseline MCP-attached turn (cwd=/tmp/wt-alpha, ApprovalRequired, room_1).
+        // 1. Baseline MCP-attached turn (cwd=/tmp/wt-alpha, ApprovalRequired, chat_scope_1).
         let mut req1 = sample_turn_request("t_ev_1", 1, ChatAutonomyMode::ApprovalRequired);
-        req1.mcp_bridge = Some(make_room_bridge("dsp_wrk_ev_1", "room_1"));
+        req1.mcp_bridge = Some(make_chat_bridge("dsp_wrk_ev_1", "chat_scope_1"));
         let (tx, _rx) = mpsc::channel(8);
         let out1 = provider.run_turn(req1, tx).await.unwrap();
         let dir1 = captured_token_dirs.lock().unwrap()[0].clone().unwrap();
         assert!(dir1.exists());
 
-        // 2. Change `extra_env` (`DISPATCH_COMMS_ROOM_ID`: room_1 -> room_2) => evict + respawn!
+        // 2. Change `extra_env` (`DISPATCH_CHAT_SESSION_ID`: chat_scope_1 -> chat_scope_2) => evict + respawn!
         let mut req2 = sample_turn_request("t_ev_2", 2, ChatAutonomyMode::ApprovalRequired);
         req2.existing_handle = out1.new_handle.clone();
-        req2.mcp_bridge = Some(make_room_bridge("dsp_wrk_ev_2", "room_2"));
+        req2.mcp_bridge = Some(make_chat_bridge("dsp_wrk_ev_2", "chat_scope_2"));
         let (tx, _rx) = mpsc::channel(8);
         let out2 = provider.run_turn(req2, tx).await.unwrap();
         assert_eq!(transport.connect_cwds().len(), 2);
@@ -50941,7 +51273,7 @@ done
         let mut req3 = sample_turn_request("t_ev_3", 3, ChatAutonomyMode::ApprovalRequired);
         req3.existing_handle = out2.new_handle.clone();
         req3.working_directory = Some("/tmp/wt-beta".to_string());
-        req3.mcp_bridge = Some(make_room_bridge("dsp_wrk_ev_3", "room_2"));
+        req3.mcp_bridge = Some(make_chat_bridge("dsp_wrk_ev_3", "chat_scope_2"));
         let (tx, _rx) = mpsc::channel(8);
         let out3 = provider.run_turn(req3, tx).await.unwrap();
         assert_eq!(transport.connect_cwds().len(), 3);
@@ -50951,7 +51283,7 @@ done
         let mut req4 = sample_turn_request("t_ev_4", 4, ChatAutonomyMode::AutoEdit);
         req4.existing_handle = out3.new_handle.clone();
         req4.working_directory = Some("/tmp/wt-beta".to_string());
-        req4.mcp_bridge = Some(make_room_bridge("dsp_wrk_ev_4", "room_2"));
+        req4.mcp_bridge = Some(make_chat_bridge("dsp_wrk_ev_4", "chat_scope_2"));
         let (tx, _rx) = mpsc::channel(8);
         let out4 = provider.run_turn(req4, tx).await.unwrap();
         assert_eq!(transport.connect_cwds().len(), 4);
@@ -50971,7 +51303,7 @@ done
         let mut req6 = sample_turn_request("t_ev_6", 6, ChatAutonomyMode::AutoEdit);
         req6.existing_handle = out5.new_handle.clone();
         req6.working_directory = Some("/tmp/wt-beta".to_string());
-        req6.mcp_bridge = Some(make_room_bridge("dsp_wrk_ev_6", "room_2"));
+        req6.mcp_bridge = Some(make_chat_bridge("dsp_wrk_ev_6", "chat_scope_2"));
         let (tx, _rx) = mpsc::channel(8);
         let _out6 = provider.run_turn(req6, tx).await.unwrap();
         assert_eq!(transport.connect_cwds().len(), 6);
@@ -51223,5 +51555,601 @@ done
             !dirs[1].exists(),
             "dropping AcpChatProvider must remove pooled session B token directory"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_warm_mcp_pool_fails_closed_and_terminates_when_token_clear_fails() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        let token_dir_slot: Arc<StdMutex<Option<PathBuf>>> = Arc::new(StdMutex::new(None));
+        let td = Arc::clone(&token_dir_slot);
+
+        transport.push_connection(move |_wd, mut rx, tx, _alive| {
+            let td = Arc::clone(&td);
+            async move {
+                let init = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
+                    .await
+                    .unwrap();
+                let snew = rx.recv().await.unwrap();
+                let tf = PathBuf::from(
+                    snew["params"]["mcpServers"][0]["env"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|e| e["name"] == "DISPATCH_WORKER_TOKEN_FILE")
+                        .unwrap()["value"]
+                        .as_str()
+                        .unwrap(),
+                );
+                let dir = tf.parent().unwrap().to_path_buf();
+                *td.lock().unwrap() = Some(dir.clone());
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": snew["id"],
+                    "result": { "sessionId": "acp_clear_fail" }
+                }))
+                .await
+                .unwrap();
+
+                let prompt = rx.recv().await.unwrap();
+                // Make the token directory read-only (`0o500`) mid-turn so both atomic rename
+                // replacement AND `remove_file` fail when `clear_and_disarm` runs on turn end.
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500))
+                    .expect("chmod 0o500 token dir");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn", "text": "completed with unwritable dir" }
+                }))
+                .await
+                .unwrap();
+                let _ = rx.recv().await;
+            }
+        });
+
+        let provider = AcpChatProvider::antigravity_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        );
+
+        let mut req = sample_turn_request("t_clear_fail", 1, ChatAutonomyMode::ApprovalRequired);
+        req.mcp_bridge = Some(McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("dsp_wrk_clear_fail"),
+        ));
+        let (tx, _rx) = mpsc::channel(8);
+        let out = provider
+            .run_turn(req, tx)
+            .await
+            .expect("turn output still returns cleanly");
+        assert_eq!(
+            out.final_text.as_deref(),
+            Some("completed with unwritable dir")
+        );
+
+        // Restore `0o700` and remove the leftover directory cleanly regardless of assertions.
+        if let Some(dir) = token_dir_slot.lock().unwrap().clone() {
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        assert_eq!(
+            transport.terminated_flags(),
+            vec![true],
+            "session whose token file failed to clear must be terminated immediately"
+        );
+        assert!(
+            provider.live_sessions.lock().unwrap().is_empty(),
+            "uncleared session must NEVER be returned to live_sessions"
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_warm_pool_invalidates_session_when_clearing_explicit_model_back_to_default() {
+        for runtime in [RuntimeKind::Antigravity, RuntimeKind::CursorCloud] {
+            let transport = Arc::new(ScriptedAcpTransport::new());
+            let set_model_calls: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+
+            // Connection 1: serves turn 1 (`model-a`) and warm-reused turn 2 (`model-b`).
+            let sm1 = Arc::clone(&set_model_calls);
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let sm1 = Arc::clone(&sm1);
+                async move {
+                    let init = rx.recv().await.unwrap();
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": init["id"],
+                        "result": { "protocolVersion": 1 }
+                    }))
+                    .await
+                    .unwrap();
+
+                    let snew = rx.recv().await.unwrap();
+                    assert_eq!(snew["method"], "session/new");
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": snew["id"],
+                        "result": {
+                            "sessionId": "acp_model_sess",
+                            "models": { "currentModelId": "default-model" }
+                        }
+                    }))
+                    .await
+                    .unwrap();
+
+                    // Turn 1 sets `model-a`.
+                    let set1 = rx.recv().await.unwrap();
+                    let val1 = set1["params"]["modelId"]
+                        .as_str()
+                        .or_else(|| set1["params"]["value"].as_str())
+                        .expect("model-a value")
+                        .to_string();
+                    assert_eq!(val1, "model-a");
+                    sm1.lock().unwrap().push(val1);
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": set1["id"],
+                        "result": { "models": { "currentModelId": "model-a" } }
+                    }))
+                    .await
+                    .unwrap();
+
+                    let p1 = rx.recv().await.unwrap();
+                    assert_eq!(p1["method"], "session/prompt");
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": p1["id"],
+                        "result": { "stopReason": "end_turn", "text": "reply a" }
+                    }))
+                    .await
+                    .unwrap();
+
+                    // Turn 2 warm-reuses conn 1 and switches to `model-b`.
+                    let set2 = rx.recv().await.unwrap();
+                    let val2 = set2["params"]["modelId"]
+                        .as_str()
+                        .or_else(|| set2["params"]["value"].as_str())
+                        .expect("model-b value")
+                        .to_string();
+                    assert_eq!(val2, "model-b");
+                    sm1.lock().unwrap().push(val2);
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": set2["id"],
+                        "result": { "models": { "currentModelId": "model-b" } }
+                    }))
+                    .await
+                    .unwrap();
+
+                    let p2 = rx.recv().await.unwrap();
+                    assert_eq!(p2["method"], "session/prompt");
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": p2["id"],
+                        "result": { "stopReason": "end_turn", "text": "reply b" }
+                    }))
+                    .await
+                    .unwrap();
+
+                    let _ = rx.recv().await;
+                }
+            });
+
+            // Connection 2: fresh process spawned when clearing model (`Some("model-b")` -> `None`).
+            transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+                let init = rx.recv().await.unwrap();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": init["id"],
+                    "result": { "protocolVersion": 1 }
+                }))
+                .await
+                .unwrap();
+
+                let sload = rx.recv().await.unwrap();
+                assert_eq!(sload["method"], "session/load");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": sload["id"],
+                    "result": {
+                        "sessionId": "acp_model_sess",
+                        "models": { "currentModelId": "default-model" }
+                    }
+                }))
+                .await
+                .unwrap();
+
+                // No set_model / set_config_option must be sent when model is cleared to None!
+                let p3 = rx.recv().await.unwrap();
+                assert_eq!(
+                    p3["method"], "session/prompt",
+                    "clearing model must go straight to session/prompt on fresh default-model process"
+                );
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": p3["id"],
+                    "result": { "stopReason": "end_turn", "text": "reply default" }
+                }))
+                .await
+                .unwrap();
+                let _ = rx.recv().await;
+            });
+
+            let provider = AcpChatProvider::with_transport(
+                runtime,
+                AcpHarnessConfig::default(),
+                Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+            );
+
+            // Turn 1: explicit `model-a`.
+            let mut req1 = sample_turn_request("t_mod_1", 1, ChatAutonomyMode::ApprovalRequired);
+            req1.model = Some("model-a".to_string());
+            let (tx1, _rx1) = mpsc::channel(8);
+            let out1 = provider.run_turn(req1, tx1).await.expect("turn 1");
+            assert_eq!(out1.model.as_deref(), Some("model-a"));
+            assert_eq!(transport.connect_cwds().len(), 1);
+
+            // Turn 2: explicit `model-b` reuses pooled conn 1 and updates `requested_model`.
+            let mut req2 = sample_turn_request("t_mod_2", 2, ChatAutonomyMode::ApprovalRequired);
+            req2.existing_handle = out1.new_handle.clone();
+            req2.model = Some("model-b".to_string());
+            let (tx2, _rx2) = mpsc::channel(8);
+            let out2 = provider.run_turn(req2, tx2).await.expect("turn 2");
+            assert_eq!(out2.model.as_deref(), Some("model-b"));
+            assert_eq!(
+                transport.connect_cwds().len(),
+                1,
+                "Some(model-a) -> Some(model-b) should warm-reuse the pooled process"
+            );
+            assert_eq!(transport.terminated_flags(), vec![false]);
+
+            // Turn 3: `model: None` (clear_model) MUST invalidate conn 1 and spawn fresh conn 2!
+            let mut req3 = sample_turn_request("t_mod_3", 3, ChatAutonomyMode::ApprovalRequired);
+            req3.existing_handle = out2.new_handle.clone();
+            req3.model = None;
+            let (tx3, _rx3) = mpsc::channel(8);
+            let out3 = provider.run_turn(req3, tx3).await.expect("turn 3");
+            assert_eq!(
+                out3.model.as_deref(),
+                Some("default-model"),
+                "clearing model must revert to harness default instead of staying stuck on model-b"
+            );
+            assert_eq!(
+                transport.connect_cwds().len(),
+                2,
+                "Some(model) -> None must invalidate pooled process and spawn fresh"
+            );
+            assert_eq!(transport.terminated_flags(), vec![true, false]);
+            assert_eq!(
+                *set_model_calls.lock().unwrap(),
+                vec!["model-a".to_string(), "model-b".to_string()]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_comms_room_scoped_turn_terminates_immediately_without_pooling() {
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        let token_dir_slot: Arc<StdMutex<Option<PathBuf>>> = Arc::new(StdMutex::new(None));
+        let td = Arc::clone(&token_dir_slot);
+
+        transport.push_connection(move |_wd, mut rx, tx, _alive| {
+            let td = Arc::clone(&td);
+            async move {
+                let init = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
+                    .await
+                    .unwrap();
+                let snew = rx.recv().await.unwrap();
+                let tf = PathBuf::from(
+                    snew["params"]["mcpServers"][0]["env"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|e| e["name"] == "DISPATCH_WORKER_TOKEN_FILE")
+                        .unwrap()["value"]
+                        .as_str()
+                        .unwrap(),
+                );
+                *td.lock().unwrap() = Some(tf.parent().unwrap().to_path_buf());
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": snew["id"],
+                    "result": { "sessionId": "acp_comms_ephemeral" }
+                }))
+                .await
+                .unwrap();
+                let prompt = rx.recv().await.unwrap();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn", "text": "room message posted" }
+                }))
+                .await
+                .unwrap();
+                let _ = rx.recv().await;
+            }
+        });
+
+        let provider = AcpChatProvider::antigravity_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        );
+
+        let mut req = sample_turn_request("t_comms_1", 1, ChatAutonomyMode::PlanReadOnly);
+        req.working_directory = None;
+        let mut bridge = McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("dsp_wrk_comms_1"),
+        )
+        .with_comms_room_scoped(true);
+        bridge.extra_env.insert(
+            "DISPATCH_COMMS_ROOM_ID".to_string(),
+            "room_ephem".to_string(),
+        );
+        req.mcp_bridge = Some(bridge);
+
+        let (tx, _rx) = mpsc::channel(8);
+        let out = provider.run_turn(req, tx).await.expect("comms turn ok");
+        assert_eq!(out.final_text.as_deref(), Some("room message posted"));
+        assert_eq!(
+            transport.terminated_flags(),
+            vec![true],
+            "non-resumable comms_room_scoped turn must terminate immediately instead of pooling"
+        );
+        assert!(
+            provider.live_sessions.lock().unwrap().is_empty(),
+            "comms_room_scoped turn must never park a child in live_sessions"
+        );
+        let dir = token_dir_slot.lock().unwrap().clone().unwrap();
+        assert!(
+            !dir.exists(),
+            "comms_room_scoped token dir must be removed immediately when turn terminates"
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_warm_pool_idle_ttl_expires_and_terminates_without_subsequent_turn() {
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        let token_dir_slot: Arc<StdMutex<Option<PathBuf>>> = Arc::new(StdMutex::new(None));
+        let td = Arc::clone(&token_dir_slot);
+
+        transport.push_connection(move |_wd, mut rx, tx, _alive| {
+            let td = Arc::clone(&td);
+            async move {
+                let init = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
+                    .await
+                    .unwrap();
+                let snew = rx.recv().await.unwrap();
+                let tf = PathBuf::from(
+                    snew["params"]["mcpServers"][0]["env"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|e| e["name"] == "DISPATCH_WORKER_TOKEN_FILE")
+                        .unwrap()["value"]
+                        .as_str()
+                        .unwrap(),
+                );
+                *td.lock().unwrap() = Some(tf.parent().unwrap().to_path_buf());
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": snew["id"],
+                    "result": { "sessionId": "acp_ttl_sess" }
+                }))
+                .await
+                .unwrap();
+                let prompt = rx.recv().await.unwrap();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn", "text": "parked for ttl" }
+                }))
+                .await
+                .unwrap();
+                let _ = rx.recv().await;
+            }
+        });
+
+        let provider = AcpChatProvider::antigravity_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        )
+        .with_pool_limits(4, Duration::from_millis(60));
+
+        let mut req = sample_turn_request("t_ttl_1", 1, ChatAutonomyMode::ApprovalRequired);
+        req.mcp_bridge = Some(McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("dsp_wrk_ttl_1"),
+        ));
+        let (tx, _rx) = mpsc::channel(8);
+        provider.run_turn(req, tx).await.expect("turn ok");
+
+        // Immediately after turn 1, session is warm-pooled and alive.
+        assert_eq!(transport.terminated_flags(), vec![false]);
+        assert_eq!(provider.live_sessions.lock().unwrap().len(), 1);
+        let dir = token_dir_slot.lock().unwrap().clone().unwrap();
+        assert!(dir.exists());
+
+        // Without calling `run_turn` again, the background idle-TTL sweeper must expire and
+        // terminate the pooled child and clean up its token directory.
+        let mut expired = false;
+        for _ in 0..40 {
+            if transport.terminated_flags() == vec![true]
+                && provider.live_sessions.lock().unwrap().is_empty()
+            {
+                expired = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            expired,
+            "pooled session must expire and terminate automatically after idle TTL without another turn"
+        );
+        assert!(
+            !dir.exists(),
+            "expired session token dir must be cleaned up automatically"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_mcp_capability_probe_falls_back_to_static_token_for_legacy_binary_and_pools_for_capable_wrapper()
+     {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let bin_dir = tempfile::tempdir().expect("tempdir for fake mcp binaries");
+
+        // 1. Legacy `dispatch-mcp` script: exits non-zero on `--print-capabilities` (just like
+        //    older `dispatch-mcp` when `DISPATCH_WORKER_TOKEN` is unset).
+        let legacy_bin = bin_dir.path().join("dispatch-mcp-legacy");
+        std::fs::write(&legacy_bin, "#!/usr/bin/env bash\nexit 1\n").unwrap();
+        std::fs::set_permissions(&legacy_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let transport_legacy = Arc::new(ScriptedAcpTransport::new());
+        transport_legacy.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.unwrap();
+            tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
+                .await
+                .unwrap();
+            let snew = rx.recv().await.unwrap();
+            let mcp_env = snew["params"]["mcpServers"][0]["env"]
+                .as_array()
+                .expect("mcp env");
+            assert!(
+                !mcp_env
+                    .iter()
+                    .any(|e| e["name"] == "DISPATCH_WORKER_TOKEN_FILE"),
+                "legacy mcp_bin must NOT receive DISPATCH_WORKER_TOKEN_FILE"
+            );
+            assert_eq!(
+                mcp_env
+                    .iter()
+                    .find(|e| e["name"] == "DISPATCH_WORKER_TOKEN")
+                    .and_then(|e| e["value"].as_str()),
+                Some("dsp_wrk_legacy_static"),
+                "legacy mcp_bin must receive static DISPATCH_WORKER_TOKEN fallback"
+            );
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": snew["id"],
+                "result": { "sessionId": "acp_legacy_mcp" }
+            }))
+            .await
+            .unwrap();
+            let prompt = rx.recv().await.unwrap();
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn", "text": "legacy fallback ok" }
+            }))
+            .await
+            .unwrap();
+            let _ = rx.recv().await;
+        });
+
+        let legacy_provider = AcpChatProvider::antigravity_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport_legacy) as Arc<dyn AcpChatTransport>,
+        )
+        .with_mcp_bin(legacy_bin.to_string_lossy().to_string())
+        .with_mcp_capability_probing(true);
+
+        let mut req_legacy = sample_turn_request("t_leg_1", 1, ChatAutonomyMode::ApprovalRequired);
+        req_legacy.mcp_bridge = Some(McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("dsp_wrk_legacy_static"),
+        ));
+        let (tx, _rx) = mpsc::channel(8);
+        let out_legacy = legacy_provider
+            .run_turn(req_legacy, tx)
+            .await
+            .expect("legacy turn ok");
+        assert_eq!(out_legacy.final_text.as_deref(), Some("legacy fallback ok"));
+        assert_eq!(
+            transport_legacy.terminated_flags(),
+            vec![true],
+            "legacy static-token MCP session must terminate at turn end instead of pooling"
+        );
+        assert!(legacy_provider.live_sessions.lock().unwrap().is_empty());
+
+        // 2. Modern wrapper script (`#!/usr/bin/env bash`): verifies no worker token env leaked
+        //    during probe and emits `{"dynamic_token_file":true}`.
+        let modern_bin = bin_dir.path().join("dispatch-mcp-modern");
+        std::fs::write(
+            &modern_bin,
+            "#!/usr/bin/env bash\nif [ -n \"${DISPATCH_WORKER_TOKEN:-}\" ]; then exit 2; fi\nif [ \"$1\" = \"--print-capabilities\" ]; then printf '{\"dynamic_token_file\":true}\\n'; exit 0; fi\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&modern_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let transport_modern = Arc::new(ScriptedAcpTransport::new());
+        transport_modern.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.unwrap();
+            tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
+                .await
+                .unwrap();
+            let snew = rx.recv().await.unwrap();
+            let mcp_env = snew["params"]["mcpServers"][0]["env"]
+                .as_array()
+                .expect("mcp env");
+            assert!(
+                mcp_env
+                    .iter()
+                    .any(|e| e["name"] == "DISPATCH_WORKER_TOKEN_FILE"),
+                "modern mcp_bin wrapper must receive DISPATCH_WORKER_TOKEN_FILE"
+            );
+            assert!(
+                !mcp_env.iter().any(|e| e["name"] == "DISPATCH_WORKER_TOKEN"),
+                "modern mcp_bin wrapper must NOT receive static DISPATCH_WORKER_TOKEN"
+            );
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": snew["id"],
+                "result": { "sessionId": "acp_modern_mcp" }
+            }))
+            .await
+            .unwrap();
+            let prompt = rx.recv().await.unwrap();
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn", "text": "modern pooled ok" }
+            }))
+            .await
+            .unwrap();
+            let _ = rx.recv().await;
+        });
+
+        let modern_provider = AcpChatProvider::antigravity_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport_modern) as Arc<dyn AcpChatTransport>,
+        )
+        .with_mcp_bin(modern_bin.to_string_lossy().to_string())
+        .with_mcp_capability_probing(true);
+
+        let mut req_modern =
+            sample_turn_request("t_mod_cap_1", 1, ChatAutonomyMode::ApprovalRequired);
+        req_modern.mcp_bridge = Some(McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("dsp_wrk_modern_dyn"),
+        ));
+        let (tx, _rx) = mpsc::channel(8);
+        let out_modern = modern_provider
+            .run_turn(req_modern, tx)
+            .await
+            .expect("modern turn ok");
+        assert_eq!(out_modern.final_text.as_deref(), Some("modern pooled ok"));
+        assert_eq!(
+            transport_modern.terminated_flags(),
+            vec![false],
+            "capable mcp_bin session must stay warm-pooled"
+        );
+        assert_eq!(modern_provider.live_sessions.lock().unwrap().len(), 1);
     }
 }

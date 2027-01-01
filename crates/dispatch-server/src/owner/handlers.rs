@@ -967,6 +967,10 @@ pub async fn update_agent_config(
         } else {
             state.hosts.cleanup_agent_runtime(&agent_id).await;
         }
+    } else if dispatch_core::AgentStatus::from(response.status)
+        == dispatch_core::AgentStatus::Disabled
+    {
+        state.hosts.evict_local_acp_providers_for_agent(&agent_id);
     }
     drop(_agent_lock_guard);
     let org_id = response.org_id.clone();
@@ -1731,7 +1735,7 @@ pub async fn update_chat_session(
                 .await;
             state
                 .hosts
-                .evict_remote_session_for_agent(&state.owner, &rec.org_id, &rec.agent_id, &rec.id)
+                .evict_session_for_agent(&state.owner, &rec.org_id, &rec.agent_id, &rec.id)
                 .await;
         }
         state
