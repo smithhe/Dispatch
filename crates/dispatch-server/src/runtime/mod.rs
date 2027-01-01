@@ -7,7 +7,7 @@ pub mod chat_provider;
 pub mod codex;
 pub mod cursor_cloud;
 pub mod managed_codex;
-pub mod os_sandbox;
+pub use dispatch_os_sandbox as os_sandbox;
 pub mod provider_auth;
 pub mod store;
 pub mod supervisor;

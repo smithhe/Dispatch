@@ -8,12 +8,8 @@ license.workspace = true
 repository.workspace = true
 description = "Dispatch HTTP API, orchestration coordinator, and integration server."
 
-[lints.rust]
-unsafe_code = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
-
-[lints.clippy]
-all = { level = "warn", priority = -1 }
+[lints]
+workspace = true
 
 [dependencies]
 anyhow.workspace = true
@@ -24,6 +20,7 @@ bytes.workspace = true
 chrono.workspace = true
 cookie.workspace = true
 dispatch-core.workspace = true
+dispatch-os-sandbox.workspace = true
 dotenvy.workspace = true
 futures-util.workspace = true
 http.workspace = true
@@ -49,9 +46,6 @@ tracing-subscriber.workspace = true
 url.workspace = true
 utoipa.workspace = true
 zeroize.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

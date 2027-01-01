@@ -91,7 +91,10 @@ mod linux {
     use std::io;
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::process::CommandExt as _;
     use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::Arc;
 
     // Linux UAPI `<linux/landlock.h>` constants.
     const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1 << 0;
@@ -156,13 +159,13 @@ mod linux {
 
     /// RAII handle to a kernel-prepared Linux Landlock ruleset file descriptor.
     ///
-    /// Keep this value alive in the parent process across `Command::spawn()` so the child's
-    /// `pre_exec` closure can apply it with [`apply_prepared_landlock_in_pre_exec`], then drop
-    /// it immediately after `spawn()` returns. The descriptor is created with `FD_CLOEXEC` so it
-    /// never leaks past `execve` into the spawned subprocess.
+    /// Attach this sandbox to a subprocess via [`Self::apply_to_command`] before calling
+    /// `Command::spawn()`. The descriptor is created with `FD_CLOEXEC` so it never leaks past
+    /// `execve` into the spawned subprocess, and [`Self::apply_to_command`] retains an `Arc`
+    /// reference to keep the descriptor open in the parent until `Command` is dropped.
     #[derive(Debug)]
     pub struct PreparedLandlockSandbox {
-        ruleset_fd: OwnedFd,
+        ruleset_fd: Arc<OwnedFd>,
         abi_version: u32,
     }
 
@@ -172,9 +175,25 @@ mod linux {
             self.abi_version
         }
 
-        /// Returns the raw ruleset file descriptor for use in [`apply_prepared_landlock_in_pre_exec`].
+        /// Returns the raw ruleset file descriptor for inspection or low-level use in
+        /// [`apply_prepared_landlock_in_pre_exec`].
         pub fn as_raw_fd(&self) -> libc::c_int {
             self.ruleset_fd.as_raw_fd()
+        }
+
+        /// Registers a `pre_exec` hook on `cmd` that enforces this prepared Landlock ruleset in
+        /// the child process immediately before `execve`.
+        pub fn apply_to_command(&self, cmd: &mut Command) {
+            let ruleset_fd = Arc::clone(&self.ruleset_fd);
+            #[allow(unsafe_code)]
+            // SAFETY: The closure retains `Arc<OwnedFd>` in the parent so the ruleset FD remains
+            // open across `fork()` even if `self` is dropped prior to `spawn()`, and `FD_CLOEXEC`
+            // closes it automatically on `execve`. In the child after `fork()`, the closure only
+            // reads the raw integer FD and invokes async-signal-safe Linux syscalls (`prctl` and
+            // `landlock_restrict_self`) with zero heap allocations, locks, or drops.
+            unsafe {
+                cmd.pre_exec(move || apply_prepared_landlock_in_pre_exec(ruleset_fd.as_raw_fd()));
+            }
         }
     }
 
@@ -186,8 +205,8 @@ mod linux {
             libc::syscall(
                 libc::SYS_landlock_create_ruleset,
                 std::ptr::null::<libc::c_void>(),
-                0usize,
-                LANDLOCK_CREATE_RULESET_VERSION,
+                0 as libc::c_ulong,
+                LANDLOCK_CREATE_RULESET_VERSION as libc::c_ulong,
             )
         };
         if raw_abi < 0 {
@@ -207,7 +226,7 @@ mod linux {
         Ok(Some(abi))
     }
 
-    fn open_o_path(path: &Path) -> io::Result<OwnedFd> {
+    fn open_o_path_with_flags(path: &Path, flags: libc::c_int) -> io::Result<OwnedFd> {
         let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -217,13 +236,29 @@ mod linux {
         #[allow(unsafe_code)]
         // SAFETY: `c_path` is a valid NUL-terminated C string; `open` with `O_PATH | O_CLOEXEC`
         // returns either `-1` on error or a freshly owned file descriptor.
-        let raw_fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        let raw_fd = unsafe { libc::open(c_path.as_ptr(), flags) };
         if raw_fd < 0 {
             return Err(io::Error::last_os_error());
         }
         #[allow(unsafe_code)]
         // SAFETY: `raw_fd >= 0` was just returned by `libc::open` and is uniquely owned here.
         Ok(unsafe { OwnedFd::from_raw_fd(raw_fd) })
+    }
+
+    /// Opens `path` with `O_PATH | O_CLOEXEC` (following symlinks). Used strictly for `/` and
+    /// standard character/PTY device nodes (`/dev/null`, `/dev/ptmx`, `/dev/tty`) where symlinks
+    /// such as `/dev/ptmx -> pts/ptmx` are normal OS conventions.
+    fn open_o_path(path: &Path) -> io::Result<OwnedFd> {
+        open_o_path_with_flags(path, libc::O_PATH | libc::O_CLOEXEC)
+    }
+
+    /// Opens directory `path` with `O_PATH | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW` so a
+    /// symlink-swap TOCTOU after canonicalization cannot redirect a Landlock directory rule.
+    pub(super) fn open_o_path_dir_nofollow(path: &Path) -> io::Result<OwnedFd> {
+        open_o_path_with_flags(
+            path,
+            libc::O_PATH | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )
     }
 
     fn fstat_file_type(fd: &OwnedFd) -> io::Result<libc::mode_t> {
@@ -258,10 +293,10 @@ mod linux {
         let res = unsafe {
             libc::syscall(
                 libc::SYS_landlock_add_rule,
-                ruleset_fd.as_raw_fd(),
-                LANDLOCK_RULE_PATH_BENEATH,
+                ruleset_fd.as_raw_fd() as libc::c_long,
+                LANDLOCK_RULE_PATH_BENEATH as libc::c_ulong,
                 (&raw const attr).cast::<libc::c_void>(),
-                0u32,
+                0 as libc::c_ulong,
             )
         };
         if res != 0 {
@@ -382,8 +417,8 @@ mod linux {
             libc::syscall(
                 libc::SYS_landlock_create_ruleset,
                 (&raw const ruleset_attr).cast::<libc::c_void>(),
-                std::mem::size_of::<LandlockRulesetAttr>(),
-                0u32,
+                std::mem::size_of::<LandlockRulesetAttr>() as libc::c_ulong,
+                0 as libc::c_ulong,
             )
         };
         if raw_ruleset_fd < 0 {
@@ -416,10 +451,12 @@ mod linux {
             drop(root_fd);
         }
 
-        // 2. Grant workspace/home/tmp read-write access (excluding `MAKE_CHAR` and `MAKE_BLOCK`).
+        // 2. Grant workspace/home/tmp read-write access (excluding `MAKE_CHAR` and `MAKE_BLOCK`),
+        // opening each canonicalized directory with `O_DIRECTORY | O_NOFOLLOW` to prevent
+        // symlink-swap TOCTOU races after canonicalization.
         let dir_rw_mask = READ_ONLY_MASK | dir_write_mask;
         for dir in &canonical_writable_dirs {
-            let dir_fd = open_o_path(dir)?;
+            let dir_fd = open_o_path_dir_nofollow(dir)?;
             if fstat_file_type(&dir_fd)? != libc::S_IFDIR {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -443,7 +480,7 @@ mod linux {
         )?;
         add_optional_char_device_rule(&ruleset_fd, Path::new("/dev/tty"), false, char_dev_rw_mask)?;
 
-        match open_o_path(Path::new("/dev/pts")) {
+        match open_o_path_dir_nofollow(Path::new("/dev/pts")) {
             Ok(pts_fd) => {
                 if fstat_file_type(&pts_fd)? != libc::S_IFDIR {
                     return Err(io::Error::new(
@@ -459,7 +496,7 @@ mod linux {
         }
 
         Ok(Some(PreparedLandlockSandbox {
-            ruleset_fd,
+            ruleset_fd: Arc::new(ruleset_fd),
             abi_version,
         }))
     }
@@ -476,12 +513,29 @@ mod linux {
     #[allow(unsafe_code)]
     pub unsafe fn apply_prepared_landlock_in_pre_exec(ruleset_fd: libc::c_int) -> io::Result<()> {
         // SAFETY: Raw Linux kernel syscalls (`prctl` and `landlock_restrict_self`) are
-        // async-signal-safe and touch no Rust allocator or lock state.
-        if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        // async-signal-safe and touch no Rust allocator or lock state. All variadic arguments are
+        // explicitly cast to C word-sized types (`c_ulong` / `c_long`).
+        if unsafe {
+            libc::prctl(
+                libc::PR_SET_NO_NEW_PRIVS,
+                1 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            )
+        } != 0
+        {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: `ruleset_fd` is guaranteed valid by the caller's safety contract; flags are 0.
-        if unsafe { libc::syscall(libc::SYS_landlock_restrict_self, ruleset_fd, 0usize) } != 0 {
+        if unsafe {
+            libc::syscall(
+                libc::SYS_landlock_restrict_self,
+                ruleset_fd as libc::c_long,
+                0 as libc::c_ulong,
+            )
+        } != 0
+        {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -492,14 +546,12 @@ mod linux {
 mod tests {
     use std::io;
     use std::os::unix::fs::symlink;
-    use std::os::unix::process::CommandExt as _;
     use std::path::PathBuf;
     use std::process::Command;
 
     use super::{
-        MIN_WORKSPACE_SANDBOX_LANDLOCK_ABI, OsSandboxProbeStatus,
-        apply_prepared_landlock_in_pre_exec, prepare_linux_landlock_workspace_sandbox,
-        probe_os_sandbox, probe_status_for_landlock_abi,
+        MIN_WORKSPACE_SANDBOX_LANDLOCK_ABI, OsSandboxProbeStatus, linux::open_o_path_dir_nofollow,
+        prepare_linux_landlock_workspace_sandbox, probe_os_sandbox, probe_status_for_landlock_abi,
     };
 
     #[test]
@@ -540,6 +592,34 @@ mod tests {
         let empty_err = prepare_linux_landlock_workspace_sandbox(&[])
             .expect_err("empty writable_dirs must be rejected");
         assert_eq!(empty_err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn open_o_path_dir_nofollow_rejects_symlinks_and_files() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let real_dir = root.path().join("real_dir");
+        let link_dir = root.path().join("link_dir");
+        let reg_file = root.path().join("reg_file");
+        std::fs::create_dir(&real_dir).expect("create real_dir");
+        symlink(&real_dir, &link_dir).expect("create symlink");
+        std::fs::write(&reg_file, "hello").expect("write file");
+
+        assert!(
+            open_o_path_dir_nofollow(&real_dir).is_ok(),
+            "real directory must open with O_DIRECTORY | O_NOFOLLOW"
+        );
+        let sym_err = open_o_path_dir_nofollow(&link_dir)
+            .expect_err("symlinked directory must fail O_DIRECTORY | O_NOFOLLOW");
+        assert!(
+            matches!(
+                sym_err.raw_os_error(),
+                Some(libc::ELOOP) | Some(libc::ENOTDIR)
+            ),
+            "expected ELOOP or ENOTDIR for symlink under O_PATH | O_DIRECTORY | O_NOFOLLOW, got {sym_err:?}"
+        );
+        let file_err =
+            open_o_path_dir_nofollow(&reg_file).expect_err("regular file must fail O_DIRECTORY");
+        assert_eq!(file_err.raw_os_error(), Some(libc::ENOTDIR));
     }
 
     #[test]
@@ -587,7 +667,6 @@ mod tests {
             prepare_linux_landlock_workspace_sandbox(&[workspace.clone(), tmpdir.clone()])
                 .expect("prepare landlock")
                 .expect("landlock supported");
-        let raw_fd = prepared.as_raw_fd();
 
         let script = r#"
 set -eu
@@ -657,16 +736,10 @@ grep -qi "permission denied" "$WS/err_sub.txt"
             tmpdir.to_str().expect("utf8 tmpdir"),
             outside.to_str().expect("utf8 outside"),
         ]);
-        #[allow(unsafe_code)]
-        // SAFETY: `apply_prepared_landlock_in_pre_exec` performs only async-signal-safe syscalls,
-        // and `prepared` stays alive in this test until after `spawn()` completes.
-        unsafe {
-            cmd.pre_exec(move || apply_prepared_landlock_in_pre_exec(raw_fd));
-        }
-
-        let child = cmd.spawn().expect("spawn sandboxed sh");
+        prepared.apply_to_command(&mut cmd);
         drop(prepared);
 
+        let child = cmd.spawn().expect("spawn sandboxed sh");
         let output = child.wait_with_output().expect("wait for sandboxed sh");
         assert!(
             output.status.success(),
@@ -712,7 +785,6 @@ grep -qi "permission denied" "$WS/err_sub.txt"
             prepare_linux_landlock_workspace_sandbox(&[workspace.clone(), tmpdir.clone()])
                 .expect("prepare landlock")
                 .expect("landlock ABI >= 3 supported");
-        let raw_fd = prepared.as_raw_fd();
 
         let script = r#"
 set -eu
@@ -753,16 +825,10 @@ fi
             workspace.to_str().expect("utf8 workspace"),
             outside.to_str().expect("utf8 outside"),
         ]);
-        #[allow(unsafe_code)]
-        // SAFETY: `apply_prepared_landlock_in_pre_exec` performs only async-signal-safe syscalls,
-        // and `prepared` stays alive in this test until after `spawn()` completes.
-        unsafe {
-            cmd.pre_exec(move || apply_prepared_landlock_in_pre_exec(raw_fd));
-        }
-
-        let child = cmd.spawn().expect("spawn sandboxed sh");
+        prepared.apply_to_command(&mut cmd);
         drop(prepared);
 
+        let child = cmd.spawn().expect("spawn sandboxed sh");
         let output = child.wait_with_output().expect("wait for sandboxed sh");
         assert!(
             output.status.success(),

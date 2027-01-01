@@ -1596,24 +1596,21 @@ fn resolve_confined_cwd(raw_cwd: &str, workspace_root: &Path) -> Option<PathBuf>
     normalize_absolute_lexical_path(&joined)
 }
 
-/// Returns `true` when `path` targets `.git/hooks` (or any path beneath it), `.git/config`,
-/// or `.git/config.worktree` — Git control files that can trigger arbitrary shell execution on
-/// subsequent `git` invocations and therefore must never be auto-approved for writes.
+/// Returns `true` when `path` contains a `.git` path component (case-insensitive) — covering
+/// `.git` itself (including worktree gitfiles), `.git/hooks/*`, `.git/config`,
+/// `.git/config.worktree`, nested submodule/worktree control files
+/// (`.git/modules/<name>/hooks/*`, `.git/worktrees/<name>/config.worktree`), and any other
+/// Git internal metadata that must never be auto-approved for writes or used as a command `cwd`.
 fn is_protected_git_control_path(path: &Path) -> bool {
-    let normals: Vec<String> = path
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(seg) => Some(seg.to_string_lossy().to_ascii_lowercase()),
-            _ => None,
-        })
-        .collect();
-    normals.windows(2).any(|window| {
-        window[0] == ".git" && matches!(window[1].as_str(), "hooks" | "config" | "config.worktree")
+    path.components().any(|c| match c {
+        std::path::Component::Normal(seg) => seg.to_string_lossy().eq_ignore_ascii_case(".git"),
+        _ => false,
     })
 }
 
 /// Returns `true` when `raw_path` (lexically or via any symlink ancestor within `workspace_root`)
-/// resolves to a protected Git control path (`.git/hooks*`, `.git/config`, `.git/config.worktree`).
+/// resolves to a protected Git control path (any path containing a `.git` component), failing
+/// closed on canonicalization errors when `workspace_root` exists on disk.
 fn is_path_protected_git_control_target(raw_path: &str, workspace_root: &Path) -> bool {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
@@ -1634,39 +1631,43 @@ fn is_path_protected_git_control_target(raw_path: &str, workspace_root: &Path) -
     if is_protected_git_control_path(&norm_target) {
         return true;
     }
-    if std::fs::canonicalize(&norm_root).is_ok() {
-        let mut probe = norm_target.as_path();
-        let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
-        loop {
-            match std::fs::symlink_metadata(probe) {
-                Ok(_) => {
-                    let Ok(mut canon_probe) = std::fs::canonicalize(probe) else {
-                        return true;
-                    };
-                    if is_protected_git_control_path(&canon_probe) {
-                        return true;
+    match std::fs::canonicalize(&norm_root) {
+        Ok(_) => {
+            let mut probe = norm_target.as_path();
+            let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+            loop {
+                match std::fs::symlink_metadata(probe) {
+                    Ok(_) => {
+                        let Ok(mut canon_probe) = std::fs::canonicalize(probe) else {
+                            return true;
+                        };
+                        if is_protected_git_control_path(&canon_probe) {
+                            return true;
+                        }
+                        for seg in missing_tail.into_iter().rev() {
+                            canon_probe.push(seg);
+                        }
+                        if is_protected_git_control_path(&canon_probe) {
+                            return true;
+                        }
+                        break;
                     }
-                    for seg in missing_tail.into_iter().rev() {
-                        canon_probe.push(seg);
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        let Some(name) = probe.file_name() else {
+                            return true;
+                        };
+                        missing_tail.push(name.to_os_string());
+                        let Some(parent) = probe.parent() else {
+                            return true;
+                        };
+                        probe = parent;
                     }
-                    if is_protected_git_control_path(&canon_probe) {
-                        return true;
-                    }
-                    break;
+                    Err(_) => return true,
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    let Some(name) = probe.file_name() else {
-                        return true;
-                    };
-                    missing_tail.push(name.to_os_string());
-                    let Some(parent) = probe.parent() else {
-                        return true;
-                    };
-                    probe = parent;
-                }
-                Err(_) => return true,
             }
         }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return true,
     }
     false
 }
@@ -1713,7 +1714,12 @@ fn verify_paths_and_cwds_confined(paths: &[String], raw_cwds: &[String], ws: &Pa
         let Some(resolved) = resolve_confined_cwd(raw_cwd, ws) else {
             return false;
         };
-        if is_path_protected_git_control_target(raw_cwd, ws) {
+        if is_path_protected_git_control_target(raw_cwd, ws)
+            || is_protected_git_control_path(&resolved)
+            || resolved
+                .to_str()
+                .is_none_or(|s| is_path_protected_git_control_target(s, ws))
+        {
             return false;
         }
         resolved_cwds.push(resolved);
@@ -3100,20 +3106,8 @@ impl AcpChatTransport for StdAcpChatTransport {
                         &writable_dirs,
                     ) {
                         Ok(Some(prepared)) => {
-                            let raw_fd = prepared.as_raw_fd();
                             let abi_version = prepared.abi_version();
-                            #[allow(unsafe_code)]
-                            // SAFETY: `apply_prepared_landlock_in_pre_exec` invokes only
-                            // async-signal-safe Linux syscalls (`prctl` and
-                            // `landlock_restrict_self`). `prepared` remains alive in the parent
-                            // across `cmd.spawn()` so `raw_fd` is valid during `fork`/`pre_exec`,
-                            // and `FD_CLOEXEC` ensures it closes automatically on `execve`.
-                            unsafe {
-                                use std::os::unix::process::CommandExt as _;
-                                cmd.pre_exec(move || {
-                                    super::os_sandbox::apply_prepared_landlock_in_pre_exec(raw_fd)
-                                });
-                            }
+                            prepared.apply_to_command(&mut cmd);
                             Some((prepared, abi_version))
                         }
                         Ok(None) => {
@@ -13293,12 +13287,12 @@ fn is_workspace_confined_path(
         norm
     };
 
-    if !norm_target.starts_with(norm_root) {
+    if !norm_target.starts_with(norm_root) || is_protected_git_control_path(&norm_target) {
         return false;
     }
 
     // Canonicalize the target itself (if present) or its deepest existing ancestor to guarantee
-    // neither live nor dangling symlinks escape `canon_root`.
+    // neither live nor dangling symlinks escape `canon_root` or point into `.git`.
     let mut probe = norm_target.as_path();
     loop {
         match std::fs::symlink_metadata(probe) {
@@ -13306,7 +13300,9 @@ fn is_workspace_confined_path(
                 let Ok(canon_probe) = std::fs::canonicalize(probe) else {
                     return false;
                 };
-                if !canon_probe.starts_with(canon_root) {
+                if !canon_probe.starts_with(canon_root)
+                    || is_protected_git_control_path(&canon_probe)
+                {
                     return false;
                 }
                 break;
@@ -14097,7 +14093,10 @@ fn is_workspace_token_confined(
     {
         return false;
     }
-    if tok.contains('/') || std::fs::symlink_metadata(current_dir.join(tok)).is_ok() {
+    if is_protected_git_control_path(Path::new(tok))
+        || tok.contains('/')
+        || std::fs::symlink_metadata(current_dir.join(tok)).is_ok()
+    {
         return is_workspace_confined_path(tok, canon_root, norm_root, current_dir, false);
     }
     true
@@ -14522,685 +14521,8 @@ fn verify_and_extract_workspace_command_value_programs(
     }
 }
 
-const OS_SANDBOX_BLOCKED_COMMANDS: &[&str] = &[
-    "sudo",
-    "su",
-    "doas",
-    "ssh",
-    "scp",
-    "sftp",
-    "rsync",
-    "curl",
-    "wget",
-    "nc",
-    "ncat",
-    "netcat",
-    "socat",
-    "docker",
-    "podman",
-    "systemctl",
-    "terraform",
-    "tofu",
-    "kubectl",
-    "helm",
-    "pulumi",
-    "ansible",
-];
-
-fn strip_shell_quotes_and_escapes(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if !matches!(ch, '\'' | '"' | '\\') {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-fn extract_shell_words_lowercase(text: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut current = String::new();
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-') {
-            current.push((b as char).to_ascii_lowercase());
-        } else if !current.is_empty() {
-            words.push(std::mem::take(&mut current));
-        }
-    }
-    if !current.is_empty() {
-        words.push(current);
-    }
-    words
-}
-
-fn has_blocked_single_command(text: &str) -> bool {
-    extract_shell_words_lowercase(text)
-        .iter()
-        .any(|w| OS_SANDBOX_BLOCKED_COMMANDS.contains(&w.as_str()) || w.starts_with("ansible-"))
-}
-
-fn has_blocked_multiword_remote_action(text: &str) -> bool {
-    for segment in text.split([';', '|', '&', '\n', '\r', '`', '(', ')']) {
-        let words = extract_shell_words_lowercase(segment);
-        for (idx, word) in words.iter().enumerate() {
-            if word == "git" && words[idx + 1..].iter().any(|w| w == "push") {
-                return true;
-            }
-            if word == "gh" {
-                let tail = &words[idx + 1..];
-                if tail.iter().any(|w| w == "release") {
-                    return true;
-                }
-                if let Some(pr_pos) = tail.iter().position(|w| w == "pr")
-                    && tail[pr_pos + 1..].iter().any(|w| w == "merge")
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn is_git_binary_token(token: &str) -> bool {
-    let lower = token.to_ascii_lowercase();
-    lower == "git" || lower.ends_with("/git") || lower.ends_with("\\git")
-}
-
-fn is_git_config_binary_token(token: &str) -> bool {
-    let lower = token.to_ascii_lowercase();
-    lower == "git-config" || lower.ends_with("/git-config") || lower.ends_with("\\git-config")
-}
-
-fn is_shell_redirection_token(token: &str) -> (bool, bool) {
-    let trimmed = token.trim_start_matches(|c: char| c.is_ascii_digit());
-    let Some(rest) = trimmed
-        .strip_prefix(">>")
-        .or_else(|| trimmed.strip_prefix("<<"))
-        .or_else(|| trimmed.strip_prefix(">&"))
-        .or_else(|| trimmed.strip_prefix("<&"))
-        .or_else(|| trimmed.strip_prefix("<>"))
-        .or_else(|| trimmed.strip_prefix(">|"))
-        .or_else(|| trimmed.strip_prefix('>'))
-        .or_else(|| trimmed.strip_prefix('<'))
-    else {
-        return (false, false);
-    };
-    (true, rest.is_empty())
-}
-
-fn split_shell_segments_and_words(text: &str) -> Vec<Vec<String>> {
-    let mut segments: Vec<Vec<String>> = Vec::new();
-    let mut current_seg: Vec<String> = Vec::new();
-    let mut current_word = String::new();
-    let mut in_word = false;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut chars = text.chars();
-
-    while let Some(ch) = chars.next() {
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            } else {
-                current_word.push(ch);
-            }
-            continue;
-        }
-        if in_double {
-            if ch == '"' {
-                in_double = false;
-            } else if ch == '\\' {
-                if let Some(next) = chars.next() {
-                    current_word.push(next);
-                }
-            } else {
-                current_word.push(ch);
-            }
-            continue;
-        }
-
-        match ch {
-            '\'' => {
-                in_single = true;
-                in_word = true;
-            }
-            '"' => {
-                in_double = true;
-                in_word = true;
-            }
-            '\\' => {
-                in_word = true;
-                if let Some(next) = chars.next() {
-                    current_word.push(next);
-                }
-            }
-            ';' | '|' | '&' | '\n' | '\r' | '`' | '(' | ')' => {
-                if matches!(ch, '&' | '|')
-                    && in_word
-                    && (current_word.ends_with('>') || current_word.ends_with('<'))
-                {
-                    current_word.push(ch);
-                    continue;
-                }
-                if in_word {
-                    current_seg.push(std::mem::take(&mut current_word));
-                    in_word = false;
-                }
-                if !current_seg.is_empty() {
-                    segments.push(std::mem::take(&mut current_seg));
-                }
-            }
-            c if c.is_ascii_whitespace() => {
-                if in_word {
-                    current_seg.push(std::mem::take(&mut current_word));
-                    in_word = false;
-                }
-            }
-            other => {
-                in_word = true;
-                current_word.push(other);
-            }
-        }
-    }
-
-    if in_word {
-        current_seg.push(current_word);
-    }
-    if !current_seg.is_empty() {
-        segments.push(current_seg);
-    }
-    segments
-}
-
-fn has_blocked_git_config_subcommand(text: &str) -> bool {
-    has_blocked_git_config_subcommand_inner(text, 0)
-}
-
-fn has_blocked_git_config_subcommand_inner(text: &str, depth: u8) -> bool {
-    if depth >= 4 {
-        return false;
-    }
-    for segment in split_shell_segments_and_words(text) {
-        for (idx, token) in segment.iter().enumerate() {
-            if is_git_config_binary_token(token) {
-                return true;
-            }
-            if is_git_binary_token(token) {
-                let mut j = idx + 1;
-                while j < segment.len() {
-                    let arg = segment[j].as_str();
-                    let (is_redir, needs_target) = is_shell_redirection_token(arg);
-                    if is_redir {
-                        j += if needs_target { 2 } else { 1 };
-                        continue;
-                    }
-                    let lower = arg.to_ascii_lowercase();
-                    if lower == "--" {
-                        break;
-                    }
-                    if matches!(
-                        lower.as_str(),
-                        "-c" | "--git-dir"
-                            | "--work-tree"
-                            | "--namespace"
-                            | "--super-prefix"
-                            | "--config-env"
-                    ) {
-                        j += 2;
-                        continue;
-                    }
-                    if lower.starts_with('-') {
-                        j += 1;
-                        continue;
-                    }
-                    if lower == "config" {
-                        return true;
-                    }
-                    break;
-                }
-            }
-            if token.as_str() != text
-                && token.chars().any(|c| {
-                    c.is_ascii_whitespace()
-                        || matches!(c, ';' | '|' | '&' | '\n' | '\r' | '`' | '(' | ')')
-                })
-                && has_blocked_git_config_subcommand_inner(token, depth + 1)
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn has_blocked_git_poisoning_target(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    if lower.contains(".git/hooks")
-        || lower.contains(".git\\hooks")
-        || lower.contains(".git/config")
-        || lower.contains(".git\\config")
-        || lower.contains("core.hookspath")
-        || lower.contains("core.fsmonitor")
-        || lower.contains("core.sshcommand")
-    {
-        return true;
-    }
-    if extract_shell_words_lowercase(text).iter().any(|w| {
-        w == "git_dir" || w == "git_work_tree" || w == "git_config" || w.starts_with("git_config_")
-    }) {
-        return true;
-    }
-    has_blocked_git_config_subcommand(text)
-}
-
-fn contains_dollar_home_ref(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    for i in 0..bytes.len() {
-        if bytes[i] != b'$' {
-            continue;
-        }
-        let rest = &text[i + 1..];
-        let after_home = if let Some(after) = rest.strip_prefix("HOME") {
-            Some(after)
-        } else {
-            rest.strip_prefix("{HOME")
-        };
-        if let Some(after) = after_home {
-            let boundary_ok = after
-                .as_bytes()
-                .first()
-                .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'));
-            if boundary_ok {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn contains_shell_tilde_home_ref(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b != b'~' {
-            continue;
-        }
-        if i == 0
-            || matches!(
-                bytes[i - 1],
-                b' ' | b'\t'
-                    | b'\n'
-                    | b'\r'
-                    | b'='
-                    | b':'
-                    | b';'
-                    | b'|'
-                    | b'&'
-                    | b'('
-                    | b'<'
-                    | b'>'
-                    | b'\''
-                    | b'"'
-                    | b'`'
-            )
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn has_blocked_isolated_home_or_env_target(text: &str, isolated_home_strs: &[String]) -> bool {
-    for iso in isolated_home_strs {
-        if !iso.is_empty() && text.contains(iso.as_str()) {
-            return true;
-        }
-    }
-    if contains_dollar_home_ref(text) || contains_shell_tilde_home_ref(text) {
-        return true;
-    }
-    let lower = text.to_ascii_lowercase();
-    lower.contains("xdg_config_home")
-        || lower.contains("xdg_cache_home")
-        || lower.contains("dispatch_worker_token")
-}
-
-fn os_sandbox_command_text_is_safe(cmd: &str, isolated_home_strs: &[String]) -> bool {
-    let unquoted = strip_shell_quotes_and_escapes(cmd);
-    for candidate in [cmd, unquoted.as_str()] {
-        if has_blocked_single_command(candidate)
-            || has_blocked_multiword_remote_action(candidate)
-            || has_blocked_git_poisoning_target(candidate)
-            || has_blocked_isolated_home_or_env_target(candidate, isolated_home_strs)
-        {
-            return false;
-        }
-    }
-    true
-}
-
-fn extract_os_sandbox_command_text(val: &Value) -> Option<String> {
-    match val {
-        Value::String(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() || trimmed.contains('\0') {
-                return None;
-            }
-            Some(trimmed.to_string())
-        }
-        Value::Array(arr) => {
-            if arr.is_empty() {
-                return None;
-            }
-            let mut parts = Vec::with_capacity(arr.len());
-            for item in arr {
-                let s = item.as_str()?;
-                if s.contains('\0') {
-                    return None;
-                }
-                parts.push(s);
-            }
-            if parts.first().is_none_or(|p| p.trim().is_empty()) {
-                return None;
-            }
-            Some(parts.join(" "))
-        }
-        _ => None,
-    }
-}
-
-fn command_mentions_allowlist_name(cmd: &str, name: &str) -> bool {
-    let target = name.to_ascii_lowercase();
-    let unquoted = strip_shell_quotes_and_escapes(cmd);
-    for candidate in [cmd, unquoted.as_str()] {
-        let mut current = String::new();
-        for b in candidate.bytes() {
-            if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+') {
-                current.push((b as char).to_ascii_lowercase());
-            } else if !current.is_empty() {
-                if current == target {
-                    return true;
-                }
-                current.clear();
-            }
-        }
-        if current == target {
-            return true;
-        }
-    }
-    false
-}
-
-/// Auditable verifier for ACP shell/command `session/request_permission` requests when the
-/// underlying ACP subprocess tree is confined by a kernel-enforced OS sandbox (Linux Landlock
-/// LSM).
-///
-/// Because the kernel strictly denies all filesystem mutations outside the bound workspace,
-/// ephemeral `TMPDIR`, and isolated home, normal workspace shell idioms (pipes, `&&`, `||`,
-/// redirects inside workspace, build scripts) are allowed while structural integrity, workspace
-/// `cwd` confinement, high-impact privilege/remote/network actions, `.git/hooks` & `.git/config`
-/// poisoning, and isolated-home / MCP-token references are still rejected fail-closed.
-fn is_os_sandboxed_acp_workspace_command_allowed(
-    params: &Value,
-    tool_kind: &str,
-    runtime_kind: RuntimeKind,
-    workspace_root: Option<&str>,
-    isolated_home_dir: Option<&Path>,
-) -> bool {
-    let Some(ws_str) = workspace_root else {
-        return false;
-    };
-    if canonical_existing_workspace_root(Some(ws_str)).is_none() {
-        return false;
-    }
-    let ws_path = Path::new(ws_str.trim());
-    if normalize_absolute_lexical_path(ws_path).is_none() {
-        return false;
-    }
-
-    if contains_whitespace_padded_key(params) || acp_permission_looks_like_mcp(params, tool_kind) {
-        return false;
-    }
-    let lower_kind = tool_kind.trim().to_ascii_lowercase();
-    if !matches!(
-        lower_kind.as_str(),
-        "execute" | "terminal" | "command" | "shell" | "run_command"
-    ) {
-        return false;
-    }
-    let Some(params_map) = params.as_object() else {
-        return false;
-    };
-    if params_map.get("args").is_some_and(|v| !v.is_null()) {
-        return false;
-    }
-    let tc_val = params.get("toolCall");
-    if tc_val.is_some_and(Value::is_array) {
-        return false;
-    }
-    let mut tool_calls = Vec::new();
-    collect_object_values(tc_val, &mut tool_calls);
-    if tool_calls.is_empty() {
-        return false;
-    }
-
-    let mut normalized_inputs: Vec<Value> = Vec::new();
-    let mut cursor_allowlist_names: Option<Vec<String>> = None;
-    for tc in &tool_calls {
-        if let Some(su) = tc.get("sessionUpdate")
-            && !su.is_null()
-            && !matches!(su.as_str(), Some("tool_call" | "tool_call_update"))
-        {
-            return false;
-        }
-        if runtime_kind == RuntimeKind::CursorCloud {
-            match parse_cursor_allowlist_descriptor_content(tc.get("content")) {
-                Ok(Some(names)) => cursor_allowlist_names = Some(names),
-                Ok(None) => {}
-                Err(()) => return false,
-            }
-        } else if let Some(content) = tc.get("content")
-            && !content.is_null()
-            && !content.as_array().is_some_and(Vec::is_empty)
-        {
-            return false;
-        }
-        if let Some(args_val) = tc.get("args")
-            && !args_val.is_null()
-        {
-            if !args_val.is_object() || contains_whitespace_padded_key(args_val) {
-                return false;
-            }
-            normalized_inputs.push(args_val.clone());
-        }
-    }
-    for container in std::iter::once(params).chain(tool_calls.iter().copied()) {
-        for input_key in ["rawInput", "input"] {
-            let Some(raw_val) = container.get(input_key) else {
-                continue;
-            };
-            if raw_val.is_null() {
-                continue;
-            }
-            let (objs, had_err) = normalize_acp_raw_input_objects(Some(raw_val));
-            if had_err || objs.is_empty() {
-                return false;
-            }
-            for obj in objs {
-                if contains_whitespace_padded_key(&obj) {
-                    return false;
-                }
-                normalized_inputs.push(obj);
-            }
-        }
-    }
-
-    let mut containers: Vec<&Value> =
-        Vec::with_capacity(1 + tool_calls.len() + normalized_inputs.len());
-    containers.push(params);
-    containers.extend(tool_calls.iter().copied());
-    containers.extend(normalized_inputs.iter());
-
-    // Validate declared tool names against native execute names.
-    for container in &containers {
-        let Some(map) = container.as_object() else {
-            continue;
-        };
-        for key in ["toolName", "name", "tool", "ToolName", "tool_name"] {
-            if let Some(val) = map.get(key)
-                && !val.is_null()
-            {
-                let Some(name_str) = val.as_str() else {
-                    return false;
-                };
-                let trimmed = name_str.trim();
-                if !trimmed.is_empty()
-                    && !ALLOWED_NATIVE_EXECUTE_TOOL_NAMES
-                        .contains(&trimmed.to_ascii_lowercase().as_str())
-                {
-                    return false;
-                }
-            }
-        }
-    }
-
-    if !object_non_null_keys_allowed(
-        params_map,
-        ALLOWED_ACP_READ_ONLY_COMMAND_KEYS,
-        &["sessionId", "toolCall", "options", "rawInput", "input"],
-    ) {
-        return false;
-    }
-    for tc in &tool_calls {
-        let Some(tc_map) = tc.as_object() else {
-            return false;
-        };
-        if !object_non_null_keys_allowed(
-            tc_map,
-            ALLOWED_ACP_READ_ONLY_COMMAND_KEYS,
-            &[
-                "toolName",
-                "tool",
-                "rawInput",
-                "input",
-                "args",
-                "sessionUpdate",
-                "content",
-            ],
-        ) {
-            return false;
-        }
-    }
-    for raw_in in &normalized_inputs {
-        let Some(in_map) = raw_in.as_object() else {
-            return false;
-        };
-        if !object_non_null_keys_allowed(in_map, ALLOWED_ACP_READ_ONLY_COMMAND_KEYS, &[]) {
-            return false;
-        }
-    }
-    if !validate_read_only_command_metadata_values(&containers) {
-        return false;
-    }
-
-    let Some(effective_cwd) =
-        resolve_workspace_declared_cwd(&containers, ws_path, ACP_READ_ONLY_CWD_KEYS)
-    else {
-        return false;
-    };
-    if is_protected_git_control_path(&effective_cwd) {
-        return false;
-    }
-
-    let mut isolated_home_strs = Vec::new();
-    if let Some(iso_home) = isolated_home_dir {
-        let raw = iso_home.to_string_lossy().trim().to_string();
-        if !raw.is_empty() {
-            isolated_home_strs.push(raw);
-        }
-        if let Ok(canon) = std::fs::canonicalize(iso_home) {
-            let canon_str = canon.to_string_lossy().trim().to_string();
-            if !canon_str.is_empty() && !isolated_home_strs.contains(&canon_str) {
-                isolated_home_strs.push(canon_str);
-            }
-        }
-    }
-
-    let cursor_backtick_title = if runtime_kind == RuntimeKind::CursorCloud {
-        tool_calls
-            .first()
-            .and_then(|tc| tc.get("title"))
-            .and_then(Value::as_str)
-            .and_then(|t| t.strip_prefix('`').and_then(|s| s.strip_suffix('`')))
-    } else {
-        None
-    };
-
-    let mut extracted_commands: Vec<String> = Vec::new();
-    for container in &containers {
-        let Some(map) = container.as_object() else {
-            continue;
-        };
-        for key in ACP_READ_ONLY_COMMAND_VALUE_KEYS {
-            if let Some(val) = map.get(*key)
-                && !val.is_null()
-            {
-                if let Some(expected_cmd) = cursor_backtick_title
-                    && val.as_str() != Some(expected_cmd)
-                {
-                    return false;
-                }
-                let Some(cmd_text) = extract_os_sandbox_command_text(val) else {
-                    return false;
-                };
-                if !os_sandbox_command_text_is_safe(&cmd_text, &isolated_home_strs) {
-                    return false;
-                }
-                extracted_commands.push(cmd_text);
-            }
-        }
-    }
-    if extracted_commands.is_empty() {
-        return false;
-    }
-
-    if let Some(ref allowlist_names) = cursor_allowlist_names {
-        for name in allowlist_names {
-            let lower = name.to_ascii_lowercase();
-            if OS_SANDBOX_BLOCKED_COMMANDS.contains(&lower.as_str())
-                || lower.starts_with("ansible-")
-            {
-                return false;
-            }
-            if !extracted_commands
-                .iter()
-                .all(|cmd| command_mentions_allowlist_name(cmd, name))
-            {
-                return false;
-            }
-        }
-    }
-
-    if let Some(extracted_paths) =
-        extract_read_only_container_paths(&containers, ws_path, &effective_cwd)
-    {
-        for (p, p_cwd) in &extracted_paths {
-            if is_path_protected_git_control_target(p, p_cwd) {
-                return false;
-            }
-            for iso in &isolated_home_strs {
-                if p.contains(iso.as_str()) {
-                    return false;
-                }
-            }
-        }
-    }
-
-    true
-}
-
 /// Fail-closed verifier for ACP shell/command `session/request_permission` requests under
-/// bound-workspace `AutoEdit`.
+/// bound-workspace `AutoEdit` and OS-sandboxed bound-workspace `AutoApprove`.
 fn is_workspace_confined_acp_command_permission_request(
     params: &Value,
     tool_kind: &str,
@@ -15368,6 +14690,19 @@ fn is_workspace_confined_acp_command_permission_request(
     else {
         return false;
     };
+    if is_protected_git_control_path(&effective_cwd) {
+        return false;
+    }
+    let Ok(canon_effective_cwd) = std::fs::canonicalize(&effective_cwd) else {
+        return false;
+    };
+    if is_protected_git_control_path(&canon_effective_cwd)
+        || effective_cwd
+            .to_str()
+            .is_none_or(|s| is_path_protected_git_control_target(s, ws_path))
+    {
+        return false;
+    }
 
     let cursor_backtick_title = if runtime_kind == RuntimeKind::CursorCloud {
         tool_calls
@@ -15430,7 +14765,9 @@ fn is_workspace_confined_acp_command_permission_request(
         return false;
     };
     for (p, p_cwd) in &extracted_paths {
-        if !is_workspace_confined_path(p, &canon_root, &norm_root, p_cwd, false) {
+        if !is_workspace_confined_path(p, &canon_root, &norm_root, p_cwd, false)
+            || is_path_protected_git_control_target(p, p_cwd)
+        {
             return false;
         }
     }
@@ -15663,7 +15000,9 @@ fn is_workspace_confined_codex_command_approval_for_turn(
         return false;
     };
     for (p, p_cwd) in &extracted_paths {
-        if !is_workspace_confined_path(p, &canon_root, &norm_root, p_cwd, false) {
+        if !is_workspace_confined_path(p, &canon_root, &norm_root, p_cwd, false)
+            || is_path_protected_git_control_target(p, p_cwd)
+        {
             return false;
         }
     }
@@ -17948,37 +17287,6 @@ impl HarnessProvider for AcpChatProvider {
                                 && !looks_like_mcp
                                 && !is_privileged_or_deploy_action(action)
                                 && effective_handle_cwd.is_some()
-                                && live.conn.os_sandbox_active()
-                                && is_os_sandboxed_acp_workspace_command_allowed(
-                                    classification_params,
-                                    &tool_kind,
-                                    self.runtime_kind,
-                                    Some(live.resolved_cwd.as_str()),
-                                    config.isolated_home_dir.as_deref(),
-                                )
-                                && select_acp_allow_once_option(&params).is_some() =>
-                        {
-                            forced_allow_option_id = select_acp_allow_once_option(&params);
-                            let _ = event_tx
-                                .send(ChatTurnEvent::ApprovalResolved {
-                                    decision_card_id: None,
-                                    approved: true,
-                                    resolution: "auto_approved_workspace_command".to_string(),
-                                    reason: Some(
-                                        "OS-sandboxed workspace-confined command permitted under auto_edit autonomy"
-                                            .to_string(),
-                                    ),
-                                })
-                                .await;
-                            true
-                        }
-                        ChatAutonomyMode::AutoEdit
-                            if !cursor_correlation_rejected
-                                && !has_malformed_comms_bridge
-                                && !looks_like_mcp
-                                && !is_privileged_or_deploy_action(action)
-                                && effective_handle_cwd.is_some()
-                                && !live.conn.os_sandbox_active()
                                 && is_workspace_confined_acp_command_permission_request(
                                     classification_params,
                                     &tool_kind,
@@ -17988,15 +17296,17 @@ impl HarnessProvider for AcpChatProvider {
                                 && select_acp_allow_once_option(&params).is_some() =>
                         {
                             forced_allow_option_id = select_acp_allow_once_option(&params);
+                            let reason = if live.conn.os_sandbox_active() {
+                                "OS-sandboxed workspace-confined command permitted under auto_edit autonomy"
+                            } else {
+                                "workspace-confined command permitted under auto_edit autonomy"
+                            };
                             let _ = event_tx
                                 .send(ChatTurnEvent::ApprovalResolved {
                                     decision_card_id: None,
                                     approved: true,
                                     resolution: "auto_approved_workspace_command".to_string(),
-                                    reason: Some(
-                                        "workspace-confined command permitted under auto_edit autonomy"
-                                            .to_string(),
-                                    ),
+                                    reason: Some(reason.to_string()),
                                 })
                                 .await;
                             true
@@ -18018,8 +17328,10 @@ impl HarnessProvider for AcpChatProvider {
                                     effective_handle_cwd
                                         .as_ref()
                                         .map(|_| live.resolved_cwd.as_str()),
-                                ) =>
+                                )
+                                && select_acp_allow_once_option(&params).is_some() =>
                         {
+                            forced_allow_option_id = select_acp_allow_once_option(&params);
                             let _ = event_tx
                                 .send(ChatTurnEvent::ApprovalResolved {
                                     decision_card_id: None,
@@ -18040,12 +17352,11 @@ impl HarnessProvider for AcpChatProvider {
                                 && !is_privileged_or_deploy_action(action)
                                 && effective_handle_cwd.is_some()
                                 && live.conn.os_sandbox_active()
-                                && is_os_sandboxed_acp_workspace_command_allowed(
+                                && is_workspace_confined_acp_command_permission_request(
                                     classification_params,
                                     &tool_kind,
                                     self.runtime_kind,
                                     Some(live.resolved_cwd.as_str()),
-                                    config.isolated_home_dir.as_deref(),
                                 )
                                 && select_acp_allow_once_option(&params).is_some() =>
                         {
@@ -53786,280 +53097,206 @@ done
         conn_inherit.terminate().await;
     }
 
+    fn make_acp_edit_permission_frame_with_cwd_and_options(
+        req_id: u64,
+        path: &str,
+        cwd: Option<&str>,
+        options: Value,
+    ) -> Value {
+        let mut raw_input = serde_json::Map::new();
+        raw_input.insert("path".to_string(), json!(path));
+        if let Some(c) = cwd {
+            raw_input.insert("cwd".to_string(), json!(c));
+        }
+        json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "acp_os_sandbox_sess",
+                "toolCall": {
+                    "toolCallId": format!("tc_edit_{req_id}"),
+                    "kind": "edit",
+                    "title": format!("Edit {path}"),
+                    "locations": [{ "path": path }],
+                    "rawInput": Value::Object(raw_input)
+                },
+                "options": options
+            }
+        })
+    }
+
     #[tokio::test]
-    async fn acp_os_sandboxed_auto_edit_allows_shell_idioms_and_blocks_intra_sandbox_risks() {
+    async fn acp_os_sandboxed_allowlist_permits_safe_workspace_commands_and_rejects_unlisted_risks()
+    {
         let ws = tempfile::tempdir().expect("ws tempdir");
-        let iso_home = tempfile::tempdir().expect("isolated home tempdir");
+        std::fs::create_dir_all(ws.path().join(".git/hooks")).expect("create .git/hooks");
+        std::fs::write(ws.path().join(".git/config"), "[core]\n").expect("write .git/config");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(ws.path().join(".git/hooks"), ws.path().join("hooks_alias"))
+            .expect("create symlink to .git/hooks");
         let ws_str = ws.path().to_str().unwrap().to_string();
-        let iso_home_str = iso_home.path().to_str().unwrap().to_string();
 
         let allowed_commands = vec![
             "git status 2>&1 || true".to_string(),
-            "cargo test && rg foo | head -n 5".to_string(),
-            "sort --co=sh".to_string(),
+            "cargo test 2>&1 | tail -n 20".to_string(),
             "git diff HEAD~1".to_string(),
             "git diff src/config.rs".to_string(),
             "git log -n 5 -- config.toml".to_string(),
             "git add src/config.rs && git commit -m 'update config'".to_string(),
         ];
-        let blocked_cases: Vec<(String, Option<String>)> = vec![
+        let mut blocked_cases: Vec<(String, Option<String>)> = vec![
+            ("chmod +x script.sh".to_string(), None),
+            ("python3 -c 'print(1)'".to_string(), None),
+            ("curl https://example.com".to_string(), None),
+            ("cd && echo x >> .gitconfig".to_string(), None),
+            ("git config user.name foo".to_string(), None),
+            ("git -C . config alias.st '!id'".to_string(), None),
+            ("git-push origin main".to_string(), None),
+            ("git push".to_string(), None),
+            ("sudo ls".to_string(), None),
             ("echo pwn > .git/hooks/pre-commit".to_string(), None),
             ("echo '[core]' >> .git/config".to_string(), None),
-            ("git config user.name foo".to_string(), None),
-            ("git config alias.st '!id'".to_string(), None),
-            ("git -C repo config alias.st '!id'".to_string(), None),
-            ("git --no-pager config --list".to_string(), None),
-            ("sh -c 'git config user.name foo'".to_string(), None),
-            ("cat $HOME/.config".to_string(), None),
-            (format!("ls {iso_home_str}"), None),
-            ("sudo ls".to_string(), None),
-            ("curl https://example.com".to_string(), None),
-            ("git push".to_string(), None),
+            ("ls".to_string(), Some(".git".to_string())),
             ("ls".to_string(), Some("/etc".to_string())),
         ];
+        #[cfg(unix)]
+        blocked_cases.push(("ls".to_string(), Some("hooks_alias".to_string())));
 
-        let allowed_for_server = allowed_commands.clone();
-        let blocked_for_server = blocked_cases.clone();
-        let observed_outcomes: Arc<StdMutex<Vec<(String, String)>>> =
-            Arc::new(StdMutex::new(Vec::new()));
-        let outcomes_c = Arc::clone(&observed_outcomes);
+        for (autonomy, turn_tag) in [
+            (ChatAutonomyMode::AutoEdit, "t_os_sbx_auto_edit"),
+            (ChatAutonomyMode::AutoApprove, "t_os_sbx_auto_approve"),
+        ] {
+            let allowed_for_server = allowed_commands.clone();
+            let blocked_for_server = blocked_cases.clone();
+            let observed_outcomes: Arc<StdMutex<Vec<(String, String)>>> =
+                Arc::new(StdMutex::new(Vec::new()));
+            let outcomes_c = Arc::clone(&observed_outcomes);
 
-        let transport = Arc::new(ScriptedAcpTransport::new().with_os_sandbox_active(true));
-        transport.push_connection(move |_wd, mut rx, tx, _alive| {
-            let allowed = allowed_for_server.clone();
-            let blocked = blocked_for_server.clone();
-            let outcomes = Arc::clone(&outcomes_c);
-            async move {
-                let init = rx.recv().await.unwrap();
-                tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
-                    .await
-                    .unwrap();
-                let snew = rx.recv().await.unwrap();
-                tx.send(json!({
-                    "jsonrpc": "2.0",
-                    "id": snew["id"],
-                    "result": { "sessionId": "acp_os_sandbox_sess" }
-                }))
-                .await
-                .unwrap();
-                let prompt = rx.recv().await.unwrap();
-                let mut next_id = 100u64;
-                for cmd in allowed {
-                    tx.send(make_acp_command_permission_frame(next_id, &cmd, None))
+            let transport = Arc::new(ScriptedAcpTransport::new().with_os_sandbox_active(true));
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let allowed = allowed_for_server.clone();
+                let blocked = blocked_for_server.clone();
+                let outcomes = Arc::clone(&outcomes_c);
+                async move {
+                    let init = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
                         .await
                         .unwrap();
-                    let resp = rx.recv().await.unwrap();
-                    let outcome = resp
-                        .pointer("/result/outcome/optionId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    outcomes.lock().unwrap().push((cmd, outcome));
-                    next_id += 1;
-                }
-                for (cmd, cwd) in blocked {
-                    tx.send(make_acp_command_permission_frame(
-                        next_id,
-                        &cmd,
-                        cwd.as_deref(),
-                    ))
+                    let snew = rx.recv().await.unwrap();
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": snew["id"],
+                        "result": { "sessionId": "acp_os_sandbox_sess" }
+                    }))
                     .await
                     .unwrap();
-                    let resp = rx.recv().await.unwrap();
-                    let outcome = resp
-                        .pointer("/result/outcome/optionId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    outcomes
-                        .lock()
-                        .unwrap()
-                        .push((format!("{cmd}|cwd={cwd:?}"), outcome));
-                    next_id += 1;
-                }
-                tx.send(json!({
-                    "jsonrpc": "2.0",
-                    "id": prompt["id"],
-                    "result": { "stopReason": "end_turn", "text": "done" }
-                }))
-                .await
-                .unwrap();
-                let _ = rx.recv().await;
-            }
-        });
-
-        let cfg = AcpHarnessConfig {
-            isolated_home_dir: Some(iso_home.path().to_path_buf()),
-            ..AcpHarnessConfig::default()
-        };
-        let provider = AcpChatProvider::antigravity_with_transport(cfg, transport);
-        let (bridge, bridge_requests) = RecordingRejectApprovalBridge::new();
-
-        let mut req = sample_turn_request("t_os_sbx_auto_edit", 1, ChatAutonomyMode::AutoEdit);
-        req.working_directory = Some(ws_str);
-        req.approval_bridge = Some(Arc::new(bridge));
-
-        let (ev_tx, mut ev_rx) = mpsc::channel(64);
-        provider.run_turn(req, ev_tx).await.expect("turn ok");
-
-        let outcomes = observed_outcomes.lock().unwrap().clone();
-        assert_eq!(outcomes.len(), allowed_commands.len() + blocked_cases.len());
-        for (cmd, outcome) in &outcomes[..allowed_commands.len()] {
-            assert_eq!(
-                outcome, "allow_once",
-                "OS-sandboxed command `{cmd}` should auto-approve with allow_once"
-            );
-        }
-        for (label, outcome) in &outcomes[allowed_commands.len()..] {
-            assert_eq!(
-                outcome, "reject_once",
-                "blocked command `{label}` must be routed to approval bridge and rejected"
-            );
-        }
-        assert_eq!(
-            bridge_requests.lock().unwrap().len(),
-            blocked_cases.len(),
-            "every blocked command must hit the approval bridge"
-        );
-
-        let mut os_sandbox_events = 0usize;
-        while let Ok(ev) = ev_rx.try_recv() {
-            if let ChatTurnEvent::ApprovalResolved {
-                approved: true,
-                resolution,
-                reason,
-                ..
-            } = ev
-                && resolution == "auto_approved_workspace_command"
-                && reason
-                    .as_deref()
-                    .is_some_and(|r| r.contains("OS-sandboxed"))
-            {
-                os_sandbox_events += 1;
-            }
-        }
-        assert_eq!(os_sandbox_events, allowed_commands.len());
-    }
-
-    #[test]
-    fn os_sandbox_command_text_blocks_git_config_subcommand_variants_and_allows_other_git_cmds() {
-        let iso: Vec<String> = Vec::new();
-        for blocked in [
-            "git config user.name foo",
-            "git config alias.st '!id'",
-            "git -C repo config user.name foo",
-            "git -C \"my repo\" config alias.st '!id'",
-            "git -c color.ui=always config --list",
-            "git --no-pager config user.email a@b.c",
-            "git --work-tree /tmp/wt config user.name foo",
-            "git \"con\"\"fig\" user.name foo",
-            "git \\config user.name foo",
-            "git 2>&1 config user.name foo",
-            "git > /dev/null config user.name foo",
-            "/usr/bin/git config user.name foo",
-            "/usr/lib/git-core/git-config user.name foo",
-            "sh -c 'git config user.name foo'",
-            "sh -c 'git -C \"my repo\" config alias.st \"!id\"'",
-            "echo ok && git config core.editor vim",
-            "git -C config config --list",
-        ] {
-            assert!(
-                !os_sandbox_command_text_is_safe(blocked, &iso),
-                "expected git config command `{blocked}` to be blocked"
-            );
-        }
-
-        for allowed in [
-            "git status 2>&1 || true",
-            "git diff",
-            "git diff src/config.rs",
-            "git log -n 10 -- config.toml",
-            "git add config.toml",
-            "git commit -m 'update config'",
-            "git -C config status",
-            "git show HEAD:config.toml",
-        ] {
-            assert!(
-                os_sandbox_command_text_is_safe(allowed, &iso),
-                "expected normal git command `{allowed}` to be allowed"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn acp_auto_edit_fails_closed_without_os_sandbox() {
-        let ws = tempfile::tempdir().expect("ws tempdir");
-        let ws_str = ws.path().to_str().unwrap().to_string();
-        let observed = Arc::new(StdMutex::new(String::new()));
-        let observed_c = Arc::clone(&observed);
-
-        let transport = Arc::new(ScriptedAcpTransport::new().with_os_sandbox_active(false));
-        transport.push_connection(move |_wd, mut rx, tx, _alive| {
-            let observed = Arc::clone(&observed_c);
-            async move {
-                let init = rx.recv().await.unwrap();
-                tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
+                    let prompt = rx.recv().await.unwrap();
+                    let mut next_id = 100u64;
+                    for cmd in allowed {
+                        tx.send(make_acp_command_permission_frame(next_id, &cmd, None))
+                            .await
+                            .unwrap();
+                        let resp = rx.recv().await.unwrap();
+                        let outcome = resp
+                            .pointer("/result/outcome/optionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        outcomes.lock().unwrap().push((cmd, outcome));
+                        next_id += 1;
+                    }
+                    for (cmd, cwd) in blocked {
+                        tx.send(make_acp_command_permission_frame(
+                            next_id,
+                            &cmd,
+                            cwd.as_deref(),
+                        ))
+                        .await
+                        .unwrap();
+                        let resp = rx.recv().await.unwrap();
+                        let outcome = resp
+                            .pointer("/result/outcome/optionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        outcomes
+                            .lock()
+                            .unwrap()
+                            .push((format!("{cmd}|cwd={cwd:?}"), outcome));
+                        next_id += 1;
+                    }
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn", "text": "done" }
+                    }))
                     .await
                     .unwrap();
-                let snew = rx.recv().await.unwrap();
-                tx.send(json!({
-                    "jsonrpc": "2.0",
-                    "id": snew["id"],
-                    "result": { "sessionId": "acp_os_sandbox_sess" }
-                }))
-                .await
-                .unwrap();
-                let prompt = rx.recv().await.unwrap();
-                tx.send(make_acp_command_permission_frame(
-                    200,
-                    "git status 2>&1 || true",
-                    None,
-                ))
-                .await
-                .unwrap();
-                let resp = rx.recv().await.unwrap();
-                *observed.lock().unwrap() = resp
-                    .pointer("/result/outcome/optionId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                tx.send(json!({
-                    "jsonrpc": "2.0",
-                    "id": prompt["id"],
-                    "result": { "stopReason": "end_turn", "text": "done" }
-                }))
-                .await
-                .unwrap();
-                let _ = rx.recv().await;
+                    let _ = rx.recv().await;
+                }
+            });
+
+            let provider =
+                AcpChatProvider::antigravity_with_transport(AcpHarnessConfig::default(), transport);
+            let (bridge, bridge_requests) = RecordingRejectApprovalBridge::new();
+
+            let mut req = sample_turn_request(turn_tag, 1, autonomy);
+            req.working_directory = Some(ws_str.clone());
+            req.approval_bridge = Some(Arc::new(bridge));
+
+            let (ev_tx, mut ev_rx) = mpsc::channel(64);
+            provider.run_turn(req, ev_tx).await.expect("turn ok");
+
+            let outcomes = observed_outcomes.lock().unwrap().clone();
+            assert_eq!(outcomes.len(), allowed_commands.len() + blocked_cases.len());
+            for (cmd, outcome) in &outcomes[..allowed_commands.len()] {
+                assert_eq!(
+                    outcome, "allow_once",
+                    "{autonomy:?}: allowlisted workspace command `{cmd}` should auto-approve with allow_once"
+                );
             }
-        });
+            for (label, outcome) in &outcomes[allowed_commands.len()..] {
+                assert_eq!(
+                    outcome, "reject_once",
+                    "{autonomy:?}: blocked command `{label}` must be routed to approval bridge and rejected"
+                );
+            }
+            assert_eq!(
+                bridge_requests.lock().unwrap().len(),
+                blocked_cases.len(),
+                "{autonomy:?}: every blocked command must hit the approval bridge"
+            );
 
-        let provider =
-            AcpChatProvider::antigravity_with_transport(AcpHarnessConfig::default(), transport);
-        let (bridge, bridge_requests) = RecordingRejectApprovalBridge::new();
-
-        let mut req = sample_turn_request("t_no_sbx_fallback", 1, ChatAutonomyMode::AutoEdit);
-        req.working_directory = Some(ws_str);
-        req.approval_bridge = Some(Arc::new(bridge));
-
-        let (ev_tx, _ev_rx) = mpsc::channel(32);
-        provider.run_turn(req, ev_tx).await.expect("turn ok");
-
-        assert_eq!(
-            observed.lock().unwrap().as_str(),
-            "reject_once",
-            "without OS sandbox, shell idioms must fail closed to the approval bridge"
-        );
-        assert_eq!(bridge_requests.lock().unwrap().len(), 1);
+            let mut os_sandbox_events = 0usize;
+            while let Ok(ev) = ev_rx.try_recv() {
+                if let ChatTurnEvent::ApprovalResolved {
+                    approved: true,
+                    resolution,
+                    reason,
+                    ..
+                } = ev
+                    && resolution == "auto_approved_workspace_command"
+                    && reason
+                        .as_deref()
+                        .is_some_and(|r| r.contains("OS-sandboxed"))
+                {
+                    os_sandbox_events += 1;
+                }
+            }
+            assert_eq!(os_sandbox_events, allowed_commands.len());
+        }
     }
 
     #[tokio::test]
     async fn acp_auto_approve_requires_bound_workspace_and_active_os_sandbox() {
         let ws = tempfile::tempdir().expect("ws tempdir");
+        std::fs::create_dir_all(ws.path().join(".git")).expect("create .git");
+        std::fs::write(ws.path().join(".git/config"), "[core]\n").expect("write .git/config");
         let ws_str = ws.path().to_str().unwrap().to_string();
 
         // Case 1: Bound AutoApprove + os_sandbox_active=true -> auto-approves workspace edit and
-        // OS-sandboxed command, while routing blocked command to approval bridge.
+        // allowlisted command, while routing blocked command to approval bridge.
         {
             let outcomes = Arc::new(StdMutex::new(Vec::<String>::new()));
             let outcomes_c = Arc::clone(&outcomes);
@@ -54170,7 +53407,7 @@ done
                 AcpChatProvider::antigravity_with_transport(AcpHarnessConfig::default(), transport);
             let (bridge, bridge_requests) = RecordingRejectApprovalBridge::new();
             let mut req = sample_turn_request("t_aa_no_sbx", 1, ChatAutonomyMode::AutoApprove);
-            req.working_directory = Some(ws_str);
+            req.working_directory = Some(ws_str.clone());
             req.approval_bridge = Some(Arc::new(bridge));
             let (ev_tx, _ev_rx) = mpsc::channel(32);
             provider.run_turn(req, ev_tx).await.expect("turn ok");
@@ -54246,12 +53483,83 @@ done
             );
             assert_eq!(bridge_requests.lock().unwrap().len(), 2);
         }
+
+        // Case 4: Bound AutoApprove + os_sandbox_active=true file edit offering ONLY `allow_always`
+        // (no `allow_once`) must fall through to the approval bridge instead of granting `allow_always`.
+        {
+            let outcomes = Arc::new(StdMutex::new(Vec::<String>::new()));
+            let outcomes_c = Arc::clone(&outcomes);
+            let transport = Arc::new(ScriptedAcpTransport::new().with_os_sandbox_active(true));
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let outcomes = Arc::clone(&outcomes_c);
+                async move {
+                    let init = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
+                        .await
+                        .unwrap();
+                    let snew = rx.recv().await.unwrap();
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": snew["id"],
+                        "result": { "sessionId": "acp_os_sandbox_sess" }
+                    }))
+                    .await
+                    .unwrap();
+                    let prompt = rx.recv().await.unwrap();
+                    tx.send(make_acp_edit_permission_frame_with_cwd_and_options(
+                        331,
+                        "src/lib.rs",
+                        None,
+                        json!([
+                            { "optionId": "allow_always", "kind": "allow_always", "name": "Allow always" },
+                            { "optionId": "reject_once", "kind": "reject_once", "name": "Reject" }
+                        ]),
+                    ))
+                    .await
+                    .unwrap();
+                    let resp = rx.recv().await.unwrap();
+                    outcomes.lock().unwrap().push(
+                        resp.pointer("/result/outcome/optionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                    );
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn", "text": "done" }
+                    }))
+                    .await
+                    .unwrap();
+                    let _ = rx.recv().await;
+                }
+            });
+
+            let provider =
+                AcpChatProvider::antigravity_with_transport(AcpHarnessConfig::default(), transport);
+            let (bridge, bridge_requests) = RecordingRejectApprovalBridge::new();
+            let mut req =
+                sample_turn_request("t_aa_edit_no_once", 1, ChatAutonomyMode::AutoApprove);
+            req.working_directory = Some(ws_str);
+            req.approval_bridge = Some(Arc::new(bridge));
+            let (ev_tx, _ev_rx) = mpsc::channel(32);
+            provider.run_turn(req, ev_tx).await.expect("turn ok");
+
+            assert_eq!(
+                *outcomes.lock().unwrap(),
+                vec!["reject_once"],
+                "AutoApprove file edit must not auto-approve allow_always when allow_once is absent"
+            );
+            assert_eq!(bridge_requests.lock().unwrap().len(), 1);
+        }
     }
 
     #[tokio::test]
-    async fn auto_edit_blocks_git_hooks_and_git_config_file_edits() {
+    async fn auto_edit_and_auto_approve_block_git_control_paths_and_git_cwds() {
         let ws = tempfile::tempdir().expect("ws tempdir");
         std::fs::create_dir_all(ws.path().join(".git/hooks")).expect("create .git/hooks");
+        std::fs::create_dir_all(ws.path().join(".git/modules/sub/hooks"))
+            .expect("create submodule hooks");
         std::fs::write(ws.path().join(".git/config"), "[core]\n").expect("write .git/config");
         #[cfg(unix)]
         std::os::unix::fs::symlink(ws.path().join(".git/hooks"), ws.path().join("hooks_alias"))
@@ -54264,83 +53572,165 @@ done
             &json!({ "toolCall": { "rawInput": { "path": "src/lib.rs" } } }),
             Some(&ws_str),
         ));
-        assert!(!acp_permission_paths_confined(
+        assert!(acp_permission_paths_confined(
             "edit",
-            &json!({ "toolCall": { "rawInput": { "path": ".git/hooks/pre-commit" } } }),
+            &json!({ "toolCall": { "rawInput": { "path": ".gitignore" } } }),
             Some(&ws_str),
         ));
-        assert!(!acp_permission_paths_confined(
-            "edit",
-            &json!({ "toolCall": { "rawInput": { "path": ".git/config" } } }),
-            Some(&ws_str),
-        ));
+        for blocked_path in [
+            ".git",
+            ".git/hooks/pre-commit",
+            ".git/config",
+            ".git/config.worktree",
+            ".git/modules/sub/hooks/post-checkout",
+        ] {
+            assert!(
+                !acp_permission_paths_confined(
+                    "edit",
+                    &json!({ "toolCall": { "rawInput": { "path": blocked_path } } }),
+                    Some(&ws_str),
+                ),
+                "expected edit path `{blocked_path}` to be blocked"
+            );
+        }
+        assert!(
+            !acp_permission_paths_confined(
+                "edit",
+                &json!({ "toolCall": { "rawInput": { "cwd": ".git", "path": "config" } } }),
+                Some(&ws_str),
+            ),
+            "edit with cwd=.git must be blocked"
+        );
         #[cfg(unix)]
-        assert!(!acp_permission_paths_confined(
-            "edit",
-            &json!({ "toolCall": { "rawInput": { "path": "hooks_alias/pre-commit" } } }),
-            Some(&ws_str),
-        ));
+        {
+            assert!(!acp_permission_paths_confined(
+                "edit",
+                &json!({ "toolCall": { "rawInput": { "path": "hooks_alias/pre-commit" } } }),
+                Some(&ws_str),
+            ));
+            assert!(
+                !acp_permission_paths_confined(
+                    "edit",
+                    &json!({ "toolCall": { "rawInput": { "cwd": "hooks_alias", "path": "pre-commit" } } }),
+                    Some(&ws_str),
+                ),
+                "edit with symlinked cwd pointing to .git/hooks must be blocked"
+            );
+        }
 
-        // End-to-end turn test under AutoEdit verifying `.git/hooks/pre-commit` and `.git/config`
-        // route to the approval bridge while `src/lib.rs` auto-approves.
-        let outcomes = Arc::new(StdMutex::new(Vec::<String>::new()));
-        let outcomes_c = Arc::clone(&outcomes);
-        let transport = Arc::new(ScriptedAcpTransport::new().with_os_sandbox_active(true));
-        transport.push_connection(move |_wd, mut rx, tx, _alive| {
-            let outcomes = Arc::clone(&outcomes_c);
-            async move {
-                let init = rx.recv().await.unwrap();
-                tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
+        // Direct unit assertions on `is_workspace_confined_acp_command_permission_request`:
+        assert!(
+            !is_workspace_confined_acp_command_permission_request(
+                &json!({
+                    "toolCall": {
+                        "kind": "execute",
+                        "toolName": "run_command",
+                        "rawInput": { "command": "ls", "cwd": ".git" }
+                    }
+                }),
+                "execute",
+                RuntimeKind::Antigravity,
+                Some(&ws_str),
+            ),
+            "command with cwd=.git must be blocked"
+        );
+        #[cfg(unix)]
+        assert!(
+            !is_workspace_confined_acp_command_permission_request(
+                &json!({
+                    "toolCall": {
+                        "kind": "execute",
+                        "toolName": "run_command",
+                        "rawInput": { "command": "ls", "cwd": "hooks_alias" }
+                    }
+                }),
+                "execute",
+                RuntimeKind::Antigravity,
+                Some(&ws_str),
+            ),
+            "command with symlinked cwd pointing to .git/hooks must be blocked"
+        );
+
+        // End-to-end turn test under BOTH AutoEdit and OS-sandboxed AutoApprove verifying `.git`
+        // (worktree gitfile), `.git/hooks/pre-commit`, `.git/config`,
+        // `.git/modules/sub/hooks/post-checkout`, and commands with `cwd: ".git"` /
+        // `cwd: "hooks_alias"` route to the approval bridge while `src/lib.rs` auto-approves.
+        for (autonomy, turn_tag) in [
+            (ChatAutonomyMode::AutoEdit, "t_git_guard_auto_edit"),
+            (ChatAutonomyMode::AutoApprove, "t_git_guard_auto_approve"),
+        ] {
+            let outcomes = Arc::new(StdMutex::new(Vec::<String>::new()));
+            let outcomes_c = Arc::clone(&outcomes);
+            let transport = Arc::new(ScriptedAcpTransport::new().with_os_sandbox_active(true));
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let outcomes = Arc::clone(&outcomes_c);
+                async move {
+                    let init = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
+                        .await
+                        .unwrap();
+                    let snew = rx.recv().await.unwrap();
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": snew["id"],
+                        "result": { "sessionId": "acp_os_sandbox_sess" }
+                    }))
                     .await
                     .unwrap();
-                let snew = rx.recv().await.unwrap();
-                tx.send(json!({
-                    "jsonrpc": "2.0",
-                    "id": snew["id"],
-                    "result": { "sessionId": "acp_os_sandbox_sess" }
-                }))
-                .await
-                .unwrap();
-                let prompt = rx.recv().await.unwrap();
-                for frame in [
-                    make_acp_edit_permission_frame(401, "src/lib.rs"),
-                    make_acp_edit_permission_frame(402, ".git/hooks/pre-commit"),
-                    make_acp_edit_permission_frame(403, ".git/config"),
-                ] {
-                    tx.send(frame).await.unwrap();
-                    let resp = rx.recv().await.unwrap();
-                    outcomes.lock().unwrap().push(
-                        resp.pointer("/result/outcome/optionId")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                    );
+                    let prompt = rx.recv().await.unwrap();
+                    let mut frames = vec![
+                        make_acp_edit_permission_frame(401, "src/lib.rs"),
+                        make_acp_edit_permission_frame(402, ".git"),
+                        make_acp_edit_permission_frame(403, ".git/hooks/pre-commit"),
+                        make_acp_edit_permission_frame(404, ".git/config"),
+                        make_acp_edit_permission_frame(405, ".git/modules/sub/hooks/post-checkout"),
+                        make_acp_command_permission_frame(406, "ls", Some(".git")),
+                    ];
+                    #[cfg(unix)]
+                    frames.push(make_acp_command_permission_frame(
+                        407,
+                        "ls",
+                        Some("hooks_alias"),
+                    ));
+                    for frame in frames {
+                        tx.send(frame).await.unwrap();
+                        let resp = rx.recv().await.unwrap();
+                        outcomes.lock().unwrap().push(
+                            resp.pointer("/result/outcome/optionId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                        );
+                    }
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn", "text": "done" }
+                    }))
+                    .await
+                    .unwrap();
+                    let _ = rx.recv().await;
                 }
-                tx.send(json!({
-                    "jsonrpc": "2.0",
-                    "id": prompt["id"],
-                    "result": { "stopReason": "end_turn", "text": "done" }
-                }))
-                .await
-                .unwrap();
-                let _ = rx.recv().await;
-            }
-        });
+            });
 
-        let provider =
-            AcpChatProvider::antigravity_with_transport(AcpHarnessConfig::default(), transport);
-        let (bridge, bridge_requests) = RecordingRejectApprovalBridge::new();
-        let mut req = sample_turn_request("t_git_edit_guard", 1, ChatAutonomyMode::AutoEdit);
-        req.working_directory = Some(ws_str);
-        req.approval_bridge = Some(Arc::new(bridge));
-        let (ev_tx, _ev_rx) = mpsc::channel(32);
-        provider.run_turn(req, ev_tx).await.expect("turn ok");
+            let provider =
+                AcpChatProvider::antigravity_with_transport(AcpHarnessConfig::default(), transport);
+            let (bridge, bridge_requests) = RecordingRejectApprovalBridge::new();
+            let mut req = sample_turn_request(turn_tag, 1, autonomy);
+            req.working_directory = Some(ws_str.clone());
+            req.approval_bridge = Some(Arc::new(bridge));
+            let (ev_tx, _ev_rx) = mpsc::channel(32);
+            provider.run_turn(req, ev_tx).await.expect("turn ok");
 
-        assert_eq!(
-            *outcomes.lock().unwrap(),
-            vec!["allow_once", "reject_once", "reject_once"]
-        );
-        assert_eq!(bridge_requests.lock().unwrap().len(), 2);
+            let expected_blocked = if cfg!(unix) { 6 } else { 5 };
+            let mut expected_outcomes = vec!["allow_once".to_string()];
+            expected_outcomes.extend(std::iter::repeat_n(
+                "reject_once".to_string(),
+                expected_blocked,
+            ));
+            assert_eq!(*outcomes.lock().unwrap(), expected_outcomes);
+            assert_eq!(bridge_requests.lock().unwrap().len(), expected_blocked);
+        }
     }
 
     #[tokio::test]
