@@ -2,9 +2,9 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use thiserror::Error;
@@ -55,6 +55,7 @@ pub enum McpConfigError {
 pub struct McpConfig {
     server_url: String,
     worker_token: Zeroizing<String>,
+    worker_token_file: Option<PathBuf>,
     request_timeout: Duration,
     max_frame_bytes: usize,
     comms_room_scoped: bool,
@@ -65,6 +66,7 @@ impl fmt::Debug for McpConfig {
         f.debug_struct("McpConfig")
             .field("server_url", &self.server_url)
             .field("worker_token", &"[REDACTED]")
+            .field("worker_token_file", &self.worker_token_file)
             .field("request_timeout", &self.request_timeout)
             .field("max_frame_bytes", &self.max_frame_bytes)
             .field("comms_room_scoped", &self.comms_room_scoped)
@@ -83,6 +85,33 @@ impl McpConfig {
         Ok(Self {
             server_url: normalized_url,
             worker_token: token,
+            worker_token_file: None,
+            request_timeout: Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS),
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            comms_room_scoped: false,
+        })
+    }
+
+    /// Builds and validates configuration backed by a dynamic `DISPATCH_WORKER_TOKEN_FILE` path.
+    ///
+    /// Reads and validates the initial token at startup and retains `token_file` so
+    /// [`crate::DispatchWorkerClient`] reloads the token fresh on every authenticated HTTP call.
+    pub fn from_token_file(
+        server_url: impl AsRef<str>,
+        token_file: impl Into<PathBuf>,
+    ) -> Result<Self, McpConfigError> {
+        let normalized_url = validate_and_normalize_server_url(server_url.as_ref())?;
+        let path = token_file.into();
+        if path.to_string_lossy().chars().any(char::is_control) {
+            return Err(McpConfigError::TokenFileRead(
+                "token file path contains control characters",
+            ));
+        }
+        let token = read_and_validate_token_file(&path)?;
+        Ok(Self {
+            server_url: normalized_url,
+            worker_token: token,
+            worker_token_file: Some(path),
             request_timeout: Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS),
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             comms_room_scoped: false,
@@ -147,11 +176,11 @@ impl McpConfig {
             .as_deref()
             .is_some_and(|v| !v.trim().is_empty());
 
-        let worker_token = match (has_env_token, has_file_token) {
+        let (worker_token, worker_token_file) = match (has_env_token, has_file_token) {
             (true, true) => return Err(McpConfigError::AmbiguousWorkerTokenSource),
             (true, false) => {
                 let raw = raw_env_token.ok_or(McpConfigError::MissingWorkerToken)?;
-                validate_worker_token(raw)?
+                (validate_worker_token(raw)?, None)
             }
             (false, true) => {
                 let path_str = raw_token_file
@@ -163,8 +192,9 @@ impl McpConfig {
                         "token file path contains control characters",
                     ));
                 }
-                let raw = read_bounded_token_file(Path::new(path_str))?;
-                validate_worker_token(raw)?
+                let path = PathBuf::from(path_str);
+                let token = read_and_validate_token_file(&path)?;
+                (token, Some(path))
             }
             (false, false) => return Err(McpConfigError::MissingWorkerToken),
         };
@@ -216,6 +246,7 @@ impl McpConfig {
         Ok(Self {
             server_url,
             worker_token,
+            worker_token_file,
             request_timeout: Duration::from_secs(timeout_secs),
             max_frame_bytes,
             comms_room_scoped,
@@ -230,6 +261,12 @@ impl McpConfig {
     /// Returns the worker bearer token wrapped in [`Zeroizing<String>`].
     pub fn worker_token(&self) -> &Zeroizing<String> {
         &self.worker_token
+    }
+
+    /// Returns the configured `DISPATCH_WORKER_TOKEN_FILE` path when dynamic per-request token
+    /// reloading is enabled.
+    pub fn worker_token_file(&self) -> Option<&Path> {
+        self.worker_token_file.as_deref()
     }
 
     pub const fn request_timeout(&self) -> Duration {
@@ -327,9 +364,46 @@ fn validate_worker_token(raw: Zeroizing<String>) -> Result<Zeroizing<String>, Mc
     Ok(Zeroizing::new(trimmed.to_string()))
 }
 
+pub(crate) fn read_and_validate_token_file(
+    path: &Path,
+) -> Result<Zeroizing<String>, McpConfigError> {
+    let raw = read_bounded_token_file(path)?;
+    validate_worker_token(raw)
+}
+
 fn read_bounded_token_file(path: &Path) -> Result<Zeroizing<String>, McpConfigError> {
-    let file =
-        File::open(path).map_err(|_| McpConfigError::TokenFileRead("unable to open token file"))?;
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|_| McpConfigError::TokenFileRead("unable to open token file"))?;
+    if meta.file_type().is_symlink() {
+        return Err(McpConfigError::TokenFileRead(
+            "token file must not be a symlink",
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(McpConfigError::TokenFileRead(
+            "token file must be a regular file",
+        ));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|_| McpConfigError::TokenFileRead("unable to open token file"))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|_| McpConfigError::TokenFileRead("unable to inspect token file"))?;
+    if !opened_meta.file_type().is_file() {
+        return Err(McpConfigError::TokenFileRead(
+            "token file must be a regular file",
+        ));
+    }
+
     let mut buf = Zeroizing::new(Vec::new());
     let mut handle = file.take((MAX_TOKEN_FILE_BYTES as u64) + 1);
     handle
@@ -420,5 +494,25 @@ mod tests {
 
         env.insert("DISPATCH_COMMS_ROOM_ID".into(), "room_abc123".into());
         assert!(McpConfig::from_map(&env).unwrap().is_comms_room_scoped());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_rejects_symlink_worker_token_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_path = dir.path().join("real-token");
+        let link_path = dir.path().join("link-token");
+        std::fs::write(&real_path, "dsp_wrk_real_secret").unwrap();
+        std::os::unix::fs::symlink(&real_path, &link_path).unwrap();
+
+        let mut env = HashMap::new();
+        env.insert(
+            "DISPATCH_WORKER_TOKEN_FILE".into(),
+            link_path.to_string_lossy().into_owned(),
+        );
+        assert!(matches!(
+            McpConfig::from_map(&env),
+            Err(McpConfigError::TokenFileRead(_))
+        ));
     }
 }

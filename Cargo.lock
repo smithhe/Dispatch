@@ -644,6 +644,7 @@ dependencies = [
  "chrono",
  "dispatch-core",
  "dispatch-server",
+ "libc",
  "reqwest",
  "rmcp",
  "schemars 1.2.3",

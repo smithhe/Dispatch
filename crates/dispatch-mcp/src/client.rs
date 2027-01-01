@@ -4,6 +4,7 @@
 //! response reads, and strict bearer-token redaction across all debug logs and error messages.
 
 use std::fmt;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use dispatch_core::{RoomId, TicketId};
@@ -15,7 +16,7 @@ use serde_json::Value;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::config::McpConfig;
+use crate::config::{McpConfig, read_and_validate_token_file};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum response body size buffered from `dispatch-server` (2 MiB).
@@ -45,19 +46,29 @@ pub enum WorkerClientError {
     },
 }
 
+#[derive(Clone)]
+enum WorkerTokenSource {
+    Static(Zeroizing<String>),
+    File(PathBuf),
+}
+
 /// Authenticated pure-Rust HTTP client talking to `dispatch-server` `/api/v1/worker/*`.
 #[derive(Clone)]
 pub struct DispatchWorkerClient {
     http: Client,
     base_url: String,
-    worker_token: Zeroizing<String>,
+    token_source: WorkerTokenSource,
 }
 
 impl fmt::Debug for DispatchWorkerClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let token_desc = match &self.token_source {
+            WorkerTokenSource::Static(_) => "[REDACTED]",
+            WorkerTokenSource::File(_) => "file([REDACTED])",
+        };
         f.debug_struct("DispatchWorkerClient")
             .field("base_url", &self.base_url)
-            .field("worker_token", &"[REDACTED]")
+            .field("worker_token", &token_desc)
             .finish()
     }
 }
@@ -72,10 +83,15 @@ impl DispatchWorkerClient {
             .build()
             .map_err(|_| WorkerClientError::ClientBuild)?;
 
+        let token_source = match config.worker_token_file() {
+            Some(path) => WorkerTokenSource::File(path.to_path_buf()),
+            None => WorkerTokenSource::Static(config.worker_token().clone()),
+        };
+
         Ok(Self {
             http,
             base_url: config.server_url().to_string(),
-            worker_token: config.worker_token().clone(),
+            token_source,
         })
     }
 
@@ -242,6 +258,20 @@ impl DispatchWorkerClient {
             .await
     }
 
+    fn resolve_request_token(&self) -> Result<Zeroizing<String>, WorkerClientError> {
+        match &self.token_source {
+            WorkerTokenSource::Static(token) => Ok(token.clone()),
+            WorkerTokenSource::File(path) => {
+                read_and_validate_token_file(path).map_err(|_| WorkerClientError::Api {
+                    status: StatusCode::UNAUTHORIZED.as_u16(),
+                    code: "unauthorized".to_string(),
+                    message: "worker authentication token is unavailable (no active turn)"
+                        .to_string(),
+                })
+            }
+        }
+    }
+
     async fn send_json<B, R>(
         &self,
         method: Method,
@@ -253,14 +283,20 @@ impl DispatchWorkerClient {
         B: Serialize,
         R: DeserializeOwned,
     {
+        let request_token = if authenticate {
+            Some(self.resolve_request_token()?)
+        } else {
+            None
+        };
+
         let url = format!("{}{}", self.base_url, path);
         let mut req = self
             .http
             .request(method, &url)
             .header(ACCEPT, "application/json");
 
-        if authenticate {
-            let auth_header = build_authorization_header(self.worker_token.as_str())?;
+        if let Some(ref token) = request_token {
+            let auth_header = build_authorization_header(token.as_str())?;
             req = req.header(AUTHORIZATION, auth_header);
         }
 
@@ -268,13 +304,15 @@ impl DispatchWorkerClient {
             req = req.header(CONTENT_TYPE, "application/json").json(payload);
         }
 
+        let extra_secret = request_token.as_deref().map(String::as_str);
+
         let mut response = req.send().await.map_err(|err| {
             let detail = if err.is_timeout() {
                 "request timed out".to_string()
             } else if err.is_connect() {
                 "failed to connect to dispatch-server".to_string()
             } else {
-                self.redact_secret(&err.without_url().to_string())
+                self.redact_secret_with(&err.without_url().to_string(), extra_secret)
             };
             WorkerClientError::Transport(detail)
         })?;
@@ -284,7 +322,7 @@ impl DispatchWorkerClient {
             // Short-circuit before reading the response body so oversized proxy 5xx pages remain
             // retryable `Api` errors instead of becoming non-retryable `ResponseTooLarge`, and 401
             // never buffers unused payloads.
-            return Err(self.build_api_error(status, &[]));
+            return Err(self.build_api_error(status, &[], extra_secret));
         }
 
         let bytes = read_bounded_response(&mut response, MAX_RESPONSE_BYTES).await?;
@@ -294,10 +332,15 @@ impl DispatchWorkerClient {
                 .map_err(|_| WorkerClientError::InvalidResponseJson);
         }
 
-        Err(self.build_api_error(status, &bytes))
+        Err(self.build_api_error(status, &bytes, extra_secret))
     }
 
-    fn build_api_error(&self, status: StatusCode, body: &[u8]) -> WorkerClientError {
+    fn build_api_error(
+        &self,
+        status: StatusCode,
+        body: &[u8],
+        extra_secret: Option<&str>,
+    ) -> WorkerClientError {
         if status.is_server_error() {
             // Never surface arbitrary 5xx body details to MCP clients.
             return WorkerClientError::Api {
@@ -326,8 +369,11 @@ impl DispatchWorkerClient {
                 .unwrap_or("request was rejected by dispatch-server");
             return WorkerClientError::Api {
                 status: status.as_u16(),
-                code: sanitize_text(&self.redact_secret(code), 64),
-                message: sanitize_text(&self.redact_secret(message), MAX_ERROR_MESSAGE_LEN),
+                code: sanitize_text(&self.redact_secret_with(code, extra_secret), 64),
+                message: sanitize_text(
+                    &self.redact_secret_with(message, extra_secret),
+                    MAX_ERROR_MESSAGE_LEN,
+                ),
             };
         }
 
@@ -341,10 +387,24 @@ impl DispatchWorkerClient {
         }
     }
 
+    #[cfg(test)]
     fn redact_secret(&self, raw: &str) -> String {
+        self.redact_secret_with(raw, None)
+    }
+
+    fn redact_secret_with(&self, raw: &str, extra_secret: Option<&str>) -> String {
         let mut out = raw.to_string();
-        if !self.worker_token.is_empty() && out.contains(self.worker_token.as_str()) {
-            out = out.replace(self.worker_token.as_str(), "[REDACTED]");
+        if let WorkerTokenSource::Static(ref token) = self.token_source
+            && !token.is_empty()
+            && out.contains(token.as_str())
+        {
+            out = out.replace(token.as_str(), "[REDACTED]");
+        }
+        if let Some(secret) = extra_secret
+            && !secret.is_empty()
+            && out.contains(secret)
+        {
+            out = out.replace(secret, "[REDACTED]");
         }
         // Scrub every accidental `dsp_wrk_` token occurrence in the text.
         while let Some(idx) = out.find("dsp_wrk_") {
@@ -483,5 +543,233 @@ mod tests {
         }
 
         let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn token_file_reloads_rotated_token_fails_closed_when_cleared_or_removed_and_allows_meta()
+    {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Mutex as TokioMutex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join("worker-token");
+        std::fs::write(&token_path, "dsp_wrk_turn_one_secret").unwrap();
+
+        let seen_auth_headers: Arc<TokioMutex<Vec<Option<String>>>> =
+            Arc::new(TokioMutex::new(Vec::new()));
+        let worker_me_hits = Arc::new(AtomicUsize::new(0));
+        let meta_hits = Arc::new(AtomicUsize::new(0));
+
+        let auth_cap = Arc::clone(&seen_auth_headers);
+        let me_hits_cap = Arc::clone(&worker_me_hits);
+        let meta_hits_cap = Arc::clone(&meta_hits);
+
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/worker/me",
+                axum::routing::get(move |headers: axum::http::HeaderMap| {
+                    let auth_cap = Arc::clone(&auth_cap);
+                    let me_hits_cap = Arc::clone(&me_hits_cap);
+                    async move {
+                        me_hits_cap.fetch_add(1, Ordering::SeqCst);
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        auth_cap.lock().await.push(auth.clone());
+                        if auth.as_deref() == Some("Bearer custom_error_secret_999") {
+                            return (
+                                axum::http::StatusCode::FORBIDDEN,
+                                axum::Json(serde_json::json!({
+                                    "error": "forbidden",
+                                    "message": "echoed custom_error_secret_999 back"
+                                })),
+                            );
+                        }
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({ "ok": true })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/meta",
+                axum::routing::get(move || {
+                    let meta_hits_cap = Arc::clone(&meta_hits_cap);
+                    async move {
+                        meta_hits_cap.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(serde_json::json!({ "service": "dispatch" }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = McpConfig::from_token_file(format!("http://{addr}"), &token_path).unwrap();
+        assert_eq!(cfg.worker_token_file(), Some(token_path.as_path()));
+        let client = DispatchWorkerClient::from_config(&cfg).unwrap();
+
+        // 1. Initial call uses token 1.
+        let res1 = client.worker_me().await.expect("call 1 succeeds");
+        assert_eq!(res1["ok"], true);
+
+        // 2. Rotate token on disk -> very next call uses token 2.
+        std::fs::write(&token_path, "dsp_wrk_turn_two_secret").unwrap();
+        let res2 = client.worker_me().await.expect("call 2 succeeds");
+        assert_eq!(res2["ok"], true);
+
+        // 3. Freshly read non-prefixed token is redacted in API error messages.
+        std::fs::write(&token_path, "custom_error_secret_999").unwrap();
+        let err_403 = client
+            .worker_me()
+            .await
+            .expect_err("403 must return redacted error");
+        match err_403 {
+            WorkerClientError::Api {
+                status, message, ..
+            } => {
+                assert_eq!(status, 403);
+                assert!(
+                    !message.contains("custom_error_secret_999"),
+                    "freshly read token must be redacted: {message}"
+                );
+                assert!(message.contains("[REDACTED]"));
+            }
+            other => panic!("expected Api 403 error, got {other:?}"),
+        }
+
+        let hits_before_clear = worker_me_hits.load(Ordering::SeqCst);
+        assert_eq!(hits_before_clear, 3);
+
+        // 4. Truncating token file to 0 bytes fails closed with 401 without sending HTTP request.
+        std::fs::write(&token_path, "").unwrap();
+        let err_empty = client
+            .worker_me()
+            .await
+            .expect_err("empty token file must fail closed");
+        match err_empty {
+            WorkerClientError::Api {
+                status,
+                code,
+                message,
+            } => {
+                assert_eq!(status, 401);
+                assert_eq!(code, "unauthorized");
+                assert_eq!(
+                    message,
+                    "worker authentication token is unavailable (no active turn)"
+                );
+            }
+            other => panic!("expected 401 unauthorized, got {other:?}"),
+        }
+        assert_eq!(
+            worker_me_hits.load(Ordering::SeqCst),
+            hits_before_clear,
+            "empty token file must not send any HTTP request"
+        );
+
+        // Unauthenticated GET /api/v1/meta still works while token file is empty.
+        let meta = client.get_meta().await.expect("get_meta must still work");
+        assert_eq!(meta["service"], "dispatch");
+        assert_eq!(meta_hits.load(Ordering::SeqCst), 1);
+
+        // 5. Removing token file also fails closed with 401 without sending any HTTP request.
+        std::fs::remove_file(&token_path).unwrap();
+        let err_missing = client
+            .worker_me()
+            .await
+            .expect_err("removed token file must fail closed");
+        assert!(matches!(
+            err_missing,
+            WorkerClientError::Api {
+                status: 401,
+                ref code,
+                ..
+            } if code == "unauthorized"
+        ));
+        assert_eq!(worker_me_hits.load(Ordering::SeqCst), hits_before_clear);
+
+        let recorded = seen_auth_headers.lock().await.clone();
+        assert_eq!(
+            recorded,
+            vec![
+                Some("Bearer dsp_wrk_turn_one_secret".to_string()),
+                Some("Bearer dsp_wrk_turn_two_secret".to_string()),
+                Some("Bearer custom_error_secret_999".to_string()),
+            ]
+        );
+
+        server_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn token_file_replaced_with_symlink_fails_closed_without_sending_http_request() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join("worker-token");
+        let target_path = dir.path().join("real-target-token");
+        std::fs::write(&token_path, "dsp_wrk_initial_token").unwrap();
+        std::fs::write(&target_path, "dsp_wrk_symlinked_token").unwrap();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cap = Arc::clone(&hits);
+        let app = axum::Router::new().route(
+            "/api/v1/worker/me",
+            axum::routing::get(move || {
+                let hits_cap = Arc::clone(&hits_cap);
+                async move {
+                    hits_cap.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(serde_json::json!({ "ok": true }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = McpConfig::from_token_file(format!("http://{addr}"), &token_path).unwrap();
+        let client = DispatchWorkerClient::from_config(&cfg).unwrap();
+
+        // Replace token file with a symlink pointing at a valid token file.
+        std::fs::remove_file(&token_path).unwrap();
+        std::os::unix::fs::symlink(&target_path, &token_path).unwrap();
+
+        let err = client
+            .worker_me()
+            .await
+            .expect_err("symlinked token file must fail closed");
+        match err {
+            WorkerClientError::Api {
+                status,
+                code,
+                message,
+            } => {
+                assert_eq!(status, 401);
+                assert_eq!(code, "unauthorized");
+                assert_eq!(
+                    message,
+                    "worker authentication token is unavailable (no active turn)"
+                );
+            }
+            other => panic!("expected 401 unauthorized for symlink, got {other:?}"),
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "symlinked token file must not send any HTTP request"
+        );
+
+        server_task.abort();
     }
 }

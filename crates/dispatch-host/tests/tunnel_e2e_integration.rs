@@ -37,11 +37,13 @@ use dispatch_server::auth::{
 use dispatch_server::hosts::agent_isolated_home_dir;
 use dispatch_server::owner::{InMemoryOwnerBackend, OwnerBackend};
 use dispatch_server::runtime::{
-    ChatApprovalRequest, ChatProviderError, ChatProviderTurnOutput, ChatProviderTurnRequest,
-    ChatTurnEvent, CliCommandOutput, CliCommandSpec, CliLoginSpec, HarnessCapabilities,
-    HarnessProvider, HarnessProviderDescriptor, ProviderAuthError, ProviderAuthKiller,
-    ProviderAuthManager, ProviderAuthProcess, ProviderCliTransport,
+    AcpChatConnection, AcpChatTransport, AntigravityChatProvider, ChatApprovalRequest,
+    ChatProviderError, ChatProviderTurnOutput, ChatProviderTurnRequest, ChatTurnEvent,
+    CliCommandOutput, CliCommandSpec, CliLoginSpec, HarnessCapabilities, HarnessProvider,
+    HarnessProviderDescriptor, ProviderAuthError, ProviderAuthKiller, ProviderAuthManager,
+    ProviderAuthProcess, ProviderCliTransport,
 };
+use dispatch_server::writing::config::AcpHarnessConfig;
 use dispatch_server::{AppState, build_router};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -1785,5 +1787,474 @@ async fn full_loopback_dispatch_host_tunnel_e2e_lifecycle() {
     assert_eq!(offline_models["models"].as_array().unwrap().len(), 0);
 
     let _ = shutdown_tx.send(true);
+    server_handle.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Warm Pooled MCP-Attached ACP Parity Over Remote `dispatch-host` Tunnel
+// ---------------------------------------------------------------------------
+
+struct TunnelWarmAcpConn {
+    to_server: mpsc::Sender<Value>,
+    from_server: mpsc::Receiver<Value>,
+    alive: Arc<AtomicBool>,
+    terminated: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl AcpChatConnection for TunnelWarmAcpConn {
+    async fn send_frame(&mut self, frame: Value) -> Result<(), ChatProviderError> {
+        self.to_server
+            .send(frame)
+            .await
+            .map_err(|_| ChatProviderError::Unavailable {
+                reason: "mock remote ACP server disconnected".to_string(),
+                retryable: true,
+            })
+    }
+
+    async fn recv_frame(&mut self) -> Result<Option<Value>, ChatProviderError> {
+        Ok(self.from_server.recv().await)
+    }
+
+    fn drain_stale_frames(&mut self) {
+        while self.from_server.try_recv().is_ok() {}
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst) && !self.terminated.load(Ordering::SeqCst)
+    }
+
+    async fn terminate(&mut self) {
+        self.terminated.store(true, Ordering::SeqCst);
+        self.alive.store(false, Ordering::SeqCst);
+    }
+}
+
+struct TunnelWarmAcpTransport {
+    connect_count: Arc<AtomicUsize>,
+    token_file_path: Arc<StdMutex<Option<PathBuf>>>,
+    observed_tokens: Arc<StdMutex<Vec<String>>>,
+    terminated_flags: Arc<StdMutex<Vec<Arc<AtomicBool>>>>,
+}
+
+impl TunnelWarmAcpTransport {
+    fn new() -> Self {
+        Self {
+            connect_count: Arc::new(AtomicUsize::new(0)),
+            token_file_path: Arc::new(StdMutex::new(None)),
+            observed_tokens: Arc::new(StdMutex::new(Vec::new())),
+            terminated_flags: Arc::new(StdMutex::new(Vec::new())),
+        }
+    }
+}
+
+#[async_trait]
+impl AcpChatTransport for TunnelWarmAcpTransport {
+    async fn connect(
+        &self,
+        working_directory: Option<&std::path::Path>,
+        _isolate_git_config: bool,
+    ) -> Result<(Box<dyn AcpChatConnection>, PathBuf), ChatProviderError> {
+        self.connect_count.fetch_add(1, Ordering::SeqCst);
+        let (client_tx, mut server_rx) = mpsc::channel::<Value>(64);
+        let (server_tx, client_rx) = mpsc::channel::<Value>(64);
+        let alive = Arc::new(AtomicBool::new(true));
+        let terminated = Arc::new(AtomicBool::new(false));
+        self.terminated_flags
+            .lock()
+            .unwrap()
+            .push(Arc::clone(&terminated));
+        let resolved_cwd = working_directory
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("/tmp/remote-warm-acp"));
+
+        let tf_slot = Arc::clone(&self.token_file_path);
+        let obs_tokens = Arc::clone(&self.observed_tokens);
+        let task_alive = Arc::clone(&alive);
+        tokio::spawn(async move {
+            let init = server_rx.recv().await.expect("initialize");
+            server_tx
+                .send(json!({
+                    "jsonrpc": "2.0",
+                    "id": init["id"],
+                    "result": { "protocolVersion": 1 }
+                }))
+                .await
+                .unwrap();
+
+            let snew = server_rx.recv().await.expect("session/new");
+            assert_eq!(snew["method"], "session/new");
+            let mcp_env = snew["params"]["mcpServers"][0]["env"]
+                .as_array()
+                .expect("remote ACP mcpServers[0].env must be populated");
+            assert!(
+                !mcp_env.iter().any(|e| e["name"] == "DISPATCH_WORKER_TOKEN"),
+                "remote ACP mcpServers must use DISPATCH_WORKER_TOKEN_FILE"
+            );
+            let tf_path = PathBuf::from(
+                mcp_env
+                    .iter()
+                    .find(|e| e["name"] == "DISPATCH_WORKER_TOKEN_FILE")
+                    .and_then(|e| e["value"].as_str())
+                    .expect("DISPATCH_WORKER_TOKEN_FILE must be injected"),
+            );
+            *tf_slot.lock().unwrap() = Some(tf_path.clone());
+            server_tx
+                .send(json!({
+                    "jsonrpc": "2.0",
+                    "id": snew["id"],
+                    "result": { "sessionId": "remote_acp_warm_sess_1" }
+                }))
+                .await
+                .unwrap();
+
+            // Handle consecutive turns on the SAME warm pooled connection!
+            let mut turn_num = 0usize;
+            while let Some(frame) = server_rx.recv().await {
+                if frame.get("method").and_then(Value::as_str) == Some("session/prompt") {
+                    turn_num += 1;
+                    let tok = fs::read_to_string(&tf_path).expect("read active remote token file");
+                    obs_tokens.lock().unwrap().push(tok);
+                    server_tx
+                        .send(json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "remote_acp_warm_sess_1",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": format!("Warm remote reply {turn_num}") }
+                                }
+                            }
+                        }))
+                        .await
+                        .unwrap();
+                    server_tx
+                        .send(json!({
+                            "jsonrpc": "2.0",
+                            "id": frame["id"],
+                            "result": { "stopReason": "end_turn" }
+                        }))
+                        .await
+                        .unwrap();
+                }
+            }
+            task_alive.store(false, Ordering::SeqCst);
+        });
+
+        Ok((
+            Box::new(TunnelWarmAcpConn {
+                to_server: client_tx,
+                from_server: client_rx,
+                alive,
+                terminated,
+            }),
+            resolved_cwd,
+        ))
+    }
+}
+
+#[tokio::test]
+async fn remote_host_warm_pools_mcp_attached_acp_process_and_rotates_token_file_across_turns() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let server_data_dir = tmp.path().join("server_data");
+    let host_data_dir = tmp.path().join("host_data");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let mut env = HashMap::new();
+    env.insert("OBJECT_STORE_BACKEND".into(), "memory".into());
+    env.insert("DISPATCH_PUBLIC_BASE_URL".into(), base_url.clone());
+    let cfg = Arc::new(ServerConfig::from_map(&env).unwrap());
+
+    let session_store = Arc::new(InMemorySessionStore::new());
+    let worker_store = Arc::new(InMemoryWorkerTokenStore::new());
+    let now = Utc::now();
+    let owner_token = format!("{NATIVE_OWNER_TOKEN_PREFIX}e2e_warm_acp_owner_token_001");
+    session_store
+        .create(OwnerSession::new(
+            "sess_warm_e2e_1".into(),
+            hash_native_owner_token(&owner_token),
+            SessionKind::NativeBearer,
+            "owner_warm_e2e".into(),
+            Some("warm-e2e@example.com".into()),
+            Some("Warm E2E Owner".into()),
+            None,
+            now,
+            now + ChronoDuration::hours(8),
+        ))
+        .await
+        .unwrap();
+    let auth = AuthService::new(
+        Arc::clone(&cfg),
+        session_store,
+        worker_store,
+        AuthPolicy::default(),
+        system_clock(),
+    );
+
+    let backend = Arc::new(InMemoryOwnerBackend::new());
+    let org_id = OrgId::new("org_warm_e2e").unwrap();
+    let team_id = TeamId::new("team_warm_e2e").unwrap();
+    backend
+        .seed_organization(Organization::new(org_id.clone(), "Warm Org", "warm-org").unwrap())
+        .await
+        .unwrap();
+    backend
+        .seed_team(Team::new(team_id.clone(), org_id.clone(), "Platform", "PLAT").unwrap())
+        .await
+        .unwrap();
+
+    let providers = dispatch_server::owner::ProviderSetupService::in_memory_default()
+        .with_data_dir(server_data_dir);
+    let state = AppState::with_auth(cfg, auth)
+        .with_owner_backend(Arc::clone(&backend) as Arc<dyn OwnerBackend>)
+        .with_provider_setup_service(providers);
+
+    let router = build_router(state).unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let http = reqwest::Client::new();
+    let pair_resp: Value = http
+        .post(format!("{base_url}/api/v1/hosts/pairing-tokens"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "label": "Warm ACP Worker" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pairing_token = pair_resp["token"].as_str().unwrap().to_string();
+
+    let warm_transport = Arc::new(TunnelWarmAcpTransport::new());
+    let acp_provider: Arc<dyn HarnessProvider> = Arc::new(AntigravityChatProvider::with_transport(
+        AcpHarnessConfig::default(),
+        Arc::clone(&warm_transport) as Arc<dyn AcpChatTransport>,
+    ));
+    let provider_for_factory = Arc::clone(&acp_provider);
+    let factory: CustomHarnessFactory =
+        Arc::new(move |_req| Some(Arc::clone(&provider_for_factory)));
+
+    let executor =
+        HostRuntimeExecutor::new(host_data_dir.clone()).with_custom_harness_factory(factory);
+
+    let creds = link_to_server(
+        &base_url,
+        &pairing_token,
+        Some("Warm ACP Worker".to_string()),
+        &host_data_dir,
+        None,
+        &executor,
+    )
+    .await
+    .expect("host link succeeds");
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let tunnel_creds = creds.clone();
+    let tunnel_exec = executor.clone();
+    let tunnel_task =
+        tokio::spawn(
+            async move { run_tunnel_loop(tunnel_creds, tunnel_exec, None, shutdown_rx).await },
+        );
+
+    let mut online = false;
+    for _ in 0..40 {
+        let hosts_resp: Value = http
+            .get(format!("{base_url}/api/v1/hosts"))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if hosts_resp["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["id"] == creds.host_id.as_str() && h["connection_status"] == "online")
+        {
+            online = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(online, "remote host must register online over tunnel");
+
+    let hired: Value = http
+        .post(format!("{base_url}/api/v1/agents"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "team_id": team_id.as_str(),
+            "name": "Warm Remote Antigravity",
+            "role": "Engineer",
+            "runtime_kind": "antigravity",
+            "host_id": creds.host_id.as_str(),
+            "chat_autonomy_mode": "approval_required"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let agent_id = hired["id"].as_str().unwrap().to_string();
+
+    let session_resp: Value = http
+        .post(format!("{base_url}/api/v1/chat/sessions"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "agent_id": agent_id,
+            "scope_kind": "workspace",
+            "title": "Warm Remote MCP Pool Test"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session_id = session_resp["session"]["id"].as_str().unwrap().to_string();
+
+    // Turn 1 over tunnel: spawns 1 ACP process with DISPATCH_WORKER_TOKEN_FILE.
+    let turn1_resp: Value = http
+        .post(format!(
+            "{base_url}/api/v1/chat/sessions/{session_id}/turns"
+        ))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "content": "First remote MCP turn" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let turn1_id = turn1_resp["turn"]["id"].as_str().unwrap().to_string();
+
+    let mut turn1_done = false;
+    for _ in 0..40 {
+        let turns: Value = http
+            .get(format!(
+                "{base_url}/api/v1/chat/sessions/{session_id}/turns"
+            ))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if turns["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == turn1_id && t["status"] == "completed")
+        {
+            turn1_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(turn1_done, "remote turn 1 must complete");
+
+    let tf_path = warm_transport
+        .token_file_path
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("token file path captured on turn 1");
+    assert_eq!(
+        fs::read(&tf_path).expect("idle remote token file"),
+        b"",
+        "remote token file must be wiped to 0 bytes while idle between turns"
+    );
+    assert_eq!(warm_transport.connect_count.load(Ordering::SeqCst), 1);
+
+    // Turn 2 over tunnel: reuses the EXACT same warm pooled ACP process & rotates fresh token!
+    let turn2_resp: Value = http
+        .post(format!(
+            "{base_url}/api/v1/chat/sessions/{session_id}/turns"
+        ))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "content": "Second remote MCP turn" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let turn2_id = turn2_resp["turn"]["id"].as_str().unwrap().to_string();
+
+    let mut turn2_done = false;
+    for _ in 0..40 {
+        let turns: Value = http
+            .get(format!(
+                "{base_url}/api/v1/chat/sessions/{session_id}/turns"
+            ))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if turns["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == turn2_id && t["status"] == "completed")
+        {
+            turn2_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(turn2_done, "remote turn 2 must complete");
+
+    assert_eq!(
+        warm_transport.connect_count.load(Ordering::SeqCst),
+        1,
+        "remote MCP-attached ACP session must reuse the single warm pooled process across turns"
+    );
+    let tokens = warm_transport.observed_tokens.lock().unwrap().clone();
+    assert_eq!(tokens.len(), 2);
+    assert!(tokens[0].starts_with("dsp_wrk_"));
+    assert!(tokens[1].starts_with("dsp_wrk_"));
+    assert_ne!(
+        tokens[0], tokens[1],
+        "each remote turn must rotate a distinct per-turn worker token into the token file"
+    );
+    assert_eq!(
+        fs::read(&tf_path).expect("idle remote token file after turn 2"),
+        b""
+    );
+
+    // Compacting session over tunnel evicts the warm pooled ACP process & deletes its token dir!
+    let compact_res = http
+        .post(format!(
+            "{base_url}/api/v1/chat/sessions/{session_id}/compact"
+        ))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(compact_res.status(), reqwest::StatusCode::OK);
+    assert!(
+        !tf_path.parent().unwrap().exists(),
+        "remote session compact/evict must remove the pooled ACP token directory"
+    );
+    assert!(
+        warm_transport.terminated_flags.lock().unwrap()[0].load(Ordering::SeqCst),
+        "remote session compact/evict must terminate the pooled ACP process"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), tunnel_task).await;
     server_handle.abort();
 }
