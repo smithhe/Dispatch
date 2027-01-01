@@ -2656,7 +2656,7 @@ impl HostService {
         expected_epochs: (u64, u64, u64),
         fingerprint: &LocalAcpProviderFingerprint,
     ) -> Result<Option<Arc<dyn HarnessProvider>>, ()> {
-        let hit = {
+        let (matched, stale_codex) = {
             let mut cache = self
                 .local_acp_providers
                 .lock()
@@ -2674,27 +2674,22 @@ impl HostService {
             {
                 return Err(());
             }
+            let codex_mode_epoch = cache
+                .codex_mode_epochs
+                .entry(cache_key.1.clone())
+                .or_insert(0);
+            *codex_mode_epoch = codex_mode_epoch.saturating_add(1);
+            let stale_codex = self
+                .managed_codex_agents
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&cache_key.1);
             let matched = cache
                 .entries
                 .get(cache_key)
                 .filter(|entry| &entry.fingerprint == fingerprint)
                 .map(|entry| Arc::clone(&entry.provider));
-            matched.map(|provider| {
-                let codex_mode_epoch = cache
-                    .codex_mode_epochs
-                    .entry(cache_key.1.clone())
-                    .or_insert(0);
-                *codex_mode_epoch = codex_mode_epoch.saturating_add(1);
-                let stale_codex = self
-                    .managed_codex_agents
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&cache_key.1);
-                (provider, stale_codex)
-            })
-        };
-        let Some((cached, stale_codex)) = hit else {
-            return Ok(None);
+            (matched, stale_codex)
         };
         if let Some(sup) = stale_codex {
             sup.shutdown().await;
@@ -2716,7 +2711,7 @@ impl HostService {
                 return Err(());
             }
         }
-        Ok(Some(cached))
+        Ok(matched)
     }
 
     /// Resolves the live [`HarnessProvider`] for an agent based on its assigned host & per-agent

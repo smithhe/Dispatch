@@ -908,7 +908,7 @@ impl HostRuntimeExecutor {
         expected_acp_mode_epoch: u64,
         fingerprint: &AgentAcpProviderFingerprint,
     ) -> Result<Option<Arc<dyn HarnessProvider>>, ResolveProviderError> {
-        let hit = {
+        let (matched, stale_codex) = {
             let mut cache = self
                 .cached_providers
                 .lock()
@@ -925,24 +925,19 @@ impl HostRuntimeExecutor {
                     "agent runtime configuration or authentication changed; retry turn",
                 ));
             }
+            let codex_mode_epoch = cache.codex_mode_epochs.entry(agent_id.clone()).or_insert(0);
+            *codex_mode_epoch = codex_mode_epoch.saturating_add(1);
+            let stale_codex = self
+                .managed_codex_agents
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(agent_id);
             let matched = cache
                 .entries
                 .get(agent_id)
                 .filter(|entry| &entry.fingerprint == fingerprint)
                 .map(|entry| Arc::clone(&entry.provider));
-            matched.map(|provider| {
-                let codex_mode_epoch = cache.codex_mode_epochs.entry(agent_id.clone()).or_insert(0);
-                *codex_mode_epoch = codex_mode_epoch.saturating_add(1);
-                let stale_codex = self
-                    .managed_codex_agents
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(agent_id);
-                (provider, stale_codex)
-            })
-        };
-        let Some((cached, stale_codex)) = hit else {
-            return Ok(None);
+            (matched, stale_codex)
         };
         if let Some(sup) = stale_codex {
             sup.shutdown().await;
@@ -963,7 +958,7 @@ impl HostRuntimeExecutor {
                 ));
             }
         }
-        Ok(Some(cached))
+        Ok(matched)
     }
 
     async fn cache_agent_acp_provider(
