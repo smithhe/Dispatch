@@ -1308,7 +1308,30 @@ async fn chat_turn_claims_and_interruptions(db: Store) -> Result<()> {
         Err(OwnerError::BadRequest(_))
     ));
     finish.status = ChatTurnStatus::Completed;
-    let (_, completed, inserted) = db.complete_chat_turn(&finish).await?;
+    assert!(db.requeue_claimed_chat_turn(&claimed).await?);
+    let current = db
+        .claim_next_queued_chat_turn(org, id)
+        .await?
+        .claimed
+        .unwrap();
+    assert!(matches!(
+        db.complete_chat_turn_checked(&finish, false, Some(claimed.claim_generation))
+            .await,
+        Err(OwnerError::Conflict(_))
+    ));
+    assert_eq!(
+        db.get_chat_turn(org, id, &claimed.id).await?.unwrap(),
+        current
+    );
+    assert_eq!(db.list_chat_messages_for_session(org, id).await?.len(), 3);
+    assert!(db.list_chat_events_since(org, id, 0).await?.is_empty());
+    let (session, completed, inserted, event) = db
+        .complete_chat_turn_checked(&finish, false, Some(current.claim_generation))
+        .await?;
+    assert_eq!(session.latest_event_seq, event.seq);
+    assert_eq!(event.event_type, "turn_completed");
+    assert_eq!(event.payload_json["final_text"], "Build succeeded");
+    assert_eq!(db.list_chat_events_since(org, id, 0).await?, [event]);
     assert_eq!(completed.status, ChatTurnStatus::Completed);
     assert_eq!(completed.agent_message_id, Some(reply.id));
     assert!(completed.completed_at.is_some());
@@ -1463,35 +1486,38 @@ async fn chat_replay_and_read_watermarks(db: Store) -> Result<()> {
     let (active, high) = db.list_chat_events_since_filtered(org, id, 1, true).await?;
     assert_eq!(active, events[1..]);
     assert_eq!(high, 4);
-    db.complete_chat_turn(&completion(&turn)).await?;
+    let (_, _, _, terminal) = db.complete_chat_turn(&completion(&turn)).await?;
+    assert_eq!(terminal.event_type, "turn_completed");
     let (history, high) = db.list_chat_events_since_filtered(org, id, 1, true).await?;
-    assert_eq!(history, events[2..3]);
-    assert_eq!(
-        high, 4,
-        "the cursor must advance past hidden trailing deltas"
-    );
+    assert_eq!(history, [events[2].clone(), terminal.clone()]);
+    assert_eq!(high, 5);
     assert!(db.list_chat_events_since(org, id, high).await?.is_empty());
+    let mut events = events;
+    events.push(terminal);
     assert_eq!(
         db.list_chat_events_since_filtered(org, id, 0, false)
             .await?,
-        (events, 4)
+        (events, high)
     );
 
-    for (requested, expected) in [(Some(2), 2), (Some(1), 2), (Some(99), 4), (None, 4)] {
+    for (requested, expected) in [(Some(2), 2), (Some(1), 2), (Some(99), high), (None, high)] {
         let read = db
             .mark_chat_session_read(org, id, requested)
             .await?
             .unwrap();
-        assert_eq!((read.latest_event_seq, read.last_read_seq), (4, expected));
-        assert_eq!(read.needs_attention, expected < 4);
+        assert_eq!(
+            (read.latest_event_seq, read.last_read_seq),
+            (high, expected)
+        );
+        assert_eq!(read.needs_attention, expected < high);
     }
     // A read past the tail must not silently acknowledge the next event.
     let mut next = AppendChatEventInput {
         org_id: org.clone(),
         session_id: id.clone(),
         turn_id: Some(ChatTurnId::new("turn_missing")?),
-        event_type: "turn_completed".into(),
-        payload_json: json!({}),
+        event_type: "delta_text".into(),
+        payload_json: json!({"delta": "trailing"}),
         mark_needs_attention: true,
     };
     assert!(matches!(
@@ -1499,12 +1525,21 @@ async fn chat_replay_and_read_watermarks(db: Store) -> Result<()> {
         Err(OwnerError::NotFound(_))
     ));
     next.turn_id = Some(turn.turn_id);
-    assert_eq!(db.append_chat_event(&next).await?.seq, 5);
+    assert_eq!(db.append_chat_event(&next).await?.seq, high + 1);
+    assert_eq!(
+        db.list_chat_events_since_filtered(org, id, high, true)
+            .await?,
+        (vec![], high + 1),
+        "the cursor must advance past hidden trailing deltas"
+    );
     let unread = db.get_chat_session(org, id).await?.unwrap();
-    assert_eq!((unread.latest_event_seq, unread.last_read_seq), (5, 4));
+    assert_eq!(
+        (unread.latest_event_seq, unread.last_read_seq),
+        (high + 1, high)
+    );
     assert!(unread.needs_attention);
     let read = db.mark_chat_session_read(org, id, None).await?.unwrap();
-    assert_eq!(read.last_read_seq, 5);
+    assert_eq!(read.last_read_seq, high + 1);
     assert!(!read.needs_attention);
     Ok(())
 }

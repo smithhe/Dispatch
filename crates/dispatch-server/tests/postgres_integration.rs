@@ -262,6 +262,159 @@ mod turn_leases {
     }
 
     #[tokio::test]
+    async fn worker_completion_requires_live_owner_and_rolls_back_on_event_failure() {
+        use dispatch_core::{ChatMessageId, ChatMessageRole, ChatMessageStatus};
+        use dispatch_server::owner::backend::AppendChatMessageInput;
+
+        let Some(db) = TestDb::setup().await else {
+            return;
+        };
+        let Claims { backend, chat, .. } = claim_both(&db).await;
+        let peer = PostgresOwnerBackend::new(db.repos());
+        let input = CompleteChatTurnInput {
+            org_id: chat.org_id.clone(),
+            session_id: chat.session_id.clone(),
+            turn_id: chat.id.clone(),
+            status: ChatTurnStatus::Completed,
+            agent_message: Some(AppendChatMessageInput {
+                id: ChatMessageId::new("chat_reply").unwrap(),
+                org_id: chat.org_id.clone(),
+                session_id: chat.session_id.clone(),
+                role: ChatMessageRole::Agent,
+                content: "late reply".into(),
+                model: None,
+                status: ChatMessageStatus::Completed,
+            }),
+            checkpoint_ref: None,
+            error_summary: None,
+            mark_needs_attention: false,
+        };
+        let generation = Some(chat.claim_generation);
+        assert!(matches!(
+            peer.complete_chat_turn_checked(&input, false, generation)
+                .await,
+            Err(OwnerError::Conflict(_))
+        ));
+        sqlx::query("ALTER TABLE agent_chat_events ADD CONSTRAINT reject_event CHECK (false)")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(
+            backend
+                .complete_chat_turn_checked(&input, false, generation)
+                .await
+                .is_err()
+        );
+        sqlx::query("ALTER TABLE agent_chat_events DROP CONSTRAINT reject_event")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            backend
+                .get_chat_turn(&chat.org_id, &chat.session_id, &chat.id)
+                .await
+                .unwrap()
+                .unwrap(),
+            chat
+        );
+        sqlx::query(
+            "UPDATE agent_chat_turns SET leased_until = clock_timestamp() - interval '1 second'",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            backend
+                .complete_chat_turn_checked(&input, false, generation)
+                .await,
+            Err(OwnerError::Conflict(_))
+        ));
+        let stored = backend
+            .get_chat_turn(&chat.org_id, &chat.session_id, &chat.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, ChatTurnStatus::Running);
+        assert!(stored.agent_message_id.is_none());
+        assert!(
+            backend
+                .list_chat_messages_for_session(&chat.org_id, &chat.session_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            backend
+                .list_chat_events_since(&chat.org_id, &chat.session_id, 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        db.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn dropped_advisory_lock_during_renewal_is_retryable_for_live_claims() {
+        let Some(db) = TestDb::setup().await else {
+            return;
+        };
+        let Claims {
+            backend,
+            chat,
+            comms,
+        } = claim_both(&db).await;
+        let key: i64 = sqlx::query_scalar("SELECT lease_owner FROM agent_chat_turns")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        for is_chat in [true, false] {
+            // Block renewal after its connection check, then drop the exclusive
+            // lock while leaving the unexpired turn and its owner untouched.
+            let mut tx = db.pool.begin().await.unwrap();
+            let table = if is_chat {
+                "agent_chat_turns"
+            } else {
+                "agent_comms_turns"
+            };
+            sqlx::query(&format!("SELECT id FROM {table} FOR UPDATE"))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let renew = async || {
+                if is_chat {
+                    backend.renew_chat_turn_lease(&chat).await
+                } else {
+                    backend
+                        .renew_comms_turn_lease(
+                            &comms.org_id,
+                            &comms.room_id,
+                            &comms.id,
+                            ChronoDuration::seconds(60),
+                        )
+                        .await
+                }
+            };
+            let disconnect = async {
+                while !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+                ).fetch_one(&mut *tx).await.unwrap() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                disconnect_owner(&db, key).await;
+                tx.rollback().await.unwrap();
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(renew(), disconnect)
+            })
+            .await
+            .unwrap();
+            assert!(matches!(result, Err(OwnerError::ServiceUnavailable(_))));
+            assert!(renew().await.unwrap());
+        }
+        db.cleanup().await;
+    }
+
+    #[tokio::test]
     async fn reconnect_replaces_only_the_stale_bigint_lease_holder() {
         let Some(db) = TestDb::setup().await else {
             return;
@@ -293,6 +446,8 @@ mod turn_leases {
             .execute(&mut *unrelated)
             .await
             .unwrap();
+        // Exercise the ping path after the cached success has aged out.
+        tokio::time::sleep(Duration::from_secs(1)).await;
         let reclaimed = tokio::time::timeout(
             Duration::from_secs(2),
             backend.claim_next_queued_chat_turn(&chat.org_id, &chat.session_id),
@@ -498,10 +653,17 @@ mod turn_leases {
             .await
             .unwrap();
         disconnect_owner(&db, key).await;
-        let appended = backend
-            .append_comms_message_and_enqueue_turns_checked(&message, &followups, Some(&comms))
-            .await
-            .unwrap();
+        let save = || {
+            backend.append_comms_message_and_enqueue_turns_checked(
+                &message,
+                &followups,
+                Some(&comms),
+            )
+        };
+        let appended = match save().await {
+            Err(OwnerError::ServiceUnavailable(_)) => save().await.unwrap(),
+            other => other.unwrap(),
+        };
         assert!(!appended.already_existed);
         assert_eq!(appended.enqueued_turns.len(), 1);
         db.cleanup().await;
@@ -547,15 +709,24 @@ mod turn_leases {
             )
         };
         disconnect_owner(&db, key).await;
-        assert!(backend.renew_chat_turn_lease(&chat).await.unwrap());
+        let renewed = backend.renew_chat_turn_lease(&chat).await;
+        match renewed {
+            Err(OwnerError::ServiceUnavailable(_)) => {
+                assert!(backend.renew_chat_turn_lease(&chat).await.unwrap())
+            }
+            other => assert!(other.unwrap()),
+        }
         // Both kinds of heartbeat must reestablish the original key, even if
         // the other kind of turn was the one that created the session.
         disconnect_owner(&db, key).await;
-        assert!(renew_room().await.unwrap());
+        match renew_room().await {
+            Err(OwnerError::ServiceUnavailable(_)) => assert!(renew_room().await.unwrap()),
+            other => assert!(other.unwrap()),
+        }
         let (chat_live, room_live, chat_check, room_check) = tokio::join!(
             backend.renew_chat_turn_lease(&chat),
             renew_room(),
-            peer.complete_chat_turn_checked(&chat_recovery, true),
+            peer.complete_chat_turn_checked(&chat_recovery, true, None),
             peer.transition_comms_turn(&room_recovery, true),
         );
         assert!(chat_live.unwrap() && room_live.unwrap());
@@ -572,7 +743,7 @@ mod turn_leases {
             .await
             .unwrap();
         let (chat_check, room_check) = tokio::join!(
-            peer.complete_chat_turn_checked(&chat_recovery, true),
+            peer.complete_chat_turn_checked(&chat_recovery, true, None),
             peer.transition_comms_turn(&room_recovery, true),
         );
         assert_eq!(chat_check.unwrap().1.status, ChatTurnStatus::Interrupted);
@@ -7663,8 +7834,21 @@ async fn live_chat_runtime_engine_migration_0012_turns_events_handles_and_guards
         Some("cancelled before start")
     );
 
-    // Complete turn 1 with agent reply + checkpoint ref.
-    let (sess_done, completed_1, agent_msg_1) = backend
+    let ev1 = backend
+        .append_chat_event(&AppendChatEventInput {
+            org_id: org_a.clone(),
+            session_id: sess_a.clone(),
+            turn_id: Some(turn1_id.clone()),
+            event_type: "turn_started".into(),
+            payload_json: json!({ "runtime_kind": "codex" }),
+            mark_needs_attention: false,
+        })
+        .await
+        .expect("append event 1");
+    assert_eq!(ev1.seq, 1);
+
+    // Complete turn 1 with agent reply, checkpoint ref and terminal event.
+    let (sess_done, completed_1, agent_msg_1, ev2) = backend
         .complete_chat_turn(&CompleteChatTurnInput {
             org_id: org_a.clone(),
             session_id: sess_a.clone(),
@@ -7734,30 +7918,6 @@ async fn live_chat_runtime_engine_migration_0012_turns_events_handles_and_guards
     );
 
     // 4. `agent_chat_events`: ordered append, `since_seq`, JSON object CHECK, cross-session turn FK.
-    let ev1 = backend
-        .append_chat_event(&AppendChatEventInput {
-            org_id: org_a.clone(),
-            session_id: sess_a.clone(),
-            turn_id: Some(turn1_id.clone()),
-            event_type: "turn_started".into(),
-            payload_json: json!({ "runtime_kind": "codex" }),
-            mark_needs_attention: false,
-        })
-        .await
-        .expect("append event 1");
-    assert_eq!(ev1.seq, 1);
-
-    let ev2 = backend
-        .append_chat_event(&AppendChatEventInput {
-            org_id: org_a.clone(),
-            session_id: sess_a.clone(),
-            turn_id: Some(turn1_id.clone()),
-            event_type: "turn_completed".into(),
-            payload_json: json!({ "checkpoint_ref": "refs/dispatch/checkpoints/chat_lcr_a1/1" }),
-            mark_needs_attention: false,
-        })
-        .await
-        .expect("append event 2");
     assert_eq!(ev2.seq, 2);
 
     let tail = backend

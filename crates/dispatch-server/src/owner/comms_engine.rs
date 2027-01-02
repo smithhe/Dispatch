@@ -1396,19 +1396,22 @@ impl CommsRuntimeEngine {
         }
 
         for (org_id, room_id) in rooms_to_wake {
-            if let Some(room) = backend.get_comms_room(&org_id, &room_id).await?
-                && room.status == CommsRoomStatus::Active
-            {
-                self.ensure_room_worker(
-                    owner.clone(),
-                    auth.clone(),
-                    ai_service.clone(),
-                    chat_runtime.clone(),
-                    hosts.clone(),
-                    org_id,
-                    room_id,
-                );
+            match backend.get_comms_room(&org_id, &room_id).await {
+                Ok(Some(room)) if room.status == CommsRoomStatus::Active => {}
+                Ok(_) => continue,
+                Err(err) => {
+                    tracing::warn!(%org_id, %room_id, error = ?err, "deferring room recovery to worker");
+                }
             }
+            self.ensure_room_worker(
+                owner.clone(),
+                auth.clone(),
+                ai_service.clone(),
+                chat_runtime.clone(),
+                hosts.clone(),
+                org_id,
+                room_id,
+            );
         }
 
         Ok(recovered)
@@ -5562,7 +5565,11 @@ impl CommsRuntimeEngine {
             )
         };
         let confirm_lease = async || {
-            if matches!(renew().await, Ok(true)) {
+            let renewed = renew().await;
+            if stop_on_shutdown().await {
+                return false;
+            }
+            if matches!(renewed, Ok(true)) {
                 return true;
             }
             fail_lease().await;
@@ -5794,24 +5801,6 @@ impl CommsRuntimeEngine {
             .await;
             return;
         }
-
-        let _ = self
-            .record_and_publish_event(
-                backend.as_ref(),
-                org_id,
-                room_id,
-                Some(turn.id.clone()),
-                "turn_started",
-                json!({
-                    "turn_id": turn.id,
-                    "target_agent_id": agent.id(),
-                    "target_agent_name": agent.name(),
-                    "runtime_kind": runtime_kind,
-                    "turn_count": room.turn_count,
-                    "turn_limit": room.turn_limit,
-                }),
-            )
-            .await;
 
         let Some(provider) = live_provider else {
             self.finish_turn(
@@ -6276,7 +6265,8 @@ impl CommsRuntimeEngine {
         };
 
         // Token provisioning and provider setup can also outlive the lease.
-        if !confirm_lease().await || stop_on_shutdown().await {
+        let renewal_started = tokio::time::Instant::now();
+        if stop_on_shutdown().await || !confirm_lease().await {
             drop(ev_tx);
             let _ = consumer.await;
             if let Some(mut guard) = token_guard {
@@ -6295,6 +6285,24 @@ impl CommsRuntimeEngine {
                 drop(ev_tx);
                 None
             } else {
+                let _ = self
+                    .record_and_publish_event(
+                        backend.as_ref(),
+                        org_id,
+                        room_id,
+                        Some(turn.id.clone()),
+                        "turn_started",
+                        json!({
+                            "turn_id": turn.id,
+                            "target_agent_id": agent.id(),
+                            "target_agent_name": agent.name(),
+                            "runtime_kind": runtime_kind,
+                            "turn_count": room.turn_count,
+                            "turn_limit": room.turn_limit,
+                        }),
+                    )
+                    .await;
+
                 // Keep the advisory-lock session active during long provider calls,
                 // including calls that never enter an approval wait.
                 tokio::select! {
@@ -6308,7 +6316,7 @@ impl CommsRuntimeEngine {
                         let _ = provider.interrupt_turn(&chat_sid, &chat_tid, &reason).await;
                         None
                     }
-                    _ = heartbeat(tokio::time::Instant::now()) => {
+                    _ = heartbeat(renewal_started) => {
                         let reason = "Lost comms turn lease during execution";
                         *interrupt_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.into());
                         interrupt_flag.store(true, Ordering::SeqCst);
@@ -6427,29 +6435,41 @@ impl CommsRuntimeEngine {
                                     &msg_id,
                                     &fallback_mentions,
                                 )?;
-                                backend
-                                    .append_comms_message_and_enqueue_turns_checked(
-                                        &AppendCommsMessageInput {
-                                            id: msg_id,
-                                            org_id: org_id.clone(),
-                                            room_id: room_id.clone(),
-                                            sender_kind: CommsMessageSenderKind::Agent,
-                                            sender_agent_id: Some(agent.id().clone()),
-                                            turn_id: Some(turn.id.clone()),
-                                            content: bounded,
-                                            mentioned_agent_ids: fallback_mentions.clone(),
-                                            model: output.model.clone(),
-                                            tool_summary_json,
-                                            resume_from_owner_input: false,
-                                            expected_escalation_card_id: None,
-                                            require_no_escalation_card: false,
-                                            allow_non_active_for_close: false,
-                                            delivery_events: Vec::new(),
-                                        },
+                                let message = AppendCommsMessageInput {
+                                    id: msg_id,
+                                    org_id: org_id.clone(),
+                                    room_id: room_id.clone(),
+                                    sender_kind: CommsMessageSenderKind::Agent,
+                                    sender_agent_id: Some(agent.id().clone()),
+                                    turn_id: Some(turn.id.clone()),
+                                    content: bounded,
+                                    mentioned_agent_ids: fallback_mentions.clone(),
+                                    model: output.model.clone(),
+                                    tool_summary_json,
+                                    resume_from_owner_input: false,
+                                    expected_escalation_card_id: None,
+                                    require_no_escalation_card: false,
+                                    allow_non_active_for_close: false,
+                                    delivery_events: Vec::new(),
+                                };
+                                // Keep the same idempotency key if the advisory session
+                                // disconnected between the last heartbeat and this write.
+                                let save = || {
+                                    backend.append_comms_message_and_enqueue_turns_checked(
+                                        &message,
                                         &turn_inputs,
                                         Some(&turn),
                                     )
-                                    .await
+                                };
+                                let mut result = save().await;
+                                for delay in [50, 150] {
+                                    if !matches!(result, Err(OwnerError::ServiceUnavailable(_))) {
+                                        break;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                                    result = save().await;
+                                }
+                                result
                             };
                             let append_res = match append.await {
                                 Ok(result) => result,
@@ -9479,6 +9499,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn startup_room_read_error_still_wakes_the_worker() {
+        let mut f = setup_wake_test_fixture(false).await;
+        f.install_provider();
+        let engine = CommsRuntimeEngine::new();
+        f.backend.fail_after("get_comms_room", 0);
+        engine
+            .recover_stale_turns(&f.owner, &f.auth, &f.ai_service, &f.chat_runtime, &f.hosts)
+            .await
+            .unwrap();
+        f.backend.clear_failure();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while f.first_turn().await.status != CommsTurnStatus::Completed {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("worker must drain after the room read recovers");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_during_final_confirmation_requeues_without_announcing_start() {
+        let mut f = setup_wake_test_fixture(false).await;
+        let mock = f.install_provider();
+        let engine = CommsRuntimeEngine::new();
+        *engine.test_fail_renew_lease_skip.lock().unwrap() = 1;
+        *engine.test_fail_renew_lease_remaining.lock().unwrap() = 3;
+        let (room, turn) = f.claim(&engine).await;
+        let run = engine.execute_claimed_turn(
+            &f.owner,
+            &f.auth,
+            &f.ai_service,
+            &f.chat_runtime,
+            &f.hosts,
+            room,
+            turn,
+        );
+        tokio::pin!(run);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), &mut run)
+                .await
+                .is_err()
+        );
+        assert_eq!(engine.test_renew_lease_calls.load(Ordering::SeqCst), 2);
+        engine.shutdown();
+        run.await;
+        assert_eq!(f.first_turn().await.status, CommsTurnStatus::Queued);
+        assert!(mock.calls().is_empty());
+        let events = f
+            .backend
+            .list_comms_events_filtered(&f.org_id, &f.room_id, 0, true, 100)
+            .await
+            .unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.event_type == "turn_started")
+        );
+    }
+
+    #[tokio::test]
     async fn comms_peer_recovery_and_host_wait_respect_the_claim_lease() {
         let mut f = setup_wake_test_fixture(false).await;
         let mock = f.install_provider();
@@ -9712,6 +9792,16 @@ mod tests {
                 assert!(mock.calls().is_empty());
                 assert_eq!(first.status, CommsTurnStatus::Queued);
                 assert!(first.started_at.is_none() && first.leased_until.is_none());
+                let events = f
+                    .backend
+                    .list_comms_events_filtered(&f.org_id, &f.room_id, 0, true, 100)
+                    .await
+                    .unwrap();
+                assert!(
+                    !events
+                        .iter()
+                        .any(|event| event.event_type == "turn_started")
+                );
                 assert!(!f.backend.requeue_claimed_comms_turn(&turn).await.unwrap());
                 let (room, restarted) = f.claim(&CommsRuntimeEngine::new()).await;
                 assert_eq!(room.turn_count, 1);

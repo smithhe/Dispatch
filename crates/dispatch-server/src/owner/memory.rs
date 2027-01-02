@@ -35,7 +35,7 @@ use super::backend::{
     COMMS_ERR_ESCALATION_CARD_MISMATCH, COMMS_ERR_ROOM_CLOSED, COMMS_ERR_ROOM_NOT_ACTIVE,
     ChatSessionMutation, ClaimNextChatTurnResult, ClaimNextCommsTurnResult, CloseCommsRoomResult,
     CommsEventRecord, CommsMessageRecord, CommsParticipantRecord, CommsRoomRecord, CommsTurnRecord,
-    CompleteChatTurnInput, CompleteCommsTurnInput, ConsumeHostPairingInput,
+    CompleteChatTurnInput, CompleteChatTurnResult, CompleteCommsTurnInput, ConsumeHostPairingInput,
     CreateAgentQuestionRecord, DecisionCardRecord, DecisionCardResolutionPlan,
     EnqueueChatTurnInput, EnqueueCommsTurnInput, EscalateCommsRoomInput, EscalateCommsRoomResult,
     HostPairingTokenRecord, LinkedEscalationCardResolution, LinkedHostRecord, NewChatSessionInput,
@@ -44,6 +44,7 @@ use super::backend::{
     RuntimeProviderConfigRecord, TeamMutation, TicketMutation, UpdateLinkedHostInput,
     UpdateLinkedHostPresenceInput, extend_turn_limit_if_exhausted, format_chat_message_preview,
     merge_locked_product_policy, resolve_locked_decision_card, resolve_locked_workflow,
+    terminal_chat_event,
 };
 use super::types::{
     AgentQuestionAnswer, AgentQuestionItem, AgentQuestionSourceKind, AgentQuestionStatus,
@@ -395,6 +396,36 @@ impl InMemoryOwnerBackend {
             .saved_views
             .insert((view.org_id.clone(), view.id.clone()), view);
     }
+}
+
+// The caller holds the write lock and has validated the session and turn.
+fn insert_chat_event(
+    guard: &mut MemoryOwnerState,
+    input: &AppendChatEventInput,
+) -> AgentChatEventRecord {
+    let key = (input.org_id.clone(), input.session_id.clone());
+    let now = Utc::now();
+    let events = guard.chat_events.entry(key.clone()).or_default();
+    let seq = events.last().map(|e| e.seq + 1).unwrap_or(1);
+    let record = AgentChatEventRecord {
+        org_id: input.org_id.clone(),
+        session_id: input.session_id.clone(),
+        seq,
+        turn_id: input.turn_id.clone(),
+        event_type: input.event_type.trim().to_string(),
+        payload_json: input.payload_json.clone(),
+        created_at: now,
+    };
+    events.push(record.clone());
+
+    if let Some(session) = guard.chat_sessions.get_mut(&key) {
+        session.latest_event_seq = session.latest_event_seq.max(seq);
+        if input.mark_needs_attention {
+            session.needs_attention = true;
+        }
+        session.updated_at = now;
+    }
+    record
 }
 
 #[async_trait]
@@ -2858,14 +2889,8 @@ impl OwnerBackend for InMemoryOwnerBackend {
         &self,
         input: &CompleteChatTurnInput,
         only_if_orphaned: bool,
-    ) -> Result<
-        (
-            AgentChatSessionRecord,
-            AgentChatTurnRecord,
-            Option<AgentChatMessageRecord>,
-        ),
-        OwnerError,
-    > {
+        claim_generation: Option<i64>,
+    ) -> Result<CompleteChatTurnResult, OwnerError> {
         #[cfg(test)]
         self.check_failure("complete_chat_turn_checked")?;
         if !input.status.is_terminal() {
@@ -2898,6 +2923,13 @@ impl OwnerBackend for InMemoryOwnerBackend {
         }
 
         let now = Utc::now();
+        if let Some(generation) = claim_generation
+            && (current.status != ChatTurnStatus::Running
+                || current.claim_generation != generation
+                || current.leased_until.is_none_or(|until| until <= now))
+        {
+            return Err(OwnerError::Conflict(super::backend::CHAT_CLAIM_LOST));
+        }
         let mut inserted_msg: Option<AgentChatMessageRecord> = None;
         let mut preview_content: Option<String> = None;
 
@@ -2970,6 +3002,10 @@ impl OwnerBackend for InMemoryOwnerBackend {
         turn.completed_at = Some(now);
         let updated_turn = turn.clone();
 
+        let event = insert_chat_event(
+            &mut guard,
+            &terminal_chat_event(&updated_turn, inserted_msg.as_ref()),
+        );
         let session = guard
             .chat_sessions
             .get_mut(&key)
@@ -2989,7 +3025,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
         updated_session.pending_question_count =
             count_pending_chat_questions(&guard, &input.org_id, &input.session_id);
 
-        Ok((updated_session, updated_turn, inserted_msg))
+        Ok((updated_session, updated_turn, inserted_msg, event))
     }
 
     async fn cancel_queued_chat_turn(
@@ -3046,28 +3082,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
                 return Err(OwnerError::NotFound("chat turn not found"));
             }
         }
-        let now = Utc::now();
-        let events = guard.chat_events.entry(key.clone()).or_default();
-        let seq = events.last().map(|e| e.seq + 1).unwrap_or(1);
-        let record = AgentChatEventRecord {
-            org_id: input.org_id.clone(),
-            session_id: input.session_id.clone(),
-            seq,
-            turn_id: input.turn_id.clone(),
-            event_type: trimmed_event_type.to_string(),
-            payload_json: input.payload_json.clone(),
-            created_at: now,
-        };
-        events.push(record.clone());
-
-        if let Some(session) = guard.chat_sessions.get_mut(&key) {
-            session.latest_event_seq = session.latest_event_seq.max(seq);
-            if input.mark_needs_attention {
-                session.needs_attention = true;
-            }
-            session.updated_at = now;
-        }
-        Ok(record)
+        Ok(insert_chat_event(&mut guard, input))
     }
 
     async fn list_chat_events_since(
@@ -3878,6 +3893,8 @@ impl OwnerBackend for InMemoryOwnerBackend {
         org_id: &OrgId,
         room_id: &RoomId,
     ) -> Result<Option<CommsRoomRecord>, OwnerError> {
+        #[cfg(test)]
+        self.check_failure("get_comms_room")?;
         let guard = self.inner.read().await;
         Ok(guard
             .comms_rooms
