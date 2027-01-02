@@ -24,6 +24,8 @@ dist/
 *.tsbuildinfo
 playwright-report/
 test-results/
+tests/e2e/playwright-report/
+tests/e2e/test-results/
 coverage/
 
 # Tauri & mobile signing/build artifacts

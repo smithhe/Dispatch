@@ -79,7 +79,12 @@ jobs:
         env:
           TEST_DATABASE_URL: postgres://dispatch:dispatch@127.0.0.1:5432/dispatch_test
           REQUIRE_POSTGRES_TESTS: "1"
-        run: cargo test -p dispatch-server --test postgres_integration --locked
+        run: >-
+          cargo test -p dispatch-server
+          --test postgres_integration
+          --test runtime_adapters_integration
+          --test behavioral_contracts_integration
+          --locked
 
   web:
     name: Web (typecheck, build)
@@ -109,6 +114,60 @@ jobs:
 
       - name: Build web app
         run: pnpm --filter @dispatch/web build
+
+  e2e:
+    name: Playwright E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          # Keep in sync with rust-toolchain.toml
+          toolchain: 1.100.1
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build E2E server
+        run: cargo build -p dispatch-e2e-server --locked
+
+      - name: Build web app for same-origin API
+        env:
+          VITE_API_BASE_URL: ""
+        run: pnpm --filter @dispatch/web build
+
+      - name: Install Chromium
+        run: pnpm --filter @dispatch/e2e exec playwright install --with-deps chromium
+
+      - name: Run Playwright E2E suite
+        run: pnpm test:e2e
+
+      - name: Upload Playwright report and traces
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-e2e
+          path: |
+            tests/e2e/playwright-report/
+            tests/e2e/test-results/
+          if-no-files-found: ignore
+          retention-days: 7
 
   openapi-drift:
     name: OpenAPI Spec & Client Drift

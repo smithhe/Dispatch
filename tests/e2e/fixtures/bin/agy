@@ -1,0 +1,15 @@
+#!/bin/sh
+# Stand-in for the Antigravity CLI, the only agent CLI the server under test can find. It answers
+# the two read-only questions the server asks while listing models. Shell builtins only: PATH holds
+# nothing but this directory.
+case "$*" in
+  "login --status") echo "Logged in" ;;
+  "models")
+    echo "e2e-swift - E2E Swift (default)"
+    echo "e2e-deep - E2E Deep"
+    ;;
+  *)
+    echo "unsupported: $*" >&2
+    exit 64
+    ;;
+esac

@@ -8,6 +8,7 @@
     "dev:web": "pnpm --filter @dispatch/web dev",
     "typecheck": "pnpm --filter @dispatch/web typecheck",
     "build:web": "pnpm --filter @dispatch/web build",
+    "test:e2e": "pnpm --filter @dispatch/e2e test",
     "dev:desktop": "pnpm --filter @dispatch/desktop tauri dev",
     "build:desktop": "pnpm --filter @dispatch/desktop tauri build"
   }
