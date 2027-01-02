@@ -1,4 +1,10 @@
-import { act, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { DispatchApiClient } from "../api/client";
 import {
@@ -12,7 +18,11 @@ import {
   toAgentSummary,
   type FakeWorkspace,
 } from "../test/fakeClient";
-import { renderWithClient } from "../test/renderWithClient";
+import {
+  currentUrl,
+  renderApp,
+  renderWithClient,
+} from "../test/renderWithClient";
 import type {
   OwnerTicketDetailResponse,
   OwnerTicketSummary,
@@ -354,6 +364,38 @@ describe("answering a question", () => {
     );
   });
 
+  it.each([
+    ["while composing", { isComposing: true }],
+    ["as Safari reports the end of a composition", { keyCode: 229 }],
+  ])("does not submit on an input method's Enter, %s", async (_when, press) => {
+    const { workspace, settle } = createQuestion();
+    workspace.client.resolveInboxCard.mockImplementation(async () => settle());
+    const { user } = setup(workspace);
+    await user.click(
+      await screen.findByRole("radio", { name: "Custom answer..." }),
+    );
+    const answer = screen.getByRole("textbox", {
+      name: "Custom answer for Which format?",
+    });
+    await user.type(answer, "にほんご");
+
+    fireEvent.keyDown(answer, { key: "Enter", ...press });
+    // A submission would start a moment after the key press.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(workspace.client.resolveInboxCard).not.toHaveBeenCalled();
+    expect(answer).toHaveValue("にほんご");
+
+    await user.type(answer, "{Enter}");
+    await waitFor(() =>
+      expect(
+        workspace.client.resolveInboxCard,
+      ).toHaveBeenCalledExactlyOnceWith(
+        "card_format",
+        expect.objectContaining({ note: "にほんご" }),
+      ),
+    );
+  });
+
   it("keeps the answer when submitting fails", async () => {
     const { workspace } = createQuestion();
     const answer =
@@ -447,5 +489,156 @@ describe("the pane", () => {
     await user.keyboard("{Escape}");
 
     expect(onClose).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("leaving with unsaved changes", () => {
+  type View = ReturnType<typeof setup>;
+  const question = () =>
+    screen.queryByRole("dialog", { name: "Discard unsaved changes?" });
+  const keepEditing = () => screen.getByRole("button", { name: "Keep Editing" });
+  const discard = () => screen.getByRole("button", { name: "Discard" });
+
+  function createFamily() {
+    const workspace = createWorkspace();
+    workspace.state.ticketDetails.tkt_export = {
+      child_tickets: [makeTicket({ id: "tkt_child", title: "Write the schema" })],
+    };
+    return workspace;
+  }
+
+  const ways: [
+    string,
+    (view: View) => Promise<void>,
+    (view: View) => ReturnType<typeof vi.fn>,
+  ][] = [
+    [
+      "the Close button",
+      ({ user }) => user.click(screen.getByRole("button", { name: "Close" })),
+      ({ onClose }) => onClose,
+    ],
+    ["Escape", ({ user }) => user.keyboard("{Escape}"), ({ onClose }) => onClose],
+    [
+      "a sub-ticket",
+      ({ user }) =>
+        user.click(screen.getByRole("button", { name: /Write the schema/ })),
+      ({ onSelectTicket }) => onSelectTicket,
+    ],
+  ];
+
+  it.each(ways)("asks first, through %s", async (_way, leave, leaving) => {
+    const view = setup(createFamily());
+    const { user } = view;
+    await user.type(await findTitle(), " nightly");
+    await user.type(description(), " As Parquet.");
+
+    await leave(view);
+    expect(question()).toBeVisible();
+    expect(keepEditing()).toHaveFocus();
+    await user.click(keepEditing());
+
+    expect(question()).not.toBeInTheDocument();
+    expect(leaving(view)).not.toHaveBeenCalled();
+    expect(title()).toHaveValue("Build the export job nightly");
+    expect(description()).toHaveValue("Write a nightly export. As Parquet.");
+
+    await leave(view);
+    await user.click(discard());
+
+    expect(question()).not.toBeInTheDocument();
+    expect(leaving(view)).toHaveBeenCalledOnce();
+    expect(title()).toHaveValue("Build the export job");
+    expect(description()).toHaveValue("Write a nightly export.");
+  });
+
+  it.each(ways)("leaves a clean ticket at once, through %s", async (_way, leave, leaving) => {
+    const view = setup(createFamily());
+    // An edit that was taken back is no edit.
+    await view.user.type(await findTitle(), "!{Backspace}");
+    await view.user.selectOptions(assignee(), "agent_lin");
+    await view.user.selectOptions(assignee(), "Unassigned");
+    expect(screen.queryByText("Unsaved changes")).not.toBeInTheDocument();
+
+    await leave(view);
+
+    expect(question()).not.toBeInTheDocument();
+    expect(leaving(view)).toHaveBeenCalledOnce();
+  });
+
+  it("takes Escape in the question as Keep Editing", async () => {
+    const { user, onClose } = setup(createWorkspace());
+    await user.selectOptions((await findTitle()) && assignee(), "agent_lin");
+    await user.keyboard("{Escape}");
+    expect(question()).toBeVisible();
+
+    await user.keyboard("{Escape}");
+
+    expect(question()).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(assignee()).toHaveValue("agent_lin");
+  });
+
+  it("does not ask about changes that are being saved", async () => {
+    const workspace = createWorkspace();
+    workspace.client.updateTicket.mockReturnValueOnce(
+      createDeferred<OwnerTicketSummary>().promise,
+    );
+    const { user, onClose } = setup(workspace);
+    await user.type(await findTitle(), " nightly");
+    await user.click(saveButton());
+
+    await user.click(screen.getByRole("button", { name: "Close" }));
+
+    expect(question()).not.toBeInTheDocument();
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("asks about what was typed after saving", async () => {
+    const workspace = createWorkspace();
+    workspace.client.updateTicket.mockReturnValueOnce(
+      createDeferred<OwnerTicketSummary>().promise,
+    );
+    const { user, onClose } = setup(workspace);
+    await user.type(await findTitle(), " nightly");
+    await user.click(saveButton());
+    await user.type(title(), " again");
+
+    await user.click(screen.getByRole("button", { name: "Close" }));
+
+    expect(question()).toBeVisible();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("holds navigation the pane did not start", async () => {
+    const workspace = createWorkspace([
+      makeTicket(),
+      makeTicket({ id: "tkt_import", title: "Build the import job" }),
+    ]);
+    const { user, history } = renderApp(
+      "/board?ticket=tkt_export",
+      workspace.client,
+    );
+    await user.type(await findTitle(), " nightly");
+
+    act(() => history.push("/board?ticket=tkt_import"));
+    await user.click(await screen.findByRole("button", { name: "Keep Editing" }));
+    expect(currentUrl(history)).toBe("/board?ticket=tkt_export");
+    expect(title()).toHaveValue("Build the export job nightly");
+
+    act(() => history.push("/dashboard"));
+    await user.click(await screen.findByRole("button", { name: "Keep Editing" }));
+    expect(currentUrl(history)).toBe("/board?ticket=tkt_export");
+
+    // What keeps the ticket open loses nothing.
+    act(() => history.push("/board?ticket=tkt_export&kind=code"));
+    await waitFor(() => expect(currentUrl(history)).toContain("kind=code"));
+    expect(question()).not.toBeInTheDocument();
+    expect(title()).toHaveValue("Build the export job nightly");
+
+    act(() => history.push("/board?ticket=tkt_import"));
+    await user.click(await screen.findByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(title()).toHaveValue("Build the import job"));
+    expect(currentUrl(history)).toBe("/board?ticket=tkt_import");
+    expect(workspace.client.updateTicket).not.toHaveBeenCalled();
   });
 });

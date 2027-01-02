@@ -471,6 +471,83 @@ describe("InboxView slow resolutions", () => {
   });
 });
 
+describe("InboxView refetches in the background", () => {
+  type Inbox = ReturnType<typeof renderInbox>;
+  /** Changes the cards on the server and refetches, as an event from its stream does. */
+  async function refetchWith({ setCards, queryClient }: Inbox, ids: string[]) {
+    setCards(ids.map((id) => makeCard(id)));
+    await act(() => queryClient.invalidateQueries({ queryKey: ["inbox"] }));
+    await waitFor(() =>
+      expect(queueTitles()).toEqual(ids.map((id) => `Title ${id}`)),
+    );
+  }
+
+  it("stays on a card nobody selected while others move around it", async () => {
+    const inbox = renderInbox([makeCard("a"), makeCard("b")]);
+    const { user, client } = inbox;
+    await viewer("a");
+    await user.click(screen.getByRole("button", { name: "Request changes" }));
+    await user.type(screen.getByLabelText("What should change?"), "Use tabs");
+
+    await refetchWith(inbox, ["new", "b", "a"]);
+
+    await viewer("a");
+    expect(screen.getByRole("option", { name: /Title a/ })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    const reply = screen.getByLabelText("What should change?");
+    expect(reply).toHaveValue("Use tabs");
+    expect(reply).toHaveFocus();
+    await user.click(screen.getByRole("button", { name: "Send change request" }));
+    expect(client.resolveInboxCard).toHaveBeenCalledExactlyOnceWith(
+      "a",
+      expect.objectContaining({ action: "request_changes", note: "Use tabs" }),
+    );
+  });
+
+  it("moves to the neighbor of a card answered elsewhere, and stays there", async () => {
+    const inbox = renderInbox([makeCard("a"), makeCard("b"), makeCard("c")]);
+    const { user, client } = inbox;
+    await viewer("a");
+    await user.click(screen.getByRole("option", { name: /Title b/ }));
+    act(() => screen.getByRole("button", { name: "Accept" }).focus());
+
+    await refetchWith(inbox, ["new", "a", "c"]);
+
+    await viewer("c");
+    // Enter was meant for the card that left, so it must not reach this one's Accept.
+    expect(screen.getByRole("heading", { name: "Title c" })).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(client.resolveInboxCard).not.toHaveBeenCalled();
+
+    await refetchWith(inbox, ["b", "new", "a", "c"]);
+    await viewer("c");
+  });
+
+  it("moves back when the last card in the queue was answered elsewhere", async () => {
+    const inbox = renderInbox([makeCard("a"), makeCard("b"), makeCard("c")]);
+    await viewer("a");
+    await inbox.user.click(screen.getByRole("option", { name: /Title c/ }));
+
+    await refetchWith(inbox, ["a", "b"]);
+
+    await viewer("b");
+  });
+
+  it("does not take the focus from the rest of the page", async () => {
+    const inbox = renderInbox([makeCard("a"), makeCard("b")]);
+    await viewer("a");
+    const filter = screen.getByLabelText("Filter by decision kind");
+    act(() => filter.focus());
+
+    await refetchWith(inbox, ["b"]);
+
+    await viewer("b");
+    expect(filter).toHaveFocus();
+  });
+});
+
 describe("InboxView decision packets", () => {
   it("renders the question and summary as structured Markdown", async () => {
     renderInbox([

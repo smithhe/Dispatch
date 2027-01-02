@@ -137,6 +137,13 @@ function formatTargetEnvironment(card: InboxCardItem): string | null {
   return environment ? `${environment.name} (${environment.tier})` : null;
 }
 
+/** The rest of the queue around a card, nearest first and later cards before earlier ones. */
+function neighborIds(queue: readonly string[], cardId: string): string[] {
+  const index = queue.indexOf(cardId);
+  if (index === -1) return [];
+  return [...queue.slice(index + 1), ...queue.slice(0, index).reverse()];
+}
+
 /** Names what the collapsed section holds so nothing is hidden silently. */
 function describeCardDetails(
   card: InboxCardItem,
@@ -298,7 +305,14 @@ export function InboxView({
   const [successorIds, setSuccessorIds] = useState<string[]>([]);
   // Id of the card that was just resolved, until focus has moved to what replaced it.
   const focusAfterCardRef = useRef<string | null>(null);
+  // The card last on screen and the queue around it, under the filters it was shown with.
+  const shownRef = useRef<{
+    filters: string;
+    cardId: string;
+    queue: string[];
+  } | null>(null);
   const mountedRef = useRef(false);
+  const splitRef = useRef<HTMLDivElement | null>(null);
   const viewerHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const [selectedOption, setSelectedOption] = useState<string>("");
   // Separate drafts: text typed into a reply form can never become the Accept note.
@@ -405,11 +419,20 @@ export function InboxView({
   const firstSuccessorId = successorIds.find((id) =>
     cards.some((c) => c.id === id),
   );
+  // A refetch can reorder the queue, add cards to it, or drop the one on screen. The owner
+  // stays on their card while it is there, and moves to its nearest neighbor once it is not.
+  const filters = `${statusFilter}:${kindFilter}`;
+  const shown =
+    shownRef.current?.filters === filters ? shownRef.current : null;
+  const activeCardId = [
+    selectedCardId,
+    firstSuccessorId,
+    ...(shown
+      ? [shown.cardId, ...neighborIds(shown.queue, shown.cardId)]
+      : []),
+  ].find((id) => cards.some((c) => c.id === id));
   const activeCard: InboxCardItem | null =
-    cards.find((c) => c.id === selectedCardId) ??
-    cards.find((c) => c.id === firstSuccessorId) ??
-    cards[0] ??
-    null;
+    cards.find((c) => c.id === activeCardId) ?? cards[0] ?? null;
   const activeSource = activeCard ? conversationSource(activeCard) : null;
   const activeTarget = activeCard ? conversationTarget(activeCard) : null;
   const activeQuestions = activeCard ? promotedQuestions(activeCard) : [];
@@ -427,6 +450,33 @@ export function InboxView({
       setActionError(null);
     }
   }, [activeCard?.id]);
+
+  // Runs on every render, so that it always compares with what was last on screen.
+  useEffect(() => {
+    shownRef.current = activeCard
+      ? { filters, cardId: activeCard.id, queue: cards.map((c) => c.id) }
+      : null;
+    // While an answer is being submitted, `retireResolvedCard` moves the selection. A card
+    // that was linked to may still be found under All.
+    if (
+      resolveMutation.isPending ||
+      deepLinkUndecided ||
+      !shown ||
+      !activeCard ||
+      activeCard.id === shown.cardId ||
+      cards.some((c) => c.id === shown.cardId)
+    ) {
+      return;
+    }
+    // The card was answered elsewhere. Its replacement takes over the selection, so that
+    // the old card cannot take the view back, and the focus, so that a key pressed for the
+    // old card's buttons does not answer this one.
+    if (selectedCardId === shown.cardId) setSelectedCardId(activeCard.id);
+    const focused = document.activeElement;
+    if (focused === document.body || splitRef.current?.contains(focused)) {
+      viewerHeadingRef.current?.focus({ preventScroll: true });
+    }
+  });
 
   // Runs on every render: the replacement card may already be on screen when the
   // response arrives, or may only appear once the list updates.
@@ -616,10 +666,10 @@ export function InboxView({
     card: InboxCardItem,
     payload: Omit<ResolvePayload, "cardId">,
   ) {
-    const index = cards.findIndex((c) => c.id === card.id);
     setSuccessorIds(
-      [...cards.slice(index + 1), ...cards.slice(0, index).reverse()].map(
-        (c) => c.id,
+      neighborIds(
+        cards.map((c) => c.id),
+        card.id,
       ),
     );
     setSelectedCardId(card.id);
@@ -883,7 +933,7 @@ export function InboxView({
           </p>
         </section>
       ) : (
-        <div className="inbox-split">
+        <div className="inbox-split" ref={splitRef}>
           {/* Left queue list */}
           <div
             className="inbox-queue"

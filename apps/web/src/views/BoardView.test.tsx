@@ -215,8 +215,13 @@ describe("moving a ticket", () => {
     await findCard(TITLE);
 
     await user.selectOptions(stageOf(TITLE), "Done");
+    const markDone = screen.getByRole("button", { name: "Mark Done" });
+    expect(markDone).toBeDisabled();
+    for (const checkbox of screen.getAllByRole("checkbox")) {
+      await user.click(checkbox);
+    }
     expect(workspace.client.transitionTicketStage).not.toHaveBeenCalled();
-    await user.click(screen.getByRole("button", { name: "Mark Done" }));
+    await user.click(markDone);
 
     await waitFor(() => expect(cardIn("Done", TITLE)).toBeVisible());
     expect(

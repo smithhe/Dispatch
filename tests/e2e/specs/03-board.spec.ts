@@ -115,9 +115,7 @@ test.describe("completing", () => {
     board,
     ticket,
     api,
-    guard,
   }) => {
-    guard.expectHttpError(409, "POST", STAGE_PATH);
     const { id, title } = TICKETS.inReview;
     await board.move(title, "Done");
     const dialog = board.completeDialog;
@@ -126,9 +124,13 @@ test.describe("completing", () => {
       name: "Verification checks completed",
     });
 
-    await verified.uncheck();
-    await markDone.click();
-    await expect(dialog.getByRole("alert")).toBeVisible();
+    await expect(verified).not.toBeChecked();
+    await expect(markDone).toBeDisabled();
+    // The server does not take the page's word for it either.
+    const unverified = await api.mutate("POST", `/api/v1/tickets/${id}/stage`, {
+      data: { target_stage: "done", verified: false },
+    });
+    expect(unverified.status()).toBe(409);
     await board.expectInColumn(title, "In Review");
 
     await verified.check();
@@ -173,14 +175,16 @@ test.describe("completing", () => {
     await board.move(TICKETS.inProgress.title, "Done");
     const dialog = board.completeDialog;
     await expect(dialog).toBeVisible();
+    const markDone = dialog.getByRole("button", { name: "Mark Done" });
     // Everything the owner can confirm is confirmed. Only the server knows nothing was merged.
     for (const name of [
       "Verification checks completed",
       "Pull request merged with unlocked review gate",
     ]) {
-      await expect(dialog.getByRole("checkbox", { name })).toBeChecked();
+      await expect(markDone).toBeDisabled();
+      await dialog.getByRole("checkbox", { name }).check();
     }
-    await dialog.getByRole("button", { name: "Mark Done" }).click();
+    await markDone.click();
     await expect(dialog.getByRole("alert")).toBeVisible();
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await board.expectInColumn(TICKETS.inProgress.title, "In Progress");

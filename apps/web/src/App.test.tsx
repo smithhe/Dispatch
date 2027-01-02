@@ -2971,7 +2971,9 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     expect(within(reopenedPane).getByLabelText("Title")).toHaveValue(
       "Failed offscreen title draft",
     );
+    // The restored draft is still unsaved, so closing asks before dropping it.
     await user.click(within(reopenedPane).getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("button", { name: "Discard" }));
 
     // 6. Overlapping duplicate local navigations fired synchronously in the same tick
     // do not strand tokens or break subsequent external sidebar navigation reset
