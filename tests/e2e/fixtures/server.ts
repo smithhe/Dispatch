@@ -103,11 +103,19 @@ function validateReadinessUrl(
       `dispatch-e2e-server announced malformed ${field}: ${line}`,
     );
   }
-  const port = Number(parsed.port);
+  const authority = /^http:\/\//i.test(raw)
+    ? (raw.slice("http://".length).split(/[/?#]/, 1)[0] ?? "")
+    : "";
+  const explicitPortMatch = authority.match(/:(\d+)$/);
+  const port =
+    parsed.port !== ""
+      ? Number(parsed.port)
+      : explicitPortMatch?.[1] === "80"
+        ? 80
+        : Number.NaN;
   if (
     parsed.protocol !== "http:" ||
     !LOOPBACK_HOSTNAMES.has(parsed.hostname) ||
-    parsed.port === "" ||
     !Number.isInteger(port) ||
     port < 1 ||
     port > 65535 ||
