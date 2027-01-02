@@ -6,6 +6,7 @@ members = [
     "crates/dispatch-server",
     "crates/dispatch-mcp",
     "crates/dispatch-host",
+    "crates/dispatch-e2e-server",
 ]
 exclude = [
     "apps/desktop/src-tauri",

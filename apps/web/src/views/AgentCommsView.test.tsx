@@ -981,6 +981,56 @@ function addFourthParticipant(
 }
 
 describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Controls", () => {
+  it("names each posted message after its sender", async () => {
+    const harness = createCommsMockHarness();
+    const detail = harness.getRoomDetail("room_active_1")!;
+    const message = (
+      seq: number,
+      overrides: Partial<CommsMessageItem>,
+    ): CommsMessageItem => ({
+      id: `rmsg_named_${seq}`,
+      room_id: "room_active_1",
+      seq,
+      sender_kind: "agent",
+      content: "",
+      mentioned_agent_ids: [],
+      created_at: "2026-12-27T18:00:00Z",
+      ...overrides,
+    });
+    harness.setRoomDetail("room_active_1", {
+      ...detail,
+      messages: [
+        message(1, { sender_kind: "owner", content: "Is it ready?" }),
+        message(2, {
+          sender_agent_id: "agent_lead",
+          sender_name: "Lead Engineer",
+          content: "It is.",
+        }),
+        message(3, { sender_kind: "system", content: "The room was resumed." }),
+      ],
+      turns: [],
+      events: [],
+    });
+    render(
+      <App
+        apiClient={harness.client}
+        history={createMemoryHistory({
+          initialEntries: ["/comms?room=room_active_1"],
+        })}
+      />,
+    );
+
+    for (const [name, content] of [
+      ["You message", "Is it ready?"],
+      ["Lead Engineer message", "It is."],
+      ["System message", "The room was resumed."],
+    ] as const) {
+      expect(
+        within(await screen.findByRole("article", { name })).getByText(content),
+      ).toBeVisible();
+    }
+  });
+
   it("navigates to /comms with badge count, groups Needs Input / Active / Closed with Focus/Show all, highlights search, and creates a room", async () => {
     const user = userEvent.setup();
     const { client } = createCommsMockHarness();

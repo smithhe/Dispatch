@@ -606,6 +606,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "dispatch-e2e-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "dispatch-core",
+ "dispatch-server",
+ "http",
+ "openidconnect",
+ "rand 0.9.5",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
 name = "dispatch-host"
 version = "0.1.0"
 dependencies = [

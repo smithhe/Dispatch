@@ -76,6 +76,23 @@ cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --f
 cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --features tauri/custom-protocol --locked
 ```
 
+#### Running E2E Tests
+
+The Playwright suite drives the built web app against `dispatch-e2e-server`, a real Dispatch server with in-memory storage, a local identity provider, and scripted agents. It needs no accounts, agent CLIs, or database. Install its browser once:
+
+```bash
+pnpm --filter @dispatch/e2e exec playwright install chromium
+```
+
+Then run everything, or only the specs you name:
+
+```bash
+pnpm test:e2e
+pnpm test:e2e specs/03-board.spec.ts
+```
+
+`pnpm test:e2e` first rebuilds the web app (with an empty `VITE_API_BASE_URL`, so it calls its own origin) and the server, so it never tests stale builds. To rerun specs without rebuilding, as CI does after its own build steps, use `pnpm test:e2e:ci`.
+
 ## License
 
 This project is licensed under the [MIT License](LICENSE).

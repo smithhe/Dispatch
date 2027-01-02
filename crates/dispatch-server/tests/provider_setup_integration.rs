@@ -107,25 +107,186 @@ fn secret_cipher_encrypts_with_unique_nonces_and_rejects_wrong_aad_or_tamper() {
 // 2. Generic AcpChatProvider — Cursor Local ACP (`cursor-agent acp`) Parity
 // ---------------------------------------------------------------------------
 
+type MockAcpFrameValidator = Box<dyn Fn(&Value) -> Result<(), String> + Send + Sync>;
+
+struct MockAcpStep {
+    wait_for_id: u64,
+    wait_for_method: Option<&'static str>,
+    validate: MockAcpFrameValidator,
+    responses: Vec<Value>,
+}
+
+impl MockAcpStep {
+    fn new<F>(
+        wait_for_id: u64,
+        wait_for_method: Option<&'static str>,
+        validate: F,
+        responses: Vec<Value>,
+    ) -> Self
+    where
+        F: Fn(&Value) -> Result<(), String> + Send + Sync + 'static,
+    {
+        Self {
+            wait_for_id,
+            wait_for_method,
+            validate: Box::new(validate),
+            responses,
+        }
+    }
+}
+
+struct MockAcpPeerState {
+    errors: Mutex<Vec<String>>,
+    remaining_steps: AtomicUsize,
+}
+
+struct MockAcpPeerReport {
+    state: Arc<MockAcpPeerState>,
+    peer_task: tokio::task::JoinHandle<()>,
+}
+
+impl MockAcpPeerReport {
+    async fn assert_clean_and_exhausted(self, label: &str) {
+        tokio::time::timeout(Duration::from_secs(5), self.peer_task)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{label}: timed out waiting for MockAcpConn peer task to finish draining outbound frames"
+                )
+            })
+            .unwrap_or_else(|err| panic!("{label}: MockAcpConn peer task panicked: {err}"));
+        let errs = self.state.errors.lock().unwrap().clone();
+        assert!(
+            errs.is_empty(),
+            "{label}: MockAcpConn peer recorded protocol validation errors: {errs:#?}"
+        );
+        let remaining = self.state.remaining_steps.load(Ordering::SeqCst);
+        assert_eq!(
+            remaining, 0,
+            "{label}: MockAcpConn script was not completely exhausted ({remaining} step(s) left)"
+        );
+    }
+}
+
 struct MockAcpConn {
     sent: Arc<Mutex<Vec<Value>>>,
-    scripted: VecDeque<Value>,
+    outbound_tx: Option<mpsc::UnboundedSender<Value>>,
+    inbound_rx: mpsc::UnboundedReceiver<Result<Value, String>>,
     alive: Arc<AtomicBool>,
     terminated: Arc<AtomicBool>,
+}
+
+impl MockAcpConn {
+    fn new(sent: Arc<Mutex<Vec<Value>>>, steps: Vec<MockAcpStep>) -> (Self, MockAcpPeerReport) {
+        let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Value>();
+        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<Result<Value, String>>();
+        let alive = Arc::new(AtomicBool::new(true));
+        let terminated = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(MockAcpPeerState {
+            errors: Mutex::new(Vec::new()),
+            remaining_steps: AtomicUsize::new(steps.len()),
+        });
+        let peer_state = Arc::clone(&state);
+
+        // Drain every frame pushed to `outbound_tx` until the sender is dropped so an extra
+        // trailing `session/prompt` right before termination can never slip past exhaustion checks.
+        let peer_task = tokio::spawn(async move {
+            let mut remaining = VecDeque::from(steps);
+            let mut step_index: usize = 0;
+            while let Some(frame) = outbound_rx.recv().await {
+                let Some(step) = remaining.pop_front() else {
+                    let msg = format!(
+                        "step #{step_index}: unexpected extra client frame after script exhaustion: {frame}"
+                    );
+                    peer_state.errors.lock().unwrap().push(msg.clone());
+                    let _ = inbound_tx.send(Err(msg));
+                    step_index += 1;
+                    continue;
+                };
+
+                let jsonrpc_ok = frame.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
+                let actual_id = frame.get("id").and_then(Value::as_u64);
+                let actual_method = frame.get("method").and_then(Value::as_str);
+
+                if !jsonrpc_ok
+                    || actual_id != Some(step.wait_for_id)
+                    || actual_method != step.wait_for_method
+                {
+                    let msg = format!(
+                        "step #{step_index}: protocol sequence mismatch: expected jsonrpc=2.0 id={} method={:?}, got id={:?} method={:?}; frame={frame}",
+                        step.wait_for_id, step.wait_for_method, actual_id, actual_method
+                    );
+                    peer_state.errors.lock().unwrap().push(msg.clone());
+                    let _ = inbound_tx.send(Err(msg));
+                    return;
+                }
+
+                if let Err(err) = (step.validate)(&frame) {
+                    let msg = format!(
+                        "step #{step_index} (id={} method={:?}): payload validation failed: {err}; frame={frame}",
+                        step.wait_for_id, step.wait_for_method
+                    );
+                    peer_state.errors.lock().unwrap().push(msg.clone());
+                    let _ = inbound_tx.send(Err(msg));
+                    return;
+                }
+
+                step_index += 1;
+                peer_state
+                    .remaining_steps
+                    .store(remaining.len(), Ordering::SeqCst);
+
+                for reply in step.responses {
+                    if inbound_tx.send(Ok(reply)).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        (
+            Self {
+                sent,
+                outbound_tx: Some(outbound_tx),
+                inbound_rx,
+                alive,
+                terminated,
+            },
+            MockAcpPeerReport { state, peer_task },
+        )
+    }
 }
 
 #[async_trait]
 impl AcpChatConnection for MockAcpConn {
     async fn send_frame(&mut self, frame: Value) -> Result<(), ChatProviderError> {
-        self.sent.lock().unwrap().push(frame);
-        Ok(())
+        self.sent.lock().unwrap().push(frame.clone());
+        let Some(ref tx) = self.outbound_tx else {
+            return Err(ChatProviderError::Unavailable {
+                reason: "mock ACP connection terminated".to_string(),
+                retryable: true,
+            });
+        };
+        tx.send(frame).map_err(|_| ChatProviderError::Unavailable {
+            reason: "mock ACP peer closed".to_string(),
+            retryable: true,
+        })
     }
 
     async fn recv_frame(&mut self) -> Result<Option<Value>, ChatProviderError> {
-        Ok(self.scripted.pop_front())
+        match self.inbound_rx.recv().await {
+            Some(Ok(frame)) => Ok(Some(frame)),
+            Some(Err(validation_err)) => Err(ChatProviderError::Unavailable {
+                reason: format!("mock ACP peer validation error: {validation_err}"),
+                retryable: false,
+            }),
+            None => Ok(None),
+        }
     }
 
-    fn drain_stale_frames(&mut self) {}
+    fn drain_stale_frames(&mut self) {
+        while self.inbound_rx.try_recv().is_ok() {}
+    }
 
     fn is_alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
@@ -134,6 +295,8 @@ impl AcpChatConnection for MockAcpConn {
     async fn terminate(&mut self) {
         self.alive.store(false, Ordering::SeqCst);
         self.terminated.store(true, Ordering::SeqCst);
+        self.outbound_tx.take();
+        self.inbound_rx.close();
     }
 }
 
@@ -193,94 +356,356 @@ impl ChatApprovalBridge for AutoApproveBridge {
     }
 }
 
+fn assert_eq_str_field(actual: Option<&str>, expected: &str, field: &str) -> Result<(), String> {
+    if actual == Some(expected) {
+        Ok(())
+    } else {
+        Err(format!("expected {field}={expected:?}, got {actual:?}"))
+    }
+}
+
+fn validate_mcp_server_with_token_file(params: &Value) -> Result<(), String> {
+    let servers = params
+        .get("mcpServers")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "missing params.mcpServers array".to_string())?;
+    let first = servers
+        .first()
+        .ok_or_else(|| "params.mcpServers must not be empty".to_string())?;
+    assert_eq_str_field(
+        first.get("command").and_then(Value::as_str),
+        "/usr/local/bin/dispatch-mcp",
+        "params.mcpServers[0].command",
+    )?;
+    let env = first
+        .get("env")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "missing params.mcpServers[0].env array".to_string())?;
+    if env
+        .iter()
+        .any(|e| e.get("name").and_then(Value::as_str) == Some("DISPATCH_WORKER_TOKEN"))
+    {
+        return Err("raw DISPATCH_WORKER_TOKEN must not appear in ACP mcpServers env".to_string());
+    }
+    let has_token_file = env.iter().any(|e| {
+        e.get("name").and_then(Value::as_str) == Some("DISPATCH_WORKER_TOKEN_FILE")
+            && e.get("value")
+                .and_then(Value::as_str)
+                .is_some_and(|v| !v.is_empty())
+    });
+    if !has_token_file {
+        return Err("missing non-empty DISPATCH_WORKER_TOKEN_FILE in mcpServers env".to_string());
+    }
+    Ok(())
+}
+
+fn expected_cursor_prompt_blocks(expected_cwd: &str, owner_message: &str) -> Vec<Value> {
+    let expected_text = format!(
+        "Agent: Cursor Builder (agt_cursor) | Role: engineer | Effective Autonomy: approval_required\n\
+         Repository: acme/dispatch\n\
+         Working Directory: {expected_cwd}\n\
+         \n\
+         Workspace Context:\n\
+         repo: acme/dispatch\n\
+         \n\
+         Owner Message:\n\
+         {owner_message}"
+    );
+    vec![json!({
+        "type": "text",
+        "text": expected_text,
+    })]
+}
+
+fn validate_prompt_frame(
+    frame: &Value,
+    expected_session_id: &str,
+    expected_blocks: &[Value],
+) -> Result<(), String> {
+    let params = &frame["params"];
+    assert_eq_str_field(
+        params.get("sessionId").and_then(Value::as_str),
+        expected_session_id,
+        "params.sessionId",
+    )?;
+    let prompt_arr = params
+        .get("prompt")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "missing params.prompt array".to_string())?;
+    if prompt_arr.len() != expected_blocks.len() {
+        return Err(format!(
+            "expected params.prompt to contain exactly {} block(s), got {}: {prompt_arr:?}",
+            expected_blocks.len(),
+            prompt_arr.len()
+        ));
+    }
+    for (idx, (actual, expected)) in prompt_arr.iter().zip(expected_blocks.iter()).enumerate() {
+        if actual != expected {
+            return Err(format!(
+                "params.prompt[{idx}] mismatch: expected {expected:?}, got {actual:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn acp_chat_provider_cursor_local_supports_streaming_resume_worktree_mcp_and_approvals() {
+    let expected_cwd = "/tmp/dispatch-worktrees/chat_cursor_1";
+
     let sent_turn1 = Arc::new(Mutex::new(Vec::new()));
-    let conn1 = MockAcpConn {
-        sent: Arc::clone(&sent_turn1),
-        scripted: VecDeque::from(vec![
-            json!({ "jsonrpc": "2.0", "id": 1, "result": { "agentCapabilities": { "loadSession": true } } }),
-            json!({ "jsonrpc": "2.0", "id": 2, "result": { "sessionId": "cur_sess_42" } }),
-            json!({ "jsonrpc": "2.0", "id": 3, "result": {} }),
-            // Mid-turn permission request requiring owner Decision Inbox approval.
-            json!({
-                "jsonrpc": "2.0",
-                "id": 99,
-                "method": "session/request_permission",
-                "params": {
-                    "sessionId": "cur_sess_42",
-                    "toolCall": {
-                        "title": "Run cargo test",
-                        "kind": "execute",
-                        "rawInput": { "command": "cargo test" }
-                    },
-                    "options": [
-                        { "optionId": "allow_once", "kind": "allow_once", "name": "Allow once" },
-                        { "optionId": "reject_once", "kind": "reject_once", "name": "Reject" }
-                    ]
-                }
-            }),
-            // Streaming delta chunks.
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": { "type": "text", "text": "Cursor ACP " }
+    let (conn1, report1) = MockAcpConn::new(
+        Arc::clone(&sent_turn1),
+        vec![
+            MockAcpStep::new(
+                1,
+                Some("initialize"),
+                |frame| {
+                    if frame["params"]["protocolVersion"].as_u64() != Some(1) {
+                        return Err(format!(
+                            "expected protocolVersion=1, got {:?}",
+                            frame["params"]["protocolVersion"]
+                        ));
                     }
-                }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": { "type": "text", "text": "streaming parity!" }
+                    assert_eq_str_field(
+                        frame["params"]["clientInfo"]["name"].as_str(),
+                        "dispatch-server",
+                        "params.clientInfo.name",
+                    )
+                },
+                vec![
+                    json!({ "jsonrpc": "2.0", "id": 1, "result": { "agentCapabilities": { "loadSession": true } } }),
+                ],
+            ),
+            MockAcpStep::new(
+                2,
+                Some("session/new"),
+                move |frame| {
+                    assert_eq_str_field(
+                        frame["params"]["cwd"].as_str(),
+                        expected_cwd,
+                        "session/new params.cwd",
+                    )?;
+                    validate_mcp_server_with_token_file(&frame["params"])
+                },
+                vec![
+                    json!({ "jsonrpc": "2.0", "id": 2, "result": { "sessionId": "cur_sess_42" } }),
+                ],
+            ),
+            MockAcpStep::new(
+                3,
+                Some("session/set_config_option"),
+                |frame| {
+                    assert_eq_str_field(
+                        frame["params"]["sessionId"].as_str(),
+                        "cur_sess_42",
+                        "set_config_option params.sessionId",
+                    )?;
+                    assert_eq_str_field(
+                        frame["params"]["configId"].as_str(),
+                        "model",
+                        "set_config_option params.configId",
+                    )?;
+                    assert_eq_str_field(
+                        frame["params"]["value"].as_str(),
+                        "claude-4.5-sonnet",
+                        "set_config_option params.value",
+                    )
+                },
+                vec![json!({ "jsonrpc": "2.0", "id": 3, "result": {} })],
+            ),
+            // Prompt turn 1 triggers a mid-turn permission request; subsequent streaming frames
+            // are strictly gated behind validating the client's permission response (`id: 99`).
+            MockAcpStep::new(
+                4,
+                Some("session/prompt"),
+                move |frame| {
+                    validate_prompt_frame(
+                        frame,
+                        "cur_sess_42",
+                        &expected_cursor_prompt_blocks(expected_cwd, "Run tests in the worktree"),
+                    )
+                },
+                vec![json!({
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": "cur_sess_42",
+                        "toolCall": {
+                            "title": "Run cargo test",
+                            "kind": "execute",
+                            "rawInput": { "command": "cargo test" }
+                        },
+                        "options": [
+                            { "optionId": "allow_once", "kind": "allow_once", "name": "Allow once" },
+                            { "optionId": "reject_once", "kind": "reject_once", "name": "Reject" }
+                        ]
                     }
-                }
-            }),
-            json!({ "jsonrpc": "2.0", "id": 4, "result": { "stopReason": "end_turn", "model": "claude-4.5-sonnet" } }),
+                })],
+            ),
+            MockAcpStep::new(
+                99,
+                None,
+                |frame| {
+                    assert_eq_str_field(
+                        frame["result"]["outcome"]["outcome"].as_str(),
+                        "selected",
+                        "permission result.outcome.outcome",
+                    )?;
+                    assert_eq_str_field(
+                        frame["result"]["outcome"]["optionId"].as_str(),
+                        "allow_once",
+                        "permission result.outcome.optionId",
+                    )
+                },
+                vec![
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": "Cursor ACP " }
+                            }
+                        }
+                    }),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": "streaming parity!" }
+                            }
+                        }
+                    }),
+                    json!({ "jsonrpc": "2.0", "id": 4, "result": { "stopReason": "end_turn", "model": "claude-4.5-sonnet" } }),
+                ],
+            ),
             // Turn 2 warm reuse on the same pooled connection (prompt id = 5).
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": { "type": "text", "text": "Warm pooled turn 2." }
-                    }
-                }
-            }),
-            json!({ "jsonrpc": "2.0", "id": 5, "result": { "stopReason": "end_turn" } }),
-        ]),
-        alive: Arc::new(AtomicBool::new(true)),
-        terminated: Arc::new(AtomicBool::new(false)),
-    };
+            MockAcpStep::new(
+                5,
+                Some("session/prompt"),
+                move |frame| {
+                    validate_prompt_frame(
+                        frame,
+                        "cur_sess_42",
+                        &expected_cursor_prompt_blocks(expected_cwd, "Warm follow-up turn 2"),
+                    )
+                },
+                vec![
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": "Warm pooled turn 2." }
+                            }
+                        }
+                    }),
+                    json!({ "jsonrpc": "2.0", "id": 5, "result": { "stopReason": "end_turn" } }),
+                ],
+            ),
+        ],
+    );
 
     let sent_turn3 = Arc::new(Mutex::new(Vec::new()));
-    let conn2 = MockAcpConn {
-        sent: Arc::clone(&sent_turn3),
-        scripted: VecDeque::from(vec![
-            json!({ "jsonrpc": "2.0", "id": 1, "result": { "agentCapabilities": { "loadSession": true } } }),
-            json!({ "jsonrpc": "2.0", "id": 2, "result": { "sessionId": "cur_sess_42" } }),
-            json!({ "jsonrpc": "2.0", "id": 3, "result": {} }),
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": { "type": "text", "text": "Cold resumed turn 3." }
+    let (conn2, report2) = MockAcpConn::new(
+        Arc::clone(&sent_turn3),
+        vec![
+            MockAcpStep::new(
+                1,
+                Some("initialize"),
+                |frame| {
+                    if frame["params"]["protocolVersion"].as_u64() != Some(1) {
+                        return Err(format!(
+                            "expected protocolVersion=1, got {:?}",
+                            frame["params"]["protocolVersion"]
+                        ));
                     }
-                }
-            }),
-            json!({ "jsonrpc": "2.0", "id": 4, "result": { "stopReason": "end_turn" } }),
-        ]),
-        alive: Arc::new(AtomicBool::new(true)),
-        terminated: Arc::new(AtomicBool::new(false)),
-    };
+                    assert_eq_str_field(
+                        frame["params"]["clientInfo"]["name"].as_str(),
+                        "dispatch-server",
+                        "params.clientInfo.name",
+                    )
+                },
+                vec![
+                    json!({ "jsonrpc": "2.0", "id": 1, "result": { "agentCapabilities": { "loadSession": true } } }),
+                ],
+            ),
+            MockAcpStep::new(
+                2,
+                Some("session/load"),
+                move |frame| {
+                    assert_eq_str_field(
+                        frame["params"]["sessionId"].as_str(),
+                        "cur_sess_42",
+                        "session/load params.sessionId",
+                    )?;
+                    assert_eq_str_field(
+                        frame["params"]["cwd"].as_str(),
+                        expected_cwd,
+                        "session/load params.cwd",
+                    )?;
+                    validate_mcp_server_with_token_file(&frame["params"])
+                },
+                vec![
+                    json!({ "jsonrpc": "2.0", "id": 2, "result": { "sessionId": "cur_sess_42" } }),
+                ],
+            ),
+            MockAcpStep::new(
+                3,
+                Some("session/set_config_option"),
+                |frame| {
+                    assert_eq_str_field(
+                        frame["params"]["sessionId"].as_str(),
+                        "cur_sess_42",
+                        "set_config_option params.sessionId",
+                    )?;
+                    assert_eq_str_field(
+                        frame["params"]["configId"].as_str(),
+                        "model",
+                        "set_config_option params.configId",
+                    )?;
+                    assert_eq_str_field(
+                        frame["params"]["value"].as_str(),
+                        "claude-4.5-sonnet",
+                        "set_config_option params.value",
+                    )
+                },
+                vec![json!({ "jsonrpc": "2.0", "id": 3, "result": {} })],
+            ),
+            MockAcpStep::new(
+                4,
+                Some("session/prompt"),
+                move |frame| {
+                    validate_prompt_frame(
+                        frame,
+                        "cur_sess_42",
+                        &expected_cursor_prompt_blocks(
+                            expected_cwd,
+                            "Cold resumed follow-up turn 3",
+                        ),
+                    )
+                },
+                vec![
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": "Cold resumed turn 3." }
+                            }
+                        }
+                    }),
+                    json!({ "jsonrpc": "2.0", "id": 4, "result": { "stopReason": "end_turn" } }),
+                ],
+            ),
+        ],
+    );
 
     let transport = Arc::new(MockAcpTransport {
         connections: Mutex::new(VecDeque::from(vec![conn1, conn2])),
@@ -425,6 +850,7 @@ async fn acp_chat_provider_cursor_local_supports_streaming_resume_worktree_mcp_a
     let mut req2 = req1.clone();
     req2.turn_id = ChatTurnId::new("turn_2").unwrap();
     req2.turn_seq = 2;
+    req2.prompt = "Warm follow-up turn 2".to_string();
     req2.existing_handle = Some(handle.clone());
     req2.mcp_bridge = Some(McpBridgeConfig::new(
         "http://127.0.0.1:8080",
@@ -464,6 +890,7 @@ async fn acp_chat_provider_cursor_local_supports_streaming_resume_worktree_mcp_a
     let mut req3 = req1;
     req3.turn_id = ChatTurnId::new("turn_3").unwrap();
     req3.turn_seq = 3;
+    req3.prompt = "Cold resumed follow-up turn 3".to_string();
     req3.existing_handle = Some(handle);
     req3.mcp_bridge = Some(McpBridgeConfig::new(
         "http://127.0.0.1:8080",
@@ -471,7 +898,7 @@ async fn acp_chat_provider_cursor_local_supports_streaming_resume_worktree_mcp_a
     ));
     let (tx3, mut rx3) = mpsc::channel(32);
     let out3 = provider
-        .run_turn(req3, tx3)
+        .run_turn(req3.clone(), tx3)
         .await
         .expect("turn 3 cold session/load resume should succeed");
     assert_eq!(out3.final_text.as_deref(), Some("Cold resumed turn 3."));
@@ -496,6 +923,21 @@ async fn acp_chat_provider_cursor_local_supports_streaming_resume_worktree_mcp_a
         }
     }
     assert!(saw_resumed);
+
+    provider.evict_session(&req3.org_id, &req3.session_id).await;
+    assert_eq!(
+        *transport.observed_cwds.lock().unwrap(),
+        vec![
+            Some(PathBuf::from(expected_cwd)),
+            Some(PathBuf::from(expected_cwd)),
+        ]
+    );
+    report1
+        .assert_clean_and_exhausted("conn1 (initial + warm pooled turn 2)")
+        .await;
+    report2
+        .assert_clean_and_exhausted("conn2 (cold session/load resume turn 3)")
+        .await;
 }
 
 // ---------------------------------------------------------------------------

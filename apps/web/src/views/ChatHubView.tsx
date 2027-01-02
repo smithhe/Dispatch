@@ -1388,7 +1388,11 @@ export function ChatHubView({
                   </div>
 
                   {/* Entity Filters */}
-                  <div className="chat-hub-filters" aria-label="Filter threads">
+                  <div
+                    className="chat-hub-filters"
+                    role="group"
+                    aria-label="Filter threads"
+                  >
                     <select
                       aria-label="Filter by Agent"
                       className="field-select inbox-field-control chat-hub-filter-select"

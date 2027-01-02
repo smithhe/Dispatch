@@ -8,6 +8,9 @@
     "dev:web": "pnpm --filter @dispatch/web dev",
     "typecheck": "pnpm --filter @dispatch/web typecheck",
     "build:web": "pnpm --filter @dispatch/web build",
+    "build:e2e": "VITE_API_BASE_URL= pnpm --filter @dispatch/web build && cargo build -p dispatch-e2e-server --locked",
+    "test:e2e": "pnpm build:e2e && pnpm test:e2e:ci",
+    "test:e2e:ci": "pnpm --filter @dispatch/e2e test",
     "dev:desktop": "pnpm --filter @dispatch/desktop tauri dev",
     "build:desktop": "pnpm --filter @dispatch/desktop tauri build"
   }

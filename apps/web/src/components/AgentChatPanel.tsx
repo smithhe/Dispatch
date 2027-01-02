@@ -4235,8 +4235,9 @@ export function AgentChatPanel({
     const isInterrupted = item.status === "interrupted";
     const statusLabel = formatTurnStatusLabel(item.status);
     return (
-      <div
+      <article
         key={`reconciled-${item.turnId}`}
+        aria-label={`${activeSession?.agent_name ?? "Agent"} message`}
         className={`agent-chat-bubble is-agent${
           item.status === "failed"
             ? " is-error"
@@ -4290,7 +4291,7 @@ export function AgentChatPanel({
                 : "The turn ended without a reply.")}
           </p>
         ) : null}
-      </div>
+      </article>
     );
   }
 
@@ -5089,6 +5090,11 @@ export function AgentChatPanel({
                       }
                       const statusLabel = formatMessageStatusLabel(msg.status);
                       const isOwner = msg.role === "owner";
+                      const speaker = isOwner
+                        ? "You"
+                        : msg.role === "system"
+                          ? "System"
+                          : activeSession.agent_name;
                       const isHonestDegraded =
                         msg.status === "unavailable" || msg.status === "error";
                       const linkedTurn =
@@ -5115,7 +5121,8 @@ export function AgentChatPanel({
                           className={`agent-chat-turn-unit ${isOwner ? "is-owner-turn" : "is-agent-turn"}`}
                         >
                           {renderTurnActivityCards(beforeAgentTurnIds)}
-                          <div
+                          <article
+                            aria-label={`${speaker} message`}
                             className={`agent-chat-bubble ${
                               isOwner
                                 ? "is-owner"
@@ -5125,13 +5132,7 @@ export function AgentChatPanel({
                             }${isHonestDegraded ? ` is-${msg.status}` : ""}`}
                           >
                             <div className="agent-chat-bubble-head">
-                              <strong>
-                                {isOwner
-                                  ? "You"
-                                  : msg.role === "system"
-                                    ? "System"
-                                    : activeSession.agent_name}
-                              </strong>
+                              <strong>{speaker}</strong>
                               {statusLabel ? (
                                 <span
                                   className={`pill ${msg.status === "error" ? "pill-stopped" : "pill-blocked"}`}
@@ -5184,7 +5185,7 @@ export function AgentChatPanel({
                             <div className="agent-chat-bubble-body">
                               <SafeMarkdown content={msg.content} />
                             </div>
-                          </div>
+                          </article>
                           {renderUnansweredTurns(afterOwnerTurnIds)}
 
                           {linkedCheckpoint && linkedTurn ? (
@@ -5414,8 +5415,9 @@ export function AgentChatPanel({
 
                     {/* Live streaming assistant delta bubble */}
                     {activeTurn && activeStreamingText ? (
-                      <div
+                      <article
                         className="agent-chat-bubble is-agent is-streaming"
+                        aria-label={`${activeSession.agent_name} message`}
                         aria-live="polite"
                       >
                         <div className="agent-chat-bubble-head">
@@ -5430,7 +5432,7 @@ export function AgentChatPanel({
                             isStreaming
                           />
                         </div>
-                      </div>
+                      </article>
                     ) : null}
                   </>
                 )}
