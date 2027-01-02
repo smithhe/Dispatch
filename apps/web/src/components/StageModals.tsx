@@ -161,13 +161,14 @@ export function CompleteTicketModal({
   onCancel,
   onConfirm,
 }: CompleteTicketModalProps) {
-  const [verified, setVerified] = useState(true);
-  const [prMerged, setPrMerged] = useState(true);
+  // The owner attests to each of these, so nothing may be ticked on their behalf.
+  const [verified, setVerified] = useState(false);
+  const [prMerged, setPrMerged] = useState(false);
 
   useEffect(() => {
     if (!ticket) return;
-    setVerified(true);
-    setPrMerged(ticket.kind === "code");
+    setVerified(false);
+    setPrMerged(false);
   }, [ticket]);
 
   useEffect(() => {
@@ -183,6 +184,9 @@ export function CompleteTicketModal({
   }, [ticket, onCancel]);
 
   if (!ticket) return null;
+
+  // The server refuses a ticket without these.
+  const isAttested = verified && (prMerged || ticket.kind !== "code");
 
   return (
     <div
@@ -209,6 +213,7 @@ export function CompleteTicketModal({
         <form
           onSubmit={(e) => {
             e.preventDefault();
+            if (!isAttested) return;
             onConfirm({ verified, prMerged });
           }}
         >
@@ -249,7 +254,7 @@ export function CompleteTicketModal({
             <button
               type="submit"
               className="btn btn-primary"
-              disabled={pending}
+              disabled={pending || !isAttested}
             >
               {pending ? "Completing..." : "Mark Done"}
             </button>

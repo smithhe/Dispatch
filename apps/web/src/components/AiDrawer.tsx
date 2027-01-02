@@ -18,6 +18,7 @@ import {
   clampAiWidth,
   computeMaxAiWidth,
 } from "../lib/layout";
+import { isComposingKey, isEscapeClaimedElsewhere } from "../lib/escapeKey";
 import { formatGuardrailDuration } from "../lib/meta";
 import type {
   DashboardResponse,
@@ -69,6 +70,7 @@ export function AiDrawer({
     startX: number;
     startWidth: number;
   } | null>(null);
+  const drawerRef = useRef<HTMLElement>(null);
   const seqRef = useRef(0);
   const chatSessionRef = useRef(0);
 
@@ -140,16 +142,8 @@ export function AiDrawer({
     function onKeyDown(event: KeyboardEvent) {
       if (
         event.key !== "Escape" ||
-        event.defaultPrevented ||
-        window.innerWidth > AI_OVERLAY_BREAKPOINT
-      ) {
-        return;
-      }
-      if (
-        document.querySelector('[role="dialog"][aria-modal="true"]') ||
-        document.getElementById("global-search-results") ||
-        document.activeElement?.classList.contains("search-input") ||
-        document.querySelector(".detail-pane")
+        window.innerWidth > AI_OVERLAY_BREAKPOINT ||
+        isEscapeClaimedElsewhere(event, drawerRef.current)
       ) {
         return;
       }
@@ -283,6 +277,7 @@ export function AiDrawer({
         onKeyDown={handleResizeKeyDown}
       />
       <aside
+        ref={drawerRef}
         id="ai-assistant-drawer"
         className="ai-drawer"
         style={{ width: `${effectiveWidth}px` }}
@@ -432,7 +427,11 @@ export function AiDrawer({
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
+              if (
+                e.key === "Enter" &&
+                !e.shiftKey &&
+                !isComposingKey(e.nativeEvent)
+              ) {
                 e.preventDefault();
                 handleSend(e);
               }

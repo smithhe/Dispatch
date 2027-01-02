@@ -1,7 +1,9 @@
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useBlocker, useRouter } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
+import { isComposingKey, isEscapeClaimedElsewhere } from "../lib/escapeKey";
 import {
   buildTrackerIssueUrl,
   formatAgentInitials,
@@ -21,8 +23,59 @@ import {
   type TicketStage,
   type UpdateTicketRequest,
 } from "../types";
+import { ModalLayer } from "./ModalLayer";
 
 const CUSTOM_ANSWER_OPTION = "__custom_answer__";
+
+/** The fields of a ticket that are edited here and saved together. */
+interface TicketDraft {
+  title: string;
+  description: string;
+  assignedAgentId: string;
+}
+
+function draftOf(ticket: OwnerTicketSummary): TicketDraft {
+  return {
+    title: ticket.title,
+    description: ticket.description,
+    assignedAgentId: ticket.assigned_agent_id ?? "",
+  };
+}
+
+function isSameDraft(a: TicketDraft, b: TicketDraft): boolean {
+  return (
+    a.title === b.title &&
+    a.description === b.description &&
+    a.assignedAgentId === b.assignedAgentId
+  );
+}
+
+/** Something that would close the pane or show another ticket, held until the owner decides. */
+interface PendingLeave {
+  leave: () => void;
+  stay?: () => void;
+}
+
+/**
+ * Holds navigation while the owner decides. Search results, sidebar links, and the
+ * browser's Back button leave a ticket without asking the pane.
+ */
+function NavigationHold({
+  askBeforeNavigating,
+}: {
+  askBeforeNavigating: (nextTicketId: unknown) => boolean | Promise<boolean>;
+}) {
+  useBlocker({
+    enableBeforeUnload: false,
+    shouldBlockFn: ({ current, next }) =>
+      askBeforeNavigating(
+        next.pathname === current.pathname
+          ? (next.search as { ticket?: unknown }).ticket
+          : undefined,
+      ),
+  });
+  return null;
+}
 
 export interface TicketDetailPaneProps {
   ticketId: string | null;
@@ -56,6 +109,7 @@ export function TicketDetailPane({
 }: TicketDetailPaneProps) {
   const api = useWorkspaceApi();
   const queryClient = useQueryClient();
+  const hasRouter = Boolean(useRouter({ warn: false }));
   const [focusMode, setFocusMode] = useState(false);
   const [activeTab, setActiveTab] = useState<
     "overview" | "runs" | "reviews" | "questions" | "children"
@@ -87,34 +141,108 @@ export function TicketDetailPane({
   const isDirtyRef = useRef(false);
   const inFlightTicketIdsRef = useRef<Set<string>>(new Set());
   const pendingDraftsByTicketRef = useRef<
-    Record<
-      string,
-      {
-        title: string;
-        description: string;
-        assignedAgentId: string;
-        editRevision: number;
-      }
-    >
+    Record<string, TicketDraft & { editRevision: number }>
   >({});
   const failedSaveByTicketRef = useRef<
-    Record<
-      string,
-      {
-        error: string;
-        draft: {
-          title: string;
-          description: string;
-          assignedAgentId: string;
-        };
-      }
-    >
+    Record<string, { error: string; draft: TicketDraft }>
   >({});
+  // What the fields are compared with: the ticket as it was loaded or last sent to be saved.
+  const savedDraftRef = useRef<TicketDraft | null>(null);
+  const paneRef = useRef<HTMLElement>(null);
+  // The ref decides who answers the question, the state shows it. Between two renders the
+  // state would hand the same question to a second click.
+  const pendingLeaveRef = useRef<PendingLeave | null>(null);
+  const [isAskingToLeave, setIsAskingToLeave] = useState(false);
   activeTicketIdRef.current = ticketId;
 
   function setDirtyState(next: boolean) {
     isDirtyRef.current = next;
     setIsDirty(next);
+  }
+
+  function showDraft(draft: TicketDraft) {
+    setTitleDraft(draft.title);
+    setDescDraft(draft.description);
+    setAgentDraft(draft.assignedAgentId);
+  }
+
+  function showTicket(shown: OwnerTicketSummary) {
+    const draft = draftOf(shown);
+    savedDraftRef.current = draft;
+    showDraft(draft);
+  }
+
+  function editDraft(change: Partial<TicketDraft>) {
+    const next = {
+      title: titleDraft,
+      description: descDraft,
+      assignedAgentId: agentDraft,
+      ...change,
+    };
+    editRevisionRef.current += 1;
+    showDraft(next);
+    setDirtyState(
+      !savedDraftRef.current || !isSameDraft(next, savedDraftRef.current),
+    );
+    setSaveMessage(null);
+    setSaveError(null);
+  }
+
+  /** Edits that leaving would lose. Those being saved are not: a failed save restores them. */
+  function hasUnsavedEdits(): boolean {
+    const saving = ticketId
+      ? pendingDraftsByTicketRef.current[ticketId]
+      : undefined;
+    return (
+      isDirtyRef.current && saving?.editRevision !== editRevisionRef.current
+    );
+  }
+
+  /** Takes the question down and carries out its answer, if nothing has answered it yet. */
+  function settlePendingLeave(answer: keyof PendingLeave) {
+    const settled = pendingLeaveRef.current;
+    pendingLeaveRef.current = null;
+    setIsAskingToLeave(false);
+    settled?.[answer]?.();
+  }
+
+  /** Asks about `next`. What was asked about before stays, or its navigation would hang. */
+  function replacePendingLeave(next: PendingLeave) {
+    settlePendingLeave("stay");
+    pendingLeaveRef.current = next;
+    setIsAskingToLeave(true);
+  }
+
+  /** Runs `leave` at once, or asks first when it would discard edits. */
+  function requestLeave(leave: () => void) {
+    if (!hasUnsavedEdits()) {
+      leave();
+      return;
+    }
+    replacePendingLeave({ leave });
+  }
+
+  function keepEditing() {
+    settlePendingLeave("stay");
+  }
+
+  function discardEdits() {
+    if (!pendingLeaveRef.current) return;
+    setDirtyState(false);
+    setSaveMessage(null);
+    setSaveError(null);
+    settlePendingLeave("leave");
+  }
+
+  /** Resolves to whether a navigation that would leave the ticket is to be blocked. */
+  function askBeforeNavigating(nextTicketId: unknown): boolean | Promise<boolean> {
+    if (nextTicketId === ticketId || !hasUnsavedEdits()) return false;
+    return new Promise((resolve) => {
+      replacePendingLeave({
+        leave: () => resolve(false),
+        stay: () => resolve(true),
+      });
+    });
   }
 
   const detailQuery = useQuery({
@@ -128,6 +256,10 @@ export function TicketDetailPane({
 
   const detail = detailQuery.data;
   const ticket = detail?.ticket;
+
+  // The question is about the edits to this ticket. Once another one is shown, or the pane is
+  // gone, there is nothing left to ask, and a navigation must not wait for the answer.
+  useEffect(() => () => settlePendingLeave("stay"), [ticketId]);
 
   useEffect(() => {
     if (!ticketId) {
@@ -156,35 +288,29 @@ export function TicketDetailPane({
       const failedSave = failedSaveByTicketRef.current[ticket.id];
       if (pendingDraft) {
         editRevisionRef.current = pendingDraft.editRevision;
-        setTitleDraft(pendingDraft.title);
-        setDescDraft(pendingDraft.description);
-        setAgentDraft(pendingDraft.assignedAgentId);
+        savedDraftRef.current = pendingDraft;
+        showDraft(pendingDraft);
         setDirtyState(false);
         setSaveMessage(null);
         setSaveError(null);
       } else if (failedSave) {
         delete failedSaveByTicketRef.current[ticket.id];
         editRevisionRef.current += 1;
-        setTitleDraft(failedSave.draft.title);
-        setDescDraft(failedSave.draft.description);
-        setAgentDraft(failedSave.draft.assignedAgentId);
+        savedDraftRef.current = draftOf(ticket);
+        showDraft(failedSave.draft);
         setDirtyState(true);
         setSaveMessage(null);
         setSaveError(failedSave.error);
       } else {
         editRevisionRef.current += 1;
-        setTitleDraft(ticket.title);
-        setDescDraft(ticket.description);
-        setAgentDraft(ticket.assigned_agent_id ?? "");
+        showTicket(ticket);
         setDirtyState(false);
         setSaveMessage(null);
         setSaveError(null);
       }
     } else if (ticket && ticket.id === ticketId && !isDirty) {
       if (!pendingDraftsByTicketRef.current[ticket.id]) {
-        setTitleDraft(ticket.title);
-        setDescDraft(ticket.description);
-        setAgentDraft(ticket.assigned_agent_id ?? "");
+        showTicket(ticket);
       }
     }
   }, [ticketId, ticket, isDirty]);
@@ -192,16 +318,14 @@ export function TicketDetailPane({
   useEffect(() => {
     if (!ticketId || modalOpen) return;
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key !== "Escape" || e.defaultPrevented) return;
       if (
-        document.querySelector('[role="dialog"][aria-modal="true"]') ||
-        document.getElementById("global-search-results") ||
-        document.activeElement?.classList.contains("search-input")
+        e.key !== "Escape" ||
+        isEscapeClaimedElsewhere(e, paneRef.current)
       ) {
         return;
       }
       e.preventDefault();
-      onClose();
+      requestLeave(onClose);
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -238,6 +362,7 @@ export function TicketDetailPane({
       ) {
         return;
       }
+      savedDraftRef.current = draftOf(updated);
       if (
         editRevisionRef.current === vars.editRevision ||
         !isDirtyRef.current
@@ -275,6 +400,11 @@ export function TicketDetailPane({
         };
         return;
       }
+      const saved = queryClient.getQueryData<OwnerTicketDetailResponse>([
+        "ticket-detail",
+        vars.ticketId,
+      ])?.ticket;
+      savedDraftRef.current = saved ? draftOf(saved) : null;
       setDirtyState(true);
       setSaveMessage(null);
       setSaveError(message);
@@ -380,12 +510,13 @@ export function TicketDetailPane({
     const clearAssigned = !agentDraft && Boolean(ticket.assigned_agent_id);
     const editRevision = editRevisionRef.current;
     inFlightTicketIdsRef.current.add(ticket.id);
-    pendingDraftsByTicketRef.current[ticket.id] = {
+    const sentDraft = {
       title: trimmedTitle,
       description: descDraft,
       assignedAgentId: agentDraft,
-      editRevision,
     };
+    pendingDraftsByTicketRef.current[ticket.id] = { ...sentDraft, editRevision };
+    savedDraftRef.current = sentDraft;
     delete failedSaveByTicketRef.current[ticket.id];
     patchMutation.mutate({
       ticketId: ticket.id,
@@ -415,9 +546,11 @@ export function TicketDetailPane({
       <div
         className="detail-backdrop"
         aria-hidden="true"
-        onClick={onClose}
+        onClick={() => requestLeave(onClose)}
       />
       <aside
+        ref={paneRef}
+        data-escape-surface
         className={`detail-pane${focusMode ? " focus-mode" : ""}`}
         aria-label="Ticket detail pane"
       >
@@ -560,7 +693,7 @@ export function TicketDetailPane({
               className="btn btn-sm btn-ghost detail-icon-btn"
               aria-label="Close"
               title="Close (Esc)"
-              onClick={onClose}
+              onClick={() => requestLeave(onClose)}
             >
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                 <path
@@ -696,13 +829,7 @@ export function TicketDetailPane({
                     type="text"
                     placeholder="Ticket title"
                     value={titleDraft}
-                    onChange={(e) => {
-                      editRevisionRef.current += 1;
-                      setTitleDraft(e.target.value);
-                      setDirtyState(true);
-                      setSaveMessage(null);
-                      setSaveError(null);
-                    }}
+                    onChange={(e) => editDraft({ title: e.target.value })}
                   />
                 </div>
 
@@ -717,13 +844,9 @@ export function TicketDetailPane({
                     placeholder="Add context, acceptance criteria, or technical notes..."
                     rows={4}
                     value={descDraft}
-                    onChange={(e) => {
-                      editRevisionRef.current += 1;
-                      setDescDraft(e.target.value);
-                      setDirtyState(true);
-                      setSaveMessage(null);
-                      setSaveError(null);
-                    }}
+                    onChange={(e) =>
+                      editDraft({ description: e.target.value })
+                    }
                   />
                 </div>
 
@@ -1065,7 +1188,10 @@ export function TicketDetailPane({
                                               )
                                             }
                                             onKeyDown={(e) => {
-                                              if (e.key === "Enter") {
+                                              if (
+                                                e.key === "Enter" &&
+                                                !isComposingKey(e.nativeEvent)
+                                              ) {
                                                 e.preventDefault();
                                                 if (
                                                   !isSubmittingThis &&
@@ -1137,10 +1263,12 @@ export function TicketDetailPane({
                                           <button
                                             type="button"
                                             className="dash-text-link"
-                                            onClick={() => {
-                                              onClose();
-                                              onOpenInbox();
-                                            }}
+                                            onClick={() =>
+                                              requestLeave(() => {
+                                                onClose();
+                                                onOpenInbox();
+                                              })
+                                            }
                                           >
                                             Open in Inbox →
                                           </button>
@@ -1195,7 +1323,9 @@ export function TicketDetailPane({
                                 key={child.id}
                                 type="button"
                                 className="detail-child-row"
-                                onClick={() => onSelectTicket(child.id)}
+                                onClick={() =>
+                                  requestLeave(() => onSelectTicket(child.id))
+                                }
                               >
                                 <div className="detail-child-copy">
                                   <span className="ticket-key">
@@ -1278,13 +1408,9 @@ export function TicketDetailPane({
                       id="detail-assignee"
                       className="field-select detail-prop-select"
                       value={agentDraft}
-                      onChange={(e) => {
-                        editRevisionRef.current += 1;
-                        setAgentDraft(e.target.value);
-                        setDirtyState(true);
-                        setSaveMessage(null);
-                        setSaveError(null);
-                      }}
+                      onChange={(e) =>
+                        editDraft({ assignedAgentId: e.target.value })
+                      }
                     >
                       <option value="">Unassigned</option>
                       {agents.map((a) => (
@@ -1420,6 +1546,41 @@ export function TicketDetailPane({
           </form>
         )}
       </aside>
+      {isDirty && hasRouter ? (
+        <NavigationHold askBeforeNavigating={askBeforeNavigating} />
+      ) : null}
+      {isAskingToLeave ? (
+        <ModalLayer
+          labelledBy="discard-edits-title"
+          describedBy="discard-edits-description"
+          onDismiss={keepEditing}
+        >
+          <div className="modal-dialog">
+            <div className="modal-head">
+              <h2 id="discard-edits-title" className="modal-title">
+                Discard unsaved changes?
+              </h2>
+            </div>
+            <div className="modal-body">
+              <p id="discard-edits-description" className="view-subtitle">
+                Your edits to {displayKey} have not been saved.
+              </p>
+            </div>
+            <div className="modal-footer">
+              <button type="button" className="btn" onClick={keepEditing}>
+                Keep Editing
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={discardEdits}
+              >
+                Discard
+              </button>
+            </div>
+          </div>
+        </ModalLayer>
+      ) : null}
     </>
   );
 }

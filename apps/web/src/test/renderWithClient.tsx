@@ -6,6 +6,7 @@ import {
   createRoute,
   createRouter,
   RouterContextProvider,
+  type RouterHistory,
 } from "@tanstack/react-router";
 import { configure, render } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -17,9 +18,15 @@ import { App } from "../App";
 // second on a busy machine.
 configure({ asyncUtilTimeout: 5_000 });
 
-/** Renders the whole app at a URL. */
-export function renderApp(path: string, client: DispatchApiClient) {
-  const history = createMemoryHistory({ initialEntries: [path] });
+/**
+ * Renders the whole app at a URL. Going back in a memory history asks no navigation blocker,
+ * so a test of that brings a browser history, which is already at its URL.
+ */
+export function renderApp(
+  path: string,
+  client: DispatchApiClient,
+  history: RouterHistory = createMemoryHistory({ initialEntries: [path] }),
+) {
   const user = userEvent.setup();
   const view = render(<App apiClient={client} history={history} />);
   return { ...view, history, user };

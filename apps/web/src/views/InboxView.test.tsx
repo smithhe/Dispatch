@@ -54,6 +54,7 @@ function renderInbox(
   url = "/inbox",
   cachedPending?: InboxCardItem[],
   commsRoomDelivered?: boolean,
+  cachedAll?: { cards: InboxCardItem[]; updatedAt?: number },
 ) {
   let cards = initial;
   const queryClient = new QueryClient();
@@ -65,6 +66,23 @@ function renderInbox(
       pending_count: cachedPending.length,
       resolved_count: 1,
     });
+  }
+  if (cachedAll) {
+    queryClient.setQueryData(
+      ["inbox", "all", ""],
+      {
+        org_id: "org_demo",
+        cards: cachedAll.cards,
+        total: cachedAll.cards.length,
+        pending_count: cachedAll.cards.filter((c) => c.status === "pending")
+          .length,
+        resolved_count: cachedAll.cards.filter((c) => c.status === "resolved")
+          .length,
+      },
+      cachedAll.updatedAt === undefined
+        ? undefined
+        : { updatedAt: cachedAll.updatedAt },
+    );
   }
   const client = {
     listInbox: vi.fn<DispatchApiClient["listInbox"]>(async (params) => {
@@ -391,11 +409,227 @@ describe("InboxView links opened over a cached Pending list", () => {
   });
 
   it("falls back to the cached list when the refetch fails, without looping", async () => {
-    const { client } = renderInbox([], "/inbox?card=new", [makeCard("a")]);
+    const { client, queryClient } = renderInbox([], "/inbox?card=new", [
+      makeCard("a"),
+    ]);
     client.listInbox.mockRejectedValue(new Error("offline"));
-    await viewer("a");
+    const fallback = await viewer("a");
     expect(tab(/^Pending/)).toHaveAttribute("aria-selected", "true");
     expect(client.listInbox).toHaveBeenCalledTimes(1);
+
+    const gate = makeGate();
+    client.listInbox.mockImplementationOnce(async () => {
+      await gate.opened;
+      throw new Error("still offline");
+    });
+    await act(async () => {
+      void queryClient.invalidateQueries({ queryKey: ["inbox"] });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(fallback).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    gate.open();
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+    expect(fallback).toBeInTheDocument();
+    expect(client.listInbox).toHaveBeenCalledTimes(2);
+  });
+
+  it("opens a resolved card under All instead of sticking to stale cached All data", async () => {
+    const otherCard = makeCard("other");
+    const { client } = renderInbox(
+      [otherCard, resolvedCard],
+      "/inbox?card=old",
+      undefined,
+      undefined,
+      { cards: [otherCard], updatedAt: 0 },
+    );
+    const allGate = makeGate();
+    const list = client.listInbox.getMockImplementation()!;
+    client.listInbox.mockImplementation(async (params, signal) => {
+      if (params?.status === "all") {
+        await allGate.opened;
+      }
+      return list(params, signal);
+    });
+
+    await waitFor(() =>
+      expect(tab(/^All/)).toHaveAttribute("aria-selected", "true"),
+    );
+    expect(
+      screen.getByText("Loading Decision Inbox cards..."),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
+
+    allGate.open();
+    await viewer("old");
+    expect(screen.getByLabelText("Resolution summary")).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: /Title old/ })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(client.listInbox.mock.calls.map(([p]) => p?.status)).toEqual([
+      "pending",
+      "all",
+    ]);
+  });
+
+  function renderWithFreshAll(status: "success" | "error") {
+    const otherCard = makeCard("other");
+    const inbox = renderInbox(
+      [otherCard, resolvedCard],
+      "/inbox?card=old",
+      undefined,
+      undefined,
+      { cards: [otherCard], updatedAt: Date.now() },
+    );
+    if (status === "error") {
+      // Seed the error without invalidating the list, so switching to All
+      // won't start a stale-data refetch on its own.
+      const all = inbox.queryClient
+        .getQueryCache()
+        .find({ queryKey: ["inbox", "all", ""] })!;
+      all.setState({ status, error: new Error("offline") });
+    }
+    const { client, user } = inbox;
+    const allGate = makeGate();
+    const list = client.listInbox.getMockImplementation()!;
+    client.listInbox.mockImplementation(async (params, signal) => {
+      if (params?.status === "all") {
+        await allGate.opened;
+      }
+      return list(params, signal);
+    });
+    return { client, user, allGate };
+  }
+
+  it.each(["success", "error"] as const)(
+    "refetches a fresh All list with cached status %s once for the link",
+    async (status) => {
+      const { client, allGate } = renderWithFreshAll(status);
+      await waitFor(() =>
+        expect(client.listInbox.mock.calls.map(([p]) => p?.status)).toEqual([
+          "pending",
+          "all",
+        ]),
+      );
+      expect(tab(/^All/)).toHaveAttribute("aria-selected", "true");
+      expect(
+        screen.getByText("Loading Decision Inbox cards..."),
+      ).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
+
+      allGate.open();
+      await viewer("old");
+      expect(screen.getByLabelText("Resolution summary")).toBeInTheDocument();
+      expect(client.listInbox).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("falls back if All fails again and opens the linked card on Retry", async () => {
+    const { user, client, allGate } = renderWithFreshAll("error");
+    client.listInbox
+      .mockImplementationOnce(client.listInbox.getMockImplementation()!)
+      .mockRejectedValueOnce(new Error("still offline"));
+
+    await viewer("other");
+    expect(
+      screen.getByText(/^Unable to refresh Decision Inbox/),
+    ).toBeInTheDocument();
+    expect(client.listInbox).toHaveBeenCalledTimes(2);
+
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(
+      await screen.findByText("Loading Decision Inbox cards..."),
+    ).toBeInTheDocument();
+    allGate.open();
+    await viewer("old");
+    expect(screen.getByLabelText("Resolution summary")).toBeInTheDocument();
+    expect(client.listInbox.mock.calls.map(([p]) => p?.status)).toEqual([
+      "pending",
+      "all",
+      "all",
+    ]);
+  });
+
+  it("opens a resolved card once a cached All list that failed before recovers", async () => {
+    const otherCard = makeCard("other");
+    const { user, client, history } = renderInbox(
+      [otherCard, resolvedCard],
+      "/inbox",
+      undefined,
+      undefined,
+      { cards: [otherCard], updatedAt: 0 },
+    );
+    const allGate = makeGate();
+    const list = client.listInbox.getMockImplementation()!;
+    let allRequests = 0;
+    client.listInbox.mockImplementation(async (params, signal) => {
+      if (params?.status === "all") {
+        allRequests += 1;
+        if (allRequests === 1) throw new Error("offline");
+        await allGate.opened;
+      }
+      return list(params, signal);
+    });
+    const refreshFailed = /^Unable to refresh Decision Inbox/;
+
+    await viewer("other");
+    await user.click(tab(/^All/));
+    expect(await screen.findByText(refreshFailed)).toBeInTheDocument();
+    await user.click(tab(/^Pending/));
+    await viewer("other");
+
+    act(() => history.push("/inbox?card=old"));
+    await waitFor(() => expect(allRequests).toBe(2));
+    // The earlier failure still shows while the list is requested again.
+    expect(screen.getByText(refreshFailed)).toBeInTheDocument();
+    expect(
+      screen.getByText("Loading Decision Inbox cards..."),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
+
+    allGate.open();
+    await viewer("old");
+    expect(screen.getByLabelText("Resolution summary")).toBeInTheDocument();
+    expect(screen.queryByText(refreshFailed)).toBeNull();
+    expect(allRequests).toBe(2);
+  });
+
+  it("falls back cleanly under All when a deep-linked card does not exist", async () => {
+    const otherCard = makeCard("other");
+    const { client } = renderInbox(
+      [otherCard, resolvedCard],
+      "/inbox?card=missing",
+      undefined,
+      undefined,
+      { cards: [otherCard], updatedAt: 0 },
+    );
+    const allGate = makeGate();
+    const list = client.listInbox.getMockImplementation()!;
+    client.listInbox.mockImplementation(async (params, signal) => {
+      if (params?.status === "all") {
+        await allGate.opened;
+      }
+      return list(params, signal);
+    });
+
+    await waitFor(() =>
+      expect(tab(/^All/)).toHaveAttribute("aria-selected", "true"),
+    );
+    expect(
+      screen.getByText("Loading Decision Inbox cards..."),
+    ).toBeInTheDocument();
+
+    allGate.open();
+    await viewer("other");
+    expect(screen.getByRole("option", { name: /Title other/ })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(client.listInbox.mock.calls.map(([p]) => p?.status)).toEqual([
+      "pending",
+      "all",
+    ]);
   });
 });
 
@@ -468,6 +702,192 @@ describe("InboxView slow resolutions", () => {
       expect(screen.getByRole("heading", { name: "Title c" })).toHaveFocus(),
     );
     expect(queueTitles()).toEqual(["Title a", "Title c"]);
+  });
+});
+
+describe("InboxView refetches in the background", () => {
+  type Inbox = ReturnType<typeof renderInbox>;
+  /** Changes the cards on the server and refetches, as an event from its stream does. */
+  async function refetchWith({ setCards, queryClient }: Inbox, ids: string[]) {
+    setCards(ids.map((id) => makeCard(id)));
+    await act(() => queryClient.invalidateQueries({ queryKey: ["inbox"] }));
+    await waitFor(() =>
+      expect(queueTitles()).toEqual(ids.map((id) => `Title ${id}`)),
+    );
+  }
+
+  it("stays on a card nobody selected while others move around it", async () => {
+    const inbox = renderInbox([makeCard("a"), makeCard("b")]);
+    const { user, client } = inbox;
+    await viewer("a");
+    await user.click(screen.getByRole("button", { name: "Request changes" }));
+    await user.type(screen.getByLabelText("What should change?"), "Use tabs");
+
+    await refetchWith(inbox, ["new", "b", "a"]);
+
+    await viewer("a");
+    expect(screen.getByRole("option", { name: /Title a/ })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    const reply = screen.getByLabelText("What should change?");
+    expect(reply).toHaveValue("Use tabs");
+    expect(reply).toHaveFocus();
+    await user.click(screen.getByRole("button", { name: "Send change request" }));
+    expect(client.resolveInboxCard).toHaveBeenCalledExactlyOnceWith(
+      "a",
+      expect.objectContaining({ action: "request_changes", note: "Use tabs" }),
+    );
+  });
+
+  it("moves to the neighbor of a card answered elsewhere, and stays there", async () => {
+    const inbox = renderInbox([makeCard("a"), makeCard("b"), makeCard("c")]);
+    const { user, client } = inbox;
+    await viewer("a");
+    await user.click(screen.getByRole("option", { name: /Title b/ }));
+    act(() => screen.getByRole("button", { name: "Accept" }).focus());
+
+    await refetchWith(inbox, ["new", "a", "c"]);
+
+    await viewer("c");
+    // Enter was meant for the card that left, so it must not reach this one's Accept.
+    expect(screen.getByRole("heading", { name: "Title c" })).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(client.resolveInboxCard).not.toHaveBeenCalled();
+
+    await refetchWith(inbox, ["b", "new", "a", "c"]);
+    await viewer("c");
+  });
+
+  it("moves back when the last card in the queue was answered elsewhere", async () => {
+    const inbox = renderInbox([makeCard("a"), makeCard("b"), makeCard("c")]);
+    await viewer("a");
+    await inbox.user.click(screen.getByRole("option", { name: /Title c/ }));
+
+    await refetchWith(inbox, ["a", "b"]);
+
+    await viewer("b");
+  });
+
+  it("moves to the nearer neighbor when several cards leave at once", async () => {
+    const inbox = renderInbox(["a", "b", "c", "d"].map((id) => makeCard(id)));
+    await viewer("a");
+    await inbox.user.click(screen.getByRole("option", { name: /Title b/ }));
+
+    await refetchWith(inbox, ["a", "d"]);
+
+    await viewer("a");
+  });
+
+  it("follows the queue as it is now, not as it was when a question was asked", async () => {
+    const inbox = renderInbox(["a", "b", "c", "d"].map((id) => makeCard(id)));
+    const { user } = inbox;
+    await viewer("a");
+    await user.click(screen.getByRole("button", { name: "Ask a question" }));
+    await user.type(screen.getByLabelText("What do you want to know?"), "Why?");
+    await user.click(screen.getByRole("button", { name: "Send question" }));
+    await screen.findByText(/card remains pending/);
+
+    await refetchWith(inbox, ["b", "d", "a", "c"]);
+    await refetchWith(inbox, ["b", "d", "c"]);
+
+    await viewer("c");
+  });
+
+  it("never lets a press on one card's button end on another card's", async () => {
+    const inbox = renderInbox([makeCard("a"), makeCard("b")]);
+    const { user, client } = inbox;
+    await viewer("a");
+    const accept = () => screen.getByRole("button", { name: "Accept" });
+    await user.pointer({ keys: "[MouseLeft>]", target: accept() });
+
+    await refetchWith(inbox, ["b"]);
+    await viewer("b");
+    await user.pointer({ keys: "[/MouseLeft]", target: accept() });
+
+    expect(client.resolveInboxCard).not.toHaveBeenCalled();
+    await user.click(accept());
+    expect(client.resolveInboxCard).toHaveBeenCalledExactlyOnceWith(
+      "b",
+      expect.objectContaining({ action: "accept" }),
+    );
+  });
+
+  it("does not carry an open note over to the next card", async () => {
+    const inbox = renderInbox([makeCard("a"), makeCard("b")]);
+    await viewer("a");
+    await inbox.user.click(screen.getByRole("button", { name: "Add a note" }));
+    await inbox.user.type(screen.getByLabelText("Note (optional)"), "For a");
+
+    await refetchWith(inbox, ["b"]);
+
+    await viewer("b");
+    expect(screen.queryByLabelText("Note (optional)")).toBeNull();
+    expect(screen.getByRole("heading", { name: "Title b" })).toHaveFocus();
+  });
+
+  it("stays on the card shown for a missing link when the linked one arrives", async () => {
+    const inbox = renderInbox([makeCard("a")], "/inbox?card=b");
+    const { user, client } = inbox;
+    await viewer("a");
+    act(() => screen.getByRole("button", { name: "Accept" }).focus());
+
+    await refetchWith(inbox, ["b", "a"]);
+
+    await viewer("a");
+    expect(screen.getByRole("button", { name: "Accept" })).toHaveFocus();
+    // The linked card is one click away.
+    await user.click(screen.getByRole("option", { name: /Title b/ }));
+    await viewer("b");
+    await user.click(screen.getByRole("option", { name: /Title a/ }));
+    await viewer("a");
+
+    act(() => screen.getByRole("button", { name: "Accept" }).focus());
+    await user.keyboard("{Enter}");
+    expect(client.resolveInboxCard).toHaveBeenCalledExactlyOnceWith(
+      "a",
+      expect.objectContaining({ action: "accept" }),
+    );
+  });
+
+  it("opens a linked card that arrived late when its link is followed again", async () => {
+    const inbox = renderInbox([makeCard("a")], "/inbox?card=b");
+    await viewer("a");
+    // Following it twice in a row is one visit, so the first has to have been left.
+    await act(async () => {
+      inbox.history.push("/inbox");
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await viewer("a");
+    inbox.setCards([makeCard("a"), makeCard("b")]);
+
+    act(() => inbox.history.push("/inbox?card=b"));
+
+    await viewer("b");
+  });
+
+  it("leaves the focus on another queue entry", async () => {
+    const inbox = renderInbox(["a", "b", "c"].map((id) => makeCard(id)));
+    await viewer("a");
+    const entry = screen.getByRole("option", { name: /Title c/ });
+    act(() => entry.focus());
+
+    await refetchWith(inbox, ["b", "c"]);
+
+    await viewer("b");
+    expect(entry).toHaveFocus();
+  });
+
+  it("does not take the focus from the rest of the page", async () => {
+    const inbox = renderInbox([makeCard("a"), makeCard("b")]);
+    await viewer("a");
+    const filter = screen.getByLabelText("Filter by decision kind");
+    act(() => filter.focus());
+
+    await refetchWith(inbox, ["b"]);
+
+    await viewer("b");
+    expect(filter).toHaveFocus();
   });
 });
 

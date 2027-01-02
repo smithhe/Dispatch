@@ -137,6 +137,25 @@ function formatTargetEnvironment(card: InboxCardItem): string | null {
   return environment ? `${environment.name} (${environment.tier})` : null;
 }
 
+/** The rest of the queue around a card, nearest first. The later of two equally near is first. */
+function neighborIds(queue: readonly string[], cardId: string): string[] {
+  const index = queue.indexOf(cardId);
+  if (index === -1) return [];
+  return queue
+    .flatMap((_, step) => [queue[index + step + 1], queue[index - step - 1]])
+    .filter((id) => id !== undefined);
+}
+
+/**
+ * The card the owner picked, by clicking it, following its link, or answering it. Every pick
+ * is a new object, which tells picking the same card again from picking nothing.
+ */
+interface CardPick {
+  cardId: string | null;
+  /** The picked card that left the queue, when the view moved on to this one by itself. */
+  insteadOf?: string;
+}
+
 /** Names what the collapsed section holds so nothing is hidden silently. */
 function describeCardDetails(
   card: InboxCardItem,
@@ -284,20 +303,32 @@ export function InboxView({
   const [statusFilter, setStatusFilter] =
     useState<InboxStatusFilter>("pending");
   const [kindFilter, setKindFilter] = useState<OwnerDecisionCardKind | "">("");
-  const [selectedCardId, setSelectedCardId] = useState<string | null>(
-    initialCardId ?? null,
+  const [pick, setPick] = useState<CardPick>({ cardId: initialCardId ?? null });
+  const selectedCardId = pick.cardId;
+  // Where a `?card=` link is in choosing its starting filter: checking Pending,
+  // checking All after Pending did not have it, or settled. A card that leaves
+  // Pending after settling was resolved, and must not pull the view over to All.
+  const [deepLink, setDeepLink] = useState<{
+    cardId: string;
+    phase: "pending" | "all" | "settled";
+  } | null>(() =>
+    initialCardId ? { cardId: initialCardId, phase: "pending" } : null,
   );
-  // The `?card=` id whose starting filter is already decided. A card that leaves
-  // Pending after that was resolved, and must not pull the view over to All.
-  const [settledDeepLink, setSettledDeepLink] = useState<string | null>(null);
-  // The `?card=` id that the last completed Pending request was started for.
-  // Cached lists never set it, so they cannot decide where a new link opens.
-  const pendingFetchedForRef = useRef<string | null>(null);
-  // Queue order after the submitted card, nearest first, as it was on submit. A
-  // refetch can drop that card before the response arrives.
-  const [successorIds, setSuccessorIds] = useState<string[]>([]);
+  // A failed request counts for this link and filter. A cached error does not.
+  const completedLookupRef = useRef<{
+    cardId: string;
+    phase: InboxStatusFilter;
+  } | null>(null);
   // Id of the card that was just resolved, until focus has moved to what replaced it.
   const focusAfterCardRef = useRef<string | null>(null);
+  // The card last on screen and the queue around it, with the filters and the pick it was
+  // shown for.
+  const shownRef = useRef<{
+    filters: string;
+    pick: CardPick;
+    cardId: string;
+    queue: string[];
+  } | null>(null);
   const mountedRef = useRef(false);
   const viewerHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const [selectedOption, setSelectedOption] = useState<string>("");
@@ -328,88 +359,127 @@ export function InboxView({
 
   // Every new link starts over from an unfiltered Pending list.
   useEffect(() => {
-    pendingFetchedForRef.current = null;
-    setSettledDeepLink(null);
-    setSuccessorIds([]);
+    completedLookupRef.current = null;
     if (initialCardId) {
-      setSelectedCardId(initialCardId);
+      setDeepLink({ cardId: initialCardId, phase: "pending" });
+      setPick({ cardId: initialCardId });
       setStatusFilter("pending");
       setKindFilter("");
+    } else {
+      setDeepLink(null);
     }
   }, [initialCardId]);
 
   const inboxQuery = useQuery({
     queryKey: ["inbox", statusFilter, kindFilter],
     queryFn: async ({ signal }) => {
-      const list = await api.listInbox(
-        {
-          status: statusFilter,
-          kind: kindFilter || undefined,
-        },
-        signal,
-      );
-      if (statusFilter === "pending" && !kindFilter) {
-        pendingFetchedForRef.current = initialCardId ?? null;
+      try {
+        return await api.listInbox(
+          {
+            status: statusFilter,
+            kind: kindFilter || undefined,
+          },
+          signal,
+        );
+      } finally {
+        if (initialCardId && !kindFilter && !signal.aborted) {
+          completedLookupRef.current = {
+            cardId: initialCardId,
+            phase: statusFilter,
+          };
+        }
       }
-      return list;
     },
     staleTime: 10_000,
     retry: false,
   });
 
   const cards = inboxQuery.data?.cards ?? [];
+  const cardsById = new Map(cards.map((c) => [c.id, c]));
   const pendingCount = inboxQuery.data?.pending_count ?? 0;
   const resolvedCount = inboxQuery.data?.resolved_count ?? 0;
 
-  const deepLinkIsPending = cards.some((c) => c.id === initialCardId);
+  const deepLinkPhase = !initialCardId
+    ? null
+    : deepLink?.cardId === initialCardId
+      ? deepLink.phase
+      : "pending";
+  const deepLinkPresent = Boolean(
+    initialCardId && cardsById.has(initialCardId),
+  );
   const inboxSettled = inboxQuery.isSuccess && !inboxQuery.isFetching;
   const deepLinkUndecided =
     Boolean(initialCardId) &&
-    settledDeepLink !== initialCardId &&
-    statusFilter === "pending" &&
-    !kindFilter;
-  // Hold the view rather than offer an unrelated card's buttons in the meantime.
+    !kindFilter &&
+    ((deepLinkPhase === "pending" && statusFilter === "pending") ||
+      (deepLinkPhase === "all" && statusFilter === "all"));
+  const lookupComplete =
+    completedLookupRef.current?.cardId === initialCardId &&
+    completedLookupRef.current?.phase === deepLinkPhase;
+  const awaitingLink = deepLinkUndecided && selectedCardId === initialCardId;
+  const linkMissing = awaitingLink && !deepLinkPresent;
+  const checkAll =
+    linkMissing && deepLinkPhase === "pending" && resolvedCount > 0 && inboxSettled;
+  // Hold through the switch to All, but leave a fallback on screen during
+  // background refreshes after a failed lookup.
   const isLocatingDeepLink =
-    deepLinkUndecided &&
-    !deepLinkIsPending &&
-    selectedCardId === initialCardId &&
-    !inboxQuery.isError;
+    (linkMissing && !lookupComplete) || checkAll;
 
   // A link to an already-resolved card opens under All. This is decided once per
-  // link, from a Pending list requested after the link was followed.
+  // link, from fresh Pending and (if needed) All lists requested after the link
+  // was followed.
   const refetchInbox = inboxQuery.refetch;
   useEffect(() => {
-    if (!initialCardId || !deepLinkUndecided || !inboxSettled) return;
-    if (pendingFetchedForRef.current !== initialCardId) {
-      void refetchInbox();
+    if (!initialCardId || !deepLinkUndecided || inboxQuery.isFetching) return;
+    if (!lookupComplete) {
+      void refetchInbox({ cancelRefetch: false });
       return;
     }
-    setSettledDeepLink(initialCardId);
-    if (
-      !deepLinkIsPending &&
-      resolvedCount > 0 &&
-      selectedCardId === initialCardId
-    ) {
+    if (!inboxSettled) return;
+    if (checkAll) {
+      setDeepLink({ cardId: initialCardId, phase: "all" });
       setStatusFilter("all");
+      return;
     }
+    setDeepLink({ cardId: initialCardId, phase: "settled" });
   }, [
-    deepLinkIsPending,
+    checkAll,
     deepLinkUndecided,
+    inboxQuery.isFetching,
     inboxSettled,
     initialCardId,
+    lookupComplete,
     refetchInbox,
-    resolvedCount,
-    selectedCardId,
   ]);
 
-  const firstSuccessorId = successorIds.find((id) =>
-    cards.some((c) => c.id === id),
-  );
-  const activeCard: InboxCardItem | null =
-    cards.find((c) => c.id === selectedCardId) ??
-    cards.find((c) => c.id === firstSuccessorId) ??
-    cards[0] ??
-    null;
+  // A refetch can reorder the queue, add cards to it, or drop the one on screen. The owner
+  // stays on their card and moves to its nearest neighbor once it leaves. Until a link
+  // settles, a fallback shown after an error must give way to the linked card on Retry.
+  const filters = `${statusFilter}:${kindFilter}`;
+  const shown =
+    shownRef.current?.filters === filters ? shownRef.current : null;
+  let activeCard: InboxCardItem | null = null;
+  const preferredId =
+    !awaitingLink && shown?.pick === pick ? shown.cardId : null;
+  if (preferredId) {
+    activeCard = cardsById.get(preferredId) ?? null;
+  }
+  if (!activeCard && selectedCardId) {
+    activeCard = cardsById.get(selectedCardId) ?? null;
+  }
+  if (!activeCard && shown) {
+    for (const id of [
+      shown.cardId,
+      ...neighborIds(shown.queue, shown.cardId),
+    ]) {
+      const match = cardsById.get(id);
+      if (match) {
+        activeCard = match;
+        break;
+      }
+    }
+  }
+  activeCard ??= cards[0] ?? null;
   const activeSource = activeCard ? conversationSource(activeCard) : null;
   const activeTarget = activeCard ? conversationTarget(activeCard) : null;
   const activeQuestions = activeCard ? promotedQuestions(activeCard) : [];
@@ -421,12 +491,34 @@ export function InboxView({
   const activeCardIdRef = useRef<string | null>(null);
   activeCardIdRef.current = activeCard?.id ?? null;
 
+  // Drafts belong to one card. Resetting them while rendering keeps the next card from ever
+  // being on screen with them.
+  const [draftsCardId, setDraftsCardId] = useState<string | null>(null);
+  if (draftsCardId !== (activeCard?.id ?? null)) {
+    setDraftsCardId(activeCard?.id ?? null);
+    resetDrafts();
+    setActionError(null);
+  }
+
+  // Runs on every render, so that it always compares with what was last on screen.
   useEffect(() => {
-    if (activeCard) {
-      resetDrafts();
-      setActionError(null);
+    // No card is on screen meanwhile, and one that was linked to may still be under All.
+    if (isLocatingDeepLink) return;
+    shownRef.current = activeCard
+      ? { filters, pick, cardId: activeCard.id, queue: cards.map((c) => c.id) }
+      : null;
+    if (!shown || cardsById.has(shown.cardId)) return;
+    // The card has left the queue. Its replacement takes over the pick, so that the old card
+    // cannot take the view back.
+    if (activeCard && selectedCardId === shown.cardId) {
+      setPick({ cardId: activeCard.id, insteadOf: shown.cardId });
     }
-  }, [activeCard?.id]);
+    // The focus was lost if it was on the card or its queue entry. Anywhere else, such as on
+    // another queue entry, the owner has put it there.
+    if (!focusAfterCardRef.current && document.activeElement === document.body) {
+      viewerHeadingRef.current?.focus({ preventScroll: true });
+    }
+  });
 
   // Runs on every render: the replacement card may already be on screen when the
   // response arrives, or may only appear once the list updates.
@@ -434,8 +526,13 @@ export function InboxView({
     const resolvedId = focusAfterCardRef.current;
     if (!resolvedId || activeCard?.id === resolvedId) return;
     focusAfterCardRef.current = null;
-    // Never pull the owner out of a field they have since started typing in.
-    if (document.activeElement?.matches("input, textarea, select")) return;
+    // Never pull the owner out of a field they have since started typing in, or off the
+    // queue entry they have since moved to.
+    if (
+      document.activeElement?.matches('input, textarea, select, [role="option"]')
+    ) {
+      return;
+    }
     viewerHeadingRef.current?.focus();
   });
 
@@ -511,13 +608,15 @@ export function InboxView({
 
   /**
    * Takes a resolved card out of the Pending list at once instead of leaving it
-   * there until the refetch lands, and moves the selection to its neighbour.
+   * there until the refetch lands. The view then moves on to its neighbor.
    */
   function retireResolvedCard(resolved: InboxCardItem) {
-    // Submitting selects the card, so any other selection is the owner's own.
-    if (statusFilter === "pending" && selectedCardId === resolved.id) {
-      setSelectedCardId(firstSuccessorId ?? null);
-      setSuccessorIds([]);
+    // Submitting picks the card, so any other pick is the owner's own, unless a refetch has
+    // dropped the card already.
+    if (
+      statusFilter === "pending" &&
+      (selectedCardId === resolved.id || pick.insteadOf === resolved.id)
+    ) {
       focusAfterCardRef.current = resolved.id;
     }
     for (const [queryKey, data] of queryClient.getQueriesData<InboxListResponse>(
@@ -612,19 +711,17 @@ export function InboxView({
 
   type ResolvePayload = Parameters<typeof resolveMutation.mutate>[0];
 
+  function settleDeepLink(cardId = initialCardId) {
+    setDeepLink(cardId ? { cardId, phase: "settled" } : null);
+  }
+
   function submitResolution(
     card: InboxCardItem,
     payload: Omit<ResolvePayload, "cardId">,
   ) {
-    const index = cards.findIndex((c) => c.id === card.id);
-    setSuccessorIds(
-      [...cards.slice(index + 1), ...cards.slice(0, index).reverse()].map(
-        (c) => c.id,
-      ),
-    );
-    setSelectedCardId(card.id);
+    setPick({ cardId: card.id });
     // Once answered here, its leaving Pending must not open All.
-    if (card.id === initialCardId) setSettledDeepLink(card.id);
+    if (card.id === initialCardId) settleDeepLink(card.id);
     resolveMutation.mutate({ cardId: card.id, ...payload });
   }
 
@@ -731,9 +828,8 @@ export function InboxView({
                 className={`segmented-btn${statusFilter === tab.id ? " active" : ""}`}
                 onClick={() => {
                   // The owner's own choice of filter outranks the link's.
-                  setSettledDeepLink(initialCardId ?? null);
+                  settleDeepLink();
                   setStatusFilter(tab.id);
-                  setSuccessorIds([]);
                   setActionError(null);
                   setActionSuccess(null);
                 }}
@@ -748,9 +844,8 @@ export function InboxView({
             aria-label="Filter by decision kind"
             value={kindFilter}
             onChange={(event) => {
-              setSettledDeepLink(initialCardId ?? null);
+              settleDeepLink();
               setKindFilter(event.target.value as OwnerDecisionCardKind | "");
-              setSuccessorIds([]);
             }}
           >
             <option value="">All decision types</option>
@@ -795,7 +890,10 @@ export function InboxView({
           <button
             type="button"
             className="btn btn-sm"
-            onClick={() => void inboxQuery.refetch()}
+            onClick={() => {
+              if (awaitingLink) completedLookupRef.current = null;
+              void refetchInbox({ cancelRefetch: false });
+            }}
           >
             Retry
           </button>
@@ -901,8 +999,7 @@ export function InboxView({
                   aria-selected={isSelected}
                   className={`inbox-queue-item${isSelected ? " active" : ""}`}
                   onClick={() => {
-                    setSelectedCardId(card.id);
-                    setSuccessorIds([]);
+                    setPick({ cardId: card.id });
                     setActionError(null);
                     setActionSuccess(null);
                   }}
@@ -937,8 +1034,11 @@ export function InboxView({
             })}
           </div>
 
+          {/* Each card gets a viewer of its own. A press that started on one card's button
+              can then never end as a click on the button that takes its place. */}
           {activeCard && activeSource ? (
             <ConversationCard
+              key={activeCard.id}
               card={activeCard}
               source={activeSource}
               questions={activeQuestions}
@@ -949,6 +1049,7 @@ export function InboxView({
           {/* Decision card: the question, the recommendation with its buttons, then everything else */}
           {activeCard && !activeSource ? (
             <section
+              key={activeCard.id}
               className="inbox-viewer decision-card"
               aria-label={`Decision Card: ${activeCard.title}`}
             >
@@ -1257,7 +1358,7 @@ export function InboxView({
                 )}
               </div>
 
-              <details key={activeCard.id} className="decision-details">
+              <details className="decision-details">
                 <summary>
                   <ActionIcon name="chevron" />
                   <span className="decision-details-title">

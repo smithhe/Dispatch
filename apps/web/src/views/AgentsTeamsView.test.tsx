@@ -36,12 +36,16 @@ async function openSettings(workspace: FakeWorkspace, name = "Ada Builder") {
 const settingsDialog = (name: string) =>
   within(screen.getByRole("dialog", { name: `Agent Settings — ${name}` }));
 
-/** Saves an agent's status and manager the way the server does. */
+/** Saves the settings of an agent that these tests change, the way the server does. */
 function saveAgents({ client, state }: FakeWorkspace) {
   client.updateAgentConfig.mockImplementation(async (agentId, body) => {
     const current = state.agents.find(({ id }) => id === agentId)!;
     const saved: OwnerAgentDetail = {
       ...current,
+      name: body.name ?? current.name,
+      runtime: body.runtime_kind ?? current.runtime,
+      host_id: body.host_id ?? current.host_id,
+      chat_autonomy_mode: body.chat_autonomy_mode ?? current.chat_autonomy_mode,
       status: body.availability ?? current.status,
       model: body.model ?? current.model,
       reports_to: body.clear_reports_to
@@ -514,6 +518,309 @@ describe("agent settings", () => {
         settingsDialog("Cleo").getByRole("combobox", { name: "Reports To" }),
       ),
     ).toEqual(["(None — Root / Executive)"]);
+  });
+
+  /** Changes the agent from somewhere else, and lets the open page find out. */
+  async function changeElsewhere(
+    { state }: FakeWorkspace,
+    user: Awaited<ReturnType<typeof openSettings>>["user"],
+    change: Partial<OwnerAgentDetail>,
+  ) {
+    state.agents = [makeAgent({ ...state.agents[0], ...change })];
+    await user.click(screen.getByTitle("Refresh agent roster"));
+    const shown = within(await findAgent()).getAllByRole("definition");
+    await waitFor(() =>
+      expect(shown.map((value) => value.textContent)).toContain("Disabled"),
+    );
+  }
+  const saveConfig = (dialog: ReturnType<typeof settingsDialog>) =>
+    dialog.getByRole("button", { name: "Save Config" });
+
+  it("does not undo what changed elsewhere while it was open", async () => {
+    const workspace = createFakeWorkspace({
+      agents: [makeAgent({ chat_autonomy_mode: "auto_approve" })],
+    });
+    saveAgents(workspace);
+    const { user, client, dialog } = await openSettings(workspace);
+
+    await changeElsewhere(workspace, user, {
+      status: "disabled",
+      chat_autonomy_mode: "approval_required",
+      model: "plain",
+      role: "Reviewer",
+    });
+    const name = dialog.getByRole("textbox", { name: "Name" });
+    await user.clear(name);
+    await user.type(name, "Ada Lead");
+    await user.click(saveConfig(dialog));
+
+    await findAgent("Ada Lead");
+    expect(client.updateAgentConfig).toHaveBeenCalledExactlyOnceWith(
+      "agent_ada",
+      { name: "Ada Lead", clear_host_id: false },
+    );
+    expect(workspace.state.agents[0]).toMatchObject({
+      name: "Ada Lead",
+      status: "disabled",
+      chat_autonomy_mode: "approval_required",
+      model: "plain",
+      role: "Reviewer",
+    });
+  });
+
+  it("still saves a field that was changed both here and elsewhere", async () => {
+    const workspace = createFakeWorkspace();
+    saveAgents(workspace);
+    const { user, client, dialog } = await openSettings(workspace);
+
+    await user.selectOptions(availability(dialog), "Paused");
+    await changeElsewhere(workspace, user, { status: "disabled" });
+    await user.click(saveConfig(dialog));
+
+    await waitFor(() =>
+      expect(client.updateAgentConfig).toHaveBeenCalledExactlyOnceWith(
+        "agent_ada",
+        { availability: "paused", clear_host_id: false },
+      ),
+    );
+  });
+
+  it("leaves no mode behind that a new harness cannot run", async () => {
+    const workspace = createFakeWorkspace();
+    saveAgents(workspace);
+    const { user, client, dialog } = await openSettings(workspace);
+
+    await changeElsewhere(workspace, user, {
+      status: "disabled",
+      chat_autonomy_mode: "auto_approve",
+    });
+    await user.selectOptions(
+      dialog.getByRole("combobox", { name: "Harness" }),
+      "antigravity",
+    );
+    await user.click(saveConfig(dialog));
+
+    await waitFor(() =>
+      expect(client.updateAgentConfig).toHaveBeenCalledExactlyOnceWith(
+        "agent_ada",
+        {
+          runtime_kind: "antigravity",
+          chat_autonomy_mode: "approval_required",
+          clear_host_id: false,
+        },
+      ),
+    );
+  });
+
+  const harness = (dialog: ReturnType<typeof settingsDialog>) =>
+    dialog.getByRole("combobox", { name: "Harness" });
+  const autonomy = (dialog: ReturnType<typeof settingsDialog>) =>
+    dialog.getByRole("combobox", { name: "Chat Autonomy Mode" });
+
+  it("does not widen a mode that was narrowed elsewhere", async () => {
+    const workspace = createFakeWorkspace({
+      agents: [makeAgent({ chat_autonomy_mode: "full_access" })],
+    });
+    saveAgents(workspace);
+    const { user, client, dialog } = await openSettings(workspace);
+    expect(autonomy(dialog)).toHaveValue("full_access");
+
+    await changeElsewhere(workspace, user, {
+      status: "disabled",
+      chat_autonomy_mode: "auto_approve",
+    });
+    expect(autonomy(dialog)).toHaveValue("auto_approve");
+    // The new harness could run the old mode, but not the one the agent has now.
+    await user.selectOptions(harness(dialog), "antigravity");
+    expect(autonomy(dialog)).toHaveValue("approval_required");
+    await user.click(saveConfig(dialog));
+
+    await waitFor(() =>
+      expect(client.updateAgentConfig).toHaveBeenCalledExactlyOnceWith(
+        "agent_ada",
+        {
+          runtime_kind: "antigravity",
+          chat_autonomy_mode: "approval_required",
+          clear_host_id: false,
+        },
+      ),
+    );
+  });
+
+  it("saves a mode that was picked here, wider than the one set elsewhere", async () => {
+    const workspace = createFakeWorkspace({
+      agents: [makeAgent({ chat_autonomy_mode: "full_access" })],
+    });
+    saveAgents(workspace);
+    const { user, client, dialog } = await openSettings(workspace);
+
+    await changeElsewhere(workspace, user, {
+      status: "disabled",
+      chat_autonomy_mode: "auto_approve",
+    });
+    await user.selectOptions(harness(dialog), "antigravity");
+    await user.selectOptions(autonomy(dialog), "full_access");
+    await user.click(saveConfig(dialog));
+
+    await waitFor(() =>
+      expect(client.updateAgentConfig).toHaveBeenCalledExactlyOnceWith(
+        "agent_ada",
+        {
+          runtime_kind: "antigravity",
+          chat_autonomy_mode: "full_access",
+          clear_host_id: false,
+        },
+      ),
+    );
+  });
+
+  it("keeps the mode when the harness is switched there and back", async () => {
+    const workspace = createFakeWorkspace({
+      agents: [makeAgent({ chat_autonomy_mode: "auto_approve" })],
+    });
+    saveAgents(workspace);
+    const { user, client, dialog } = await openSettings(workspace);
+
+    await user.selectOptions(harness(dialog), "antigravity");
+    expect(autonomy(dialog)).toHaveValue("approval_required");
+    await user.selectOptions(harness(dialog), "codex");
+    expect(autonomy(dialog)).toHaveValue("auto_approve");
+    await user.selectOptions(availability(dialog), "Paused");
+    await user.click(saveConfig(dialog));
+
+    await waitFor(() =>
+      expect(client.updateAgentConfig).toHaveBeenCalledExactlyOnceWith(
+        "agent_ada",
+        { availability: "paused", clear_host_id: false },
+      ),
+    );
+    expect(workspace.state.agents[0]).toMatchObject({
+      chat_autonomy_mode: "auto_approve",
+    });
+  });
+
+  it("keeps the model chosen since the harness was changed elsewhere", async () => {
+    const workspace = createFakeWorkspace({
+      agents: [makeAgent({ model: "plain" })],
+    });
+    saveAgents(workspace);
+    const { user, client, dialog } = await openSettings(workspace);
+
+    await changeElsewhere(workspace, user, {
+      status: "disabled",
+      runtime: "antigravity",
+      model: "newer",
+    });
+    await user.selectOptions(harness(dialog), "antigravity");
+    await user.click(saveConfig(dialog));
+
+    await waitFor(() =>
+      expect(client.updateAgentConfig).toHaveBeenCalledExactlyOnceWith(
+        "agent_ada",
+        { runtime_kind: "antigravity", clear_host_id: false },
+      ),
+    );
+    expect(workspace.state.agents[0]).toMatchObject({ model: "newer" });
+  });
+
+  it("allows picking a model when a background refresh already switched to the chosen harness", async () => {
+    const workspace = createFakeWorkspace({
+      agents: [makeAgent({ runtime: "codex" })],
+    });
+    workspace.client.listAgentModels.mockImplementation(async (agentId) => {
+      const current = workspace.state.agents.find(({ id }) => id === agentId)!;
+      return current.runtime === "antigravity"
+        ? makeAgentModels(current, {
+            models: [{ id: "gemini-pro", display_name: "Gemini Pro" }],
+          })
+        : makeAgentModels(current, {
+            models: [{ id: "plain", display_name: "Plain" }],
+          });
+    });
+    saveAgents(workspace);
+    const { user, client, dialog } = await openSettings(workspace);
+    await dialog.findByRole("option", { name: "Plain" });
+
+    await changeElsewhere(workspace, user, {
+      status: "disabled",
+      runtime: "antigravity",
+    });
+    await dialog.findByRole("option", { name: "Gemini Pro" });
+
+    await user.selectOptions(harness(dialog), "antigravity");
+
+    const modelPicker = dialog.getByRole("combobox", { name: "Model" });
+    expect(modelPicker).toBeEnabled();
+    expect(dialog.getByRole("button", { name: "Refresh" })).toBeEnabled();
+    expect(
+      dialog.queryByText(
+        "Save Harness changes first to discover models for the new harness.",
+      ),
+    ).not.toBeInTheDocument();
+
+    await user.selectOptions(modelPicker, "Gemini Pro");
+    await user.click(saveConfig(dialog));
+
+    await waitFor(() =>
+      expect(client.updateAgentConfig).toHaveBeenCalledExactlyOnceWith(
+        "agent_ada",
+        {
+          runtime_kind: "antigravity",
+          model: "gemini-pro",
+          clear_host_id: false,
+        },
+      ),
+    );
+    expect(workspace.state.agents[0]).toMatchObject({
+      runtime: "antigravity",
+      model: "gemini-pro",
+    });
+  });
+
+  it("drops the host change hint when a background refresh already moved the agent there", async () => {
+    const workspace = createFakeWorkspace({
+      hosts: [
+        makeHost(),
+        makeHost({ id: "host_lab", name: "Lab", kind: "remote" }),
+      ],
+    });
+    const { user, dialog } = await openSettings(workspace);
+    await dialog.findByRole("option", { name: /^Lab/ });
+    const hostPicker = dialog.getByRole("combobox", { name: "Assigned Host" });
+    const hint = /^Listed models reflect .* until you save the host change\.$/;
+
+    await user.selectOptions(hostPicker, "host_lab");
+    expect(dialog.getByText(hint)).toBeVisible();
+
+    await changeElsewhere(workspace, user, {
+      status: "disabled",
+      host_id: "host_lab",
+      host_name: "Lab",
+    });
+
+    expect(hostPicker).toHaveValue("host_lab");
+    expect(dialog.queryByText(hint)).not.toBeInTheDocument();
+  });
+
+  it("closes without a request when nothing was changed", async () => {
+    const workspace = createFakeWorkspace({
+      agents: [makeAgent({ chat_autonomy_mode: "auto_approve" })],
+    });
+    const { client } = workspace;
+    const { user, history } = renderApp("/agents?configure=agent_ada", client);
+    await screen.findByRole("dialog", { name: "Agent Settings — Ada Builder" });
+    const dialog = settingsDialog("Ada Builder");
+
+    // Changes that were taken back are no changes.
+    await user.selectOptions(availability(dialog), "Paused");
+    await user.selectOptions(availability(dialog), "Active");
+    await user.selectOptions(autonomy(dialog), "full_access");
+    await user.selectOptions(autonomy(dialog), "auto_approve");
+    await user.click(saveConfig(dialog));
+
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await waitFor(() => expect(currentUrl(history)).toBe("/agents"));
+    expect(client.updateAgentConfig).not.toHaveBeenCalled();
   });
 
   it("keeps the changes when saving fails", async () => {

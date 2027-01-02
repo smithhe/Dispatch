@@ -1039,7 +1039,12 @@ function createMockClient() {
           host_id: body.clear_host_id
             ? undefined
             : (body.host_id ?? existing.host_id),
-          model: body.clear_model ? undefined : (body.model ?? existing.model),
+          // A new harness cannot run the old one's model, so the server drops it.
+          model:
+            body.clear_model ||
+            (body.runtime_kind && body.runtime_kind !== existing.runtime)
+              ? undefined
+              : (body.model ?? existing.model),
           profile: body.clear_profile
             ? undefined
             : (body.profile ?? existing.profile),
@@ -2971,7 +2976,9 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     expect(within(reopenedPane).getByLabelText("Title")).toHaveValue(
       "Failed offscreen title draft",
     );
+    // The restored draft is still unsaved, so closing asks before dropping it.
     await user.click(within(reopenedPane).getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("button", { name: "Discard" }));
 
     // 6. Overlapping duplicate local navigations fired synchronously in the same tick
     // do not strand tokens or break subsequent external sidebar navigation reset
@@ -7094,7 +7101,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     await user.click(agentSettings().getByRole("button", { name: "Cancel" }));
 
     // Switching Harness on an idle agent with a pinned model (`agent_cursor`, pinned to `gpt-5`)
-    // disables Model select & Refresh while pending, and Save Config omits `model` and sends `clear_model: true`.
+    // disables Model select & Refresh while pending, and Save Config leaves clearing the model to the server.
     await user.click(
       within(agentCard).getByRole("button", { name: "Configure" }),
     );
@@ -7123,7 +7130,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
         expect.objectContaining({
           runtime_kind: "antigravity",
           model: undefined,
-          clear_model: true,
+          clear_model: undefined,
         }),
       );
     });
@@ -7242,7 +7249,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     expect(hostOnlyPayload?.runtime_kind).toBeUndefined();
     expect(hostOnlyPayload?.clear_model).toBeUndefined();
 
-    // Changing Harness disables Model select & Refresh and sends clear_model: true.
+    // Changing Harness disables Model select & Refresh and leaves clearing the model to the server.
     vi.mocked(client.updateAgentConfig).mockClear();
     await user.click(
       within(agentCard).getByRole("button", { name: "Configure" }),
@@ -7269,7 +7276,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
         expect.objectContaining({
           runtime_kind: "codex",
           model: undefined,
-          clear_model: true,
+          clear_model: undefined,
         }),
       );
     });

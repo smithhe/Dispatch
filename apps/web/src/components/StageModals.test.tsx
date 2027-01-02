@@ -1,7 +1,8 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { makeTicket } from "../test/fakeClient";
+import type { OwnerTicketSummary } from "../types";
 import {
   BlockTicketModal,
   CompleteTicketModal,
@@ -170,13 +171,17 @@ describe("CompleteTicketModal", () => {
     });
   const markDone = () => screen.getByRole("button", { name: "Mark Done" });
 
-  it("confirms nothing until the owner does", async () => {
+  it("attests to nothing on the owner's behalf", async () => {
     const { user, onConfirm } = setup();
     expect(
       screen.getByRole("dialog", { name: "Complete Ticket — tkt_export" }),
     ).toBeVisible();
-    expect(onConfirm).not.toHaveBeenCalled();
+    expect(verified()).not.toBeChecked();
+    expect(merged()).not.toBeChecked();
+    expect(markDone()).toBeDisabled();
 
+    await user.click(verified());
+    await user.click(merged());
     await user.click(markDone());
 
     expect(onConfirm).toHaveBeenCalledExactlyOnceWith({
@@ -185,19 +190,39 @@ describe("CompleteTicketModal", () => {
     });
   });
 
-  // The server decides whether an unconfirmed ticket may move to Done. A later change may
-  // keep "Mark Done" disabled until both boxes are checked.
-  it("reports the checks the owner did not confirm", async () => {
+  it.each([
+    ["the verification", verified],
+    ["the merge", merged],
+  ])("is not confirmed by %s alone", async (_what, checkbox) => {
     const { user, onConfirm } = setup();
 
+    await user.click(checkbox());
+    await user.click(markDone());
+    fireEvent.submit(markDone().closest("form")!);
+
+    expect(markDone()).toBeDisabled();
+    expect(onConfirm).not.toHaveBeenCalled();
+  });
+
+  it("starts over for the next ticket", async () => {
+    const modal = (ticket: OwnerTicketSummary) => (
+      <CompleteTicketModal
+        ticket={ticket}
+        pending={false}
+        onCancel={vi.fn()}
+        onConfirm={vi.fn()}
+      />
+    );
+    const user = userEvent.setup();
+    const { rerender } = render(modal(makeTicket()));
     await user.click(verified());
     await user.click(merged());
-    await user.click(markDone());
 
-    expect(onConfirm).toHaveBeenCalledExactlyOnceWith({
-      verified: false,
-      prMerged: false,
-    });
+    rerender(modal(makeTicket({ id: "tkt_import" })));
+
+    expect(verified()).not.toBeChecked();
+    expect(merged()).not.toBeChecked();
+    expect(markDone()).toBeDisabled();
   });
 
   it("does not ask about a pull request for other work", async () => {
@@ -205,7 +230,9 @@ describe("CompleteTicketModal", () => {
     expect(
       screen.queryByRole("checkbox", { name: /pull request/i }),
     ).not.toBeInTheDocument();
+    expect(markDone()).toBeDisabled();
 
+    await user.click(verified());
     await user.click(markDone());
 
     expect(onConfirm).toHaveBeenCalledExactlyOnceWith({
