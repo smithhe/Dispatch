@@ -2999,19 +2999,17 @@ async fn scenario_queue_steer_stop_turn_identity(ctx: &TestContext) {
     assert!(calls[1].steers.is_empty());
     assert!(!calls[1].interrupted);
 
-    // Verify exact cancellation history semantics passed to Turn 3: interrupted Turn 1's streamed
-    // partial reply (including steered guidance) is retained, while cancelled queued Turn 2 has
-    // zero agent reply in history.
+    // Keep the interrupted send paired with its partial reply, then include the
+    // completed steer. The cancelled prompt belongs only in the stored transcript.
     assert_eq!(
         calls[1].history,
         vec![
             ("owner".to_string(), "hold_steer:qs_g1".to_string()),
-            ("owner".to_string(), "queued never run".to_string()),
-            ("owner".to_string(), "tighten assertions".to_string()),
             (
                 "agent".to_string(),
                 "Working... STEERED:tighten assertions".to_string()
             ),
+            ("owner".to_string(), "tighten assertions".to_string()),
         ],
         "Turn 3 provider history must match exact post-cancellation lineage"
     );

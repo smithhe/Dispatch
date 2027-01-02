@@ -8455,10 +8455,10 @@ async fn atomic_stale_turn_recovery_respects_renewed_lease_and_lost_lease_interr
         .expect("harness must enter approval wait");
 
     // 1. Renewed lease MUST NOT be overwritten by `fail_stale_running_comms_turn_if_expired`!
-    let renewed_until = chrono::Utc::now() + ChronoDuration::seconds(60);
+    let extension = ChronoDuration::seconds(60);
     assert!(
         backend
-            .renew_comms_turn_lease(&org_id, &room_id, &turn_id, renewed_until)
+            .renew_comms_turn_lease(&org_id, &room_id, &turn_id, extension)
             .await
             .unwrap()
     );
@@ -8505,7 +8505,7 @@ async fn atomic_stale_turn_recovery_respects_renewed_lease_and_lost_lease_interr
     // and cancels its Decision Inbox card.
     assert!(
         !backend
-            .renew_comms_turn_lease(&org_id, &room_id, &turn_id, renewed_until)
+            .renew_comms_turn_lease(&org_id, &room_id, &turn_id, extension)
             .await
             .unwrap()
     );
@@ -9222,12 +9222,7 @@ async fn renew_comms_turn_lease_returns_false_after_room_paused_or_closed() {
 
         assert!(
             backend
-                .renew_comms_turn_lease(
-                    &org_id,
-                    &room_id,
-                    &turn_id,
-                    Utc::now() + ChronoDuration::seconds(60),
-                )
+                .renew_comms_turn_lease(&org_id, &room_id, &turn_id, ChronoDuration::seconds(60),)
                 .await
                 .unwrap(),
             "lease renewal must succeed while room is active"
@@ -9247,12 +9242,7 @@ async fn renew_comms_turn_lease_returns_false_after_room_paused_or_closed() {
 
         assert!(
             !backend
-                .renew_comms_turn_lease(
-                    &org_id,
-                    &room_id,
-                    &turn_id,
-                    Utc::now() + ChronoDuration::seconds(90),
-                )
+                .renew_comms_turn_lease(&org_id, &room_id, &turn_id, ChronoDuration::seconds(90),)
                 .await
                 .unwrap(),
             "lease renewal must fail closed when room status is {non_active_status:?}"
