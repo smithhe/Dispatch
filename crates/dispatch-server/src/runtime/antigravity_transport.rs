@@ -1069,6 +1069,7 @@ fn probe_live_group_members(pgid: u32, expected_leader_ticks: u64) -> RestartPro
 /// Because the leader is still un-reaped (either alive or a zombie), POSIX guarantees `pgid`
 /// remains pinned to our process group and cannot be recycled by the OS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 enum UnreapedGroupProbe {
     /// Leader itself is still alive (non-zombie).
     LeaderAlive,
@@ -1128,6 +1129,7 @@ fn probe_unreaped_group_state(_pgid: u32, _start_ticks: Option<u64>) -> Unreaped
     UnreapedGroupProbe::Unavailable
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 enum RestartProbe {
     Running,
     Exited,
