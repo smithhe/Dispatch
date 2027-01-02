@@ -358,6 +358,18 @@ fn verify_acp_fail_closed_gates_exhaustive() {
     }
 }
 
+/// Independent literal specification of privileged/deploy actions so proofs never rely on
+/// production `is_privileged_or_deploy_action` as its own oracle.
+const fn spec_is_privileged_or_deploy(action: ActionType) -> bool {
+    matches!(
+        action,
+        ActionType::DeployProduction
+            | ActionType::ModifyInfrastructure
+            | ActionType::MergePullRequest
+            | ActionType::DeployStaging
+    )
+}
+
 /// Direct exhaustive production proof over `decide_acp_permission` and
 /// `should_auto_approve_tool_in_auto_edit`: privileged/deploy actions and unconfined
 /// out-of-workspace writes NEVER auto-allow under `ApprovalRequired`, `AutoEdit`, or
@@ -370,18 +382,20 @@ fn verify_acp_privileged_and_unconfined_writes_never_auto_allow() {
     let facts = any_operation_facts();
     let options = any_option_availability();
 
-    // Verify `should_auto_approve_tool_in_auto_edit` invariants directly.
+    // Verify `is_privileged_or_deploy_action` and `should_auto_approve_tool_in_auto_edit`
+    // against the independent literal specification.
+    let expected_priv_or_deploy = spec_is_privileged_or_deploy(facts.action);
+    assert!(is_privileged_or_deploy_action(facts.action) == expected_priv_or_deploy);
+
     let auto_edit_ok =
         should_auto_approve_tool_in_auto_edit(facts.tool_kind, facts.action, facts.has_working_dir);
-    if is_privileged_or_deploy_action(facts.action) {
-        assert!(!auto_edit_ok);
-    }
-    if facts.tool_kind == AcpToolKindClass::CommandOrOther {
-        assert!(!auto_edit_ok);
-    }
-    if facts.tool_kind == AcpToolKindClass::LocalFileEdit && !facts.has_working_dir {
-        assert!(!auto_edit_ok);
-    }
+    let expected_auto_edit = !expected_priv_or_deploy
+        && match facts.tool_kind {
+            AcpToolKindClass::ReadOrSearch => true,
+            AcpToolKindClass::LocalFileEdit => facts.has_working_dir,
+            AcpToolKindClass::CommandOrOther => false,
+        };
+    assert!(auto_edit_ok == expected_auto_edit);
 
     let decision = decide_acp_permission(
         autonomy,
@@ -393,9 +407,7 @@ fn verify_acp_privileged_and_unconfined_writes_never_auto_allow() {
     );
 
     // 1. Privileged/deploy actions NEVER auto-allow on any non-MCP arm under ANY mode.
-    if is_privileged_or_deploy_action(facts.action)
-        && let AcpPermissionDecision::AutoAllow { reason, .. } = decision
-    {
+    if expected_priv_or_deploy && let AcpPermissionDecision::AutoAllow { reason, .. } = decision {
         assert!(matches!(
             reason,
             AcpAutoAllowReason::CommsRoomMcp | AcpAutoAllowReason::DispatchMcp
@@ -428,5 +440,175 @@ fn verify_acp_privileged_and_unconfined_writes_never_auto_allow() {
             reason,
             AcpAutoAllowReason::CommsRoomMcp | AcpAutoAllowReason::DispatchMcp
         ));
+    }
+}
+
+/// Direct exhaustive production proof over EVERY `AcpAutoAllowReason` variant and owner
+/// approval resolution in `decide_acp_permission`:
+/// - Every `AutoAllow` reason requires ALL of its mode, sandbox, MCP, confinement,
+///   read-only inspection, privileged-action, bridge-integrity, lease, and `allow_once` guards.
+/// - Valid single-action human owner approval (`ApprovalDecision::Approved`) with an active
+///   lease and `allow_once` available under any non-`PlanReadOnly` mode is honoured with
+///   `AllowApproved { wire_option: AllowOnce }`.
+#[kani::proof]
+fn verify_acp_auto_allow_reason_guards_and_owner_approval_exhaustive() {
+    let autonomy = any_autonomy();
+    let os_sandbox_mode = any_os_sandbox_mode();
+    let facts = any_operation_facts();
+    let options = any_option_availability();
+    let approval = any_approval_decision();
+    let lease = any_lease();
+
+    let decision =
+        decide_acp_permission(autonomy, os_sandbox_mode, facts, options, approval, lease);
+    let is_priv = spec_is_privileged_or_deploy(facts.action);
+
+    // Valid owner approval with active lease and `allow_once` in non-PlanReadOnly modes MUST be
+    // honoured (cannot degenerate into an always-decline policy).
+    if lease == LeaseActive::Active
+        && approval == ApprovalDecision::Approved
+        && autonomy != AutonomyMode::PlanReadOnly
+        && options.has_allow_once
+    {
+        assert!(
+            decision
+                == AcpPermissionDecision::AllowApproved {
+                    wire_option: PermissionOptionSelection::AllowOnce,
+                }
+        );
+    }
+
+    match decision {
+        AcpPermissionDecision::AutoAllow {
+            reason,
+            wire_option,
+        } => {
+            assert!(wire_option == PermissionOptionSelection::AllowOnce);
+            assert!(lease == LeaseActive::Active);
+            assert!(approval == ApprovalDecision::Pending);
+            assert!(options.has_allow_once);
+            assert!(!facts.cursor_correlation_rejected);
+            assert!(!facts.has_malformed_comms_bridge);
+
+            match reason {
+                AcpAutoAllowReason::CommsRoomMcp => {
+                    assert!(facts.is_comms_room_scoped_mcp);
+                    assert!(facts.verified_comms_room_mcp);
+                    assert!(facts.tool_kind != AcpToolKindClass::LocalFileEdit);
+                }
+                AcpAutoAllowReason::DispatchMcp => {
+                    assert!(autonomy != AutonomyMode::PlanReadOnly);
+                    assert!(facts.has_dispatch_chat_mcp_bridge);
+                    assert!(!facts.is_comms_room_scoped_mcp);
+                    assert!(facts.verified_dispatch_chat_mcp);
+                    assert!(facts.tool_kind != AcpToolKindClass::LocalFileEdit);
+                }
+                AcpAutoAllowReason::ReadOnlyInspection => {
+                    assert!(autonomy == AutonomyMode::ApprovalRequired);
+                    assert!(!is_priv);
+                    assert!(!facts.looks_like_mcp);
+                    assert!(facts.tool_kind != AcpToolKindClass::LocalFileEdit);
+                    assert!(facts.safe_read_only_inspection);
+                }
+                AcpAutoAllowReason::FullAccess => {
+                    assert!(autonomy == AutonomyMode::FullAccess);
+                    assert!(!is_priv);
+                    assert!(!(facts.is_comms_room_scoped_mcp && facts.looks_like_mcp));
+                }
+                AcpAutoAllowReason::AutoEditWorkspace => {
+                    assert!(autonomy == AutonomyMode::AutoEdit);
+                    assert!(!is_priv);
+                    assert!(!facts.looks_like_mcp);
+                    assert!(facts.has_working_dir);
+                    assert!(facts.paths_confined);
+                    assert!(matches!(
+                        facts.tool_kind,
+                        AcpToolKindClass::ReadOrSearch | AcpToolKindClass::LocalFileEdit
+                    ));
+                }
+                AcpAutoAllowReason::AutoEditWorkspaceCommand => {
+                    assert!(autonomy == AutonomyMode::AutoEdit);
+                    assert!(!is_priv);
+                    assert!(!facts.looks_like_mcp);
+                    assert!(facts.tool_kind == AcpToolKindClass::CommandOrOther);
+                    assert!(facts.has_working_dir);
+                    assert!(facts.workspace_confined_command);
+                }
+                AcpAutoAllowReason::AutoApproveSandboxedWorkspace => {
+                    assert!(autonomy == AutonomyMode::AutoApprove);
+                    assert!(os_sandbox_mode == OsSandboxMode::WorkspaceWrite);
+                    assert!(facts.os_sandbox_active);
+                    assert!(!is_priv);
+                    assert!(!facts.looks_like_mcp);
+                    assert!(facts.has_working_dir);
+                    assert!(facts.paths_confined);
+                    assert!(matches!(
+                        facts.tool_kind,
+                        AcpToolKindClass::ReadOrSearch | AcpToolKindClass::LocalFileEdit
+                    ));
+                }
+                AcpAutoAllowReason::AutoApproveSandboxedWorkspaceCommand => {
+                    assert!(autonomy == AutonomyMode::AutoApprove);
+                    assert!(os_sandbox_mode == OsSandboxMode::WorkspaceWrite);
+                    assert!(facts.os_sandbox_active);
+                    assert!(!is_priv);
+                    assert!(!facts.looks_like_mcp);
+                    assert!(facts.tool_kind == AcpToolKindClass::CommandOrOther);
+                    assert!(facts.has_working_dir);
+                    assert!(facts.workspace_confined_command);
+                }
+                AcpAutoAllowReason::UnboundAutoEditReadOnlyInspection => {
+                    assert!(autonomy == AutonomyMode::AutoEdit);
+                    assert!(!is_priv);
+                    assert!(!facts.has_working_dir);
+                    assert!(!facts.looks_like_mcp);
+                    assert!(facts.tool_kind != AcpToolKindClass::LocalFileEdit);
+                    assert!(facts.safe_read_only_inspection);
+                }
+            }
+        }
+        AcpPermissionDecision::AllowApproved { wire_option } => {
+            assert!(wire_option == PermissionOptionSelection::AllowOnce);
+            assert!(lease == LeaseActive::Active);
+            assert!(approval == ApprovalDecision::Approved);
+            assert!(autonomy != AutonomyMode::PlanReadOnly);
+            assert!(options.has_allow_once);
+        }
+        AcpPermissionDecision::NeedsApproval => {
+            assert!(lease == LeaseActive::Active);
+            assert!(approval == ApprovalDecision::Pending);
+            assert!(autonomy != AutonomyMode::PlanReadOnly);
+        }
+        AcpPermissionDecision::Decline {
+            reason,
+            wire_option,
+        } => {
+            assert!(!wire_option.is_allow());
+            match reason {
+                AcpDeclineReason::LeaseLost => {
+                    assert!(lease == LeaseActive::Lost);
+                }
+                AcpDeclineReason::ReadOnly => {
+                    assert!(lease == LeaseActive::Active);
+                    assert!(autonomy == AutonomyMode::PlanReadOnly);
+                }
+                AcpDeclineReason::ApprovalRejected => {
+                    assert!(lease == LeaseActive::Active);
+                    assert!(autonomy != AutonomyMode::PlanReadOnly);
+                    assert!(approval == ApprovalDecision::Rejected);
+                }
+                AcpDeclineReason::ApprovalUnresolved => {
+                    assert!(lease == LeaseActive::Active);
+                    assert!(autonomy != AutonomyMode::PlanReadOnly);
+                    assert!(approval == ApprovalDecision::Unresolved);
+                }
+                AcpDeclineReason::MissingAllowOnce => {
+                    assert!(lease == LeaseActive::Active);
+                    assert!(autonomy != AutonomyMode::PlanReadOnly);
+                    assert!(approval == ApprovalDecision::Approved);
+                    assert!(!options.has_allow_once);
+                }
+            }
+        }
     }
 }

@@ -28,6 +28,15 @@ fn any_opt_stop_scope() -> Option<StopScope> {
     }
 }
 
+/// Independent specification for stop-scope monotonicity (`None < Ticket < Project`),
+/// avoiding calling production `upgrade_stop_scope` as its own oracle.
+const fn spec_upgrade_stop_scope(current: Option<StopScope>, requested: StopScope) -> StopScope {
+    match (current, requested) {
+        (Some(StopScope::Project), _) | (_, StopScope::Project) => StopScope::Project,
+        _ => StopScope::Ticket,
+    }
+}
+
 fn any_transition() -> ExecutionTransition {
     match kani::any::<u8>() % 4 {
         0 => ExecutionTransition::RequestCancel(any_stop_scope()),
@@ -134,7 +143,7 @@ fn verify_cancelling_and_unknown_hold_monotonic_multi_step_trace() {
                         assert!(!result.release_locks);
                         assert!(
                             result.next.stop_requested
-                                == Some(upgrade_stop_scope(prev.stop_requested, scope))
+                                == Some(spec_upgrade_stop_scope(prev.stop_requested, scope))
                         );
                         assert!(
                             StopScope::rank(result.next.stop_requested)
@@ -218,8 +227,12 @@ fn verify_cancelling_and_unknown_hold_monotonic_multi_step_trace() {
     assert!(!running_cancel_res.release_locks);
     assert!(running_cancel_res.next.holds_ownership_lock());
     assert!(
+        upgrade_stop_scope(running_stop_before, running_cancel_scope)
+            == spec_upgrade_stop_scope(running_stop_before, running_cancel_scope)
+    );
+    assert!(
         running_cancel_res.next.stop_requested
-            == Some(upgrade_stop_scope(
+            == Some(spec_upgrade_stop_scope(
                 running_stop_before,
                 running_cancel_scope
             ))

@@ -5567,7 +5567,7 @@ fn comms_room_scoped_bridge_room_id(bridge: &McpBridgeConfig) -> Option<&str> {
         .get("DISPATCH_COMMS_ROOM_ID")
         .map(String::as_str)
         .map(str::trim)
-        .filter(|rid| !rid.is_empty())
+        .filter(|rid| RoomId::new(*rid).is_ok())
 }
 
 fn parse_verified_dispatch_mcp_tool_name(
@@ -21405,12 +21405,16 @@ enum CompactEvent {
     },
 }
 
+const MAX_COMPACT_ID_ALLOC_PROBES: usize =
+    MAX_PRE_ACK_COMPACT_EVENTS + MAX_TRACKED_COMPACT_TURNS + 16;
+
 struct CodexCompactTracker {
     core: Box<CodexCompactMachine<MAX_PRE_ACK_COMPACT_EVENTS, MAX_TRACKED_COMPACT_TURNS>>,
     turns: HashMap<String, TurnKey>,
     next_turn_key: u32,
     errors: HashMap<CompactErrorId, ChatProviderError>,
     next_error_id: u32,
+    adapter_failure: Option<ChatProviderError>,
 }
 
 impl Default for CodexCompactTracker {
@@ -21421,26 +21425,85 @@ impl Default for CodexCompactTracker {
             next_turn_key: 1,
             errors: HashMap::new(),
             next_error_id: 1,
+            adapter_failure: None,
         }
     }
 }
 
 impl CodexCompactTracker {
-    fn intern_turn_id(&mut self, id: String) -> TurnKey {
-        if let Some(&key) = self.turns.get(&id) {
-            return key;
+    fn next_nonzero_u32(val: u32) -> u32 {
+        match val.wrapping_add(1) {
+            0 => 1,
+            next => next,
         }
-        let key = TurnKey(self.next_turn_key);
-        self.next_turn_key = self.next_turn_key.wrapping_add(1).max(1);
-        self.turns.insert(id, key);
-        key
     }
 
-    fn store_error(&mut self, err: ChatProviderError) -> CompactErrorId {
-        let id = CompactErrorId(self.next_error_id);
-        self.next_error_id = self.next_error_id.wrapping_add(1).max(1);
-        self.errors.insert(id, err);
-        id
+    fn is_turn_key_occupied(&self, key: TurnKey) -> bool {
+        self.core.is_key_live(key) || self.turns.values().any(|&existing| existing == key)
+    }
+
+    fn is_error_id_occupied(&self, id: CompactErrorId) -> bool {
+        self.core.is_error_id_live(id) || self.errors.contains_key(&id)
+    }
+
+    fn peek_free_turn_key_with_probes(&self, max_probes: usize) -> Option<TurnKey> {
+        let mut candidate = self.next_turn_key.max(1);
+        for _ in 0..max_probes {
+            let key = TurnKey(candidate);
+            if !self.is_turn_key_occupied(key) {
+                return Some(key);
+            }
+            candidate = Self::next_nonzero_u32(candidate);
+        }
+        None
+    }
+
+    fn intern_turn_id_with_probes(&mut self, id: String, max_probes: usize) -> Option<TurnKey> {
+        if let Some(&key) = self.turns.get(&id) {
+            return Some(key);
+        }
+        let key = self.peek_free_turn_key_with_probes(max_probes)?;
+        self.next_turn_key = Self::next_nonzero_u32(key.0);
+        self.turns.insert(id, key);
+        Some(key)
+    }
+
+    fn intern_turn_id(&mut self, id: String) -> Option<TurnKey> {
+        self.intern_turn_id_with_probes(id, MAX_COMPACT_ID_ALLOC_PROBES)
+    }
+
+    fn store_error_with_probes(
+        &mut self,
+        err: ChatProviderError,
+        max_probes: usize,
+    ) -> Option<CompactErrorId> {
+        let mut candidate = self.next_error_id.max(1);
+        for _ in 0..max_probes {
+            let id = CompactErrorId(candidate);
+            if !self.is_error_id_occupied(id) {
+                self.next_error_id = Self::next_nonzero_u32(candidate);
+                self.errors.insert(id, err);
+                return Some(id);
+            }
+            candidate = Self::next_nonzero_u32(candidate);
+        }
+        None
+    }
+
+    fn store_error(&mut self, err: ChatProviderError) -> Option<CompactErrorId> {
+        self.store_error_with_probes(err, MAX_COMPACT_ID_ALLOC_PROBES)
+    }
+
+    fn latch_id_exhaustion_failure(
+        &mut self,
+        kind: &'static str,
+    ) -> Option<Result<(), ChatProviderError>> {
+        let err = ChatProviderError::Unavailable {
+            reason: format!("codex compaction {kind} allocator exhausted"),
+            retryable: true,
+        };
+        self.adapter_failure = Some(err.clone());
+        Some(Err(err))
     }
 
     fn prune_dead_entries(&mut self) {
@@ -21471,32 +21534,49 @@ impl CodexCompactTracker {
     }
 
     fn on_event(&mut self, ev: CompactEvent) -> Option<Result<(), ChatProviderError>> {
-        if self.core.terminal().is_some() {
+        if self.adapter_failure.is_some() || self.core.terminal().is_some() {
             return None;
         }
         let kernel_ev = match ev {
             CompactEvent::TurnStarted(id) => {
-                KernelCompactEvent::TurnStarted(self.intern_turn_id(id))
+                let Some(key) = self.intern_turn_id(id) else {
+                    return self.latch_id_exhaustion_failure("turn key");
+                };
+                KernelCompactEvent::TurnStarted(key)
             }
             CompactEvent::CompactionItem { turn_id, completed } => {
+                let key = match turn_id {
+                    Some(id) => match self.intern_turn_id(id) {
+                        Some(k) => Some(k),
+                        None => return self.latch_id_exhaustion_failure("turn key"),
+                    },
+                    None => None,
+                };
                 KernelCompactEvent::CompactionItem {
-                    turn_id: turn_id.map(|id| self.intern_turn_id(id)),
+                    turn_id: key,
                     completed,
                 }
             }
             CompactEvent::ThreadCompacted(turn_id) => {
-                KernelCompactEvent::ThreadCompacted(turn_id.map(|id| self.intern_turn_id(id)))
+                let key = match turn_id {
+                    Some(id) => match self.intern_turn_id(id) {
+                        Some(k) => Some(k),
+                        None => return self.latch_id_exhaustion_failure("turn key"),
+                    },
+                    None => None,
+                };
+                KernelCompactEvent::ThreadCompacted(key)
             }
             CompactEvent::TokenUsage { turn_id, usage } => {
                 let key = match turn_id {
                     Some(id) => {
                         if let Some(&existing) = self.turns.get(&id) {
                             Some(existing)
-                        } else if self
-                            .core
-                            .should_accept_telemetry_for(Some(TurnKey(self.next_turn_key)))
+                        } else if let Some(candidate) =
+                            self.peek_free_turn_key_with_probes(MAX_COMPACT_ID_ALLOC_PROBES)
+                            && self.core.should_accept_telemetry_for(Some(candidate))
                         {
-                            Some(self.intern_turn_id(id))
+                            self.intern_turn_id(id)
                         } else {
                             None
                         }
@@ -21512,10 +21592,19 @@ impl CodexCompactTracker {
                 }
             }
             CompactEvent::TurnOutcome { turn_id, outcome } => {
-                let turn_key = turn_id.map(|id| self.intern_turn_id(id));
+                let turn_key = match turn_id {
+                    Some(id) => match self.intern_turn_id(id) {
+                        Some(k) => Some(k),
+                        None => return self.latch_id_exhaustion_failure("turn key"),
+                    },
+                    None => None,
+                };
                 let kernel_outcome = match outcome {
                     Ok(()) => CompactTurnOutcome::Ok,
-                    Err(err) => CompactTurnOutcome::Err(self.store_error(err)),
+                    Err(err) => match self.store_error(err) {
+                        Some(err_id) => CompactTurnOutcome::Err(err_id),
+                        None => return self.latch_id_exhaustion_failure("error id"),
+                    },
                 };
                 KernelCompactEvent::TurnOutcome {
                     turn_id: turn_key,
@@ -21532,17 +21621,26 @@ impl CodexCompactTracker {
         &mut self,
         ack_turn_id: Option<String>,
     ) -> Option<Result<(), ChatProviderError>> {
-        if self.core.terminal().is_some() || !self.core.is_awaiting_ack() {
+        if self.adapter_failure.is_some()
+            || self.core.terminal().is_some()
+            || !self.core.is_awaiting_ack()
+        {
             return None;
         }
-        let key = ack_turn_id.map(|id| self.intern_turn_id(id));
+        let key = match ack_turn_id {
+            Some(id) => match self.intern_turn_id(id) {
+                Some(k) => Some(k),
+                None => return self.latch_id_exhaustion_failure("turn key"),
+            },
+            None => None,
+        };
         let res = self.core.on_compact_ack(key);
         self.prune_dead_entries();
         res.map(|r| r.map_err(|kind| self.materialize_error(kind)))
     }
 
     fn should_arm_grace(&self) -> bool {
-        self.core.should_arm_grace()
+        self.adapter_failure.is_none() && self.core.should_arm_grace()
     }
 
     fn resolve_on_exit(
@@ -21550,6 +21648,9 @@ impl CodexCompactTracker {
         is_close: bool,
         fallback_err: ChatProviderError,
     ) -> Result<(), ChatProviderError> {
+        if let Some(err) = self.adapter_failure.clone() {
+            return Err(err);
+        }
         match self.core.resolve_on_exit(is_close) {
             CompactExitResolution::Ok => Ok(()),
             CompactExitResolution::Failed(kind) => Err(self.materialize_error(kind)),
@@ -21561,6 +21662,9 @@ impl CodexCompactTracker {
         &mut self,
         transport_err: ChatProviderError,
     ) -> ChatProviderError {
+        if let Some(err) = self.adapter_failure.clone() {
+            return err;
+        }
         match self.core.resolve_on_transport_error() {
             CompactTransportResolution::Failed(kind) => self.materialize_error(kind),
             CompactTransportResolution::TransportFallback => transport_err,
@@ -57020,5 +57124,434 @@ done
             }
         }
         assert_eq!(missing_allow_once_count, 2);
+    }
+
+    #[tokio::test]
+    async fn codex_compact_failed_legacy_candidate_survives_untagged_completion_ws_and_tracker() {
+        use tokio::net::TcpListener;
+
+        let mk_err = |msg: &str| ChatProviderError::Unavailable {
+            reason: msg.to_string(),
+            retryable: true,
+        };
+
+        // 1. Tracker regression for pre-ack TurnStarted(B) -> Err(A) -> ThreadCompacted(A) ->
+        //    ack({}) followed by untagged ThreadCompacted(None) or CompactionItem(None, true).
+        for followup in [
+            CompactEvent::ThreadCompacted(None),
+            CompactEvent::CompactionItem {
+                turn_id: None,
+                completed: true,
+            },
+        ] {
+            let mut tracker = CodexCompactTracker::default();
+            assert!(
+                tracker
+                    .on_event(CompactEvent::TurnStarted("turn_B".to_string()))
+                    .is_none()
+            );
+            assert!(
+                tracker
+                    .on_event(CompactEvent::TurnOutcome {
+                        turn_id: Some("turn_A".to_string()),
+                        outcome: Err(mk_err("legacy candidate A failed")),
+                    })
+                    .is_none()
+            );
+            assert!(
+                tracker
+                    .on_event(CompactEvent::ThreadCompacted(Some("turn_A".to_string())))
+                    .is_none()
+            );
+            assert!(tracker.on_compact_ack(None).is_none());
+            assert!(tracker.should_arm_grace());
+
+            let res = tracker.on_event(followup);
+            assert!(!matches!(res, Some(Ok(()))));
+            assert!(matches!(
+                tracker.resolve_on_exit(false, mk_err("timeout")),
+                Err(ChatProviderError::Unavailable { ref reason, .. })
+                    if reason.contains("legacy candidate A failed")
+            ));
+            assert!(matches!(
+                tracker.resolve_on_exit(true, mk_err("closed")),
+                Err(ChatProviderError::Unavailable { ref reason, .. })
+                    if reason.contains("legacy candidate A failed")
+            ));
+            assert!(matches!(
+                tracker.resolve_on_transport_error(mk_err("ws reset")),
+                ChatProviderError::Unavailable { ref reason, .. }
+                    if reason.contains("legacy candidate A failed")
+            ));
+        }
+
+        // 2. Tracker regression for untagged Err + cached Ok(t1) + item/started(t1) failing closed
+        //    and cached Ok(t1) + item/started(t1) requiring a completion marker.
+        let mut untagged_item_started = CodexCompactTracker::default();
+        assert!(untagged_item_started.on_compact_ack(None).is_none());
+        assert!(
+            untagged_item_started
+                .on_event(CompactEvent::TurnOutcome {
+                    turn_id: None,
+                    outcome: Err(mk_err("untagged beats item/started")),
+                })
+                .is_none()
+        );
+        assert!(
+            untagged_item_started
+                .on_event(CompactEvent::TurnOutcome {
+                    turn_id: Some("t1".to_string()),
+                    outcome: Ok(()),
+                })
+                .is_none()
+        );
+        assert!(matches!(
+            untagged_item_started.on_event(CompactEvent::CompactionItem {
+                turn_id: Some("t1".to_string()),
+                completed: false,
+            }),
+            Some(Err(ChatProviderError::Unavailable { ref reason, .. }))
+                if reason.contains("untagged beats item/started")
+        ));
+
+        let mut marker_required = CodexCompactTracker::default();
+        assert!(marker_required.on_compact_ack(None).is_none());
+        assert!(
+            marker_required
+                .on_event(CompactEvent::TurnOutcome {
+                    turn_id: Some("t1".to_string()),
+                    outcome: Ok(()),
+                })
+                .is_none()
+        );
+        assert!(
+            marker_required
+                .on_event(CompactEvent::CompactionItem {
+                    turn_id: Some("t1".to_string()),
+                    completed: false,
+                })
+                .is_none()
+        );
+        assert!(
+            marker_required
+                .resolve_on_exit(true, mk_err("closed"))
+                .is_err()
+        );
+
+        // 3. End-to-end WebSocket regression for both post-ack untagged completions on open WS
+        //    (grace expiry) and clean WS close.
+        for (idx, post_ack_frame, close_after) in [
+            (
+                0usize,
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "thread/compacted",
+                    "params": { "threadId": "thr_legacy_fail_0" }
+                }),
+                false,
+            ),
+            (
+                1usize,
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
+                    "params": {
+                        "threadId": "thr_legacy_fail_1",
+                        "item": { "type": "contextCompaction" }
+                    }
+                }),
+                true,
+            ),
+        ] {
+            let thread_id = format!("thr_legacy_fail_{idx}");
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let thread_id_srv = thread_id.clone();
+
+            let srv = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                codex_compact_ws_handshake(&mut ws, &thread_id_srv).await;
+
+                for frame in [
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/started",
+                        "params": {
+                            "threadId": thread_id_srv,
+                            "turn": { "id": "turn_B" }
+                        }
+                    }),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": thread_id_srv,
+                            "turn": {
+                                "id": "turn_A",
+                                "status": "failed",
+                                "error": { "message": "legacy turn A compaction failed" }
+                            }
+                        }
+                    }),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "thread/compacted",
+                        "params": {
+                            "threadId": thread_id_srv,
+                            "turnId": "turn_A"
+                        }
+                    }),
+                    json!({ "jsonrpc": "2.0", "id": 3, "result": {} }),
+                    post_ack_frame,
+                ] {
+                    ws.send(Message::Text(frame.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+
+                if close_after {
+                    let _ = ws.close(None).await;
+                } else {
+                    let _ = ws.next().await;
+                }
+            });
+
+            let provider = CodexChatProvider::new(
+                CodexAdapterConfig::new(format!("ws://{addr}")).with_enforce_public_ws_ip(false),
+            )
+            .unwrap();
+            let err = provider
+                .compact_session(codex_compact_req(&thread_id, Duration::from_secs(5)))
+                .await
+                .expect_err(
+                    "failed legacy candidate A must never resolve Ok on untagged completion",
+                );
+            srv.await.unwrap();
+            assert!(matches!(
+                err,
+                ChatProviderError::Unavailable {
+                    retryable: true,
+                    ref reason
+                } if reason.contains("legacy turn A compaction failed")
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_malformed_nonblank_comms_room_id_fails_closed_under_full_access() {
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        let replies = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let replies_c = Arc::clone(&replies);
+        transport.push_connection(move |_wd, mut rx, tx, _alive| {
+            let replies = Arc::clone(&replies_c);
+            async move {
+                let init = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
+                    .await
+                    .unwrap();
+                let snew = rx.recv().await.unwrap();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": snew["id"],
+                    "result": { "sessionId": "fa_bad_room_sess" }
+                }))
+                .await
+                .unwrap();
+                let prompt = rx.recv().await.unwrap();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": 94,
+                    "method": "session/request_permission",
+                    "params": {
+                        "toolCall": { "title": "cargo test", "kind": "execute" },
+                        "options": [
+                            { "optionId": "allow_once_bad_room", "kind": "allow_once" },
+                            { "optionId": "reject_once_bad_room", "kind": "reject_once" }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+                let r = rx.recv().await.unwrap();
+                replies.lock().unwrap().push(
+                    r.pointer("/result/outcome/optionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                );
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn", "text": "ok" }
+                }))
+                .await
+                .unwrap();
+            }
+        });
+
+        let provider =
+            AcpChatProvider::antigravity_with_transport(AcpHarnessConfig::default(), transport);
+        let mut req = sample_turn_request("t_fa_bad_room", 1, ChatAutonomyMode::FullAccess);
+        let mut bad_bridge =
+            McpBridgeConfig::new("http://127.0.0.1:8080", RuntimeSecret::new("tok_bad_room"))
+                .with_comms_room_scoped(true);
+        bad_bridge
+            .extra_env
+            .insert("DISPATCH_COMMS_ROOM_ID".to_string(), "bad room".to_string());
+        assert!(
+            comms_room_scoped_bridge_room_id(&bad_bridge).is_none(),
+            "nonblank invalid RoomId must be rejected by comms_room_scoped_bridge_room_id"
+        );
+        req.mcp_bridge = Some(bad_bridge);
+        let (ev_tx, mut ev_rx) = mpsc::channel(16);
+        provider.run_turn(req, ev_tx).await.expect("turn ok");
+
+        assert_eq!(
+            *replies.lock().unwrap(),
+            vec!["reject_once_bad_room"],
+            "FullAccess with invalid nonblank DISPATCH_COMMS_ROOM_ID (\"bad room\") must fail closed instead of auto-approving"
+        );
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let ChatTurnEvent::ApprovalResolved {
+                approved,
+                resolution,
+                ..
+            } = ev
+            {
+                assert!(
+                    !approved && resolution != "auto_approved_full_access",
+                    "invalid room ID must never emit auto_approved_full_access"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn codex_compact_tracker_id_allocator_skips_occupied_on_wrap_and_fails_closed_on_exhaustion() {
+        let mk_err = |msg: &str| ChatProviderError::Unavailable {
+            reason: msg.to_string(),
+            retryable: true,
+        };
+
+        // 1. TurnKey wrap skips occupied TurnKey(1) instead of colliding with active turn.
+        let mut turn_wrap = CodexCompactTracker::default();
+        assert!(turn_wrap.on_compact_ack(None).is_none());
+        assert!(
+            turn_wrap
+                .on_event(CompactEvent::TurnStarted("t1".to_string()))
+                .is_none()
+        );
+        assert_eq!(turn_wrap.turns.get("t1"), Some(&TurnKey(1)));
+
+        turn_wrap.next_turn_key = u32::MAX;
+        assert!(
+            turn_wrap
+                .on_event(CompactEvent::TurnOutcome {
+                    turn_id: Some("t_max".to_string()),
+                    outcome: Ok(()),
+                })
+                .is_none()
+        );
+        assert_eq!(turn_wrap.turns.get("t_max"), Some(&TurnKey(u32::MAX)));
+        assert_eq!(turn_wrap.next_turn_key, 1);
+
+        // Next allocation wraps past 0, sees TurnKey(1) is occupied by "t1", and picks TurnKey(2).
+        assert!(
+            turn_wrap
+                .on_event(CompactEvent::TurnOutcome {
+                    turn_id: Some("t_wrap".to_string()),
+                    outcome: Err(mk_err("wrapped turn err")),
+                })
+                .is_none()
+        );
+        assert_eq!(turn_wrap.turns.get("t_wrap"), Some(&TurnKey(2)));
+        assert_eq!(turn_wrap.turns.get("t1"), Some(&TurnKey(1)));
+
+        // 2. CompactErrorId wrap skips occupied CompactErrorId(1) instead of clobbering it.
+        let mut err_wrap = CodexCompactTracker::default();
+        assert!(err_wrap.on_compact_ack(None).is_none());
+        assert!(
+            err_wrap
+                .on_event(CompactEvent::TurnOutcome {
+                    turn_id: Some("t1".to_string()),
+                    outcome: Err(mk_err("first error")),
+                })
+                .is_none()
+        );
+        assert!(err_wrap.errors.contains_key(&CompactErrorId(1)));
+
+        err_wrap.next_error_id = u32::MAX;
+        assert!(
+            err_wrap
+                .on_event(CompactEvent::TurnOutcome {
+                    turn_id: Some("t2".to_string()),
+                    outcome: Err(mk_err("max error")),
+                })
+                .is_none()
+        );
+        assert!(err_wrap.errors.contains_key(&CompactErrorId(u32::MAX)));
+        assert_eq!(err_wrap.next_error_id, 1);
+
+        assert!(
+            err_wrap
+                .on_event(CompactEvent::TurnOutcome {
+                    turn_id: Some("t3".to_string()),
+                    outcome: Err(mk_err("wrapped error")),
+                })
+                .is_none()
+        );
+        assert!(err_wrap.errors.contains_key(&CompactErrorId(2)));
+        assert!(matches!(
+            err_wrap.errors.get(&CompactErrorId(1)),
+            Some(ChatProviderError::Unavailable { reason, .. }) if reason == "first error"
+        ));
+
+        // 3. Exhausted bounded probe fails closed and never resolves Ok.
+        let mut exhausted = CodexCompactTracker::default();
+        assert!(exhausted.on_compact_ack(None).is_none());
+        assert!(
+            exhausted
+                .on_event(CompactEvent::TurnStarted("t1".to_string()))
+                .is_none()
+        );
+        exhausted.next_turn_key = 1;
+        assert!(
+            exhausted
+                .intern_turn_id_with_probes("t2".to_string(), 1)
+                .is_none()
+        );
+        exhausted
+            .errors
+            .insert(CompactErrorId(1), mk_err("occupied"));
+        exhausted.next_error_id = 1;
+        assert!(
+            exhausted
+                .store_error_with_probes(mk_err("blocked"), 1)
+                .is_none()
+        );
+
+        let latched = exhausted.latch_id_exhaustion_failure("turn key");
+        assert!(matches!(
+            latched,
+            Some(Err(ChatProviderError::Unavailable { ref reason, .. }))
+                if reason.contains("allocator exhausted")
+        ));
+        assert!(!exhausted.should_arm_grace());
+        assert!(
+            exhausted
+                .on_event(CompactEvent::ThreadCompacted(None))
+                .is_none()
+        );
+        assert!(matches!(
+            exhausted.resolve_on_exit(true, mk_err("closed")),
+            Err(ChatProviderError::Unavailable { ref reason, .. })
+                if reason.contains("allocator exhausted")
+        ));
+        assert!(matches!(
+            exhausted.resolve_on_transport_error(mk_err("ws reset")),
+            ChatProviderError::Unavailable { ref reason, .. }
+                if reason.contains("allocator exhausted")
+        ));
     }
 }

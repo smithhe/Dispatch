@@ -697,6 +697,14 @@ impl<const PRE_ACK_CAP: usize, const MAX_TURNS: usize> CodexCompactMachine<PRE_A
         None
     }
 
+    fn failed_legacy_turn_err(&self, legacy_turn_id: Option<TurnKey>) -> Option<CompactErrorId> {
+        let tid = legacy_turn_id?;
+        match self.turn_outcome(tid) {
+            Some(CompactTurnOutcome::Err(err)) => Some(err),
+            _ => None,
+        }
+    }
+
     fn record_turn_saw_marker(&mut self, key: TurnKey) -> bool {
         self.upsert_turn_slot(key, true, |slot| {
             slot.saw_marker = true;
@@ -795,8 +803,16 @@ impl<const PRE_ACK_CAP: usize, const MAX_TURNS: usize> CodexCompactMachine<PRE_A
                         turn_id: pinned,
                         ref mut saw_marker,
                     } => {
-                        if pinned == id && completed {
+                        if pinned == id && completed && !*saw_marker {
                             *saw_marker = true;
+                            if let Some(res) = self.take_turn_outcome(pinned) {
+                                return Some(match res {
+                                    CompactTurnOutcome::Ok => Ok(()),
+                                    CompactTurnOutcome::Err(err) => {
+                                        Err(CompactErrorKind::ProviderFailure(err))
+                                    }
+                                });
+                            }
                         }
                         None
                     }
@@ -817,7 +833,9 @@ impl<const PRE_ACK_CAP: usize, const MAX_TURNS: usize> CodexCompactMachine<PRE_A
                                 self.enter_overflow(CompactErrorKind::TurnTableOverflow)
                             ));
                         }
-                        let pending_untagged_err = if completed {
+                        let saw_marker = completed || self.turn_saw_marker(id);
+                        let cached_outcome = self.turn_outcome(id);
+                        let pending_untagged_err = if saw_marker || cached_outcome.is_some() {
                             match idle_post_ack_err {
                                 Some((true, err)) => Some(err),
                                 _ => pre_ack_untagged_err,
@@ -825,19 +843,25 @@ impl<const PRE_ACK_CAP: usize, const MAX_TURNS: usize> CodexCompactMachine<PRE_A
                         } else {
                             None
                         };
-                        let saw_marker = completed || self.turn_saw_marker(id);
-                        let cached_outcome = self.take_turn_outcome(id);
                         self.state = CompactState::Pinned {
                             turn_id: id,
                             saw_marker,
                         };
                         match cached_outcome {
                             Some(CompactTurnOutcome::Err(err)) => {
+                                let _ = self.take_turn_outcome(id);
                                 Some(Err(CompactErrorKind::ProviderFailure(err)))
                             }
                             Some(CompactTurnOutcome::Ok) => match pending_untagged_err {
-                                Some(err) => Some(Err(CompactErrorKind::ProviderFailure(err))),
-                                None => Some(Ok(())),
+                                Some(err) => {
+                                    let _ = self.take_turn_outcome(id);
+                                    Some(Err(CompactErrorKind::ProviderFailure(err)))
+                                }
+                                None if saw_marker => {
+                                    let _ = self.take_turn_outcome(id);
+                                    Some(Ok(()))
+                                }
+                                None => None,
                             },
                             None => pending_untagged_err
                                 .map(|err| Err(CompactErrorKind::ProviderFailure(err))),
@@ -847,38 +871,54 @@ impl<const PRE_ACK_CAP: usize, const MAX_TURNS: usize> CodexCompactMachine<PRE_A
                 },
                 None => match self.state {
                     CompactState::Pinned {
-                        ref mut saw_marker, ..
+                        turn_id: pinned,
+                        ref mut saw_marker,
                     } => {
-                        if completed {
+                        if completed && !*saw_marker {
                             *saw_marker = true;
+                            if let Some(res) = self.take_turn_outcome(pinned) {
+                                return Some(match res {
+                                    CompactTurnOutcome::Ok => Ok(()),
+                                    CompactTurnOutcome::Err(err) => {
+                                        Err(CompactErrorKind::ProviderFailure(err))
+                                    }
+                                });
+                            }
                         }
                         None
                     }
                     CompactState::Unpinned {
                         active_turn,
                         pre_ack_turn,
+                        legacy_turn_id,
                         idle_post_ack_err,
                         pre_ack_untagged_err,
                         ..
                     } => {
                         if let Some(tid) = active_turn {
                             let saw_marker = completed || self.turn_saw_marker(tid);
-                            let cached_outcome = self.take_turn_outcome(tid);
+                            let cached_outcome = self.turn_outcome(tid);
                             self.state = CompactState::Pinned {
                                 turn_id: tid,
                                 saw_marker,
                             };
-                            return cached_outcome.map(|o| match o {
-                                CompactTurnOutcome::Ok => Ok(()),
-                                CompactTurnOutcome::Err(err) => {
-                                    Err(CompactErrorKind::ProviderFailure(err))
+                            return match cached_outcome {
+                                Some(CompactTurnOutcome::Err(err)) => {
+                                    let _ = self.take_turn_outcome(tid);
+                                    Some(Err(CompactErrorKind::ProviderFailure(err)))
                                 }
-                            });
+                                Some(CompactTurnOutcome::Ok) if saw_marker => {
+                                    let _ = self.take_turn_outcome(tid);
+                                    Some(Ok(()))
+                                }
+                                Some(CompactTurnOutcome::Ok) | None => None,
+                            };
                         }
                         if let Some(tid) = pre_ack_turn {
                             match self.turn_outcome(tid) {
                                 None => {
-                                    let pending_untagged_err = if completed {
+                                    let saw_marker = completed || self.turn_saw_marker(tid);
+                                    let pending_untagged_err = if saw_marker {
                                         match idle_post_ack_err {
                                             Some((true, err)) => Some(err),
                                             _ => pre_ack_untagged_err,
@@ -886,7 +926,27 @@ impl<const PRE_ACK_CAP: usize, const MAX_TURNS: usize> CodexCompactMachine<PRE_A
                                     } else {
                                         None
                                     };
-                                    let saw_marker = completed || self.turn_saw_marker(tid);
+                                    if saw_marker
+                                        && self.failed_legacy_turn_err(legacy_turn_id).is_some()
+                                    {
+                                        if let Some(err) = pending_untagged_err {
+                                            return Some(Err(CompactErrorKind::ProviderFailure(
+                                                err,
+                                            )));
+                                        }
+                                        if let CompactState::Unpinned {
+                                            ref mut pre_ack_turn,
+                                            ref mut untagged_active,
+                                            ref mut legacy_completed,
+                                            ..
+                                        } = self.state
+                                        {
+                                            *pre_ack_turn = None;
+                                            *untagged_active = false;
+                                            *legacy_completed = true;
+                                        }
+                                        return None;
+                                    }
                                     self.state = CompactState::Pinned {
                                         turn_id: tid,
                                         saw_marker,
@@ -975,8 +1035,16 @@ impl<const PRE_ACK_CAP: usize, const MAX_TURNS: usize> CodexCompactMachine<PRE_A
                     turn_id: pinned,
                     ref mut saw_marker,
                 } => {
-                    if turn_id.is_none() || turn_id == Some(pinned) {
+                    if (turn_id.is_none() || turn_id == Some(pinned)) && !*saw_marker {
                         *saw_marker = true;
+                        if let Some(res) = self.take_turn_outcome(pinned) {
+                            return Some(match res {
+                                CompactTurnOutcome::Ok => Ok(()),
+                                CompactTurnOutcome::Err(err) => {
+                                    Err(CompactErrorKind::ProviderFailure(err))
+                                }
+                            });
+                        }
                     }
                     None
                 }
@@ -1036,6 +1104,14 @@ impl<const PRE_ACK_CAP: usize, const MAX_TURNS: usize> CodexCompactMachine<PRE_A
                                     return Some(Err(CompactErrorKind::ProviderFailure(err)));
                                 }
                                 None => {
+                                    let preserve_failed_legacy = legacy_turn_id
+                                        .filter(|&prev| prev != tid)
+                                        .is_some_and(|prev| {
+                                            matches!(
+                                                self.turn_outcome(prev),
+                                                Some(CompactTurnOutcome::Err(_))
+                                            )
+                                        });
                                     if let CompactState::Unpinned {
                                         ref mut legacy_completed,
                                         ref mut legacy_turn_id,
@@ -1043,7 +1119,9 @@ impl<const PRE_ACK_CAP: usize, const MAX_TURNS: usize> CodexCompactMachine<PRE_A
                                     } = self.state
                                     {
                                         *legacy_completed = true;
-                                        *legacy_turn_id = Some(tid);
+                                        if !preserve_failed_legacy {
+                                            *legacy_turn_id = Some(tid);
+                                        }
                                     }
                                 }
                                 Some(CompactTurnOutcome::Ok) => {
@@ -1340,6 +1418,151 @@ mod tests {
                 outcome: CompactTurnOutcome::Ok,
             }),
             Some(Ok(()))
+        );
+    }
+
+    #[test]
+    fn failed_legacy_candidate_survives_untagged_completion_with_pre_ack_turn() {
+        let turn_a = TurnKey(1);
+        let turn_b = TurnKey(2);
+        let err_a = CompactErrorId(42);
+
+        for followup in [
+            CompactEvent::ThreadCompacted(None),
+            CompactEvent::CompactionItem {
+                turn_id: None,
+                completed: true,
+            },
+            CompactEvent::ThreadCompacted(Some(turn_b)),
+        ] {
+            let mut m = CodexCompactMachine::<4, 4>::new();
+            assert!(m.on_event(CompactEvent::TurnStarted(turn_b)).is_none());
+            assert!(
+                m.on_event(CompactEvent::TurnOutcome {
+                    turn_id: Some(turn_a),
+                    outcome: CompactTurnOutcome::Err(err_a),
+                })
+                .is_none()
+            );
+            assert!(
+                m.on_event(CompactEvent::ThreadCompacted(Some(turn_a)))
+                    .is_none()
+            );
+            assert!(m.on_compact_ack(None).is_none());
+            assert!(m.should_arm_grace());
+
+            let ev_res = m.on_event(followup);
+            assert!(!matches!(ev_res, Some(Ok(()))));
+            assert_eq!(
+                m.resolve_on_exit(false),
+                CompactExitResolution::Failed(CompactErrorKind::ProviderFailure(err_a))
+            );
+            assert_eq!(
+                m.resolve_on_exit(true),
+                CompactExitResolution::Failed(CompactErrorKind::ProviderFailure(err_a))
+            );
+            assert_eq!(
+                m.resolve_on_transport_error(),
+                CompactTransportResolution::Failed(CompactErrorKind::ProviderFailure(err_a))
+            );
+        }
+    }
+
+    #[test]
+    fn item_started_does_not_clear_untagged_err_or_emit_ok_without_completion_marker() {
+        let t1 = TurnKey(1);
+        let err_u = CompactErrorId(7);
+
+        // 1. Untagged Err + cached Ok(t1) + item/started(t1) must fail closed with err_u.
+        let mut m = CodexCompactMachine::<2, 2>::new();
+        assert!(m.on_compact_ack(None).is_none());
+        assert!(
+            m.on_event(CompactEvent::TurnOutcome {
+                turn_id: None,
+                outcome: CompactTurnOutcome::Err(err_u),
+            })
+            .is_none()
+        );
+        assert!(
+            m.on_event(CompactEvent::TurnOutcome {
+                turn_id: Some(t1),
+                outcome: CompactTurnOutcome::Ok,
+            })
+            .is_none()
+        );
+        assert_eq!(
+            m.on_event(CompactEvent::CompactionItem {
+                turn_id: Some(t1),
+                completed: false,
+            }),
+            Some(Err(CompactErrorKind::ProviderFailure(err_u)))
+        );
+        assert_eq!(
+            m.resolve_on_exit(true),
+            CompactExitResolution::Failed(CompactErrorKind::ProviderFailure(err_u))
+        );
+
+        // 2. Cached Ok(t1) + item/started(t1) without completion marker never resolves Ok until
+        //    a completion marker confirms compaction.
+        let mut no_marker = CodexCompactMachine::<2, 2>::new();
+        assert!(no_marker.on_compact_ack(None).is_none());
+        assert!(
+            no_marker
+                .on_event(CompactEvent::TurnOutcome {
+                    turn_id: Some(t1),
+                    outcome: CompactTurnOutcome::Ok,
+                })
+                .is_none()
+        );
+        assert!(
+            no_marker
+                .on_event(CompactEvent::CompactionItem {
+                    turn_id: Some(t1),
+                    completed: false,
+                })
+                .is_none()
+        );
+        assert_eq!(
+            no_marker.resolve_on_exit(true),
+            CompactExitResolution::Fallback
+        );
+        assert_eq!(
+            no_marker.resolve_on_exit(false),
+            CompactExitResolution::Fallback
+        );
+        assert_eq!(
+            no_marker.on_event(CompactEvent::CompactionItem {
+                turn_id: Some(t1),
+                completed: true,
+            }),
+            Some(Ok(()))
+        );
+
+        // 3. Sticky per-turn Err without TurnStarted(t1) survives Ok(t1) -> item/completed(t1).
+        let mut sticky = CodexCompactMachine::<2, 2>::new();
+        assert!(sticky.on_compact_ack(None).is_none());
+        assert!(
+            sticky
+                .on_event(CompactEvent::TurnOutcome {
+                    turn_id: Some(t1),
+                    outcome: CompactTurnOutcome::Err(err_u),
+                })
+                .is_none()
+        );
+        assert!(
+            sticky
+                .on_event(CompactEvent::TurnOutcome {
+                    turn_id: Some(t1),
+                    outcome: CompactTurnOutcome::Ok,
+                })
+                .is_none()
+        );
+        assert_eq!(
+            sticky.on_event(CompactEvent::CompactionItem {
+                turn_id: Some(t1),
+                completed: true,
+            }),
+            Some(Err(CompactErrorKind::ProviderFailure(err_u)))
         );
     }
 }
