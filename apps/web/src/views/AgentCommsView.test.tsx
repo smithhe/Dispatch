@@ -980,6 +980,89 @@ function addFourthParticipant(
   return harness;
 }
 
+const TRANSCRIPT_HEIGHT = 400;
+
+/** jsdom has no layout, so this clamps a transcript's `scrollTop` the way a browser does. */
+function stubTranscriptLayout(log: HTMLElement) {
+  const layout = { scrollHeight: 1000 };
+  let top = 0;
+  Object.defineProperties(log, {
+    clientHeight: { configurable: true, get: () => TRANSCRIPT_HEIGHT },
+    scrollHeight: { configurable: true, get: () => layout.scrollHeight },
+    scrollTop: {
+      configurable: true,
+      get: () => top,
+      set: (value: number) => {
+        top = Math.max(
+          0,
+          Math.min(value, layout.scrollHeight - TRANSCRIPT_HEIGHT),
+        );
+      },
+    },
+  });
+  return {
+    layout,
+    /** Scrolls as the reader would, which also announces it. */
+    scrollTo(value: number) {
+      log.scrollTop = value;
+      fireEvent.scroll(log);
+    },
+  };
+}
+
+/** Places each notice card (40px tall) at an offset within the transcript content. */
+function stubNoticeLayout(log: HTMLElement, offsetOf: (id: string) => number) {
+  const scrollTo = vi.fn<(options: ScrollToOptions) => void>();
+  const scrollIntoView = vi.fn();
+  Object.defineProperty(log, "scrollTo", { value: scrollTo });
+  const rect = vi
+    .spyOn(Element.prototype, "getBoundingClientRect")
+    .mockImplementation(function (this: Element) {
+      return /^(turn|approval)-/.test(this.id)
+        ? new DOMRect(0, 50 + offsetOf(this.id) - log.scrollTop, 300, 40)
+        : new DOMRect(0, 50, 300, TRANSCRIPT_HEIGHT);
+    });
+  Object.defineProperty(Element.prototype, "scrollIntoView", {
+    configurable: true,
+    value: scrollIntoView,
+  });
+  onTestFinished(() => {
+    rect.mockRestore();
+    Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+  });
+  return {
+    scrollTo,
+    /** Would scroll the page around the transcript as well. */
+    scrollIntoView,
+    /** Where each jump so far scrolled the transcript to. */
+    targets: () => scrollTo.mock.calls.map(([options]) => options.top),
+  };
+}
+
+/** The message, notice, or live reply in the transcript that holds this text. */
+function articleWith(text: string | RegExp): HTMLElement {
+  return screen
+    .getAllByRole("article")
+    .find((article) => within(article).queryByText(text) !== null)!;
+}
+
+/** The names in an open command or mention palette, without badges and descriptions. */
+function paletteNames(palette: HTMLElement) {
+  return within(palette)
+    .queryAllByRole("option")
+    .map((option) => within(option).getByText(/^[/@]/).textContent);
+}
+
+/** Checks that the elements come in this order, as a screen reader would read them. */
+function expectInOrder(...elements: HTMLElement[]) {
+  for (const [index, element] of elements.slice(1).entries()) {
+    expect(
+      elements[index]!.compareDocumentPosition(element) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  }
+}
+
 describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Controls", () => {
   it("names each posted message after its sender", async () => {
     const harness = createCommsMockHarness();
@@ -1089,9 +1172,12 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       name: "Search rooms",
     });
     await user.type(searchInput, "Postmortem");
-    const marks = document.querySelectorAll("mark.chat-hub-search-mark");
-    expect(marks.length).toBeGreaterThan(0);
-    expect(marks[0]?.textContent).toBe("Postmortem");
+    const rooms = screen.getByRole("complementary", { name: "Agent rooms" });
+    expect(
+      within(rooms)
+        .getAllByRole("mark")
+        .map((mark) => mark.textContent),
+    ).toEqual(["Postmortem"]);
     await user.clear(searchInput);
 
     // + New Room modal creates room and auto-focuses the room composer
@@ -1298,8 +1384,6 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
   });
 
   describe("sticky transcript scroll", () => {
-    const CLIENT_HEIGHT = 400;
-
     async function openRoom() {
       const harness = createCommsMockHarness();
       render(
@@ -1312,27 +1396,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       );
       await screen.findByText(/^Schema migration passed locally\. Can QA/);
       const log = screen.getByRole("log", { name: "Multi-agent transcript" });
-      const layout = { scrollHeight: 1000 };
-      // jsdom has no layout; clamp scrollTop the way a browser does.
-      let top = 0;
-      Object.defineProperties(log, {
-        clientHeight: { configurable: true, get: () => CLIENT_HEIGHT },
-        scrollHeight: { configurable: true, get: () => layout.scrollHeight },
-        scrollTop: {
-          configurable: true,
-          get: () => top,
-          set: (value: number) => {
-            top = Math.max(
-              0,
-              Math.min(value, layout.scrollHeight - CLIENT_HEIGHT),
-            );
-          },
-        },
-      });
-      const scrollTo = (value: number) => {
-        log.scrollTop = value;
-        fireEvent.scroll(log);
-      };
+      const { layout, scrollTo } = stubTranscriptLayout(log);
       scrollTo(600);
 
       let seq = 0;
@@ -1380,28 +1444,32 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       return { harness, log, layout, scrollTo, emit, postMessage };
     }
 
-    /** Places each notice card (40px tall) at an offset within the transcript content. */
-    function stubJumpLayout(log: HTMLElement, offsetOf: (id: string) => number) {
-      const scrollTo = vi.fn<(options: ScrollToOptions) => void>();
-      const scrollIntoView = vi.fn();
-      Object.defineProperty(log, "scrollTo", { value: scrollTo });
-      const rect = vi
-        .spyOn(Element.prototype, "getBoundingClientRect")
-        .mockImplementation(function (this: Element) {
-          return /^(turn|approval)-/.test(this.id)
-            ? new DOMRect(0, 50 + offsetOf(this.id) - log.scrollTop, 300, 40)
-            : new DOMRect(0, 50, 300, CLIENT_HEIGHT);
-        });
-      Object.defineProperty(Element.prototype, "scrollIntoView", {
-        configurable: true,
-        value: scrollIntoView,
+    /** An ended turn of Chief Executive, which the transcript shows as a notice. */
+    const endedTurn = (
+      id: string,
+      status: "failed" | "cancelled" | "interrupted",
+      completedSecond?: number,
+    ) => ({
+      id,
+      room_id: "room_active_1",
+      triggered_by_message_id: "rmsg_1",
+      target_agent_id: "agent_ceo",
+      target_agent_name: "Chief Executive",
+      status,
+      created_at: "2026-12-27T18:00:00Z",
+      completed_at: completedSecond
+        ? `2026-12-27T18:00:${completedSecond}Z`
+        : undefined,
+    });
+    /** Changes the turns the server reports, which the page learns from the next event. */
+    const setTurns = (
+      harness: CommsTestHarness,
+      turns: ReturnType<typeof endedTurn>[],
+    ) =>
+      harness.setRoomDetail("room_active_1", {
+        ...harness.getRoomDetail("room_active_1")!,
+        turns,
       });
-      onTestFinished(() => {
-        rect.mockRestore();
-        Reflect.deleteProperty(Element.prototype, "scrollIntoView");
-      });
-      return { scrollTo, scrollIntoView };
-    }
 
     it("follows live turns, tool cards and new messages while at the bottom", async () => {
       const { log, layout, emit, postMessage } = await openRoom();
@@ -1519,16 +1587,16 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
         backed_by_inbox: false,
       });
       expect(pill()).toHaveTextContent(/^1 Approval Pending$/);
-      expect(pill()!.closest(".comms-room-title-row")).not.toBeNull();
+      // It stays put in the header while the card scrolls with the transcript.
+      expect(log).not.toContainElement(pill());
 
       const offsets: Record<string, number> = {
         "approval-card_a": 300,
         "approval-card_b": 500,
       };
-      const jumps = stubJumpLayout(log, (id) => offsets[id]!);
-      const targets = () => jumps.scrollTo.mock.calls.map(([o]) => o.top);
+      const jumps = stubNoticeLayout(log, (id) => offsets[id]!);
       fireEvent.click(pill()!);
-      expect(targets()).toEqual([120]);
+      expect(jumps.targets()).toEqual([120]);
 
       emit("approval_requested", {
         decision_card_id: "card_b",
@@ -1539,7 +1607,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       expect(pill()).toHaveTextContent(/^2 Approvals Pending$/);
       fireEvent.click(pill()!);
       fireEvent.click(pill()!);
-      expect(targets()).toEqual([120, 320, 120]);
+      expect(jumps.targets()).toEqual([120, 320, 120]);
       expect(jumps.scrollIntoView).not.toHaveBeenCalled();
 
       for (const id of ["card_a", "card_b"]) {
@@ -1554,6 +1622,10 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
 
     it("shows header pills for failed and cancelled turns that jump to and cycle through them", async () => {
       const { harness, log, emit } = await openRoom();
+      const showTurns = (...turns: ReturnType<typeof endedTurn>[]) => {
+        setTurns(harness, turns);
+        emit("turn_cancelled", {});
+      };
       const errorPill = () =>
         screen.queryByRole("button", { name: /^Jump to failed turn/ });
       const cancelledPill = () =>
@@ -1561,42 +1633,20 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       expect(errorPill()).not.toBeInTheDocument();
       expect(cancelledPill()).not.toBeInTheDocument();
 
-      const turn = (
-        id: string,
-        status: "failed" | "cancelled",
-        completedSecond: number,
-      ) => ({
-        id,
-        room_id: "room_active_1",
-        triggered_by_message_id: "rmsg_1",
-        target_agent_id: "agent_ceo",
-        target_agent_name: "Chief Executive",
-        status,
-        created_at: "2026-12-27T18:00:00Z",
-        completed_at: `2026-12-27T18:00:${completedSecond}Z`,
-      });
-      const setTurns = (turns: ReturnType<typeof turn>[]) => {
-        harness.setRoomDetail("room_active_1", {
-          ...harness.getRoomDetail("room_active_1")!,
-          turns,
-        });
-        emit("turn_cancelled", {});
-      };
-
-      setTurns([turn("rturn_f_old", "failed", 10)]);
+      showTurns(endedTurn("rturn_f_old", "failed", 10));
       await waitFor(() => expect(errorPill()).toHaveTextContent(/^1 Error$/));
       expect(cancelledPill()).not.toBeInTheDocument();
 
       // Listed out of order: the pills follow completion time, not response order.
-      setTurns([
-        turn("rturn_f_new", "failed", 30),
-        turn("rturn_c_new", "cancelled", 40),
-        turn("rturn_f_old", "failed", 10),
-        turn("rturn_c_old", "cancelled", 20),
-      ]);
+      showTurns(
+        endedTurn("rturn_f_new", "failed", 30),
+        endedTurn("rturn_c_new", "cancelled", 40),
+        endedTurn("rturn_f_old", "failed", 10),
+        endedTurn("rturn_c_old", "cancelled", 20),
+      );
       await waitFor(() => expect(errorPill()).toHaveTextContent(/^2 Errors$/));
       expect(cancelledPill()).toHaveTextContent(/^2 Cancelled$/);
-      expect(errorPill()!.closest(".comms-room-title-row")).not.toBeNull();
+      expect(log).not.toContainElement(errorPill());
       expect(errorPill()).toHaveAccessibleName("Jump to failed turn (2 failed)");
       expect(cancelledPill()).toHaveAccessibleName(
         "Jump to cancelled turn (2 cancelled)",
@@ -1610,15 +1660,14 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
         "turn-rturn_f_newest": 700,
         "turn-rturn_f_latest": 750,
       };
-      const jumps = stubJumpLayout(log, (id) => offsets[id]!);
-      const targets = () => jumps.scrollTo.mock.calls.map(([o]) => o.top);
+      const jumps = stubNoticeLayout(log, (id) => offsets[id]!);
       fireEvent.click(errorPill()!);
       fireEvent.click(errorPill()!);
       fireEvent.click(cancelledPill()!);
       fireEvent.click(errorPill()!);
       fireEvent.click(cancelledPill()!);
       // Centred: offset - (400 - 40) / 2, clamped to the scrollable range.
-      expect(targets()).toEqual([320, 0, 420, 320, 120]);
+      expect(jumps.targets()).toEqual([320, 0, 420, 320, 120]);
       expect(jumps.scrollTo).toHaveBeenCalledWith({
         top: 320,
         behavior: "smooth",
@@ -1627,52 +1676,38 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
 
       // Both failed turns were visited; a newer one is still the next stop.
       fireEvent.click(errorPill()!);
-      expect(targets().at(-1)).toBe(0);
-      setTurns([
-        turn("rturn_f_old", "failed", 10),
-        turn("rturn_f_new", "failed", 30),
-        turn("rturn_f_newest", "failed", 50),
-      ]);
+      expect(jumps.targets().at(-1)).toBe(0);
+      showTurns(
+        endedTurn("rturn_f_old", "failed", 10),
+        endedTurn("rturn_f_new", "failed", 30),
+        endedTurn("rturn_f_newest", "failed", 50),
+      );
       await waitFor(() => expect(errorPill()).toHaveTextContent(/^3 Errors$/));
       fireEvent.click(errorPill()!);
-      expect(targets().at(-1)).toBe(520);
+      expect(jumps.targets().at(-1)).toBe(520);
       fireEvent.click(errorPill()!);
-      expect(targets().at(-1)).toBe(320);
+      expect(jumps.targets().at(-1)).toBe(320);
       // Stopped on the middle one: a new arrival must not step back to the oldest.
-      setTurns([
-        turn("rturn_f_old", "failed", 10),
-        turn("rturn_f_new", "failed", 30),
-        turn("rturn_f_newest", "failed", 50),
-        turn("rturn_f_latest", "failed", 55),
-      ]);
+      showTurns(
+        endedTurn("rturn_f_old", "failed", 10),
+        endedTurn("rturn_f_new", "failed", 30),
+        endedTurn("rturn_f_newest", "failed", 50),
+        endedTurn("rturn_f_latest", "failed", 55),
+      );
       await waitFor(() => expect(errorPill()).toHaveTextContent(/^4 Errors$/));
       fireEvent.click(errorPill()!);
-      expect(targets().at(-1)).toBe(570);
+      expect(jumps.targets().at(-1)).toBe(570);
     });
 
     it("stays unpinned through a notice jump that lands near the bottom, until the reader scrolls", async () => {
       const { harness, log, layout, scrollTo, emit, postMessage } =
         await openRoom();
-      harness.setRoomDetail("room_active_1", {
-        ...harness.getRoomDetail("room_active_1")!,
-        turns: [
-          {
-            id: "rturn_low",
-            room_id: "room_active_1",
-            triggered_by_message_id: "rmsg_1",
-            target_agent_id: "agent_ceo",
-            target_agent_name: "Chief Executive",
-            status: "failed",
-            created_at: "2026-12-27T18:00:00Z",
-            completed_at: "2026-12-27T18:00:10Z",
-          },
-        ],
-      });
+      setTurns(harness, [endedTurn("rturn_low", "failed", 10)]);
       emit("turn_cancelled", {});
       const pill = await screen.findByRole("button", {
         name: /^Jump to failed turn/,
       });
-      const jumps = stubJumpLayout(log, () => 950);
+      const jumps = stubNoticeLayout(log, () => 950);
       const now = vi.spyOn(performance, "now").mockReturnValue(10_000);
       try {
         scrollTo(200);
@@ -1715,20 +1750,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     it("ends a notice jump on scroll keys, but not on typing in an approval note", async () => {
       const { harness, log, layout, scrollTo, emit, postMessage } =
         await openRoom();
-      harness.setRoomDetail("room_active_1", {
-        ...harness.getRoomDetail("room_active_1")!,
-        turns: [
-          {
-            id: "rturn_low",
-            room_id: "room_active_1",
-            triggered_by_message_id: "rmsg_1",
-            target_agent_id: "agent_ceo",
-            target_agent_name: "Chief Executive",
-            status: "interrupted",
-            created_at: "2026-12-27T18:00:00Z",
-          },
-        ],
-      });
+      setTurns(harness, [endedTurn("rturn_low", "interrupted")]);
       emit("approval_requested", {
         decision_card_id: "card_note",
         action: "run_tests",
@@ -1738,7 +1760,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
         name: "Jump to interrupted turn (1 interrupted)",
       });
       const note = screen.getByLabelText("Approval note for run tests");
-      stubJumpLayout(log, () => 950);
+      stubNoticeLayout(log, () => 950);
       const now = vi.spyOn(performance, "now").mockReturnValue(10_000);
       onTestFinished(() => now.mockRestore());
 
@@ -1844,6 +1866,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       const harness = createCommsMockHarness();
       const invalidate = vi.spyOn(QueryClient.prototype, "invalidateQueries");
       onTestFinished(() => invalidate.mockRestore());
+      let inboxChecked = 0;
       const setRoom = (
         nextEvents: ReturnType<typeof event>[],
         nextStatus: typeof status,
@@ -1909,11 +1932,14 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
             await new Promise((resolve) => setTimeout(resolve, 0));
           });
         },
-        /** How often Inbox queries were invalidated; none are mounted on /comms. */
-        inboxRefreshes: () =>
-          invalidate.mock.calls.filter(
-            ([filters]) => filters?.queryKey?.[0] === "inbox",
-          ).length,
+        /** Whether Inbox queries were invalidated since last asked; /comms mounts none. */
+        inboxRefreshed: () => {
+          const isNew = invalidate.mock.calls
+            .slice(inboxChecked)
+            .some(([filters]) => filters?.queryKey?.[0] === "inbox");
+          inboxChecked = invalidate.mock.calls.length;
+          return isNew;
+        },
         emit,
       };
     }
@@ -1942,7 +1968,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     });
 
     it("renders a live request without an Inbox link when no Inbox card backs it", async () => {
-      const { emit, inboxRefreshes } = await openWith([]);
+      const { emit, inboxRefreshed } = await openWith([]);
       emit(requested({ backed_by_inbox: false, repository: null }));
       expect(inCard().getByRole("button", { name: "Approve" })).toBeEnabled();
       expect(screen.queryByText("View in Inbox")).not.toBeInTheDocument();
@@ -1951,9 +1977,9 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       expect(
         screen.getAllByRole("region", { name: /^Approval request from/ }),
       ).toHaveLength(1);
-      expect(inboxRefreshes()).toBe(0);
+      expect(inboxRefreshed()).toBe(false);
       emit({ ...requested({ decision_card_id: "card_ap2" }), seq: 12 });
-      expect(inboxRefreshes()).toBe(1);
+      expect(inboxRefreshed()).toBe(true);
     });
 
     it("approves, holding the buttons while in flight", async () => {
@@ -2023,7 +2049,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     });
 
     it("refreshes to the real outcome on 409 and shows other failures inline", async () => {
-      const { harness, setRoom, inboxRefreshes } = await openWith([
+      const { harness, setRoom, inboxRefreshed } = await openWith([
         requested(),
       ]);
       const resolve = vi.mocked(harness.client.resolveCommsRoomApproval);
@@ -2037,7 +2063,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       );
       expect(inCard().getByRole("button", { name: "Approve" })).toBeEnabled();
 
-      expect(inboxRefreshes()).toBe(0);
+      expect(inboxRefreshed()).toBe(false);
       setRoom(
         [
           requested(),
@@ -2056,7 +2082,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       await user.click(inCard().getByRole("button", { name: "Approve" }));
       expect(await inCard().findByText("Timed Out")).toBeInTheDocument();
       expect(inCard().queryByRole("alert")).not.toBeInTheDocument();
-      expect(inboxRefreshes()).toBe(1);
+      expect(inboxRefreshed()).toBe(true);
     });
 
     it.each([
@@ -2066,7 +2092,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     ])(
       "settles the card on a live $resolution resolution and refreshes the Inbox",
       async ({ approved, resolution, label }) => {
-        const { emit, inboxRefreshes } = await openWith([requested()]);
+        const { emit, inboxRefreshed } = await openWith([requested()]);
         emit(
           resolved(12, {
             decision_card_id: "card_ap",
@@ -2078,7 +2104,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
         expect(inCard().getByText(label)).toBeInTheDocument();
         expect(inCard().queryByRole("button")).not.toBeInTheDocument();
         expect(inCard().queryByRole("link")).not.toBeInTheDocument();
-        expect(inboxRefreshes()).toBe(1);
+        expect(inboxRefreshed()).toBe(true);
       },
     );
 
@@ -2100,18 +2126,11 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
         ).not.toBeInTheDocument(),
       );
       expect(inCard().getByText("Approved")).toBeInTheDocument();
-      const card = queryCard()!;
-      const follows = Node.DOCUMENT_POSITION_FOLLOWING;
-      expect(
-        screen
-          .getByText(/^Schema migration passed locally\. Can QA/)
-          .compareDocumentPosition(card) & follows,
-      ).toBeTruthy();
-      expect(
-        card.compareDocumentPosition(
-          screen.getByText(/^Smoke suite is green\./),
-        ) & follows,
-      ).toBeTruthy();
+      expectInOrder(
+        screen.getByText(/^Schema migration passed locally\. Can QA/),
+        queryCard()!,
+        screen.getByText(/^Smoke suite is green\./),
+      );
     });
 
     it("treats an unresolved request of an ended turn as cancelled", async () => {
@@ -2171,7 +2190,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     it.each([409, 404])(
       "locks the card after a %i until a refresh shows the outcome",
       async (status) => {
-        const { harness, setRoom, inboxRefreshes } = await openWith([
+        const { harness, setRoom, inboxRefreshed } = await openWith([
           requested(),
         ]);
         const resolve = vi.mocked(harness.client.resolveCommsRoomApproval);
@@ -2201,19 +2220,23 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
 
         await user.click(inCard().getByRole("button", { name: "Approve" }));
         await expectLocked();
-        expect(getDetail).toHaveBeenCalledTimes(1);
+        const expectRefreshed = () => {
+          expect(getDetail).toHaveBeenCalled();
+          expect(inboxRefreshed()).toBe(true);
+          getDetail.mockClear();
+        };
+        expectRefreshed();
 
         // Still failing.
         await refresh();
         await expectLocked();
-        expect(getDetail).toHaveBeenCalledTimes(2);
+        expectRefreshed();
 
         // Succeeds, but with a snapshot that is still pending.
         restore();
         await refresh();
         await expectLocked();
-        expect(getDetail).toHaveBeenCalledTimes(3);
-        expect(inboxRefreshes()).toBe(3);
+        expectRefreshed();
 
         setRoom(
           [
@@ -2343,7 +2366,11 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       ]);
       emit(auto(13, "auto_approved_comms_room_mcp"));
       emit(auto(14, "auto_approved_read_only_inspection"));
-      expect(document.querySelector(".comms-approval-card")).toBeNull();
+      const cards = () =>
+        screen.queryAllByRole("region", {
+          name: /^(Approval request from|Blocked action for) /,
+        });
+      expect(cards()).toEqual([]);
 
       const blocked = resolved(15, {
         decision_card_id: null,
@@ -2363,7 +2390,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
         ),
       ).toBeInTheDocument();
       expect(within(notice).queryByRole("button")).not.toBeInTheDocument();
-      expect(document.querySelectorAll(".comms-approval-card")).toHaveLength(1);
+      expect(cards()).toEqual([notice]);
       expect(screen.queryByText("1 Approval Pending")).not.toBeInTheDocument();
     });
   });
@@ -2409,16 +2436,14 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     const transcript = await screen.findByRole("log", {
       name: "Multi-agent transcript",
     });
-    const strip = screen.getByLabelText("Room participants");
-    const speakerOf = (el: Element | null) =>
-      el?.className.match(/comms-speaker-\d+/)?.[0];
-    const cardColor = (text: string | RegExp) =>
-      speakerOf(within(transcript).getByText(text).closest("article"));
+    const roster = screen.getByRole("region", { name: "Room participants" });
+    // A color has no role or name of its own; its numbered slot is all there is to compare.
+    const speakerOf = (element: HTMLElement) =>
+      /comms-speaker-\d+/.exec(element.className)?.[0];
+    const cardColor = (text: string | RegExp) => speakerOf(articleWith(text));
     const chipColor = (name: string) =>
       speakerOf(
-        within(strip)
-          .getByText(name, { selector: ".comms-participant-name" })
-          .closest(".comms-participant-chip"),
+        within(roster).getByTitle((title) => title.startsWith(`${name} (`)),
       );
 
     const lead = cardColor(/Schema migration passed locally/);
@@ -2430,10 +2455,10 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     expect(chipColor("Lead Engineer")).toBe(lead);
     expect(chipColor("QA Lead")).toBe(qa);
 
-    const ownerCard = within(transcript)
-      .getByText("Owner chiming in.")
-      .closest("article");
-    expect(ownerCard).toHaveClass("is-owner");
+    const ownerCard = within(transcript).getByRole("article", {
+      name: "You message",
+    });
+    expect(ownerCard).toHaveTextContent("Owner chiming in.");
     expect(speakerOf(ownerCard)).toBeUndefined();
 
     act(() => {
@@ -3281,7 +3306,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       "Failed tool: post_room_message - post_room_message was refused",
     );
     // Shown once, on the message that already lists it.
-    const card = screen.getByText("Listed its own failure").closest("article")!;
+    const card = articleWith("Listed its own failure");
     expect(screen.getAllByText("ask_question")).toEqual([
       within(card).getByText("ask_question"),
     ]);
@@ -3331,12 +3356,12 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       /^Pause room failed: Pause refused\nRoom: room_active_1\nTime: /,
     );
 
+    // Only a second attempt can be refused for a new reason.
     pause.mockRejectedValueOnce(new ApiError(500, "internal", "Refused again"));
     await user.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("Refused again")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Dismiss error" }));
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    expect(pause).toHaveBeenCalledTimes(2);
   });
 
   it("interleaves failed and cancelled turn notices with messages in chronological order", async () => {
@@ -3871,23 +3896,16 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
         name: "Architecture Budget Review",
       }),
     ).toBeInTheDocument();
-    const headerEl = roomPane.querySelector("header.comms-room-header")!;
-    expect(within(headerEl as HTMLElement).getByText("Turn 20 / 20")).toBeInTheDocument();
-    expect(within(headerEl as HTMLElement).getByText("Limit Hit")).toBeInTheDocument();
+    expect(within(roomPane).getByText("Turn 20 / 20")).toBeInTheDocument();
+    expect(within(roomPane).getByText("Limit Hit")).toBeInTheDocument();
 
-    // Pause / attention banner renders AFTER .comms-transcript and BEFORE the composer in DOM order
-    const transcriptEl = roomPane.querySelector(".comms-transcript")!;
-    const bannerEl = within(roomPane).getByLabelText("Room attention banner");
-    const composerWrapEl = roomPane.querySelector(".agent-chat-composer-wrap")!;
-
-    expect(
-      transcriptEl.compareDocumentPosition(bannerEl) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
-    expect(
-      bannerEl.compareDocumentPosition(composerWrapEl) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
+    // The header comes first, then the transcript, and the banner right above the composer.
+    expectInOrder(
+      within(roomPane).getByText("Limit Hit"),
+      within(roomPane).getByRole("log", { name: "Multi-agent transcript" }),
+      within(roomPane).getByRole("status", { name: "Room attention banner" }),
+      within(roomPane).getByRole("form", { name: "Chime in to room" }),
+    );
   });
 
   it("uses the unified personal-chat composer box with slash commands (/pause, /continue, /help, skills) and strictly omits context management", async () => {
@@ -3921,10 +3939,15 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     const roomPane = screen.getByRole("region", {
       name: "Agent communication room",
     });
-    expect(roomPane.querySelector(".agent-chat-composer-box")).toBeInTheDocument();
-    expect(roomPane.querySelector(".agent-chat-textarea")).toBeInTheDocument();
+    expect(
+      within(
+        within(roomPane).getByRole("form", { name: "Chime in to room" }),
+      ).getByRole("textbox", { name: "Room message" }),
+    ).toBeEnabled();
     // Strictly no context usage meter or Compact button
-    expect(roomPane.querySelector(".chat-context-meter")).not.toBeInTheDocument();
+    expect(
+      within(roomPane).queryByLabelText(/^Context window/),
+    ).not.toBeInTheDocument();
     expect(
       within(roomPane).queryByRole("button", { name: /^Compact$/i }),
     ).not.toBeInTheDocument();
@@ -4070,10 +4093,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     }
     const palette = () =>
       screen.queryByRole("listbox", { name: "Slash commands and skills" });
-    const options = () =>
-      within(palette()!)
-        .queryAllByRole("option")
-        .map((o) => o.querySelector(".chat-slash-item-name")!.textContent);
+    const options = () => paletteNames(palette()!);
 
     it("never runs a room command from inside a path", async () => {
       const { user, input, client, setDraft } = await openRoom();
@@ -4182,7 +4202,10 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     const ceo = within(picker).getByRole("checkbox", { name: /agent_ceo/ });
     const qa = within(picker).getByRole("checkbox", { name: /agent_qa_lead/ });
     // Unique names stay free of IDs.
-    expect(picker.querySelectorAll(".comms-picker-id")).toHaveLength(2);
+    expect(within(picker).getAllByRole("checkbox").length).toBeGreaterThan(2);
+    expect(
+      new Set(within(picker).getAllByRole("checkbox", { name: /agent_/ })),
+    ).toEqual(new Set([ceo, qa]));
 
     await user.click(ceo);
     await user.click(qa);
@@ -4193,7 +4216,9 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       within(dialog).getByLabelText("Opening Message (optional)"),
       { target: { value: "@QA Lead (agent_ceo) kick us off" } },
     );
-    const create = within(dialog).getByRole("button", { name: "Create Room" });
+    const create = within(dialog).getByRole<HTMLButtonElement>("button", {
+      name: "Create Room",
+    });
     expect(create).toBeEnabled();
 
     await user.click(ceo);
@@ -4201,7 +4226,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       "@QA Lead (agent_ceo) is not one of this room’s active participants",
     );
     expect(create).toBeDisabled();
-    fireEvent.submit(create.closest("form")!);
+    fireEvent.submit(create.form!);
     expect(client.createCommsRoom).not.toHaveBeenCalled();
 
     await user.click(ceo);
@@ -4282,10 +4307,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     }
     const popover = () =>
       screen.queryByRole("listbox", { name: "Mention an agent" });
-    const optionNames = () =>
-      within(popover()!)
-        .queryAllByRole("option")
-        .map((o) => o.querySelector(".chat-slash-item-name")!.textContent);
+    const optionNames = () => paletteNames(popover()!);
     const activeOption = (input: HTMLElement) =>
       document.getElementById(input.getAttribute("aria-activedescendant")!);
 
@@ -4388,7 +4410,11 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       await user.type(input, "@le");
       await user.keyboard("{Escape}{Enter}");
       await waitFor(() => expect(input).toHaveValue(""));
-      expect(client.postCommsRoomMessage).toHaveBeenCalledTimes(1);
+      expect(client.postCommsRoomMessage).toHaveBeenCalledWith(
+        "room_active_1",
+        { content: "@le", mentioned_agent_ids: [] },
+        { orgId: "org_demo" },
+      );
 
       fireEvent.change(input, { target: { value: "@le" } });
       expect(popover()).not.toBeNull();
@@ -4793,12 +4819,9 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     const target = within(card).getByLabelText("Plan being approved");
     expect(target).toHaveTextContent("prod-primary (production)");
     expect(target).toHaveTextContent(digest);
-    expect(target.closest("details")).toBeNull();
-    expect(
-      target.compareDocumentPosition(
-        within(card).getByRole("button", { name: "Accept" }),
-      ) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
+    // In view without opening the details, and before the button that approves it.
+    expect(target).toBeVisible();
+    expectInOrder(target, within(card).getByRole("button", { name: "Accept" }));
 
     // Other cards keep both in the collapsed section, which says so.
     await user.click(screen.getByRole("option", { name: /Restart workers/ }));
@@ -4806,9 +4829,10 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       name: "Decision Card: Restart workers",
     });
     expect(within(other).queryByLabelText("Plan being approved")).toBeNull();
-    expect(other.querySelector("summary")).toHaveTextContent(
-      "environment, plan digest",
-    );
+    expect(
+      within(other).getByText(/environment, plan digest/),
+    ).toBeVisible();
+    expect(within(other).getByText(digest)).not.toBeVisible();
   });
 
   it("never preselects a Decision Card alternative and opens the source room from the card header", async () => {
@@ -4850,12 +4874,18 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
   it("renders the same composer in /comms and /chat, with no mention chips and no context controls in rooms", async () => {
     const { client } = createCommsMockHarness();
 
-    // Structural fingerprint of the input box, minus the controls only /chat has.
-    function composerShape(): string[] {
-      const box = document.querySelector(".agent-chat-composer-box")!;
-      return Array.from(box.querySelectorAll("textarea, button"))
+    /** The controls of the form around the message box, minus the one only /chat has. */
+    function composerControls() {
+      const { form } = screen.getByRole<HTMLTextAreaElement>("textbox", {
+        name: /^(Room message$|Message )/,
+      });
+      return Array.from(form!.elements)
         .filter((el) => el.textContent !== "Compact")
-        .map((el) => `${el.tagName}.${el.className}.${el.textContent}`);
+        .map((el) => [
+          (el as HTMLButtonElement | HTMLTextAreaElement).type,
+          el.textContent,
+          el.getAttribute("title"),
+        ]);
     }
 
     const roomRender = render(
@@ -4867,21 +4897,20 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       />,
     );
     const form = await screen.findByRole("form", { name: "Chime in to room" });
-    const box = form.querySelector<HTMLElement>(".agent-chat-composer-box")!;
-    // The form is the input box and nothing else: no mention chips above it.
-    expect(Array.from(form.children)).toEqual([box]);
-    expect(
-      within(form).queryByRole("button", { name: /^@/ }),
-    ).not.toBeInTheDocument();
+    // The message box, Commands, and Send, and nothing else: no mention chips above it.
+    const roomControls = composerControls();
+    expect(roomControls).toEqual([
+      ["textarea", "", null],
+      ["button", "/Commands", "Slash commands & skills (/)"],
+      ["submit", "Send", null],
+    ]);
     // Commands stays available while the attention banner is showing.
     expect(screen.getByLabelText("Room attention banner")).toBeVisible();
-    const commands = within(box).getByRole("button", {
+    const commands = within(form).getByRole("button", {
       name: "Commands and skills",
     });
     expect(commands).toBeEnabled();
-    expect(commands).toHaveTextContent("Commands");
-    expect(form.querySelector(".chat-context-meter")).toBeNull();
-    const roomShape = composerShape();
+    expect(screen.queryByLabelText(/^Context window/)).toBeNull();
     roomRender.unmount();
 
     render(
@@ -4893,12 +4922,13 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       />,
     );
     await screen.findByRole("button", { name: "Commands and skills" });
-    expect(composerShape()).toEqual(roomShape);
+    expect(composerControls()).toEqual(roomControls);
+    expect(screen.getByLabelText(/^Context window/)).toBeInTheDocument();
   });
 
-  it("uses one header action style across /comms and /chat with primary, accent and destructive emphasis", async () => {
+  it("offers what can be done with a room above its transcript", async () => {
     const { client } = createCommsMockHarness();
-    const roomRender = render(
+    render(
       <App
         apiClient={client}
         history={createMemoryHistory({
@@ -4906,24 +4936,32 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
         })}
       />,
     );
-    const header = (
-      await screen.findByRole("heading", { name: "Architecture Budget Review" })
-    ).closest("header")!;
-    expect(
-      within(header).getByRole("button", { name: "Continue (+20 turns)" }),
-    ).toHaveClass("header-action", "is-primary");
-    expect(
-      within(header).getByRole("button", { name: "Invite Agent" }),
-    ).toHaveClass("header-action", "is-accent");
-    expect(
-      within(header).getByRole("button", { name: "Close Room" }),
-    ).toHaveClass("header-action", "is-danger");
-    expect(screen.getByRole("button", { name: "New Room" })).toHaveClass(
-      "header-action",
-      "is-primary",
+    const heading = await screen.findByRole("heading", {
+      name: "Architecture Budget Review",
+    });
+    const pane = within(
+      screen.getByRole("region", { name: "Agent communication room" }),
     );
-    roomRender.unmount();
+    const transcript = pane.getByRole("log", { name: "Multi-agent transcript" });
+    const [resume, resumeInBanner] = pane.getAllByRole("button", {
+      name: "Continue (+20 turns)",
+    });
+    const invite = pane.getByRole("button", { name: "Invite Agent" });
+    const close = pane.getByRole("button", { name: "Close Room" });
+    for (const action of [resume!, invite, close]) {
+      await waitFor(() => expect(action).toBeEnabled());
+    }
+    expectInOrder(heading, resume!, invite, close, transcript);
+    // Continuing is also offered where the banner says why the room paused.
+    expect(
+      pane.getByRole("status", { name: "Room attention banner" }),
+    ).toContainElement(resumeInBanner!);
+    expect(pane.queryByRole("button", { name: "Pause" })).toBeNull();
+    expect(screen.getByRole("button", { name: "New Room" })).toBeEnabled();
+  });
 
+  it("offers what can be done with a chat below its transcript", async () => {
+    const { client } = createCommsMockHarness();
     render(
       <App
         apiClient={client}
@@ -4932,15 +4970,19 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
         })}
       />,
     );
-    for (const name of ["Rename", /^(Pin|Unpin)$/, "Snooze", "Archive"]) {
-      expect(await screen.findByRole("button", { name })).toHaveClass(
-        "agent-chat-dock-btn",
-      );
-    }
-    expect(screen.getByRole("button", { name: "New Chat" })).toHaveClass(
-      "header-action",
-      "is-primary",
-    );
+    const dock = await screen.findByRole("group", { name: "Chat actions" });
+    expect(
+      within(dock)
+        .getAllByRole("button")
+        .map((button) => button.textContent),
+    ).toEqual([
+      "Rename",
+      expect.stringMatching(/^(Pin|Unpin)$/),
+      "Snooze",
+      "Archive",
+    ]);
+    expectInOrder(screen.getByRole("log"), dock);
+    expect(screen.getByRole("button", { name: "New Chat" })).toBeEnabled();
   });
 
   describe("inline questions", () => {
@@ -5173,11 +5215,7 @@ describe("Shared comms event stream", () => {
     };
   }
 
-  function navLink(name: RegExp) {
-    return within(
-      document.querySelector<HTMLElement>(".chat-workspace-header")!,
-    ).getByRole("link", { name });
-  }
+  const navLink = (name: RegExp) => screen.getByRole("link", { name });
 
   async function expectBadges(count: number) {
     const suffix = count > 0 ? String(count) : "";

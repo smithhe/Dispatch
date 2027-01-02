@@ -149,10 +149,11 @@ function renderInbox(
 const viewer = (id: string) =>
   screen.findByRole("region", { name: `Decision Card: Title ${id}` });
 const tab = (name: RegExp) => screen.getByRole("tab", { name });
+/** The title of each queued card, in order. `makeCard` names them `Title <id>`. */
 const queueTitles = () =>
   within(screen.getByRole("listbox", { name: "Decision cards queue" }))
     .getAllByRole("option")
-    .map((o) => o.querySelector(".inbox-queue-title")!.textContent);
+    .map((option) => within(option).getByText(/^Title \w+$/).textContent);
 
 describe("InboxView resolving cards", () => {
   it.each([
@@ -246,7 +247,8 @@ describe("InboxView resolving cards", () => {
     expect(banner).not.toHaveTextContent(
       "Your answer was sent back to the room.",
     );
-    expect(banner).not.toHaveClass("success-banner");
+    // The decision itself went through, so this is a notice and not an error.
+    expect(screen.queryByRole("alert")).toBeNull();
     await user.click(within(banner).getByRole("button", { name: "Open room" }));
     await screen.findByText("Comms page");
     expect(history.location.search).toContain("room_1");
@@ -265,7 +267,7 @@ describe("InboxView resolving cards", () => {
     const banner = await screen.findByRole("status");
     expect(banner).toHaveTextContent("Your answer was sent back to the room.");
     expect(banner).not.toHaveTextContent("could not be delivered");
-    expect(banner).toHaveClass("success-banner");
+    expect(screen.queryByRole("alert")).toBeNull();
     expect(
       within(banner).getByRole("button", { name: "Open room" }),
     ).toBeInTheDocument();
@@ -480,22 +482,25 @@ describe("InboxView decision packets", () => {
       }),
     ]);
     const card = await viewer("a");
-    const asked = card.querySelector<HTMLElement>(".decision-asked")!;
-    expect(within(asked).getByText("Please confirm:").tagName).toBe("P");
-    expect(asked.querySelectorAll("ol > li")).toHaveLength(3);
-    expect(within(asked).getByText("Scope").tagName).toBe("STRONG");
-    expect(within(asked).getByText("copy").tagName).toBe("CODE");
+    const [asked, summary] = within(card).getAllByRole("list");
+    expect(within(card).getByText("Please confirm:").tagName).toBe("P");
+    expect(asked!.tagName).toBe("OL");
+    expect(within(asked!).getAllByRole("listitem")).toHaveLength(3);
+    expect(within(asked!).getByText("Scope").tagName).toBe("STRONG");
+    expect(within(asked!).getByText("copy").tagName).toBe("CODE");
 
-    const summary = card.querySelector<HTMLElement>(".decision-summary")!;
-    expect(summary.querySelectorAll("ul > li")).toHaveLength(2);
-    expect(within(summary).getByText("Cost").tagName).toBe("STRONG");
+    expect(within(card).getByText("Two limits apply:").tagName).toBe("P");
+    expect(summary!.tagName).toBe("UL");
+    expect(within(summary!).getAllByRole("listitem")).toHaveLength(2);
+    expect(within(summary!).getByText("Cost").tagName).toBe("STRONG");
   });
 
   it("keeps the author's numbering when a list resumes after a paragraph", async () => {
     renderInbox([
       makeCard("a", { why_you: "1. Scope\n\nSee the note.\n\n2. Budget" }),
     ]);
-    const lists = (await viewer("a")).querySelectorAll("ol");
+    const lists = within(await viewer("a")).getAllByRole("list");
+    expect(lists.map((list) => list.tagName)).toEqual(["OL", "OL"]);
     expect(lists[1]).toHaveAttribute("start", "2");
   });
 });
