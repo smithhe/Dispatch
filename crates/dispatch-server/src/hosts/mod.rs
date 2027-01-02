@@ -173,6 +173,12 @@ pub struct LinkHostRequest {
     pub installed_runtimes: InstalledRuntimesSummary,
 }
 
+impl zeroize::Zeroize for LinkHostRequest {
+    fn zeroize(&mut self) {
+        self.token.zeroize();
+    }
+}
+
 impl fmt::Debug for LinkHostRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LinkHostRequest")

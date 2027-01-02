@@ -155,15 +155,46 @@ fn collect_ai_extra_secrets(config: &ServerConfig) -> Vec<String> {
 }
 
 impl AppState {
-    /// Serve until signalled, allowing streams and upgraded sockets a bounded time to close
-    /// before stopping the runtimes they depend on.
+    fn begin_shutdown(&self) {
+        self.shutdown_tx.send_replace(true);
+        // Losing a host completes its running RPCs and wakes the queues. Stop workers
+        // claiming their successors before those RPCs fail.
+        self.comms_runtime.shutdown();
+        self.chat_runtime.shutdown();
+        self.hosts.registry().disconnect_all();
+    }
+
+    /// Stop new work on signal and allow existing HTTP requests and upgraded sockets to drain.
     pub async fn serve_with_shutdown(
         self,
         listener: TcpListener,
         signal: impl Future<Output = ()>,
     ) -> anyhow::Result<()> {
-        let router =
-            build_router(self.clone()).context("failed to initialize Dispatch HTTP router")?;
+        // Axum spawns a task per connection. Dropping the serve future alone would let a
+        // stalled body resume its handler after we tear down the services it depends on.
+        let cancel_http = watch::Sender::new(false);
+        let cancel = cancel_http.clone();
+        let stopping = self.shutdown_tx.clone();
+        let router = build_router(self.clone())
+            .context("failed to initialize Dispatch HTTP router")?
+            .layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let mut cancelled = cancel.subscribe();
+                    let reject = *stopping.borrow();
+                    async move {
+                        use axum::response::IntoResponse;
+                        let unavailable = http::StatusCode::SERVICE_UNAVAILABLE;
+                        if reject {
+                            return unavailable.into_response();
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = cancelled.wait_for(|stop| *stop) => unavailable.into_response(),
+                            response = next.run(request) => response,
+                        }
+                    }
+                },
+            ));
         let mut shutdown = self.shutdown_tx.subscribe();
         let server = axum::serve(listener, router)
             .with_graceful_shutdown(async move {
@@ -172,10 +203,12 @@ impl AppState {
             .into_future();
         tokio::pin!(server);
         let result = tokio::select! {
-            result = &mut server => result,
+            result = &mut server => {
+                self.begin_shutdown();
+                result
+            },
             () = signal => {
-                self.shutdown_tx.send_replace(true);
-                self.hosts.registry().disconnect_all();
+                self.begin_shutdown();
                 let drain = async {
                     server.await?;
                     // Axum detaches WebSocket upgrades. Their receivers stay alive until
@@ -186,14 +219,16 @@ impl AppState {
                 match tokio::time::timeout(Duration::from_secs(5), drain).await {
                     Ok(result) => result,
                     Err(_) => {
-                        tracing::warn!("server drain deadline exceeded, proceeding with runtime shutdown");
+                        tracing::warn!("server drain deadline exceeded, cancelling HTTP handlers");
+                        cancel_http.send_replace(true);
+                        // Only handler futures hold receivers, never response bodies or sockets.
+                        // Give cancellation a bounded chance to drop them before teardown.
+                        let _ = tokio::time::timeout(Duration::from_secs(1), cancel_http.closed()).await;
                         Ok(())
                     }
                 }
             }
         };
-        self.comms_runtime.shutdown();
-        self.chat_runtime.shutdown();
         self.hosts.shutdown_all().await;
         self.providers.shutdown_all().await;
         result.context("dispatch-server terminated with error")

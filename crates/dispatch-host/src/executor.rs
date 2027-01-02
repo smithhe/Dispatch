@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use dispatch_core::{AgentId, ChatSessionId, ChatTurnId, DecisionCardId, OrgId, RuntimeKind};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use dispatch_server::auth::SecretToken;
 use dispatch_server::auth::crypto::generate_public_id;
@@ -85,9 +85,24 @@ const APPROVAL_REGISTER_TIMEOUT: Duration = Duration::from_secs(15);
 const APPROVAL_CANCEL_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_TURN_GRACE_WINDOW: Duration = Duration::from_secs(5);
 
+const INTERRUPT_DELIVERY_TIMEOUT: Duration = Duration::from_secs(15);
+const DISCONNECTED: &str = "Tunnel connection to dispatch-server was lost";
+
+fn disconnected_result() -> HostRpcResult {
+    ResolveProviderError::retryable(HostRpcErrorCode::Unavailable, DISCONNECTED).into_rpc_result()
+}
+
 struct ActiveRemoteTurn {
     registration_id: u64,
-    provider: Arc<dyn HarnessProvider>,
+    conn_id: u64,
+    state: TurnState,
+}
+
+enum TurnState {
+    Starting {
+        interrupt_requested: watch::Sender<bool>,
+    },
+    Running(Arc<dyn HarnessProvider>),
 }
 
 #[derive(Debug)]
@@ -454,6 +469,50 @@ impl HostRuntimeExecutor {
         request: HostRpcRequest,
         outbound_tx: mpsc::Sender<TunnelFrame>,
     ) -> HostRpcResult {
+        let (_conn_closed_tx, conn_closed_rx) = watch::channel(false);
+        self.clone()
+            .prepare_rpc(request, outbound_tx, conn_closed_rx)
+            .await
+    }
+
+    // Called synchronously by the reader, in wire order. A following interrupt can see
+    // the reservation even if its task is scheduled before the TurnStart task.
+    pub(super) fn prepare_rpc(
+        self,
+        request: HostRpcRequest,
+        outbound_tx: mpsc::Sender<TunnelFrame>,
+        conn_closed_rx: watch::Receiver<bool>,
+    ) -> impl Future<Output = HostRpcResult> + Send + 'static {
+        // The tunnel loop advances the epoch between connections, before reconnecting.
+        let conn_id = self.disconnect_epoch.load(Ordering::SeqCst);
+        let reservation = match &request {
+            HostRpcRequest::TurnStart { req }
+                if !*conn_closed_rx.borrow() && !outbound_tx.is_closed() =>
+            {
+                self.reserve_turn(&req.turn_id, conn_id)
+            }
+            _ => None,
+        };
+        async move {
+            if *conn_closed_rx.borrow()
+                || outbound_tx.is_closed()
+                || self.disconnect_epoch.load(Ordering::SeqCst) != conn_id
+            {
+                return disconnected_result();
+            }
+            self.execute_rpc(request, outbound_tx, conn_closed_rx, conn_id, reservation)
+                .await
+        }
+    }
+
+    async fn execute_rpc(
+        &self,
+        request: HostRpcRequest,
+        outbound_tx: mpsc::Sender<TunnelFrame>,
+        conn_closed_rx: watch::Receiver<bool>,
+        conn_id: u64,
+        reservation: Option<ActiveTurnGuard>,
+    ) -> HostRpcResult {
         match request {
             HostRpcRequest::AuthProbe {
                 agent_id,
@@ -500,13 +559,23 @@ impl HostRuntimeExecutor {
                 self.handle_auth_logout(&agent_id, runtime_kind, binary_path)
                     .await
             }
-            HostRpcRequest::TurnStart { req } => self.handle_turn_start(*req, outbound_tx).await,
+            HostRpcRequest::TurnStart { req } => {
+                let Some(guard) = reservation else {
+                    return ResolveProviderError::retryable(
+                        HostRpcErrorCode::Unavailable,
+                        "turn is already registered",
+                    )
+                    .into_rpc_result();
+                };
+                self.handle_turn_start(*req, outbound_tx, conn_closed_rx, conn_id, guard)
+                    .await
+            }
             HostRpcRequest::TurnInterrupt {
                 session_id,
                 turn_id,
                 reason,
             } => {
-                self.handle_turn_interrupt(&session_id, &turn_id, &reason)
+                self.handle_turn_interrupt(conn_id, &session_id, &turn_id, &reason)
                     .await
             }
             HostRpcRequest::TurnSteer {
@@ -514,7 +583,7 @@ impl HostRuntimeExecutor {
                 turn_id,
                 guidance,
             } => {
-                self.handle_turn_steer(&session_id, &turn_id, &guidance)
+                self.handle_turn_steer(conn_id, &session_id, &turn_id, &guidance)
                     .await
             }
             HostRpcRequest::SessionCompact { org_id, session_id } => {
@@ -1443,25 +1512,26 @@ impl HostRuntimeExecutor {
         }
     }
 
-    fn register_turn(
-        &self,
-        turn_id: &ChatTurnId,
-        provider: Arc<dyn HarnessProvider>,
-    ) -> Option<ActiveTurnGuard> {
+    fn reserve_turn(&self, turn_id: &ChatTurnId, conn_id: u64) -> Option<ActiveTurnGuard> {
         let mut map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
         if map.contains_key(turn_id) {
             return None;
         }
         let registration_id = self.next_registration_id.fetch_add(1, Ordering::Relaxed);
+        let (interrupt_requested, interrupt_rx) = watch::channel(false);
         map.insert(
             turn_id.clone(),
             ActiveRemoteTurn {
                 registration_id,
-                provider,
+                conn_id,
+                state: TurnState::Starting {
+                    interrupt_requested,
+                },
             },
         );
         self.active_turn_count.fetch_add(1, Ordering::SeqCst);
         Some(ActiveTurnGuard {
+            interrupt_rx,
             active_turns: Arc::clone(&self.active_turns),
             active_turn_count: Arc::clone(&self.active_turn_count),
             turns_drained_notify: Arc::clone(&self.turns_drained_notify),
@@ -1477,16 +1547,17 @@ impl HostRuntimeExecutor {
         &self,
         req: RemoteTurnStartPayload,
         outbound_tx: mpsc::Sender<TunnelFrame>,
+        conn_closed_rx: watch::Receiver<bool>,
+        conn_id: u64,
+        mut guard: ActiveTurnGuard,
     ) -> HostRpcResult {
-        const DISCONNECTED: &str = "Tunnel connection to dispatch-server was lost";
-        let unavailable = || {
-            ResolveProviderError::retryable(HostRpcErrorCode::Unavailable, DISCONNECTED)
-                .into_rpc_result()
+        let stale = || {
+            *conn_closed_rx.borrow()
+                || self.disconnect_epoch.load(Ordering::SeqCst) != conn_id
+                || outbound_tx.is_closed()
         };
-        let epoch = self.disconnect_epoch.load(Ordering::SeqCst);
-        let stale =
-            || self.disconnect_epoch.load(Ordering::SeqCst) != epoch || outbound_tx.is_closed();
         let disconnected = async {
+            let mut closed = conn_closed_rx.clone();
             let notified = self.disconnect_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -1494,20 +1565,28 @@ impl HostRuntimeExecutor {
                 tokio::select! {
                     () = &mut notified => {}
                     () = outbound_tx.closed() => {}
+                    _ = closed.wait_for(|stop| *stop) => {}
                 }
             }
         };
         tokio::pin!(disconnected);
+        let interrupted = || {
+            map_chat_err_to_rpc(ChatProviderError::Interrupted {
+                partial_text: None,
+                reason: "Turn interrupted before starting".into(),
+            })
+        };
         let provider = tokio::select! {
             biased;
-            () = &mut disconnected => return unavailable(),
+            () = &mut disconnected => return disconnected_result(),
+            _ = guard.interrupt_rx.wait_for(|requested| *requested) => return interrupted(),
             result = self.resolve_provider_for_turn(&req) => match result {
                 Ok(provider) => provider,
                 Err(err) => return err.into_rpc_result(),
             },
         };
         if stale() {
-            return unavailable();
+            return disconnected_result();
         }
 
         let turn_id = req.turn_id.clone();
@@ -1538,18 +1617,6 @@ impl HostRuntimeExecutor {
                 }
             };
 
-        let Some(guard) = self.register_turn(&turn_id, Arc::clone(&provider)) else {
-            return ResolveProviderError::retryable(
-                HostRpcErrorCode::Unavailable,
-                "turn is already registered",
-            )
-            .into_rpc_result();
-        };
-
-        // Recheck after registration so a disconnect or shutdown during setup cannot miss us.
-        if stale() {
-            return unavailable();
-        }
         if self
             .cached_providers
             .lock()
@@ -1626,36 +1693,47 @@ impl HostRuntimeExecutor {
                 .map(|ms| Duration::from_millis(ms.max(50))),
         };
 
-        // Keep forwarding scoped to this registration, including when a full outbound
-        // queue blocks the last event. Normal completion still flushes events before the RPC.
-        let run = async {
-            if stale() {
-                return None;
+        // Publish the provider only at the handoff to run_turn. A setup interrupt and
+        // promotion share the map lock, so neither can miss the other.
+        {
+            let mut map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = map
+                .get_mut(&turn_id)
+                .filter(|t| t.registration_id == guard.registration_id)
+            else {
+                return disconnected_result();
+            };
+            if *guard.interrupt_rx.borrow() {
+                return interrupted();
             }
-            Some(tokio::join!(provider.run_turn(provider_req, event_tx), forward_events).0)
-        };
-        tokio::pin!(run);
+            entry.state = TurnState::Running(Arc::clone(&provider));
+        }
+        let run_provider = Arc::clone(&provider);
+        let mut run = Box::pin(async move {
+            tokio::join!(
+                run_provider.run_turn(provider_req, event_tx),
+                forward_events
+            )
+            .0
+        });
+        let mut started = false;
         let result = tokio::select! {
             biased;
             () = &mut disconnected => {
-                // Some providers consume interrupts inside run_turn. Keep polling it while
-                // waiting for their acknowledgement, but never start it on a stale tunnel.
-                let _ = tokio::time::timeout(SHUTDOWN_TURN_GRACE_WINDOW, async {
-                    tokio::select! {
-                        biased;
-                        result = provider.interrupt_turn(&session_id, &turn_id, DISCONNECTED) => {
-                            if result.is_ok() {
-                                let _ = run.await;
-                            }
-                        }
-                        _ = &mut run => {}
-                    }
-                }).await;
-                return unavailable();
+                if started {
+                    interrupt_disconnected_turn(provider, session_id, guard, run).await;
+                }
+                return disconnected_result();
             }
-            result = &mut run => match result {
+            result = async {
+                if stale() {
+                    return None;
+                }
+                started = true;
+                Some(run.as_mut().await)
+            } => match result {
                 Some(result) => result,
-                None => return unavailable(),
+                None => return disconnected_result(),
             },
         };
 
@@ -1671,21 +1749,27 @@ impl HostRuntimeExecutor {
 
     async fn handle_turn_interrupt(
         &self,
+        conn_id: u64,
         session_id: &ChatSessionId,
         turn_id: &ChatTurnId,
         reason: &str,
     ) -> HostRpcResult {
         let provider = {
             let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
-            map.get(turn_id).map(|e| Arc::clone(&e.provider))
-        };
-        let Some(provider) = provider else {
-            return HostRpcResult::Err {
-                code: HostRpcErrorCode::TurnNotRunning,
-                message: "turn is not running on this host".to_string(),
-                partial_text: None,
-                retryable: false,
+            let Some(turn) = map.get(turn_id).filter(|t| t.conn_id == conn_id) else {
+                return map_chat_err_to_rpc(ChatProviderError::TurnNotRunning);
             };
+            match &turn.state {
+                TurnState::Starting {
+                    interrupt_requested,
+                } => {
+                    interrupt_requested.send_replace(true);
+                    return HostRpcResult::Ok {
+                        payload: HostRpcResponse::Ack,
+                    };
+                }
+                TurnState::Running(provider) => Arc::clone(provider),
+            }
         };
         match provider.interrupt_turn(session_id, turn_id, reason).await {
             Ok(()) => HostRpcResult::Ok {
@@ -1697,21 +1781,21 @@ impl HostRuntimeExecutor {
 
     async fn handle_turn_steer(
         &self,
+        conn_id: u64,
         session_id: &ChatSessionId,
         turn_id: &ChatTurnId,
         guidance: &str,
     ) -> HostRpcResult {
         let provider = {
             let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
-            map.get(turn_id).map(|e| Arc::clone(&e.provider))
-        };
-        let Some(provider) = provider else {
-            return HostRpcResult::Err {
-                code: HostRpcErrorCode::TurnNotRunning,
-                message: "turn is not running on this host".to_string(),
-                partial_text: None,
-                retryable: false,
+            let Some(TurnState::Running(provider)) = map
+                .get(turn_id)
+                .filter(|t| t.conn_id == conn_id)
+                .map(|t| &t.state)
+            else {
+                return map_chat_err_to_rpc(ChatProviderError::TurnNotRunning);
             };
+            Arc::clone(provider)
         };
         match provider.steer_turn(session_id, turn_id, guidance).await {
             Ok(()) => HostRpcResult::Ok {
@@ -2006,7 +2090,51 @@ impl HostRuntimeExecutor {
     }
 }
 
+// Codex queues interrupts inside run_turn until turn/start supplies the remote ID.
+// Keep polling both futures together. If delivery is still pending at the reconnect
+// deadline, retain the registration until the bounded background attempt finishes.
+async fn interrupt_disconnected_turn(
+    provider: Arc<dyn HarnessProvider>,
+    session_id: ChatSessionId,
+    guard: ActiveTurnGuard,
+    mut run: impl Future + Unpin + Send + 'static,
+) {
+    let turn_id = guard.turn_id.clone();
+    let mut interrupt = Box::pin(async move {
+        provider
+            .interrupt_turn(&session_id, &turn_id, DISCONNECTED)
+            .await
+    });
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_TURN_GRACE_WINDOW;
+    tokio::select! {
+        biased;
+        result = &mut interrupt => {
+            if result.is_ok() {
+                let _ = tokio::time::timeout_at(deadline, run).await;
+            }
+        }
+        _ = &mut run => {}
+        _ = tokio::time::sleep_until(deadline) => {
+            tokio::spawn(async move {
+                tokio::select! {
+                    result = interrupt => {
+                        if let Err(err) = result {
+                            tracing::warn!(turn_id = %guard.turn_id, error = %err, "provider interrupt failed");
+                        }
+                    }
+                    _ = run => {}
+                    _ = tokio::time::sleep(INTERRUPT_DELIVERY_TIMEOUT) => {
+                        tracing::warn!(turn_id = %guard.turn_id, "provider interrupt delivery timed out");
+                    }
+                }
+                drop(guard);
+            });
+        }
+    }
+}
+
 struct ActiveTurnGuard {
+    interrupt_rx: watch::Receiver<bool>,
     active_turns: Arc<StdMutex<HashMap<ChatTurnId, ActiveRemoteTurn>>>,
     active_turn_count: Arc<AtomicUsize>,
     turns_drained_notify: Arc<Notify>,
@@ -2343,8 +2471,14 @@ mod tests {
         .unwrap()
     }
 
+    fn start_rpc() -> HostRpcRequest {
+        HostRpcRequest::TurnStart {
+            req: Box::new(turn_request()),
+        }
+    }
+
     #[tokio::test]
-    async fn disconnect_during_resolution_fences_turn_before_registration() {
+    async fn disconnect_during_resolution_releases_reservation() {
         use futures_util::FutureExt;
 
         for close_outbound in [false, true] {
@@ -2359,18 +2493,20 @@ mod tests {
             let disconnect = executor.clone();
             let mock = provider.clone();
             let executor = executor.with_custom_harness_factory(Arc::new(move |_| {
-                // Run in the resolution gap, with no active turns for disconnect to interrupt.
+                // The reservation now participates in the bounded disconnect drain.
                 if close_outbound {
                     receiver.lock().unwrap().take();
                 } else {
-                    disconnect
-                        .handle_tunnel_disconnect()
-                        .now_or_never()
-                        .expect("no active turns");
+                    assert!(
+                        disconnect
+                            .handle_tunnel_disconnect()
+                            .now_or_never()
+                            .is_none()
+                    );
                 }
                 Some(mock.clone())
             }));
-            let result = executor.handle_turn_start(turn_request(), tx).await;
+            let result = executor.handle_rpc(start_rpc(), tx).await;
             assert!(matches!(
                 result,
                 HostRpcResult::Err {
@@ -2383,6 +2519,350 @@ mod tests {
             assert!(executor.active_turns.lock().unwrap().is_empty());
             assert_eq!(executor.active_turn_count.load(Ordering::SeqCst), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn buffered_start_then_close_never_reaches_provider() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockHarnessProvider::new(
+            RuntimeKind::Codex,
+            Default::default(),
+        ));
+        let provider = mock.clone();
+        let executor = HostRuntimeExecutor::new(tmp.path().into())
+            .with_custom_harness_factory(Arc::new(move |_| Some(provider.clone())));
+        let (_shutdown, mut shutdown_rx) = watch::channel(false);
+        let (client, server) = tokio::io::duplex(4096);
+        let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let mut peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let exec = executor.clone();
+        let task = tokio::spawn(async move {
+            crate::run_single_connection(
+                &crate::tests::tunnel_credentials(),
+                &exec,
+                client,
+                &mut shutdown_rx,
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let hello = peer.next().await.unwrap().unwrap();
+            assert!(matches!(
+                crate::decode_tunnel_frame(hello.to_text().unwrap()).unwrap(),
+                TunnelFrame::Hello { .. }
+            ));
+            // Flush both frames in one write on a single-thread runtime. The dispatched
+            // task cannot be polled until the reader has processed the Close.
+            let request = TunnelFrame::RpcRequest {
+                request_id: "late".into(),
+                payload: start_rpc(),
+            };
+            peer.feed(crate::WsMessage::Text(
+                crate::encode_tunnel_frame(&request).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+            peer.send(crate::WsMessage::Close(None)).await.unwrap();
+            assert!(!task.await.unwrap());
+            assert_eq!(executor.next_registration_id.load(Ordering::SeqCst), 1);
+            while executor.active_turn_count.load(Ordering::SeqCst) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reader and dispatched RPC should both exit");
+        assert!(mock.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reader_close_fences_unpolled_and_resolving_starts_with_live_writer() {
+        for before_poll in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (tx, _rx) = mpsc::channel(8);
+            let (closed, closed_rx) = watch::channel(false);
+            let mock = Arc::new(MockHarnessProvider::new(
+                RuntimeKind::Codex,
+                Default::default(),
+            ));
+            let provider = mock.clone();
+            let close_during_resolution = closed.clone();
+            let executor = HostRuntimeExecutor::new(tmp.path().into()).with_custom_harness_factory(
+                Arc::new(move |_| {
+                    assert!(
+                        !before_poll,
+                        "closed reader must prevent provider resolution"
+                    );
+                    close_during_resolution.send_replace(true);
+                    Some(provider.clone())
+                }),
+            );
+            let rpc = executor
+                .clone()
+                .prepare_rpc(start_rpc(), tx.clone(), closed_rx);
+            if before_poll {
+                closed.send_replace(true);
+            }
+            assert!(matches!(
+                rpc.await,
+                HostRpcResult::Err {
+                    code: HostRpcErrorCode::Unavailable,
+                    ..
+                }
+            ));
+            assert!(!tx.is_closed());
+            assert!(mock.calls().is_empty());
+            assert!(executor.active_turns.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_start_cannot_replace_managed_supervisor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let executor = HostRuntimeExecutor::new(tmp.path().into());
+        let req = turn_request();
+        let _guard = executor.reserve_turn(&req.turn_id, 0).unwrap();
+        let provider = executor.resolve_provider_for_turn(&req).await.unwrap();
+        executor
+            .active_turns
+            .lock()
+            .unwrap()
+            .get_mut(&req.turn_id)
+            .unwrap()
+            .state = TurnState::Running(provider);
+        let supervisor = || executor.managed_codex_agents.lock().unwrap()[&req.agent_id].clone();
+        let original = supervisor();
+
+        let mut duplicate = turn_request();
+        duplicate.runtime_kind = RuntimeKind::Antigravity;
+        duplicate.mode = MODE_LOCAL_ACP.into();
+        let (tx, _rx) = mpsc::channel(8);
+        let result = executor
+            .handle_rpc(
+                HostRpcRequest::TurnStart {
+                    req: Box::new(duplicate),
+                },
+                tx,
+            )
+            .await;
+        assert!(
+            matches!(result, HostRpcResult::Err { code: HostRpcErrorCode::Unavailable, message, .. } if message == "turn is already registered")
+        );
+        assert!(Arc::ptr_eq(&original, &supervisor()));
+    }
+
+    #[tokio::test]
+    async fn interrupt_during_provider_resolution_is_acknowledged_and_prevents_start() {
+        use futures_util::FutureExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let executor = HostRuntimeExecutor::new(tmp.path().into());
+        let control = executor.clone();
+        let mock = Arc::new(MockHarnessProvider::new(
+            RuntimeKind::Codex,
+            Default::default(),
+        ));
+        let provider = mock.clone();
+        let (tx, _rx) = mpsc::channel(8);
+        let control_tx = tx.clone();
+        let executor = executor.with_custom_harness_factory(Arc::new(move |req| {
+            let interrupt = HostRpcRequest::TurnInterrupt {
+                session_id: req.session_id.clone(),
+                turn_id: req.turn_id.clone(),
+                reason: "early stop".into(),
+            };
+            assert!(matches!(
+                control
+                    .handle_rpc(interrupt, control_tx.clone())
+                    .now_or_never(),
+                Some(HostRpcResult::Ok {
+                    payload: HostRpcResponse::Ack
+                })
+            ));
+            Some(provider.clone())
+        }));
+        assert!(matches!(
+            executor.handle_rpc(start_rpc(), tx).await,
+            HostRpcResult::Err {
+                code: HostRpcErrorCode::Interrupted,
+                ..
+            }
+        ));
+        assert!(mock.calls().is_empty());
+        assert!(executor.active_turns.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn disconnect_delivers_codex_interrupt_after_late_start_ack() {
+        use futures_util::{SinkExt, StreamExt};
+        use serde_json::{Value, json};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let executor =
+            HostRuntimeExecutor::new(tmp.path().into()).with_allow_insecure_local_urls(true);
+        let mut req = turn_request();
+        req.mode = MODE_EXTERNAL_WS.into();
+        req.ws_url = Some(format!("ws://{}", listener.local_addr().unwrap()));
+        let (tx, _rx) = mpsc::channel(8);
+        let (closed, closed_rx) = watch::channel(false);
+        let start = HostRpcRequest::TurnStart { req: Box::new(req) };
+        let mut rpc = tokio::spawn(executor.clone().prepare_rpc(start, tx, closed_rx));
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            loop {
+                let frame = ws.next().await.unwrap().unwrap();
+                let msg: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                let result = match msg["method"].as_str().unwrap() {
+                    "initialize" => json!({"capabilities": {}}),
+                    "initialized" => continue,
+                    "thread/start" => json!({"thread":{"id":"thread_late"}}),
+                    "turn/start" => {
+                        closed.send_replace(true);
+                        // Withhold the remote turn ID until the entire foreground grace
+                        // window expires. Only the retained turn loop can deliver interrupt.
+                        let start = tokio::time::Instant::now();
+                        assert!(matches!(
+                            (&mut rpc).await.unwrap(),
+                            HostRpcResult::Err {
+                                code: HostRpcErrorCode::Unavailable,
+                                ..
+                            }
+                        ));
+                        assert!(start.elapsed() >= SHUTDOWN_TURN_GRACE_WINDOW);
+                        assert_eq!(executor.active_turn_count.load(Ordering::SeqCst), 1);
+                        json!({"turn":{"id":"turn_late"}})
+                    }
+                    "turn/interrupt" => {
+                        assert_eq!(msg["params"]["turnId"], "turn_late");
+                        assert_eq!(msg["params"]["threadId"], "thread_late");
+                        assert_eq!(msg["params"]["reason"], DISCONNECTED);
+                        let ack = json!({"jsonrpc":"2.0","id":msg["id"],"result":{}});
+                        ws.send(Message::Text(ack.to_string().into()))
+                            .await
+                            .unwrap();
+                        break;
+                    }
+                    other => panic!("unexpected Codex method {other}"),
+                };
+                let reply = json!({"jsonrpc":"2.0","id":msg["id"],"result":result});
+                ws.send(Message::Text(reply.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            while executor.active_turn_count.load(Ordering::SeqCst) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("late turn/start should still lead to turn/interrupt");
+    }
+
+    #[derive(Default)]
+    struct UnresponsiveProvider {
+        started: Notify,
+        interrupts: AtomicUsize,
+        steers: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl HarnessProvider for UnresponsiveProvider {
+        fn runtime_kind(&self) -> RuntimeKind {
+            RuntimeKind::Codex
+        }
+
+        fn descriptor(&self) -> dispatch_server::runtime::HarnessProviderDescriptor {
+            unreachable!()
+        }
+
+        async fn run_turn(
+            &self,
+            _: ChatProviderTurnRequest,
+            _: mpsc::Sender<ChatTurnEvent>,
+        ) -> Result<dispatch_server::runtime::ChatProviderTurnOutput, ChatProviderError> {
+            self.started.notify_one();
+            std::future::pending().await
+        }
+
+        async fn steer_turn(
+            &self,
+            _: &ChatSessionId,
+            _: &ChatTurnId,
+            _: &str,
+        ) -> Result<(), ChatProviderError> {
+            self.steers.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn interrupt_turn(
+            &self,
+            _: &ChatSessionId,
+            _: &ChatTurnId,
+            _: &str,
+        ) -> Result<(), ChatProviderError> {
+            self.interrupts.fetch_add(1, Ordering::SeqCst);
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_controls_cannot_reach_new_connection_and_ignored_interrupt_is_bounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spy = Arc::new(UnresponsiveProvider::default());
+        let provider = spy.clone();
+        let executor = HostRuntimeExecutor::new(tmp.path().into())
+            .with_custom_harness_factory(Arc::new(move |_| Some(provider.clone())));
+        let req = turn_request();
+        let old_id = executor.disconnect_epoch.load(Ordering::SeqCst);
+        executor.handle_tunnel_disconnect().await;
+        let (tx, _rx) = mpsc::channel(8);
+        let (closed, closed_rx) = watch::channel(false);
+        let task = tokio::spawn(executor.clone().prepare_rpc(start_rpc(), tx, closed_rx));
+        spy.started.notified().await;
+
+        // Simulate an old RPC that passed admission but was delayed before map lookup.
+        for result in [
+            executor
+                .handle_turn_steer(old_id, &req.session_id, &req.turn_id, "stale")
+                .await,
+            executor
+                .handle_turn_interrupt(old_id, &req.session_id, &req.turn_id, "stale")
+                .await,
+        ] {
+            assert!(matches!(
+                result,
+                HostRpcResult::Err {
+                    code: HostRpcErrorCode::TurnNotRunning,
+                    ..
+                }
+            ));
+        }
+        assert_eq!(spy.steers.load(Ordering::SeqCst), 0);
+        assert_eq!(spy.interrupts.load(Ordering::SeqCst), 0);
+        let start = tokio::time::Instant::now();
+        closed.send_replace(true);
+        assert!(matches!(
+            task.await.unwrap(),
+            HostRpcResult::Err {
+                code: HostRpcErrorCode::Unavailable,
+                ..
+            }
+        ));
+        assert_eq!(spy.interrupts.load(Ordering::SeqCst), 1);
+        assert_eq!(start.elapsed(), SHUTDOWN_TURN_GRACE_WINDOW);
+        assert_eq!(executor.active_turn_count.load(Ordering::SeqCst), 1);
+        tokio::time::timeout(
+            INTERRUPT_DELIVERY_TIMEOUT + Duration::from_secs(1),
+            executor.turns_drained_notify.notified(),
+        )
+        .await
+        .unwrap();
+        assert!(executor.active_turns.lock().unwrap().is_empty());
+        assert_eq!(executor.active_turn_count.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -2405,7 +2885,7 @@ mod tests {
             .with_custom_harness_factory(Arc::new(move |_| Some(provider.clone())));
         let (tx, mut rx) = mpsc::channel(1);
         let exec = executor.clone();
-        let task = tokio::spawn(async move { exec.handle_turn_start(turn_request(), tx).await });
+        let task = tokio::spawn(async move { exec.handle_rpc(start_rpc(), tx).await });
         assert!(matches!(
             rx.recv().await,
             Some(TunnelFrame::TurnEvent { .. })
@@ -2432,11 +2912,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let executor = HostRuntimeExecutor::new(tmp.path().into());
         let id = turn_request().turn_id;
-        let provider = Arc::new(MockHarnessProvider::new(
-            RuntimeKind::Codex,
-            Default::default(),
-        ));
-        let register = || executor.register_turn(&id, provider.clone());
+        let register = || executor.reserve_turn(&id, 0);
         let old = register().unwrap();
         assert!(register().is_none());
         executor.active_turns.lock().unwrap().remove(&id);

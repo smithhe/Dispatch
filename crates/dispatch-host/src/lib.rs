@@ -385,7 +385,7 @@ pub async fn link_to_server_with_options(
     let link_url = parsed.to_string();
 
     let client = build_http_client(ca_cert_path)?;
-    let req_body = LinkHostRequest {
+    let req_body = Zeroizing::new(LinkHostRequest {
         token: pairing_token.trim().to_string(),
         name,
         hostname: detect_machine_hostname(),
@@ -393,11 +393,11 @@ pub async fn link_to_server_with_options(
         arch: Some(std::env::consts::ARCH.to_string()),
         daemon_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         installed_runtimes: executor.detect_installed_runtimes(),
-    };
+    });
 
-    let mut resp = client
-        .post(&link_url)
-        .json(&req_body)
+    let request = client.post(&link_url).json(&*req_body);
+    drop(req_body);
+    let mut resp = request
         .send()
         .await
         .with_context(|| format!("failed connecting to `{link_url}`"))?;
@@ -407,7 +407,7 @@ pub async fn link_to_server_with_options(
         // An error page may echo pairing credentials or contain arbitrary proxy diagnostics.
         bail!("host pairing failed (HTTP {status})");
     }
-    let mut body_bytes = Zeroizing::new(Vec::new());
+    let mut body_bytes = Zeroizing::new(Vec::with_capacity(MAX_LINK_RESPONSE_BYTES));
     while let Some(chunk) = resp
         .chunk()
         .await
@@ -703,8 +703,10 @@ where
     let mut writer = JoinSet::new();
     writer.spawn(tunnel_writer(ws_tx, control_rx, outbound_rx, stop_rx));
 
+    let (conn_closed_tx, conn_closed_rx) = watch::channel(false);
     let stop = tokio::select! {
         result = writer.join_next() => {
+            conn_closed_tx.send_replace(true);
             match result {
                 Some(Ok(Err(err))) => tracing::warn!(error = %err, "host tunnel writer failed; reconnecting"),
                 Some(Err(err)) => tracing::warn!(error = %err, "host tunnel writer task failed; reconnecting"),
@@ -712,8 +714,11 @@ where
             }
             return false;
         }
-        stop = read_tunnel(&creds.host_id, executor, ws_rx, shutdown_rx, &outbound_tx, &control_tx) => stop,
+        stop = read_tunnel(&creds.host_id, executor, ws_rx, shutdown_rx, &outbound_tx, &control_tx, conn_closed_rx) => stop,
     };
+    // The writer may still be blocked on a send or the close handshake. Fence all
+    // dispatched work synchronously, including tasks that have not yet been polled.
+    conn_closed_tx.send_replace(true);
     let _ = stop_tx.send(());
     let _ = writer.join_next().await;
     stop
@@ -726,6 +731,7 @@ async fn read_tunnel(
     shutdown_rx: &mut watch::Receiver<bool>,
     outbound_tx: &mpsc::Sender<TunnelFrame>,
     control_tx: &mpsc::Sender<WsMessage>,
+    conn_closed_rx: watch::Receiver<bool>,
 ) -> bool {
     // Dedicated semaphores prevent full concurrency of long-running `TurnStart` RPCs from
     // starving control RPCs (`TurnInterrupt`, `TurnSteer`, `SessionCompact`,
@@ -808,11 +814,11 @@ async fn read_tunnel(
                                     }
                                     continue;
                                 };
-                                let exec = executor.clone();
+                                let rpc = executor.clone().prepare_rpc(payload, outbound_tx.clone(), conn_closed_rx.clone());
                                 let out_tx = outbound_tx.clone();
                                 tokio::spawn(async move {
                                     let _permit = permit;
-                                    let result = exec.handle_rpc(payload, out_tx.clone()).await;
+                                    let result = rpc.await;
                                     let _ = out_tx
                                         .send(TunnelFrame::RpcResponse { request_id, result })
                                         .await;
@@ -914,6 +920,7 @@ mod tests {
                 &mut shutdown_rx,
                 &out_tx,
                 &control_tx,
+                watch::Sender::new(false).subscribe(),
             )
             .await
         );
@@ -970,6 +977,88 @@ mod tests {
         assert!(out_tx.is_closed());
     }
 
+    pub(super) fn tunnel_credentials() -> HostCredentials {
+        HostCredentials {
+            host_id: HostId::new("host_shutdown").unwrap(),
+            org_id: OrgId::new("org_shutdown").unwrap(),
+            name: "shutdown".into(),
+            server_url: "http://localhost".into(),
+            host_token: String::new(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn writer_failure_ends_connection_while_reader_is_idle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let executor = HostRuntimeExecutor::new(tmp.path().into());
+        let (_shutdown, mut shutdown_rx) = watch::channel(false);
+        let (reader, _live_peer) = tokio::io::duplex(1);
+        let (writer, gone) = tokio::io::duplex(1);
+        drop(gone); // Hello hits BrokenPipe, while the reader never sees EOF.
+        let client =
+            WebSocketStream::from_raw_socket(tokio::io::join(reader, writer), Role::Client, None)
+                .await;
+        let stop = tokio::time::timeout(
+            Duration::from_secs(1),
+            run_single_connection(&tunnel_credentials(), &executor, client, &mut shutdown_rx),
+        )
+        .await
+        .expect("writer failure should preempt the liveness timeout");
+        assert!(!stop, "writer failure must request reconnect");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_control_queue_forces_reconnect_before_write_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let executor = HostRuntimeExecutor::new(tmp.path().into());
+        let (_shutdown, mut shutdown_rx) = watch::channel(false);
+        let (reader, sender) = tokio::io::duplex(16 * 1024);
+        let (writer, _unread) = tokio::io::duplex(1);
+        let client =
+            WebSocketStream::from_raw_socket(tokio::io::join(reader, writer), Role::Client, None)
+                .await;
+        let mut peer = WebSocketStream::from_raw_socket(sender, Role::Server, None).await;
+        // Keep the peer open. Hello cannot finish, so every application ping requires
+        // another queued Pong and the reader has no other reason to reconnect.
+        assert_eq!(CONTROL_CAPACITY, 64);
+        for ts_ms in 0..=CONTROL_CAPACITY as i64 {
+            let ping = encode_tunnel_frame(&TunnelFrame::Ping { ts_ms }).unwrap();
+            peer.send(WsMessage::Text(ping.into())).await.unwrap();
+        }
+        let stop = tokio::time::timeout(
+            WS_CLOSE_TIMEOUT + Duration::from_secs(1),
+            run_single_connection(&tunnel_credentials(), &executor, client, &mut shutdown_rx),
+        )
+        .await
+        .expect("full control queue must preempt a blocked writer");
+        assert!(!stop, "control queue overflow must request reconnect");
+    }
+
+    #[tokio::test]
+    async fn shutdown_sends_a_websocket_close_frame() {
+        let tmp = tempfile::tempdir().unwrap();
+        let executor = HostRuntimeExecutor::new(tmp.path().into());
+        let (shutdown, mut shutdown_rx) = watch::channel(false);
+        let (client, server) = tokio::io::duplex(4096);
+        let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let mut peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let task = tokio::spawn(async move {
+            run_single_connection(&tunnel_credentials(), &executor, client, &mut shutdown_rx).await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let hello = peer.next().await.unwrap().unwrap();
+            assert!(matches!(
+                decode_tunnel_frame(hello.to_text().unwrap()).unwrap(),
+                TunnelFrame::Hello { .. }
+            ));
+            shutdown.send(true).unwrap();
+            while !matches!(peer.next().await.unwrap().unwrap(), WsMessage::Close(_)) {}
+            assert!(task.await.unwrap());
+        })
+        .await
+        .expect("expected a close frame before EOF");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn shutdown_preempts_stalled_hello_write() {
         use tokio::io::AsyncReadExt;
@@ -978,13 +1067,7 @@ mod tests {
         let (shutdown, mut shutdown_rx) = watch::channel(false);
         let tmp = tempfile::tempdir().unwrap();
         let executor = HostRuntimeExecutor::new(tmp.path().into());
-        let creds = HostCredentials {
-            host_id: HostId::new("host_shutdown").unwrap(),
-            org_id: OrgId::new("org_shutdown").unwrap(),
-            name: "shutdown".into(),
-            server_url: "http://localhost".into(),
-            host_token: String::new(),
-        };
+        let creds = tunnel_credentials();
         let task = tokio::spawn(async move {
             run_single_connection(&creds, &executor, client, &mut shutdown_rx).await
         });
@@ -1000,24 +1083,32 @@ mod tests {
 
     #[tokio::test]
     async fn pairing_error_excludes_untrusted_response_body() {
-        let tmp = tempfile::tempdir().unwrap();
-        let executor = HostRuntimeExecutor::new(tmp.path().into());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let app = axum::Router::new().route(
-            "/api/v1/hosts/link",
-            axum::routing::post(|| async {
-                (http::StatusCode::UNAUTHORIZED, "echoed pairing credentials")
-            }),
-        );
-        let server = tokio::spawn(axum::serve(listener, app).into_future());
-        let error = link_to_server(&url, "test", None, tmp.path(), None, &executor)
-            .await
-            .unwrap_err();
-        server.abort();
-        assert_eq!(
-            format!("{error:#}"),
-            "host pairing failed (HTTP 401 Unauthorized)"
-        );
+        for (status, expected) in [
+            (
+                http::StatusCode::UNAUTHORIZED,
+                "host pairing failed (HTTP 401 Unauthorized)",
+            ),
+            (
+                http::StatusCode::OK,
+                "failed parsing link response from dispatch-server",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let executor = HostRuntimeExecutor::new(tmp.path().into());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let app = axum::Router::new().route(
+                "/api/v1/hosts/link",
+                axum::routing::post(move || async move {
+                    (status, r#"{"host_token":"echoed pairing credentials"}"#)
+                }),
+            );
+            let server = tokio::spawn(axum::serve(listener, app).into_future());
+            let error = link_to_server(&url, "test", None, tmp.path(), None, &executor)
+                .await
+                .unwrap_err();
+            server.abort();
+            assert_eq!(format!("{error:#}"), expected);
+        }
     }
 }
