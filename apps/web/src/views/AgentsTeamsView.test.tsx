@@ -723,6 +723,60 @@ describe("agent settings", () => {
     expect(workspace.state.agents[0]).toMatchObject({ model: "newer" });
   });
 
+  it("allows picking a model when a background refresh already switched to the chosen harness", async () => {
+    const workspace = createFakeWorkspace({
+      agents: [makeAgent({ runtime: "codex" })],
+    });
+    workspace.client.listAgentModels.mockImplementation(async (agentId) => {
+      const current = workspace.state.agents.find(({ id }) => id === agentId)!;
+      return current.runtime === "antigravity"
+        ? makeAgentModels(current, {
+            models: [{ id: "gemini-pro", display_name: "Gemini Pro" }],
+          })
+        : makeAgentModels(current, {
+            models: [{ id: "plain", display_name: "Plain" }],
+          });
+    });
+    saveAgents(workspace);
+    const { user, client, dialog } = await openSettings(workspace);
+    await dialog.findByRole("option", { name: "Plain" });
+
+    await changeElsewhere(workspace, user, {
+      status: "disabled",
+      runtime: "antigravity",
+    });
+    await dialog.findByRole("option", { name: "Gemini Pro" });
+
+    await user.selectOptions(harness(dialog), "antigravity");
+
+    const modelPicker = dialog.getByRole("combobox", { name: "Model" });
+    expect(modelPicker).toBeEnabled();
+    expect(dialog.getByRole("button", { name: "Refresh" })).toBeEnabled();
+    expect(
+      dialog.queryByText(
+        "Save Harness changes first to discover models for the new harness.",
+      ),
+    ).not.toBeInTheDocument();
+
+    await user.selectOptions(modelPicker, "Gemini Pro");
+    await user.click(saveConfig(dialog));
+
+    await waitFor(() =>
+      expect(client.updateAgentConfig).toHaveBeenCalledExactlyOnceWith(
+        "agent_ada",
+        {
+          runtime_kind: "antigravity",
+          model: "gemini-pro",
+          clear_host_id: false,
+        },
+      ),
+    );
+    expect(workspace.state.agents[0]).toMatchObject({
+      runtime: "antigravity",
+      model: "gemini-pro",
+    });
+  });
+
   it("closes without a request when nothing was changed", async () => {
     const workspace = createFakeWorkspace({
       agents: [makeAgent({ chat_autonomy_mode: "auto_approve" })],

@@ -305,12 +305,20 @@ export function InboxView({
   const [kindFilter, setKindFilter] = useState<OwnerDecisionCardKind | "">("");
   const [pick, setPick] = useState<CardPick>({ cardId: initialCardId ?? null });
   const selectedCardId = pick.cardId;
-  // The `?card=` id whose starting filter is already decided. A card that leaves
-  // Pending after that was resolved, and must not pull the view over to All.
-  const [settledDeepLink, setSettledDeepLink] = useState<string | null>(null);
-  // The `?card=` id that the last completed Pending request was started for.
-  // Cached lists never set it, so they cannot decide where a new link opens.
+  // Where a `?card=` link is in choosing its starting filter: checking Pending,
+  // checking All after Pending did not have it, or settled. A card that leaves
+  // Pending after settling was resolved, and must not pull the view over to All.
+  const [deepLink, setDeepLink] = useState<{
+    cardId: string;
+    phase: "pending" | "all" | "settled";
+  } | null>(() =>
+    initialCardId ? { cardId: initialCardId, phase: "pending" } : null,
+  );
+  // The `?card=` id that the last completed unfiltered Pending / All request
+  // was started for. Cached lists never set these, so stale or cached lists
+  // cannot decide where a new link opens or lock the view onto a fallback card.
   const pendingFetchedForRef = useRef<string | null>(null);
+  const allFetchedForRef = useRef<string | null>(null);
   // Id of the card that was just resolved, until focus has moved to what replaced it.
   const focusAfterCardRef = useRef<string | null>(null);
   // The card last on screen and the queue around it, with the filters and the pick it was
@@ -352,11 +360,14 @@ export function InboxView({
   // Every new link starts over from an unfiltered Pending list.
   useEffect(() => {
     pendingFetchedForRef.current = null;
-    setSettledDeepLink(null);
+    allFetchedForRef.current = null;
     if (initialCardId) {
+      setDeepLink({ cardId: initialCardId, phase: "pending" });
       setPick({ cardId: initialCardId });
       setStatusFilter("pending");
       setKindFilter("");
+    } else {
+      setDeepLink(null);
     }
   }, [initialCardId]);
 
@@ -370,8 +381,10 @@ export function InboxView({
         },
         signal,
       );
-      if (statusFilter === "pending" && !kindFilter) {
+      if (!kindFilter && statusFilter === "pending") {
         pendingFetchedForRef.current = initialCardId ?? null;
+      } else if (!kindFilter && statusFilter === "all") {
+        allFetchedForRef.current = initialCardId ?? null;
       }
       return list;
     },
@@ -380,42 +393,65 @@ export function InboxView({
   });
 
   const cards = inboxQuery.data?.cards ?? [];
+  const cardsById = new Map(cards.map((c) => [c.id, c]));
   const pendingCount = inboxQuery.data?.pending_count ?? 0;
   const resolvedCount = inboxQuery.data?.resolved_count ?? 0;
 
-  const deepLinkIsPending = cards.some((c) => c.id === initialCardId);
+  const deepLinkPhase = !initialCardId
+    ? null
+    : deepLink?.cardId === initialCardId
+      ? deepLink.phase
+      : "pending";
+  const deepLinkPresent = Boolean(
+    initialCardId && cardsById.has(initialCardId),
+  );
   const inboxSettled = inboxQuery.isSuccess && !inboxQuery.isFetching;
   const deepLinkUndecided =
     Boolean(initialCardId) &&
-    settledDeepLink !== initialCardId &&
-    statusFilter === "pending" &&
-    !kindFilter;
-  // Hold the view rather than offer an unrelated card's buttons in the meantime.
+    !kindFilter &&
+    ((deepLinkPhase === "pending" && statusFilter === "pending") ||
+      (deepLinkPhase === "all" && statusFilter === "all"));
+  // Hold the view rather than offer an unrelated card's buttons or lock onto a
+  // cached fallback card while locating the link in Pending or All.
   const isLocatingDeepLink =
     deepLinkUndecided &&
-    !deepLinkIsPending &&
+    !deepLinkPresent &&
     selectedCardId === initialCardId &&
     !inboxQuery.isError;
 
   // A link to an already-resolved card opens under All. This is decided once per
-  // link, from a Pending list requested after the link was followed.
+  // link, from fresh Pending and (if needed) All lists requested after the link
+  // was followed.
   const refetchInbox = inboxQuery.refetch;
   useEffect(() => {
     if (!initialCardId || !deepLinkUndecided || !inboxSettled) return;
-    if (pendingFetchedForRef.current !== initialCardId) {
-      void refetchInbox();
+    if (deepLinkPhase === "pending") {
+      if (pendingFetchedForRef.current !== initialCardId) {
+        void refetchInbox({ cancelRefetch: false });
+        return;
+      }
+      if (
+        !deepLinkPresent &&
+        resolvedCount > 0 &&
+        selectedCardId === initialCardId
+      ) {
+        setDeepLink({ cardId: initialCardId, phase: "all" });
+        setStatusFilter("all");
+        return;
+      }
+      setDeepLink({ cardId: initialCardId, phase: "settled" });
       return;
     }
-    setSettledDeepLink(initialCardId);
-    if (
-      !deepLinkIsPending &&
-      resolvedCount > 0 &&
-      selectedCardId === initialCardId
-    ) {
-      setStatusFilter("all");
+    if (deepLinkPhase === "all") {
+      if (allFetchedForRef.current !== initialCardId) {
+        void refetchInbox({ cancelRefetch: false });
+        return;
+      }
+      setDeepLink({ cardId: initialCardId, phase: "settled" });
     }
   }, [
-    deepLinkIsPending,
+    deepLinkPhase,
+    deepLinkPresent,
     deepLinkUndecided,
     inboxSettled,
     initialCardId,
@@ -433,13 +469,12 @@ export function InboxView({
   let activeCard: InboxCardItem | null = null;
   const preferredId = shown?.pick === pick ? shown.cardId : null;
   if (preferredId) {
-    activeCard = cards.find((c) => c.id === preferredId) ?? null;
+    activeCard = cardsById.get(preferredId) ?? null;
   }
   if (!activeCard && selectedCardId) {
-    activeCard = cards.find((c) => c.id === selectedCardId) ?? null;
+    activeCard = cardsById.get(selectedCardId) ?? null;
   }
   if (!activeCard && shown) {
-    const cardsById = new Map(cards.map((c) => [c.id, c]));
     for (const id of [
       shown.cardId,
       ...neighborIds(shown.queue, shown.cardId),
@@ -479,7 +514,7 @@ export function InboxView({
     shownRef.current = activeCard
       ? { filters, pick, cardId: activeCard.id, queue: cards.map((c) => c.id) }
       : null;
-    if (!shown || cards.some((c) => c.id === shown.cardId)) return;
+    if (!shown || cardsById.has(shown.cardId)) return;
     // The card has left the queue. Its replacement takes over the pick, so that the old card
     // cannot take the view back.
     if (activeCard && selectedCardId === shown.cardId) {
@@ -683,13 +718,17 @@ export function InboxView({
 
   type ResolvePayload = Parameters<typeof resolveMutation.mutate>[0];
 
+  function settleDeepLink(cardId = initialCardId) {
+    setDeepLink(cardId ? { cardId, phase: "settled" } : null);
+  }
+
   function submitResolution(
     card: InboxCardItem,
     payload: Omit<ResolvePayload, "cardId">,
   ) {
     setPick({ cardId: card.id });
     // Once answered here, its leaving Pending must not open All.
-    if (card.id === initialCardId) setSettledDeepLink(card.id);
+    if (card.id === initialCardId) settleDeepLink(card.id);
     resolveMutation.mutate({ cardId: card.id, ...payload });
   }
 
@@ -796,7 +835,7 @@ export function InboxView({
                 className={`segmented-btn${statusFilter === tab.id ? " active" : ""}`}
                 onClick={() => {
                   // The owner's own choice of filter outranks the link's.
-                  setSettledDeepLink(initialCardId ?? null);
+                  settleDeepLink();
                   setStatusFilter(tab.id);
                   setActionError(null);
                   setActionSuccess(null);
@@ -812,7 +851,7 @@ export function InboxView({
             aria-label="Filter by decision kind"
             value={kindFilter}
             onChange={(event) => {
-              setSettledDeepLink(initialCardId ?? null);
+              settleDeepLink();
               setKindFilter(event.target.value as OwnerDecisionCardKind | "");
             }}
           >

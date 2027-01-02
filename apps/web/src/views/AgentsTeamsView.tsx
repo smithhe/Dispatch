@@ -534,9 +534,10 @@ export function AgentsTeamsView({
     agent: OwnerAgentDetail,
     opened: AgentSettingsValues,
   ) {
-    const willSwitchRuntime =
+    const runtimeEdited =
       !agent.active_execution && editRuntime !== opened.runtime;
-    const nextRuntime = willSwitchRuntime ? editRuntime : agent.runtime;
+    const pendingRuntimeChange = runtimeEdited && editRuntime !== agent.runtime;
+    const nextRuntime = runtimeEdited ? editRuntime : agent.runtime;
     // The server refuses any change that would leave the agent in a mode its harness cannot
     // run. Only what is shown and saved is narrowed, so switching the harness back restores it.
     const wantedAutonomyMode = pickedAutonomyMode ?? savedAutonomyMode(agent);
@@ -771,7 +772,7 @@ export function AgentsTeamsView({
                 const draftHostId = editHostId.trim() || LOCAL_HOST_ID;
                 const pendingHostChange =
                   !agent.active_execution &&
-                  !willSwitchRuntime &&
+                  !pendingRuntimeChange &&
                   draftHostId !== opened.hostId;
                 const allowlistActive = Boolean(
                   agentModelsQuery.data?.allowlist_active,
@@ -802,7 +803,7 @@ export function AgentsTeamsView({
                   agent.host_name ??
                   "Local Host";
                 const modelPickerDisabled =
-                  willSwitchRuntime ||
+                  pendingRuntimeChange ||
                   Boolean(blockedStatus) ||
                   (agentModelsQuery.isLoading &&
                     !agentModelsQuery.data &&
@@ -842,7 +843,7 @@ export function AgentsTeamsView({
                         type="button"
                         className="inbox-btn roster-btn-sm"
                         disabled={
-                          agentModelsQuery.isFetching || willSwitchRuntime
+                          agentModelsQuery.isFetching || pendingRuntimeChange
                         }
                         onClick={() => void agentModelsQuery.refetch()}
                       >
@@ -1056,7 +1057,7 @@ export function AgentsTeamsView({
                       ))}
                     </div>
 
-                    {willSwitchRuntime ? (
+                    {pendingRuntimeChange ? (
                       <span className="chat-hub-field-hint">
                         Save Harness changes first to discover models for the
                         new harness.
@@ -1202,7 +1203,7 @@ export function AgentsTeamsView({
                     !hasActiveExec && editTeamId && editTeamId !== opened.teamId
                       ? editTeamId
                       : undefined,
-                  runtime_kind: willSwitchRuntime ? editRuntime : undefined,
+                  runtime_kind: runtimeEdited ? editRuntime : undefined,
                   host_id:
                     !hasActiveExec && hostChanged && trimmedHost.length > 0
                       ? trimmedHost
@@ -1216,13 +1217,15 @@ export function AgentsTeamsView({
                       ? nextAutonomyMode
                       : undefined,
                   model:
-                    !willSwitchRuntime && modelChanged && trimmedModel.length > 0
+                    !pendingRuntimeChange &&
+                    modelChanged &&
+                    trimmedModel.length > 0
                       ? trimmedModel
                       : undefined,
                   // The server clears the model when the harness really changes. Asking for it
                   // would also clear one that was chosen since the harness was changed elsewhere.
                   clear_model:
-                    !willSwitchRuntime &&
+                    !pendingRuntimeChange &&
                     modelChanged &&
                     trimmedModel.length === 0
                       ? true

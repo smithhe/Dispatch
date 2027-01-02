@@ -54,6 +54,7 @@ function renderInbox(
   url = "/inbox",
   cachedPending?: InboxCardItem[],
   commsRoomDelivered?: boolean,
+  cachedAll?: { cards: InboxCardItem[]; updatedAt?: number },
 ) {
   let cards = initial;
   const queryClient = new QueryClient();
@@ -65,6 +66,23 @@ function renderInbox(
       pending_count: cachedPending.length,
       resolved_count: 1,
     });
+  }
+  if (cachedAll) {
+    queryClient.setQueryData(
+      ["inbox", "all", ""],
+      {
+        org_id: "org_demo",
+        cards: cachedAll.cards,
+        total: cachedAll.cards.length,
+        pending_count: cachedAll.cards.filter((c) => c.status === "pending")
+          .length,
+        resolved_count: cachedAll.cards.filter((c) => c.status === "resolved")
+          .length,
+      },
+      cachedAll.updatedAt === undefined
+        ? undefined
+        : { updatedAt: cachedAll.updatedAt },
+    );
   }
   const client = {
     listInbox: vi.fn<DispatchApiClient["listInbox"]>(async (params) => {
@@ -396,6 +414,82 @@ describe("InboxView links opened over a cached Pending list", () => {
     await viewer("a");
     expect(tab(/^Pending/)).toHaveAttribute("aria-selected", "true");
     expect(client.listInbox).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens a resolved card under All instead of sticking to stale cached All data", async () => {
+    const otherCard = makeCard("other");
+    const { client } = renderInbox(
+      [otherCard, resolvedCard],
+      "/inbox?card=old",
+      undefined,
+      undefined,
+      { cards: [otherCard], updatedAt: 0 },
+    );
+    const allGate = makeGate();
+    const list = client.listInbox.getMockImplementation()!;
+    client.listInbox.mockImplementation(async (params, signal) => {
+      if (params?.status === "all") {
+        await allGate.opened;
+      }
+      return list(params, signal);
+    });
+
+    await waitFor(() =>
+      expect(tab(/^All/)).toHaveAttribute("aria-selected", "true"),
+    );
+    expect(
+      screen.getByText("Loading Decision Inbox cards..."),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
+
+    allGate.open();
+    await viewer("old");
+    expect(screen.getByLabelText("Resolution summary")).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: /Title old/ })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(client.listInbox.mock.calls.map(([p]) => p?.status)).toEqual([
+      "pending",
+      "all",
+    ]);
+  });
+
+  it("falls back cleanly under All when a deep-linked card does not exist", async () => {
+    const otherCard = makeCard("other");
+    const { client } = renderInbox(
+      [otherCard, resolvedCard],
+      "/inbox?card=missing",
+      undefined,
+      undefined,
+      { cards: [otherCard], updatedAt: 0 },
+    );
+    const allGate = makeGate();
+    const list = client.listInbox.getMockImplementation()!;
+    client.listInbox.mockImplementation(async (params, signal) => {
+      if (params?.status === "all") {
+        await allGate.opened;
+      }
+      return list(params, signal);
+    });
+
+    await waitFor(() =>
+      expect(tab(/^All/)).toHaveAttribute("aria-selected", "true"),
+    );
+    expect(
+      screen.getByText("Loading Decision Inbox cards..."),
+    ).toBeInTheDocument();
+
+    allGate.open();
+    await viewer("other");
+    expect(screen.getByRole("option", { name: /Title other/ })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(client.listInbox.mock.calls.map(([p]) => p?.status)).toEqual([
+      "pending",
+      "all",
+    ]);
   });
 });
 
