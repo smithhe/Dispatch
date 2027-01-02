@@ -402,7 +402,6 @@ export function useChatPanelQueries({
     turnsQuery,
     eventsQuery,
     sessions,
-    agents,
     scopedAgents,
     selectableAgents,
     providersByRuntime,

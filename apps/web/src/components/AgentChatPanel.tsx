@@ -92,11 +92,11 @@ export function AgentChatPanel({
   activeSessionIdRef.current = activeSessionId;
   const streamStateRef = useRef<ChatStreamState>("closed");
 
+  // Stream subscriptions can report their state synchronously on mount.
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
-      interactionEpochRef.current += 1;
     };
   }, []);
 
@@ -247,20 +247,6 @@ export function AgentChatPanel({
     onTriggerCompact: turnActions.triggerCompactSession,
   });
 
-  const markRead = useChatPanelMarkRead({
-    activeSession: queries.activeSession,
-    activeSessionId,
-    scopeKey,
-    orgId,
-    isTranscriptReady: queries.isTranscriptReady,
-    creatingNew: newSession.creatingNew,
-    autoMarkRead,
-    hasInteractedWithSession,
-    hasActiveTurn: stream.hasActiveTurn,
-    latestEventSeq: stream.runtimeState.latestEventSeq,
-    clearSessionEvent,
-  });
-
   const transcriptState = useChatPanelTranscript({
     activeSessionId,
     detailSessionId: queries.detailSessionId,
@@ -289,10 +275,10 @@ export function AgentChatPanel({
     keepStream = false,
     skipStreamReset = false,
   } = {}) {
-    markRead.flushPendingMarkRead();
+    flushPendingMarkRead();
     if (!skipStreamReset) {
       if (keepStream) {
-        stream.clearTerminalRetryTimers();
+        clearTerminalRetryTimers();
       } else {
         stream.resetStreamState();
       }
@@ -368,6 +354,19 @@ export function AgentChatPanel({
     queries.sessionsQuery.isLoading,
   ]);
 
+  // Flush the outgoing session in the reset effects above before scheduling its successor.
+  const markRead = useChatPanelMarkRead({
+    activeSession: queries.activeSession,
+    orgId,
+    isTranscriptReady: queries.isTranscriptReady,
+    creatingNew: newSession.creatingNew,
+    autoMarkRead,
+    hasInteractedWithSession,
+    hasActiveTurn: stream.hasActiveTurn,
+    latestEventSeq: stream.runtimeState.latestEventSeq,
+    clearSessionEvent,
+  });
+
   useChatPanelEscape({
     drawerRef,
     variant,
@@ -385,6 +384,19 @@ export function AgentChatPanel({
     onCancelNewChatForm: newSession.cancelNewChatForm,
     onCloseDrawer: onClose,
   });
+
+  // Replacing the API client also ends the previous interaction, even while mounted.
+  const { flushPendingMarkRead } = markRead;
+  const { clearTerminalRetryTimers } = stream;
+  const { cancelProgrammaticScroll } = history;
+  useEffect(() => {
+    return () => {
+      flushPendingMarkRead();
+      clearTerminalRetryTimers();
+      cancelProgrammaticScroll();
+      interactionEpochRef.current += 1;
+    };
+  }, [cancelProgrammaticScroll, clearTerminalRetryTimers, flushPendingMarkRead]);
 
   function selectSession(sessionId: string) {
     // The open session has nothing to reset, only perhaps a new chat form to step back from.

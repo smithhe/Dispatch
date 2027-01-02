@@ -17,8 +17,6 @@ import { MARK_READ_DEBOUNCE_MS } from "./chatPanelModel";
 
 export interface UseChatPanelMarkReadOptions {
   activeSession: AgentChatSessionSummary | null;
-  activeSessionId: string | null;
-  scopeKey: string;
   orgId?: string;
   isTranscriptReady: boolean;
   creatingNew: boolean;
@@ -34,8 +32,6 @@ export interface UseChatPanelMarkReadOptions {
 
 export function useChatPanelMarkRead({
   activeSession,
-  activeSessionId,
-  scopeKey,
   orgId,
   isTranscriptReady,
   creatingNew,
@@ -137,12 +133,6 @@ export function useChatPanelMarkRead({
       });
   }, [api, clearSessionEvent, queryClient]);
 
-  useEffect(() => {
-    return () => {
-      flushPendingMarkRead();
-    };
-  }, [flushPendingMarkRead]);
-
   // Track document visibility so hidden tabs never mark unread threads read.
   useEffect(() => {
     if (typeof document === "undefined") return;
@@ -153,19 +143,6 @@ export function useChatPanelMarkRead({
     return () =>
       document.removeEventListener("visibilitychange", onVisibilityChange);
   }, []);
-
-  // Flush any debounced read cursor on scope or session switch strictly BEFORE the
-  // auto-mark-read effect below evaluates the new session (which could otherwise cancel it).
-  const prevTargetRef = useRef({ scopeKey, activeSessionId });
-  useEffect(() => {
-    if (
-      prevTargetRef.current.scopeKey !== scopeKey ||
-      prevTargetRef.current.activeSessionId !== activeSessionId
-    ) {
-      prevTargetRef.current = { scopeKey, activeSessionId };
-      flushPendingMarkRead();
-    }
-  }, [activeSessionId, flushPendingMarkRead, scopeKey]);
 
   // Coalesced auto mark-read: strictly gated on transcript ready, not creatingNew,
   // active (not archived/snoozed), and visible tab. Immediate on idle view; debounced

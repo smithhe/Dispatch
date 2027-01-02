@@ -102,12 +102,6 @@ export function useChatPanelStream({
     setLiveEvents([]);
   }, [clearTerminalRetryTimers]);
 
-  useEffect(() => {
-    return () => {
-      clearTerminalRetryTimers();
-    };
-  }, [clearTerminalRetryTimers]);
-
   // Reset per-session live stream state strictly BEFORE opening the next session's stream
   // so cached switches never carry an old stream error or clobber a synchronous `open` callback.
   const prevStreamSessionIdRef = useRef<string | null>(activeSessionId);

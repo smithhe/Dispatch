@@ -315,7 +315,6 @@ export function useChatPanelNewSession({
     newAutonomyOverride,
     setNewAutonomyOverride,
     createError,
-    setCreateError,
     selectedNewAgent,
     selectedAgentIsEligible,
     allowedStepDownOptions,

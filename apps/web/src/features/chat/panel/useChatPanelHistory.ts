@@ -121,14 +121,12 @@ export function useChatPanelHistory({
     prevScrollTop: number;
   } | null>(null);
 
-  useEffect(() => {
-    return () => {
-      if (programmaticScrollRafRef.current !== null) {
-        window.cancelAnimationFrame(programmaticScrollRafRef.current);
-        programmaticScrollRafRef.current = null;
-      }
-      isProgrammaticScrollRef.current = false;
-    };
+  const cancelProgrammaticScroll = useCallback(() => {
+    if (programmaticScrollRafRef.current !== null) {
+      window.cancelAnimationFrame(programmaticScrollRafRef.current);
+      programmaticScrollRafRef.current = null;
+    }
+    isProgrammaticScrollRef.current = false;
   }, []);
 
   const scrollTranscriptToBottom = useCallback(() => {
@@ -491,6 +489,7 @@ export function useChatPanelHistory({
     transcriptContentRef,
     topHistorySentinelRef,
     showJumpToBottom,
+    cancelProgrammaticScroll,
     scrollTranscriptToBottom,
     handleTranscriptScroll,
     messages,
