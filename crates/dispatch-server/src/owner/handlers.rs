@@ -2187,7 +2187,7 @@ pub async fn stream_chat_session_events(
     let task_org = org_id.clone();
     let task_sid = session_id.clone();
 
-    tokio::spawn(async move {
+    state.spawn_sse(async move {
         let _permit = stream_permit;
         let mut last_sent = since_seq;
         for rec in backlog {
@@ -2348,18 +2348,28 @@ pub async fn ws_chat_session_events(
         .await?;
     let backend = std::sync::Arc::clone(state.owner.backend());
 
-    let mut response = ws.max_message_size(4096).on_upgrade(move |socket| {
-        serve_chat_ws(
-            socket,
-            backend,
-            org_id,
-            session_id,
-            since_seq,
-            backlog,
-            live_rx,
-            stream_permit,
-        )
-    });
+    let mut shutdown = state.shutdown_tx.subscribe();
+    let mut response = ws
+        .max_message_size(4096)
+        .on_upgrade(move |mut socket| async move {
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stop| *stop) => {}
+                () = serve_chat_ws(
+                    &mut socket,
+                    backend,
+                    org_id,
+                    session_id,
+                    since_seq,
+                    backlog,
+                    live_rx,
+                    stream_permit,
+                ) => return,
+            }
+            let _ =
+                tokio::time::timeout(Duration::from_secs(3), socket.send(WsMessage::Close(None)))
+                    .await;
+        });
     let resp_headers = response.headers_mut();
     resp_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp_headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
@@ -2368,7 +2378,7 @@ pub async fn ws_chat_session_events(
 
 #[allow(clippy::too_many_arguments)]
 async fn serve_chat_ws(
-    mut socket: WebSocket,
+    socket: &mut WebSocket,
     backend: std::sync::Arc<dyn super::OwnerBackend>,
     org_id: OrgId,
     session_id: ChatSessionId,
@@ -2561,7 +2571,7 @@ pub async fn stream_org_chat_events(
 
     let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(64);
     let target_org = org_id.clone();
-    tokio::spawn(async move {
+    state.spawn_sse(async move {
         let _permit = stream_permit;
         let initial_active_map = active_turns_by_session(&target_org, &initial_active_turns);
         for rec in initial_sessions {
