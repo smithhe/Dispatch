@@ -976,11 +976,16 @@ pub fn build_router(state: AppState) -> Result<Router, ConfigError> {
         )
     });
 
-    let auth_rate_limiter = Arc::clone(state.auth.rate_limiter());
+    let auth_rate_limit_state = auth::rate_limit::AuthRateLimitState {
+        limiter: Arc::clone(state.auth.rate_limiter()),
+        trusted_proxies: Arc::new(auth::rate_limit::TrustedProxySet::new(
+            state.config.trusted_proxy_ips.iter().copied(),
+        )),
+    };
 
     Ok(mount_api_routes(Router::new())
         .layer(axum::middleware::from_fn_with_state(
-            auth_rate_limiter,
+            auth_rate_limit_state,
             auth::rate_limit::auth_rate_limit_middleware,
         ))
         .layer(trace_layer)

@@ -30,7 +30,7 @@ pub use extractors::{OwnerPrincipal, WorkerPrincipal};
 pub use oidc::{MAX_PENDING_FLOWS, OidcAuthenticator, OidcFailure, VerifiedIdentity};
 pub use rate_limit::{
     AuthRateLimiter, DEFAULT_AUTH_RATE_LIMIT_BURST, DEFAULT_AUTH_RATE_LIMIT_REFILL_INTERVAL,
-    RateLimitClientKey,
+    RateLimitClientKey, TrustedProxySet,
 };
 pub use session::{AuthStoreError, InMemorySessionStore, OwnerSession, SessionKind, SessionStore};
 pub use worker::{

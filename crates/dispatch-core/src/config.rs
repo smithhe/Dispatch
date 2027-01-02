@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -365,6 +365,9 @@ pub struct ServerConfig {
     pub bind_addr: SocketAddr,
     pub public_url: String,
     pub web_origins: Vec<String>,
+    /// Opt-in list of trusted reverse-proxy IP addresses whose `X-Forwarded-For` headers
+    /// may be used to resolve client IPs for auth rate limiting. Empty by default.
+    pub trusted_proxy_ips: Vec<IpAddr>,
     pub database_url: Option<String>,
     pub oidc: OidcConfig,
     pub object_store: ObjectStoreConfig,
@@ -378,6 +381,7 @@ impl fmt::Debug for ServerConfig {
             .field("bind_addr", &self.bind_addr)
             .field("public_url", &self.public_url)
             .field("web_origins", &self.web_origins)
+            .field("trusted_proxy_ips", &self.trusted_proxy_ips)
             .field(
                 "database_url",
                 &self.database_url.as_ref().map(|_| "[REDACTED]"),
@@ -503,6 +507,10 @@ impl ServerConfig {
 
         let web_origin_raw = reader.get_or("DISPATCH_WEB_ORIGIN", DEFAULT_WEB_ORIGINS)?;
         let web_origins = parse_origins("DISPATCH_WEB_ORIGIN", &web_origin_raw)?;
+        let trusted_proxy_ips = match reader.get_non_empty("DISPATCH_TRUSTED_PROXY_IPS")? {
+            Some(raw) => parse_trusted_proxy_ips("DISPATCH_TRUSTED_PROXY_IPS", &raw)?,
+            None => Vec::new(),
+        };
         let database_url = reader.get_non_empty("DATABASE_URL")?;
 
         // OIDC issuer and redirect URIs participate in exact string matching with the IdP,
@@ -611,6 +619,7 @@ impl ServerConfig {
             bind_addr,
             public_url,
             web_origins,
+            trusted_proxy_ips,
             database_url,
             oidc,
             object_store,
@@ -618,6 +627,51 @@ impl ServerConfig {
             project_guardrails,
         })
     }
+}
+
+/// Normalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) into their canonical IPv4 form.
+pub fn canonicalize_ip_addr(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    }
+}
+
+/// Parses and deduplicates a comma-separated list of reverse-proxy IP addresses, normalizing
+/// IPv4-mapped IPv6 addresses consistently and failing closed on malformed, unspecified, or
+/// multicast entries.
+pub fn parse_trusted_proxy_ips(key: &'static str, raw: &str) -> Result<Vec<IpAddr>, ConfigError> {
+    let mut ips = Vec::new();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return Err(ConfigError::InvalidValue {
+                key,
+                value: "<invalid ip list>".to_string(),
+            });
+        }
+        let parsed = trimmed
+            .parse::<IpAddr>()
+            .map_err(|_| ConfigError::InvalidValue {
+                key,
+                value: if trimmed.chars().any(char::is_control) {
+                    "<invalid ip>".to_string()
+                } else {
+                    trimmed.to_string()
+                },
+            })?;
+        let canonical = canonicalize_ip_addr(parsed);
+        if canonical.is_unspecified() || canonical.is_multicast() {
+            return Err(ConfigError::InvalidValue {
+                key,
+                value: trimmed.to_string(),
+            });
+        }
+        if !ips.contains(&canonical) {
+            ips.push(canonical);
+        }
+    }
+    Ok(ips)
 }
 
 /// Validates and canonicalizes a comma-separated list of strict origins
@@ -1076,6 +1130,7 @@ mod tests {
                 "tauri://localhost".to_string(),
             ]
         );
+        assert!(cfg.trusted_proxy_ips.is_empty());
         assert_eq!(cfg.object_store.backend, ObjectStoreBackend::Memory);
         assert_eq!(cfg.object_store.log_retention_days, 90);
         assert_eq!(
@@ -1481,6 +1536,10 @@ mod tests {
             "DISPATCH_PUBLIC_URL".into(),
             "https://dispatch.example.org".into(),
         );
+        map.insert(
+            "DISPATCH_TRUSTED_PROXY_IPS".into(),
+            "127.0.0.1, ::ffff:10.0.0.2, ::1".into(),
+        );
         map.insert("DISPATCH_STALL_TIMEOUT_SECS".into(), "300".into());
         map.insert("DISPATCH_PROJECT_MAX_ATTEMPTS".into(), "20".into());
 
@@ -1618,5 +1677,61 @@ mod tests {
             "dispatch://%61uth/callback".into(),
         );
         assert!(ServerConfig::from_map(&bad_custom_redirect).is_err());
+    }
+
+    #[test]
+    fn parses_and_normalizes_trusted_proxy_ips_and_rejects_malformed_entries() {
+        // Blank/whitespace value stays empty (opt-in disabled).
+        let mut blank = HashMap::new();
+        blank.insert("DISPATCH_TRUSTED_PROXY_IPS".into(), "   ".into());
+        let blank_cfg = ServerConfig::from_map(&blank).expect("blank trusted proxies valid");
+        assert!(blank_cfg.trusted_proxy_ips.is_empty());
+
+        // Comma-separated IPv4, IPv6, and IPv4-mapped IPv6 entries normalize and deduplicate.
+        let mut valid = HashMap::new();
+        valid.insert(
+            "DISPATCH_TRUSTED_PROXY_IPS".into(),
+            " 127.0.0.1 , ::ffff:127.0.0.1 , ::ffff:10.0.0.5 , ::1 , 2001:db8::1 ".into(),
+        );
+        let cfg = ServerConfig::from_map(&valid).expect("valid trusted proxies");
+        assert_eq!(
+            cfg.trusted_proxy_ips,
+            vec![
+                "127.0.0.1".parse::<IpAddr>().unwrap(),
+                "10.0.0.5".parse::<IpAddr>().unwrap(),
+                "::1".parse::<IpAddr>().unwrap(),
+                "2001:db8::1".parse::<IpAddr>().unwrap(),
+            ]
+        );
+
+        for bad in [
+            "127.0.0.1,",
+            ",127.0.0.1",
+            "127.0.0.1,,10.0.0.1",
+            "localhost",
+            "10.0.0.0/8",
+            "127.0.0.1:8080",
+            "[::1]",
+            "0.0.0.0",
+            "::",
+            "::ffff:0.0.0.0",
+            "224.0.0.1",
+            "ff02::1",
+            "127.0.0.1\r\n10.0.0.1",
+        ] {
+            let mut env = HashMap::new();
+            env.insert("DISPATCH_TRUSTED_PROXY_IPS".into(), bad.into());
+            let err = ServerConfig::from_map(&env).expect_err(bad);
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::InvalidValue {
+                        key: "DISPATCH_TRUSTED_PROXY_IPS",
+                        ..
+                    }
+                ),
+                "expected InvalidValue for DISPATCH_TRUSTED_PROXY_IPS={bad:?}, got {err:?}"
+            );
+        }
     }
 }

@@ -1,19 +1,22 @@
 //! Lightweight, dependency-free per-client token-bucket rate limiter for unauthenticated
 //! authentication and host-linking endpoints.
 
-use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::header::{CACHE_CONTROL, PRAGMA, RETRY_AFTER};
-use axum::http::{HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use dispatch_core::config::canonicalize_ip_addr;
 
 use super::ErrorResponse;
+
+const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 
 /// Default burst capacity per client IP across unauthenticated auth endpoints.
 ///
@@ -28,12 +31,65 @@ pub const DEFAULT_AUTH_RATE_LIMIT_REFILL_INTERVAL: Duration = Duration::from_sec
 /// Hard upper bound on concurrently tracked client buckets to prevent unbounded memory growth.
 pub const DEFAULT_MAX_TRACKED_CLIENTS: usize = 16_384;
 
-/// Rate-limit bucket key derived from the peer socket address when available, with a safe
+/// Rate-limit bucket key derived from the effective client IP address when available, with a safe
 /// shared fallback for in-process `tower::ServiceExt::oneshot` requests without `ConnectInfo`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RateLimitClientKey {
     Ip(IpAddr),
     Fallback,
+}
+
+impl RateLimitClientKey {
+    /// Constructs a canonical bucket key from a client IP address:
+    /// - IPv4-mapped IPv6 (`::ffff:a.b.c.d`) is normalized to IPv4 first.
+    /// - Loopback IPv6 (`::1`) stays loopback/distinct.
+    /// - All other IPv6 addresses are masked to their `/64` prefix.
+    pub fn from_ip(ip: IpAddr) -> Self {
+        Self::Ip(normalize_rate_limit_ip(ip))
+    }
+
+    /// Returns this key with IPv4-mapped IPv6 normalization and IPv6 `/64` bucketing applied.
+    pub fn normalized(self) -> Self {
+        match self {
+            Self::Ip(ip) => Self::from_ip(ip),
+            Self::Fallback => Self::Fallback,
+        }
+    }
+}
+
+/// Normalized set of reverse-proxy IP addresses whose `X-Forwarded-For` headers are trusted.
+///
+/// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are canonicalized to IPv4 on insertion and
+/// lookup so dual-stack sockets and configuration entries match consistently. IPv6 proxy
+/// membership uses exact address equality (never `/64` widening) so untrusted neighbors in the
+/// same `/64` cannot spoof forwarding headers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrustedProxySet {
+    ips: HashSet<IpAddr>,
+}
+
+impl TrustedProxySet {
+    /// Builds a normalized [`TrustedProxySet`] from an iterator of configured proxy IPs.
+    pub fn new(ips: impl IntoIterator<Item = IpAddr>) -> Self {
+        Self {
+            ips: ips.into_iter().map(canonicalize_ip_addr).collect(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ips.is_empty()
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        self.ips.contains(&canonicalize_ip_addr(ip))
+    }
+}
+
+/// Shared state passed to [`auth_rate_limit_middleware`].
+#[derive(Debug, Clone)]
+pub(crate) struct AuthRateLimitState {
+    pub(crate) limiter: Arc<AuthRateLimiter>,
+    pub(crate) trusted_proxies: Arc<TrustedProxySet>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -92,6 +148,7 @@ impl AuthRateLimiter {
     }
 
     pub(crate) fn check_at(&self, key: RateLimitClientKey, now: Instant) -> Result<(), u64> {
+        let key = key.normalized();
         let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
 
         if !buckets.contains_key(&key) && buckets.len() >= self.max_tracked_clients {
@@ -195,22 +252,72 @@ pub(crate) fn is_rate_limited_auth_endpoint(method: &Method, path: &str) -> bool
     }
 }
 
-pub(crate) fn extract_client_key<B>(request: &axum::http::Request<B>) -> RateLimitClientKey {
-    if let Some(ConnectInfo(addr)) = request.extensions().get::<ConnectInfo<SocketAddr>>() {
-        // Canonicalize IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to IPv4 so dual-stack
-        // sockets share a single bucket per peer IP.
-        let ip = match addr.ip() {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-            v4 => v4,
-        };
-        RateLimitClientKey::Ip(ip)
-    } else {
-        RateLimitClientKey::Fallback
+/// Normalizes a client IP address into its rate-limit bucket IP:
+/// - IPv4-mapped IPv6 (`::ffff:a.b.c.d`) is converted to IPv4 first so dual-stack sockets share
+///   one bucket per IPv4 peer.
+/// - Loopback IPv6 (`::1`) is preserved intact so loopback stays distinct from `::/64`.
+/// - All other IPv6 addresses have their lower 64 bits cleared (`segments[4..8] = [0; 4]`) so
+///   addresses in the same `/64` allocation share a single bucket.
+pub(crate) fn normalize_rate_limit_ip(ip: IpAddr) -> IpAddr {
+    match canonicalize_ip_addr(ip) {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) if v6.is_loopback() => IpAddr::V6(v6),
+        IpAddr::V6(v6) => {
+            let [s0, s1, s2, s3, ..] = v6.segments();
+            IpAddr::V6(Ipv6Addr::new(s0, s1, s2, s3, 0, 0, 0, 0))
+        }
     }
 }
 
+/// Parses `X-Forwarded-For` headers from right to left (most recent proxy hop first) and returns
+/// the right-most valid IP that is not in `trusted_proxies`.
+///
+/// Falls back to `peer_ip` if the header is absent, malformed before an untrusted IP is reached,
+/// or every listed entry is a trusted proxy. Stopping immediately on a malformed entry prevents
+/// walking past a broken proxy hop into client-controlled leftmost values.
+fn extract_forwarded_client_ip(
+    headers: &HeaderMap,
+    peer_ip: IpAddr,
+    trusted_proxies: &TrustedProxySet,
+) -> IpAddr {
+    for value in headers.get_all(&X_FORWARDED_FOR).iter().rev() {
+        let Ok(raw) = value.to_str() else {
+            return peer_ip;
+        };
+        for entry in raw.rsplit(',') {
+            let trimmed = entry.trim();
+            let Ok(parsed) = trimmed.parse::<IpAddr>() else {
+                return peer_ip;
+            };
+            let candidate = canonicalize_ip_addr(parsed);
+            if !trusted_proxies.contains(candidate) {
+                return candidate;
+            }
+        }
+    }
+    peer_ip
+}
+
+pub(crate) fn extract_client_key<B>(
+    request: &axum::http::Request<B>,
+    trusted_proxies: &TrustedProxySet,
+) -> RateLimitClientKey {
+    let Some(ConnectInfo(addr)) = request.extensions().get::<ConnectInfo<SocketAddr>>() else {
+        return RateLimitClientKey::Fallback;
+    };
+
+    let peer_ip = canonicalize_ip_addr(addr.ip());
+    let effective_ip = if trusted_proxies.contains(peer_ip) {
+        extract_forwarded_client_ip(request.headers(), peer_ip, trusted_proxies)
+    } else {
+        peer_ip
+    };
+
+    RateLimitClientKey::from_ip(effective_ip)
+}
+
 pub(crate) async fn auth_rate_limit_middleware(
-    State(limiter): State<Arc<AuthRateLimiter>>,
+    State(state): State<AuthRateLimitState>,
     request: Request,
     next: Next,
 ) -> Response {
@@ -218,8 +325,8 @@ pub(crate) async fn auth_rate_limit_middleware(
         return next.run(request).await;
     }
 
-    let client_key = extract_client_key(&request);
-    match limiter.check(client_key) {
+    let client_key = extract_client_key(&request, &state.trusted_proxies);
+    match state.limiter.check(client_key) {
         Ok(()) => next.run(request).await,
         Err(retry_after_secs) => {
             let mut response = (
@@ -348,16 +455,293 @@ mod tests {
 
     #[test]
     fn extract_client_key_normalizes_ipv4_mapped_ipv6_and_falls_back_safely() {
-        let bare = axum::http::Request::builder().body(()).unwrap();
-        assert_eq!(extract_client_key(&bare), RateLimitClientKey::Fallback);
+        let empty = TrustedProxySet::default();
+        let trusted = TrustedProxySet::new([IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]);
+
+        let bare = axum::http::Request::builder()
+            .header("x-forwarded-for", "203.0.113.9")
+            .body(())
+            .unwrap();
+        assert_eq!(
+            extract_client_key(&bare, &empty),
+            RateLimitClientKey::Fallback
+        );
+        // Without ConnectInfo, X-Forwarded-For is never trusted even if trusted proxies are set.
+        assert_eq!(
+            extract_client_key(&bare, &trusted),
+            RateLimitClientKey::Fallback
+        );
 
         let v4_mapped = Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc633, 0x640a); // ::ffff:198.51.100.10
         let mut req = axum::http::Request::builder().body(()).unwrap();
         req.extensions_mut()
             .insert(ConnectInfo(SocketAddr::new(IpAddr::V6(v4_mapped), 54321)));
         assert_eq!(
-            extract_client_key(&req),
+            extract_client_key(&req, &empty),
             RateLimitClientKey::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)))
+        );
+    }
+
+    #[test]
+    fn extract_client_key_ignores_xff_by_default_and_for_untrusted_peers() {
+        let default_proxies = TrustedProxySet::default();
+        let mut req = axum::http::Request::builder()
+            .header("x-forwarded-for", "203.0.113.50")
+            .body(())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            40000,
+        )));
+        assert_eq!(
+            extract_client_key(&req, &default_proxies),
+            RateLimitClientKey::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
+
+        let trusted = TrustedProxySet::new([
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            "2001:db8:1::1".parse::<IpAddr>().unwrap(),
+        ]);
+
+        // Untrusted IPv4 peer attempting to spoof X-Forwarded-For is keyed strictly by peer IP.
+        let mut untrusted_v4 = axum::http::Request::builder()
+            .header("x-forwarded-for", "203.0.113.50, 10.0.0.1")
+            .body(())
+            .unwrap();
+        untrusted_v4
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 5)),
+                40001,
+            )));
+        assert_eq!(
+            extract_client_key(&untrusted_v4, &trusted),
+            RateLimitClientKey::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 5)))
+        );
+
+        // Untrusted IPv6 neighbor sharing a /64 with a trusted IPv6 proxy must NOT be trusted.
+        let mut untrusted_v6_neighbor = axum::http::Request::builder()
+            .header("x-forwarded-for", "203.0.113.50")
+            .body(())
+            .unwrap();
+        untrusted_v6_neighbor
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(
+                "2001:db8:1::2".parse::<IpAddr>().unwrap(),
+                40002,
+            )));
+        assert_eq!(
+            extract_client_key(&untrusted_v6_neighbor, &trusted),
+            RateLimitClientKey::Ip("2001:db8:1::".parse::<IpAddr>().unwrap())
+        );
+    }
+
+    #[test]
+    fn extract_client_key_resolves_xff_right_to_left_for_trusted_proxies() {
+        let proxy_a = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let proxy_b_mapped: IpAddr = "::ffff:10.0.0.2".parse().unwrap();
+        let proxy_b = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        let trusted = TrustedProxySet::new([proxy_a, proxy_b_mapped]);
+
+        let build_req = |peer: IpAddr, xff_headers: &[&[u8]]| {
+            let mut builder = axum::http::Request::builder();
+            for val in xff_headers {
+                builder = builder.header("x-forwarded-for", HeaderValue::from_bytes(val).unwrap());
+            }
+            let mut req = builder.body(()).unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::new(peer, 44300)));
+            req
+        };
+
+        // Single-hop trusted proxy with single client IP.
+        let req = build_req(proxy_a, &[b"203.0.113.50"]);
+        assert_eq!(
+            extract_client_key(&req, &trusted),
+            RateLimitClientKey::Ip("203.0.113.50".parse().unwrap())
+        );
+
+        // Single-hop trusted proxy ignores client-prepended spoofed leftmost IPs and garbage.
+        let req = build_req(proxy_a, &[b"garbage, 198.51.100.99, 203.0.113.50"]);
+        assert_eq!(
+            extract_client_key(&req, &trusted),
+            RateLimitClientKey::Ip("203.0.113.50".parse().unwrap())
+        );
+
+        // Dual-stack peer (::ffff:10.0.0.2) matches normalized proxy IP, and IPv4-mapped XFF
+        // entries normalize to IPv4.
+        let req = build_req(proxy_b_mapped, &[b"::ffff:203.0.113.50"]);
+        assert_eq!(
+            extract_client_key(&req, &trusted),
+            RateLimitClientKey::Ip("203.0.113.50".parse().unwrap())
+        );
+
+        // Multi-hop single header: walks right-to-left skipping trusted proxies and stops at the
+        // right-most untrusted IP, ignoring client-prepended spoofed leftmost IP.
+        let req = build_req(proxy_b, &[b"198.51.100.99, 203.0.113.50, ::ffff:10.0.0.1"]);
+        assert_eq!(
+            extract_client_key(&req, &trusted),
+            RateLimitClientKey::Ip("203.0.113.50".parse().unwrap())
+        );
+
+        // Multi-hop across multiple X-Forwarded-For headers (RFC 9110 order).
+        let req = build_req(proxy_b, &[b"198.51.100.99, 203.0.113.50", b"10.0.0.1"]);
+        assert_eq!(
+            extract_client_key(&req, &trusted),
+            RateLimitClientKey::Ip("203.0.113.50".parse().unwrap())
+        );
+
+        // Non-UTF8 client-spoofed leftmost header does not disrupt a valid rightmost proxy header.
+        let req = build_req(proxy_b, &[b"\xff\xfe", b"203.0.113.50, 10.0.0.1"]);
+        assert_eq!(
+            extract_client_key(&req, &trusted),
+            RateLimitClientKey::Ip("203.0.113.50".parse().unwrap())
+        );
+
+        // Absent, empty, trailing-comma, malformed rightmost hop, non-UTF8 rightmost header, or
+        // all-trusted proxy chain fall back strictly to the normalized peer IP.
+        let fallback_cases: &[&[&[u8]]] = &[
+            &[],
+            &[b""],
+            &[b"203.0.113.50, "],
+            &[b"198.51.100.99, unknown, 10.0.0.1"],
+            &[b"203.0.113.50", b"\xff\xfe"],
+            &[b"10.0.0.1, 10.0.0.2"],
+        ];
+        for xff_headers in fallback_cases {
+            let req = build_req(proxy_b_mapped, xff_headers);
+            assert_eq!(
+                extract_client_key(&req, &trusted),
+                RateLimitClientKey::Ip(proxy_b),
+                "expected peer fallback for xff={xff_headers:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ipv6_clients_bucket_by_64_prefix_while_preserving_loopback_and_ipv4_mapped() {
+        let empty = TrustedProxySet::default();
+        let req_with_peer = |ip: IpAddr| {
+            let mut req = axum::http::Request::builder().body(()).unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::new(ip, 50000)));
+            req
+        };
+
+        let same_64_a: IpAddr = "2001:db8:abcd:0012::1".parse().unwrap();
+        let same_64_b: IpAddr = "2001:db8:abcd:0012:dead:beef:cafe:1234".parse().unwrap();
+        let other_64: IpAddr = "2001:db8:abcd:0013::1".parse().unwrap();
+        let expected_64_a: IpAddr = "2001:db8:abcd:0012::".parse().unwrap();
+        let expected_64_b: IpAddr = "2001:db8:abcd:0013::".parse().unwrap();
+
+        let key_a = extract_client_key(&req_with_peer(same_64_a), &empty);
+        let key_b = extract_client_key(&req_with_peer(same_64_b), &empty);
+        let key_other = extract_client_key(&req_with_peer(other_64), &empty);
+        assert_eq!(key_a, RateLimitClientKey::Ip(expected_64_a));
+        assert_eq!(key_a, key_b);
+        assert_eq!(key_other, RateLimitClientKey::Ip(expected_64_b));
+        assert_ne!(key_a, key_other);
+
+        // Loopback ::1 stays distinct from non-loopback 0:0:0:0::/64 (e.g. ::2).
+        let loopback_key =
+            extract_client_key(&req_with_peer(IpAddr::V6(Ipv6Addr::LOCALHOST)), &empty);
+        let zero_prefix_key =
+            extract_client_key(&req_with_peer("0:0:0:0::2".parse().unwrap()), &empty);
+        assert_eq!(
+            loopback_key,
+            RateLimitClientKey::Ip(IpAddr::V6(Ipv6Addr::LOCALHOST))
+        );
+        assert_eq!(
+            zero_prefix_key,
+            RateLimitClientKey::Ip(IpAddr::V6(Ipv6Addr::UNSPECIFIED))
+        );
+        assert_ne!(loopback_key, zero_prefix_key);
+
+        // IPv4-mapped IPv6 normalizes to IPv4 first (not masked to ::/64).
+        let mapped_key = extract_client_key(
+            &req_with_peer("::ffff:198.51.100.42".parse().unwrap()),
+            &empty,
+        );
+        assert_eq!(
+            mapped_key,
+            RateLimitClientKey::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42)))
+        );
+
+        // Token-bucket enforcement: two addresses in the same /64 share one bucket (even when
+        // passed directly to AuthRateLimiter::check_at), while another /64 and ::1 stay isolated.
+        let limiter = AuthRateLimiter::with_config(2, Duration::from_secs(60), 16);
+        let t0 = Instant::now();
+        assert_eq!(
+            limiter.check_at(RateLimitClientKey::Ip(same_64_a), t0),
+            Ok(())
+        );
+        assert_eq!(
+            limiter.check_at(RateLimitClientKey::Ip(same_64_b), t0),
+            Ok(())
+        );
+        assert_eq!(
+            limiter.check_at(
+                RateLimitClientKey::Ip("2001:db8:abcd:0012:ffff::9".parse().unwrap()),
+                t0,
+            ),
+            Err(60)
+        );
+        // Different /64 has its own full burst.
+        assert_eq!(
+            limiter.check_at(RateLimitClientKey::Ip(other_64), t0),
+            Ok(())
+        );
+        assert_eq!(
+            limiter.check_at(RateLimitClientKey::Ip(other_64), t0),
+            Ok(())
+        );
+        assert_eq!(
+            limiter.check_at(RateLimitClientKey::Ip(other_64), t0),
+            Err(60)
+        );
+        // Loopback ::1 is distinct from ::2 (::/64).
+        assert_eq!(
+            limiter.check_at(RateLimitClientKey::Ip("0:0:0:0::2".parse().unwrap()), t0),
+            Ok(())
+        );
+        assert_eq!(
+            limiter.check_at(RateLimitClientKey::Ip("0:0:0:0::3".parse().unwrap()), t0),
+            Ok(())
+        );
+        assert_eq!(
+            limiter.check_at(RateLimitClientKey::Ip("0:0:0:0::4".parse().unwrap()), t0),
+            Err(60)
+        );
+        assert_eq!(
+            limiter.check_at(RateLimitClientKey::Ip(IpAddr::V6(Ipv6Addr::LOCALHOST)), t0),
+            Ok(())
+        );
+
+        // Trusted proxy forwarding IPv6 addresses in the same /64 also collapses to one bucket.
+        let trusted = TrustedProxySet::new([IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]);
+        let mut xff_req_1 = axum::http::Request::builder()
+            .header("x-forwarded-for", "2001:db8:abcd:0012::aaaa")
+            .body(())
+            .unwrap();
+        xff_req_1
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                51000,
+            )));
+        let mut xff_req_2 = axum::http::Request::builder()
+            .header("x-forwarded-for", "2001:db8:abcd:0012::bbbb")
+            .body(())
+            .unwrap();
+        xff_req_2
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                51001,
+            )));
+        assert_eq!(
+            extract_client_key(&xff_req_1, &trusted),
+            extract_client_key(&xff_req_2, &trusted)
         );
     }
 
