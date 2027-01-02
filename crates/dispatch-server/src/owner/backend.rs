@@ -2010,6 +2010,7 @@ pub struct AgentChatMessageRecord {
 
 pub(super) const CHAT_TURN_NOT_ORPHANED: &str = "chat turn is not orphaned";
 pub(super) const CHAT_TURN_FINALIZED: &str = "chat turn is already finalized";
+pub(super) const CHAT_TURN_NOT_RUNNING: &str = "chat turn is not running";
 pub(super) const CHAT_CLAIM_LOST: &str = "chat turn lease lost";
 pub(super) const CHAT_LEASE: ChronoDuration = ChronoDuration::seconds(90);
 
@@ -2242,20 +2243,18 @@ impl ChatTurnEffects {
 }
 
 impl CompleteChatTurnInput {
-    /// A Stop can race the last renewal. Decide the outcome under the turn lock,
-    /// keeping partial output only when the provider itself stopped.
+    /// A Stop can race the last renewal. Decide the outcome under the turn lock.
+    /// Keep the partial reply and worktree checkpoint only when the provider itself
+    /// stopped. A result that finished before the Stop is discarded as a whole.
     pub(super) fn interrupted(&self, reason: String) -> Self {
+        let stopped = self.status == ChatTurnStatus::Interrupted;
         Self {
             org_id: self.org_id.clone(),
             session_id: self.session_id.clone(),
             turn_id: self.turn_id.clone(),
             status: ChatTurnStatus::Interrupted,
-            agent_message: if self.status == ChatTurnStatus::Interrupted {
-                self.agent_message.clone()
-            } else {
-                None
-            },
-            checkpoint_ref: None,
+            agent_message: self.agent_message.clone().filter(|_| stopped),
+            checkpoint_ref: self.checkpoint_ref.clone().filter(|_| stopped),
             error_summary: Some(reason),
             mark_needs_attention: false,
         }

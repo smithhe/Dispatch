@@ -205,6 +205,20 @@ impl PostgresOwnerBackend {
     }
 }
 
+/// Transport, pool and server capacity failures say nothing about the request itself.
+fn is_unavailable(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::Io(_) => true,
+        // Connection exception, insufficient resources, and server shutdown or startup.
+        sqlx::Error::Database(db) => db.code().is_some_and(|code| {
+            ["08", "53", "57P"]
+                .iter()
+                .any(|class| code.starts_with(class))
+        }),
+        _ => false,
+    }
+}
+
 fn map_db_err(err: DbError) -> OwnerError {
     match err {
         DbError::NotFound { entity, .. } => match entity {
@@ -249,6 +263,10 @@ fn map_db_err(err: DbError) -> OwnerError {
             }
         },
         DbError::Id(_) => OwnerError::BadRequest("invalid resource identifier"),
+        DbError::Sqlx(err) if is_unavailable(&err) => {
+            tracing::warn!(error = %err, "postgres owner backend unavailable");
+            OwnerError::ServiceUnavailable("database temporarily unavailable, please retry")
+        }
         other => {
             tracing::error!(error = %other, "postgres owner backend error");
             OwnerError::Internal
@@ -4093,7 +4111,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             {
                 Err(OwnerError::NotFound("chat turn not found"))
             }
-            None => Err(OwnerError::Conflict("chat turn is not running")),
+            None => Err(OwnerError::Conflict(super::backend::CHAT_TURN_NOT_RUNNING)),
         }
     }
 
@@ -4253,6 +4271,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             return Err(OwnerError::Conflict(super::backend::CHAT_CLAIM_LOST));
         }
 
+        let provider_stopped = input.status == ChatTurnStatus::Interrupted;
         let interrupted = existing_turn
             .try_get::<Option<String>, _>("requested_reason")
             .map_err(|e| map_db_err(e.into()))?
@@ -4325,6 +4344,9 @@ impl OwnerBackend for PostgresOwnerBackend {
                         .execute(&mut *tx).await.map_err(|e| map_db_err(map_write_error(e)))?;
                 }
             }
+        }
+        // Matches the checkpoint kept by `CompleteChatTurnInput::interrupted`.
+        if interrupted.is_none() || provider_stopped {
             for event in effects.events_for(&updated_turn) {
                 preceding.push(insert_chat_event_in_locked_tx(&mut tx, &event).await?);
             }
@@ -10065,4 +10087,103 @@ fn map_agent_question_row(row: &sqlx::postgres::PgRow) -> Result<AgentQuestionIt
         created_at,
         updated_at,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use super::*;
+    use sqlx::error::{DatabaseError, ErrorKind};
+
+    #[derive(Debug)]
+    struct SqlState(&'static str);
+
+    impl std::fmt::Display for SqlState {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for SqlState {}
+
+    impl DatabaseError for SqlState {
+        fn message(&self) -> &str {
+            self.0
+        }
+
+        fn code(&self) -> Option<Cow<'_, str>> {
+            Some(self.0.into())
+        }
+
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> ErrorKind {
+            ErrorKind::Other
+        }
+    }
+
+    fn sqlstate(code: &'static str) -> sqlx::Error {
+        sqlx::Error::Database(Box::new(SqlState(code)))
+    }
+
+    #[test]
+    fn availability_failures_are_not_internal_errors() {
+        let io = || sqlx::Error::Io(std::io::ErrorKind::ConnectionReset.into());
+        let unavailable = [sqlx::Error::PoolTimedOut, sqlx::Error::PoolClosed, io()]
+            .into_iter()
+            .chain(["08000", "08006", "53100", "53300", "57P01", "57P03"].map(sqlstate));
+        for err in unavailable {
+            let label = format!("{err:?}");
+            assert!(
+                matches!(map_db_err(err.into()), OwnerError::ServiceUnavailable(_)),
+                "{label}"
+            );
+        }
+        // Writes take a different conversion, which must keep the same classification.
+        for err in [io(), sqlstate("57P01")] {
+            assert!(matches!(
+                map_db_err(map_write_error(err)),
+                OwnerError::ServiceUnavailable(_)
+            ));
+        }
+        for err in [
+            sqlx::Error::RowNotFound,
+            sqlstate("42703"),
+            sqlstate("57014"),
+        ] {
+            let label = format!("{err:?}");
+            assert!(
+                matches!(map_db_err(err.into()), OwnerError::Internal),
+                "{label}"
+            );
+        }
+        assert!(matches!(
+            map_db_err(sqlstate("40001").into()),
+            OwnerError::Conflict(OWNER_ERR_TRANSIENT_DB_CONFLICT)
+        ));
+    }
+
+    #[tokio::test]
+    async fn closed_pool_reports_service_unavailable() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/unused")
+            .unwrap();
+        pool.close().await;
+        let backend = PostgresOwnerBackend::new(Repositories::new(pool));
+        assert!(matches!(
+            backend.list_organizations().await,
+            Err(OwnerError::ServiceUnavailable(_))
+        ));
+    }
 }

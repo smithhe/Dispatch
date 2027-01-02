@@ -103,10 +103,20 @@ pub struct InMemoryOwnerBackend {
     #[cfg(test)]
     failure: std::sync::Mutex<Option<(&'static str, usize)>>,
     #[cfg(test)]
-    pub(crate) unavailable_chat_commits:
-        std::sync::Mutex<Option<(usize, Vec<CompleteChatTurnInput>)>>,
+    pub(crate) failing_chat_commits: std::sync::Mutex<Option<FailingChatCommits>>,
+    /// Takes the turn out of `running` just before the next Stop is recorded.
+    #[cfg(test)]
+    pub(crate) close_before_interrupt: std::sync::Mutex<Option<ChatTurnStatus>>,
     #[cfg(test)]
     claim_shutdown: std::sync::Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+}
+
+/// Fails the first `failures` chat completions with `error` and records every attempt.
+#[cfg(test)]
+pub(crate) struct FailingChatCommits {
+    pub(crate) failures: usize,
+    pub(crate) error: fn() -> OwnerError,
+    pub(crate) attempts: Vec<CompleteChatTurnInput>,
 }
 
 impl fmt::Debug for InMemoryOwnerBackend {
@@ -2865,8 +2875,13 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .get_mut(&(org_id.clone(), session_id.clone()))
             .and_then(|turns| turns.iter_mut().find(|t| &t.id == turn_id))
             .ok_or(OwnerError::NotFound("chat turn not found"))?;
+        #[cfg(test)]
+        if let Some(status) = self.close_before_interrupt.lock().unwrap().take() {
+            turn.status = status;
+            turn.leased_until = None;
+        }
         if turn.status != ChatTurnStatus::Running {
-            return Err(OwnerError::Conflict("chat turn is not running"));
+            return Err(OwnerError::Conflict(super::backend::CHAT_TURN_NOT_RUNNING));
         }
         if turn.interrupt_requested_at.is_none() {
             turn.interrupt_requested_at = Some(Utc::now());
@@ -2940,10 +2955,10 @@ impl OwnerBackend for InMemoryOwnerBackend {
         #[cfg(test)]
         self.check_failure("complete_chat_turn_checked")?;
         #[cfg(test)]
-        if let Some((failures, attempts)) = self.unavailable_chat_commits.lock().unwrap().as_mut() {
-            attempts.push(input.clone());
-            if attempts.len() <= *failures {
-                return Err(OwnerError::ServiceUnavailable("temporary outage"));
+        if let Some(commits) = self.failing_chat_commits.lock().unwrap().as_mut() {
+            commits.attempts.push(input.clone());
+            if commits.attempts.len() <= commits.failures {
+                return Err((commits.error)());
             }
         }
         if !input.status.is_terminal() {
@@ -2983,6 +2998,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
         {
             return Err(OwnerError::Conflict(super::backend::CHAT_CLAIM_LOST));
         }
+        let provider_stopped = input.status == ChatTurnStatus::Interrupted;
         let interrupted = current.interrupt_requested_at.map(|_| {
             input.interrupted(
                 current
@@ -3077,6 +3093,9 @@ impl OwnerBackend for InMemoryOwnerBackend {
                     guard.chat_runtime_handles.remove(&key);
                 }
             }
+        }
+        // Matches the checkpoint kept by `CompleteChatTurnInput::interrupted`.
+        if interrupted.is_none() || provider_stopped {
             for event in effects.events_for(&updated_turn) {
                 preceding.push(insert_chat_event(&mut guard, &event));
             }
@@ -3141,6 +3160,8 @@ impl OwnerBackend for InMemoryOwnerBackend {
         &self,
         input: &AppendChatEventInput,
     ) -> Result<AgentChatEventRecord, OwnerError> {
+        #[cfg(test)]
+        self.check_failure("append_chat_event")?;
         let trimmed_event_type = input.event_type.trim();
         if trimmed_event_type.is_empty() || trimmed_event_type.contains('\0') {
             return Err(OwnerError::BadRequest(

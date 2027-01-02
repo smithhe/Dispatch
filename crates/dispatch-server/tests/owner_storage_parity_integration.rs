@@ -383,6 +383,7 @@ contracts!(
     chat_turn_claims_and_interruptions,
     peer_stop_waits_for_provider_exit,
     stale_provider_cannot_mutate_session,
+    stopped_provider_keeps_partial_checkpoint,
     chat_turn_claims_have_one_winner,
     chat_replay_and_read_watermarks,
     chat_pagination_and_runtime_handles,
@@ -1709,15 +1710,23 @@ async fn postgres_transient_completion_errors_never_replace_reply_with_failure()
     .await
 }
 
-async fn stale_provider_cannot_mutate_session(db: Store) -> Result<()> {
-    let org = &org();
-    let policy = create_product(&db, "app").await?;
+/// Starts a paused turn in a repository session with a real worktree.
+async fn start_paused_worktree_turn(
+    db: &Store,
+    name: &str,
+) -> Result<(
+    ChatRuntimeEngine,
+    Arc<PausedProvider>,
+    EnqueueChatTurnInput,
+    tempfile::TempDir,
+)> {
+    let policy = create_product(db, "app").await?;
     let id = &db
         .create_chat_session(&NewChatSessionInput {
             scope_kind: ChatScopeKind::Product,
             product_id: Some(policy.product_id),
             repository: Some("example/app".into()),
-            ..chat("chat_stale")
+            ..chat(&format!("chat_{name}"))
         })
         .await?
         .id;
@@ -1746,15 +1755,66 @@ async fn stale_provider_cannot_mutate_session(db: Store) -> Result<()> {
                 .success()
         );
     }
-    db.set_chat_session_worktree_path(org, id, wt.to_str().unwrap())
+    db.set_chat_session_worktree_path(&org(), id, wt.to_str().unwrap())
         .await?;
-    let input = queued(id, "stale");
+    let input = queued(id, name);
     db.enqueue_chat_turn(&input).await?;
     let engine =
         ChatRuntimeEngine::from_env_map(&Default::default()).with_worktree_manager(Arc::new(
             GitChatWorktreeManager::new(ChatWorktreeConfig::new(root.path().into())),
         ));
-    let (engine, provider) = start_paused_turn(&db, engine).await?;
+    let (engine, provider) = start_paused_turn(db, engine).await?;
+    Ok((engine, provider, input, root))
+}
+
+async fn stopped_provider_keeps_partial_checkpoint(db: Store) -> Result<()> {
+    let org = &org();
+    let (engine, provider, input, _root) = start_paused_worktree_turn(&db, "partial").await?;
+    let id = &input.session_id;
+    let claim = db.get_chat_turn(org, id, &input.turn_id).await?.unwrap();
+    engine
+        .interrupt_turn(
+            &OwnerService::new(
+                db.backend.clone(),
+                Arc::new(ServerConfig::from_map(&Default::default())?),
+            ),
+            &WorkspaceAiService::unconfigured(),
+            Some(org.as_str()),
+            id,
+            &input.turn_id,
+            InterruptChatTurnRequest {
+                reason: Some("Stop on peer".into()),
+            },
+        )
+        .await?;
+    // The same-replica Stop is durable, so neither shutdown nor a late result can undo it.
+    let pending = db.get_chat_turn(org, id, &input.turn_id).await?.unwrap();
+    assert!(pending.interrupt_requested_at.is_some());
+    assert_eq!(pending.interrupt_reason.as_deref(), Some("Stop on peer"));
+    assert!(!db.requeue_claimed_chat_turn(&claim).await?);
+    provider.release.notify_one();
+    wait_for_worker_exit(&engine, id).await?;
+    let stopped = db.get_chat_turn(org, id, &input.turn_id).await?.unwrap();
+    assert_eq!(stopped.status, ChatTurnStatus::Interrupted);
+    assert!(stopped.agent_message_id.is_some());
+    let checkpoint = GitChatWorktreeManager::checkpoint_ref_name(id, stopped.turn_seq);
+    assert_eq!(stopped.checkpoint_ref.as_deref(), Some(checkpoint.as_str()));
+    let events = db.list_chat_events_since(org, id, 0).await?;
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.event_type.as_str())
+            .collect::<Vec<_>>(),
+        ["delta_text", "checkpoint_created", "turn_interrupted"]
+    );
+    assert_eq!(events[1].payload_json["checkpoint_ref"], checkpoint);
+    Ok(())
+}
+
+async fn stale_provider_cannot_mutate_session(db: Store) -> Result<()> {
+    let org = &org();
+    let (engine, provider, input, root) = start_paused_worktree_turn(&db, "stale").await?;
+    let id = &input.session_id;
     // A different worker wins between the dispatch check and the next heartbeat.
     let (_, _, _, terminal) = db
         .complete_chat_turn(&CompleteChatTurnInput {
@@ -1775,7 +1835,7 @@ async fn stale_provider_cannot_mutate_session(db: Store) -> Result<()> {
     assert_eq!(db.get_chat_runtime_handle(org, id).await?, Some(winner));
     assert_eq!(db.list_chat_events_since(org, id, 0).await?, [terminal]);
     let refs = std::process::Command::new("git")
-        .current_dir(&wt)
+        .current_dir(root.path().join("checkout"))
         .args(["for-each-ref", "refs/dispatch/checkpoints"])
         .output()?;
     assert!(refs.status.success() && refs.stdout.is_empty());
