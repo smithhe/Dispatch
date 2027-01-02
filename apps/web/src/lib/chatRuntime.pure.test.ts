@@ -130,6 +130,50 @@ const HISTORY = [
   }),
 ];
 
+/**
+ * Reports of one chat that conflict although no cursor moved, oldest first, so only their times can
+ * settle which one holds. Each reverses the attention and the snooze of the one before it.
+ */
+const CONFLICTING = [
+  streamEvent({
+    unread_count: 0,
+    needs_attention: false,
+    pending_approval_count: 0,
+    pending_question_count: 1,
+    snoozed_until: at(500),
+    timestamp: at(6),
+  }),
+  streamEvent({
+    unread_count: 0,
+    needs_attention: true,
+    pending_approval_count: 2,
+    pending_question_count: 0,
+    snoozed_until: undefined,
+    timestamp: at(7),
+  }),
+  streamEvent({
+    unread_count: 0,
+    needs_attention: false,
+    pending_approval_count: 1,
+    pending_question_count: 3,
+    snoozed_until: at(700),
+    timestamp: at(8),
+  }),
+];
+
+/** What an event reports besides the cursors. */
+const metadataOf = (event: OrgChatStreamEvent) => ({
+  needs_attention: event.needs_attention,
+  pending_approval_count: event.pending_approval_count,
+  pending_question_count: event.pending_question_count,
+  snoozed_until: event.snoozed_until,
+});
+
+/** Every two conflicting reports, older first. */
+const CONFLICTS = CONFLICTING.flatMap((older, index) =>
+  CONFLICTING.slice(index + 1).map((newer) => ({ older, newer })),
+);
+
 /** Sessions, or events, that differ in everything the merge rules look at. */
 const CURSOR_PAIRS = [3, 5, 9].flatMap((latest) =>
   [3, 5, 9]
@@ -169,6 +213,18 @@ describe("mergeOrgStreamEvent", () => {
   it("returns the cached event itself when there is nothing new in the next", () => {
     for (const event of EVENTS) {
       expect(mergeOrgStreamEvent(event, { ...event })).toBe(event);
+    }
+  });
+
+  it("believes the strictly newer of two conflicting events at the same cursors", () => {
+    for (const { older, newer } of CONFLICTS) {
+      for (const order of permutations([older, newer, older, newer])) {
+        expect(order.reduce(mergeOrgStreamEvent)).toEqual(newer);
+      }
+      // Of two events from the same moment, the one already cached is kept.
+      const sameMoment = { ...newer, timestamp: older.timestamp };
+      expect(mergeOrgStreamEvent(older, sameMoment)).toBe(older);
+      expect(mergeOrgStreamEvent(sameMoment, older)).toBe(sameMoment);
     }
   });
 
@@ -300,6 +356,32 @@ describe("reconcileOrgChatEvent", () => {
         undefined,
       );
       expect(reconcileOrgChatEvent(session(), merged)).toEqual(expected);
+    }
+  });
+
+  it("believes an event that conflicts at the same cursors only if it is strictly newer", () => {
+    for (const { older, newer } of CONFLICTS) {
+      const stale = session({
+        ...metadataOf(older),
+        updated_at: older.timestamp,
+      });
+      const fresh = session({
+        ...metadataOf(newer),
+        updated_at: newer.timestamp,
+      });
+      const sameMoment = { ...older, timestamp: newer.timestamp };
+      expect([newer, newer].reduce(reconcileOrgChatEvent, stale)).toMatchObject(
+        metadataOf(newer),
+      );
+      for (const late of [older, sameMoment]) {
+        expect([late, late].reduce(reconcileOrgChatEvent, fresh)).toBe(fresh);
+      }
+      // The shell merges events first, so their order does not matter to the page either.
+      for (const order of permutations([older, newer, older, newer])) {
+        expect(
+          reconcileOrgChatEvent(session(), order.reduce(mergeOrgStreamEvent)),
+        ).toMatchObject(metadataOf(newer));
+      }
     }
   });
 
@@ -796,18 +878,50 @@ describe("deriveChatRuntimeState", () => {
     ]);
   });
 
-  it("tracks context usage and sub-agents from their own snapshot times", () => {
-    const state = deriveChatRuntimeState(
-      [],
-      [
-        event(5, "context_usage_updated", { used_tokens: 10, max_tokens: 100 }),
-        event(6, "sub_agent_updated", { sub_agent_id: "sa_1" }),
-      ],
-      { asOfSeq: 5, contextUsageAsOfSeq: 4 },
-    );
-    expect(state.contextUsage?.used_tokens).toBe(10);
-    expect(state.subAgents).toHaveLength(1);
-  });
+  it.each([
+    {
+      snapshot: { asOfSeq: 4, contextUsageAsOfSeq: 6 },
+      usageFrom: [7],
+      subAgentsFrom: [5, 6, 7],
+    },
+    {
+      snapshot: { asOfSeq: 6, contextUsageAsOfSeq: 4 },
+      usageFrom: [5, 6, 7],
+      subAgentsFrom: [7],
+    },
+  ])(
+    "tracks context usage and sub-agents from their own snapshot times, $snapshot",
+    ({ snapshot, usageFrom, subAgentsFrom }) => {
+      /** Which of the events numbered 3 to 7 count, each arriving on its own. */
+      const counted = (
+        type: string,
+        payload: unknown,
+        counts: (state: DerivedChatRuntimeState) => boolean,
+      ) =>
+        [3, 4, 5, 6, 7].filter((seq) =>
+          counts(
+            deriveChatRuntimeState([], [event(seq, type, payload)], snapshot),
+          ),
+        );
+      for (const type of ["context_usage_updated", "context_compacted"]) {
+        expect(
+          counted(
+            type,
+            { used_tokens: 10, max_tokens: 100 },
+            (state) => state.contextUsage !== null,
+          ),
+          type,
+        ).toEqual(usageFrom);
+      }
+      expect(
+        counted(
+          "sub_agent_updated",
+          { sub_agent_id: "sa_1" },
+          (state) => state.subAgents.length > 0,
+        ),
+      ).toEqual(subAgentsFrom);
+    },
+  );
 
   it("keeps context usage within its bounds and ignores unusable numbers", () => {
     const usage = (payload: unknown) =>

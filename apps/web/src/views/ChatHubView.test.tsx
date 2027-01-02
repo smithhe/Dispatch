@@ -942,7 +942,7 @@ function threadTitles(list: HTMLElement) {
 }
 
 // Later than anything the server already reported, and later each time.
-let announcedAt = Date.now() + 60_000;
+let announcedAt = 0;
 
 /** Announces a change of a thread over the org-wide stream, as the server would. */
 function announce(
@@ -952,7 +952,8 @@ function announce(
 ) {
   act(() => {
     for (const event of events) {
-      announcedAt += 500;
+      // Mocks stamp their threads with the current time, however long this file has been running.
+      announcedAt = Math.max(announcedAt + 500, Date.now() + 60_000);
       mock.emitGlobalEvent({
         org_id: "org_demo",
         needs_attention: false,
@@ -1336,6 +1337,8 @@ describe("Chat thread sections and search", () => {
     await waitFor(() =>
       expect(threadTitles(focused).sort()).toEqual([...titles].sort()),
     );
+    // The focused list takes the place of the footer, so no thread is listed twice.
+    if (name === "Archived") expect(archivedFooter(threads)).toBeNull();
 
     await user.click(
       within(threads).getByRole("button", { name: "Show all threads" }),
@@ -2341,6 +2344,10 @@ describe("Chat composer and dock", () => {
     // Running with an empty composer: only Stop, beside the turn's status.
     await user.type(composer, "Run test suite{Enter}");
     const stop = await inComposer.findByRole("button", { name: "Stop" });
+    // It is the only one in the thread: the transcript has none of its own.
+    expect(within(opened.thread).getByRole("button", { name: "Stop" })).toBe(
+      stop,
+    );
     expect(inComposer.getByRole("status")).toHaveTextContent("Running");
     expect(actions()).toEqual([...tools, "Stop"]);
 
@@ -2367,6 +2374,17 @@ describe("Chat composer and dock", () => {
     expect(await inComposer.findByText("1 queued")).toBeInTheDocument();
     expect(actions()).toEqual([...tools, "Stop"]);
     expect(client.interruptChatTurn).not.toHaveBeenCalled();
+
+    // Stop interrupts the running turn, not the follow-up queued behind it.
+    await user.click(
+      within(opened.thread).getByRole("button", { name: "Stop" }),
+    );
+    await waitFor(() => expect(client.interruptChatTurn).toHaveBeenCalled());
+    expect(
+      vi
+        .mocked(client.interruptChatTurn)
+        .mock.calls.map(([sessionId, turnId]) => [sessionId, turnId]),
+    ).toEqual([["chat_attn_1", LIVE_TURN]]);
   });
 
   it("hides Steer while a turn runs on a harness that cannot be steered", async () => {

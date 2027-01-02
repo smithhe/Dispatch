@@ -22,6 +22,12 @@ describe("computeMaxAiWidth", () => {
     }
   });
 
+  it("gives the drawer exactly what the sidebar and the main pane leave it", () => {
+    // 901 - 220 - 380 on the narrowest desktop; on a wide one, no more than the maximum of 560.
+    expect(computeMaxAiWidth(901)).toBe(301);
+    expect(computeMaxAiWidth(1440)).toBe(560);
+  });
+
   it("allows the full width as an overlay or when the viewport is unknown", () => {
     for (const viewport of [320, AI_OVERLAY_BREAKPOINT, 0, NaN, Infinity]) {
       expect(computeMaxAiWidth(viewport)).toBe(MAX_AI_WIDTH);

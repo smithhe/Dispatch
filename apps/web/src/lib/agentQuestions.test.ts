@@ -6,10 +6,19 @@ import {
   upsertAgentQuestion,
 } from "./agentQuestions";
 
+/** Freezes a value and everything in it, so a helper that edits its input fails the test. */
+function deepFreeze<T>(value: T): T {
+  if (typeof value === "object" && value !== null) {
+    Object.values(value).forEach(deepFreeze);
+    Object.freeze(value);
+  }
+  return value;
+}
+
 describe("upsertAgentQuestion", () => {
-  const first = makeQuestion({ id: "q_1" });
-  const second = makeQuestion({ id: "q_2" });
-  const answered = makeQuestion({ id: "q_1", status: "answered" });
+  const first = deepFreeze(makeQuestion({ id: "q_1" }));
+  const second = deepFreeze(makeQuestion({ id: "q_2" }));
+  const answered = deepFreeze(makeQuestion({ id: "q_1", status: "answered" }));
 
   it("appends a new question and replaces a known one in place", () => {
     expect(upsertAgentQuestion(undefined, first)).toEqual([first]);
@@ -23,7 +32,7 @@ describe("upsertAgentQuestion", () => {
   it.each(["answered", "dismissed"] as const)(
     "never reopens a question already %s for a late pending copy",
     (status) => {
-      const settled = makeQuestion({ id: "q_1", status });
+      const settled = deepFreeze(makeQuestion({ id: "q_1", status }));
       expect(upsertAgentQuestion([settled, second], first)).toEqual([
         settled,
         second,
@@ -47,10 +56,10 @@ describe("upsertAgentQuestion", () => {
   });
 
   it("leaves the list it was given alone", () => {
-    const list = Object.freeze([first]);
+    const list = deepFreeze([first]);
     expect(upsertAgentQuestion(list, answered)).not.toBe(list);
     expect(upsertAgentQuestion(list, second)).toHaveLength(2);
-    expect(list).toEqual([first]);
+    expect(list).toEqual([makeQuestion({ id: "q_1" })]);
   });
 });
 

@@ -247,8 +247,11 @@ describe("InboxView resolving cards", () => {
     expect(banner).not.toHaveTextContent(
       "Your answer was sent back to the room.",
     );
-    // The decision itself went through, so this is a notice and not an error.
+    // The decision itself went through, so this is a notice and not an alert. InboxView renders
+    // role="status" for both outcomes, and the banner's tone is what marks `roomDeliveryFailed`.
     expect(screen.queryByRole("alert")).toBeNull();
+    expect(banner).toHaveClass("error-banner");
+    expect(banner).not.toHaveClass("success-banner");
     await user.click(within(banner).getByRole("button", { name: "Open room" }));
     await screen.findByText("Comms page");
     expect(history.location.search).toContain("room_1");
@@ -268,6 +271,8 @@ describe("InboxView resolving cards", () => {
     expect(banner).toHaveTextContent("Your answer was sent back to the room.");
     expect(banner).not.toHaveTextContent("could not be delivered");
     expect(screen.queryByRole("alert")).toBeNull();
+    expect(banner).toHaveClass("success-banner");
+    expect(banner).not.toHaveClass("error-banner");
     expect(
       within(banner).getByRole("button", { name: "Open room" }),
     ).toBeInTheDocument();

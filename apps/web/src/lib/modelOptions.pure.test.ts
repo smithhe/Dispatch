@@ -120,11 +120,18 @@ describe("parameterized model IDs", () => {
   });
 
   it("read the same in any parameter order", () => {
-    const values = (id: string) =>
-      resolveSelectedModel(catalog, id)?.variant.optionValues;
-    expect(values("atlas-2[fast=true,effort=low,context=1m]")).toEqual(
-      values("atlas-2[context=1m,effort=low,fast=true]"),
-    );
+    for (const id of [
+      "atlas-2[context=1m,effort=low,fast=true]",
+      "atlas-2[fast=true,effort=low,context=1m]",
+    ]) {
+      expect(resolveSelectedModel(catalog, id)!.variant.optionValues, id).toEqual({
+        context: "1m",
+        effort: "low",
+        fast: "true",
+        // The ID leaves it out, so it is the default: the first of its values.
+        style: "brief",
+      });
+    }
   });
 
   it.each([

@@ -2699,7 +2699,9 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
 
     await user.click(within(secondPane).getByRole("button", { name: "Close" }));
 
-    // 3. A saved view's filters apply until external navigation resets them
+    // 3. A saved view's filters apply, and its pill is highlighted, until external navigation
+    // resets them. BoardView has no aria-pressed on its pills yet, so only the class says which
+    // view is active.
     const blockedOnly = screen.getByRole("button", { name: "Blocked only" });
     expect(blockedOnly).toHaveAttribute("aria-pressed", "false");
     const savedViewBtn = await screen.findByRole("button", {
@@ -2708,12 +2710,16 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     await user.click(savedViewBtn);
     await waitFor(() => {
       expect(blockedOnly).toHaveAttribute("aria-pressed", "true");
+      expect(savedViewBtn.closest(".saved-view-pill")).toHaveClass("active");
     });
 
     const nav = screen.getByRole("navigation", { name: "Primary navigation" });
     await user.click(within(nav).getByRole("link", { name: "Board" }));
     await waitFor(() => {
       expect(blockedOnly).toHaveAttribute("aria-pressed", "false");
+      expect(savedViewBtn.closest(".saved-view-pill")).not.toHaveClass(
+        "active",
+      );
     });
 
     // 4. GlobalSearch displays 4xx ApiError validation message instead of offline copy
@@ -2882,13 +2888,13 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     expect(filterInput).toHaveValue("OIDC");
 
     // Saving a view while searchDraft is present applies the draft too, so the board shows
-    // exactly what the new view was saved with
+    // exactly what the new view was saved with and the new view stays active
     await user.click(screen.getByRole("button", { name: "+ Save View" }));
     await user.type(screen.getByLabelText("Saved view name"), "OIDC Code");
     await user.click(screen.getByRole("button", { name: "Save" }));
-    expect(
-      await screen.findByRole("button", { name: "OIDC Code" }),
-    ).toBeInTheDocument();
+    const createdViewBtn = await screen.findByRole("button", {
+      name: "OIDC Code",
+    });
     expect(client.createSavedView).toHaveBeenCalledWith(
       expect.objectContaining({
         name: "OIDC Code",
@@ -2899,6 +2905,8 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       const shown = new URLSearchParams(boardHistory.location.search);
       expect(shown.get("kind")).toBe("code");
       expect(shown.get("q")).toBe("OIDC");
+      // BoardView has no aria-pressed on its pills yet, so only the class says this.
+      expect(createdViewBtn.closest(".saved-view-pill")).toHaveClass("active");
     });
     expect(filterInput).toHaveValue("OIDC");
 

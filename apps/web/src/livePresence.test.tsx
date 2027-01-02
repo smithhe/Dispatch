@@ -209,6 +209,10 @@ function emitRoomSnapshot(shell: Shell, id: string) {
 
 describe("Dashboard Running Now", () => {
   const pulseRegion = () => screen.findByRole("region", { name: "Agent Pulse" });
+  // The live dot is aria-hidden="true", so only its class and the pill's tone show whether
+  // anything counts as active.
+  const liveDot = (pill: HTMLElement) =>
+    pill.querySelector(".dash-live-pill-dot");
 
   it.each([
     [TICKET, "Ticket", "Held", "/board", { ticket: "tkt_1" }],
@@ -221,9 +225,8 @@ describe("Dashboard Running Now", () => {
         pulse: { active_activities: [TICKET, CHAT, COMMS] },
       });
       const pulse = await pulseRegion();
-      expect(
-        within(pulse).getByText("1 running · 1 queued · 1 held"),
-      ).toBeInTheDocument();
+      const pill = within(pulse).getByText("1 running · 1 queued · 1 held");
+      expect(liveDot(pill)).not.toBeNull();
 
       const items = within(pulse).getAllByRole("listitem");
       expect(items).toHaveLength(3);
@@ -266,13 +269,15 @@ describe("Dashboard Running Now", () => {
   it("does not call an activity that is only queued running", async () => {
     renderApp("/dashboard", { pulse: { active_activities: [COMMS] } });
     const pulse = await pulseRegion();
-    expect(within(pulse).getByText("1 queued")).toBeInTheDocument();
+    const pill = within(pulse).getByText("1 queued");
+    expect(pill).not.toHaveClass("tone-running");
+    expect(liveDot(pill)).toBeNull();
     const item = within(pulse).getByRole("listitem");
     expect(within(item).getByText(/^Queued/)).toBeInTheDocument();
     expect(item).not.toHaveTextContent(/running|started/i);
   });
 
-  it("counts stopping activities apart from queued ones", async () => {
+  it("counts stopping activities as live, apart from queued ones", async () => {
     renderApp("/dashboard", {
       pulse: {
         active_activities: [
@@ -282,9 +287,9 @@ describe("Dashboard Running Now", () => {
       },
     });
     const pulse = await pulseRegion();
-    expect(
-      within(pulse).getByText("1 stopping · 1 queued"),
-    ).toBeInTheDocument();
+    const pill = within(pulse).getByText("1 stopping · 1 queued");
+    expect(pill).toHaveClass("tone-running");
+    expect(liveDot(pill)).not.toBeNull();
     const [stopping, queued] = within(pulse).getAllByRole("listitem");
     expect(within(stopping!).getByText(/^Stopping/)).toBeInTheDocument();
     expect(within(queued!).getByText(/^Queued/)).toBeInTheDocument();

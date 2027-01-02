@@ -16,6 +16,13 @@ function parse(chunks: readonly string[], { flush = false } = {}) {
 const dataOf = (frames: readonly ParsedSseFrame[]) =>
   frames.map((frame) => frame.data);
 
+/** The frames with any long data as its length, so a failure never prints megabytes of it. */
+const sized = (frames: readonly ParsedSseFrame[]) =>
+  frames.map(({ data, ...rest }) => ({
+    ...rest,
+    data: data.length > 100 ? data.length : data,
+  }));
+
 /** Splits `text` at these ascending offsets. */
 function splitAt(text: string, offsets: readonly number[]) {
   return [...offsets, text.length].map((end, index) =>
@@ -195,27 +202,59 @@ describe("SSE comments and keepalives", () => {
 
 describe("SSE size limit", () => {
   const AFTER = "data: after\n\n";
+  const LONGEST_LINE = `data:${"x".repeat(LIMIT - "data:".length)}`;
+  const LONGEST_DATA = LIMIT - "data:".length;
 
   it("keeps a line of exactly the limit and drops a longer one", () => {
-    const longest = "x".repeat(LIMIT - "data:".length);
-    const kept = parse([`data:${longest}\n\n${AFTER}`]);
-    expect(kept.map((frame) => frame.data.length)).toEqual([
-      longest.length,
-      "after".length,
+    expect(sized(parse([`${LONGEST_LINE}\n\n${AFTER}`]))).toEqual([
+      { data: LONGEST_DATA },
+      { data: "after" },
     ]);
-    expect(dataOf(parse([`data:${longest}x\n\n${AFTER}`]))).toEqual(["after"]);
+    expect(sized(parse([`${LONGEST_LINE}x\n\n${AFTER}`]))).toEqual([
+      { data: "after" },
+    ]);
+  });
+
+  it.each([
+    ["LF", ["\n", "\n"]],
+    ["CR", ["\r", "\r"]],
+    ["CRLF", ["\r\n", "\r\n"]],
+    ["CRLF, itself split,", ["\r", "\n", "\r", "\n"]],
+  ])("does so too when the %s comes in a later chunk", (_, endings) => {
+    // The line may arrive whole or in two.
+    for (const offset of [0, "data:".length, LIMIT / 2, LIMIT - 1]) {
+      const read = (line: string) =>
+        sized(parse([...splitAt(line, [offset]), ...endings, AFTER]));
+      expect(read(LONGEST_LINE), `split at ${offset}`).toEqual([
+        { data: LONGEST_DATA },
+        { data: "after" },
+      ]);
+      expect(read(`${LONGEST_LINE}x`), `split at ${offset}`).toEqual([
+        { data: "after" },
+      ]);
+    }
   });
 
   it("limits the data of a whole frame, however many lines it spans", () => {
     const half = "x".repeat(LIMIT / 2 - 1);
-    const kept = parse([`data: ${half}\ndata: ${half}\n\n${AFTER}`]);
-    expect(kept.map((frame) => frame.data.length)).toEqual([
-      LIMIT - 1,
-      "after".length,
-    ]);
     expect(
-      dataOf(parse([`data: ${half}\ndata: ${half}x\n\n${AFTER}`])),
-    ).toEqual(["after"]);
+      sized(parse([`data: ${half}\ndata: ${half}\n\n${AFTER}`])),
+    ).toEqual([{ data: LIMIT - 1 }, { data: "after" }]);
+    expect(
+      sized(parse([`data: ${half}\ndata: ${half}x\n\n${AFTER}`])),
+    ).toEqual([{ data: "after" }]);
+  });
+
+  it("drops the rest of a frame whose lines add up to too much", () => {
+    // No line is too long by itself, so only the blank line may end the frame.
+    const half = `data: ${"x".repeat(LIMIT / 2)}\n`;
+    for (const chunks of [
+      [`${half}${half}data: same frame\n\n${AFTER}`],
+      [half, half, "data: same frame\n", "\n", AFTER],
+      [half, half, half, "id: 1\n", ":\n", "data: same frame\n", "\n", AFTER],
+    ]) {
+      expect(sized(parse(chunks))).toEqual([{ data: "after" }]);
+    }
   });
 
   it.each([
@@ -245,26 +284,28 @@ describe("SSE size limit", () => {
     ];
     for (const offset of offsets) {
       expect(
-        parse(splitAt(text, [offset]), { flush: true }),
+        sized(parse(splitAt(text, [offset]), { flush: true })),
         `split at ${offset}`,
       ).toEqual([{ data: "after" }]);
     }
     const characters = text.slice(lineEnd).split("");
     expect(
-      parse([text.slice(0, lineEnd), ...characters], { flush: true }),
+      sized(parse([text.slice(0, lineEnd), ...characters], { flush: true })),
     ).toEqual([{ data: "after" }]);
   });
 
   it("drops a line that only grows too long over many chunks", () => {
     const part = "x".repeat(LIMIT / 4);
     expect(
-      parse(["data: ", part, part, part, part, part, "\n", "\n", AFTER]),
+      sized(parse(["data: ", part, part, part, part, part, "\n", "\n", AFTER])),
     ).toEqual([{ data: "after" }]);
   });
 
   it("counts each frame on its own", () => {
     const part = `data: ${"x".repeat(LIMIT / 2)}\n\n`;
-    expect(parse([part, part, part, part + part])).toHaveLength(5);
+    expect(sized(parse([part, part, part, part + part]))).toEqual(
+      Array.from({ length: 5 }, () => ({ data: LIMIT / 2 })),
+    );
   });
 });
 
@@ -299,7 +340,7 @@ describe("the end of an SSE stream", () => {
       parser.flush();
       parser.flush();
       parser.push("data: new\n\n");
-      expect(frames.splice(0)).toEqual([{ data: "new" }]);
+      expect(sized(frames.splice(0))).toEqual([{ data: "new" }]);
     }
   });
 
