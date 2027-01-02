@@ -307,13 +307,17 @@ impl UnpinnedGhost {
                         self.turn_has_marker |= kb;
                     }
                     let saw_m = completed || (self.turn_has_marker & kb) != 0;
-                    if !saw_m && ((self.turn_has_err | self.turn_has_ok) & kb) == 0 {
+                    let has_cached_outcome = ((self.turn_has_err | self.turn_has_ok) & kb) != 0;
+                    if !saw_m && !has_cached_outcome {
                         self.untagged_err_pending = false;
+                        self.legacy_turn_has_err = false;
                     }
-                    self.pinned_mask = kb;
-                    self.active_mask = 0;
+                    if !((saw_m || has_cached_outcome) && self.legacy_turn_has_err) {
+                        self.pinned_mask = kb;
+                        self.active_mask = 0;
+                    }
+                    self.pre_ack_mask = 0;
                     self.untagged_active = false;
-                    self.legacy_turn_has_err = false;
                     self.marker_seen = true;
                     if saw_m {
                         self.completion_marker_seen = true;
@@ -616,11 +620,21 @@ fn verify_codex_compact_pinned_isolation_and_terminal_once() {
 fn verify_codex_compact_pre_ack_pinned_untagged_filtering_and_usage() {
     let pinned = TurnKey(1);
 
-    // 1. Explicit `ack_turn_id = Some(pinned)` ignores arbitrary pre-ack untagged events.
+    // 1. Explicit `ack_turn_id = Some(pinned)` ignores arbitrary pre-ack untagged events,
+    //    and `TokenUsage { turn_id: None, .. }` never consumes pre-ack queue capacity.
     let mut m = CodexCompactMachine::<2, 1>::new();
-    assert!(m.on_event(any_untagged_event(1)).is_none());
-    assert!(m.on_event(any_untagged_event(2)).is_none());
-    assert!(m.pre_ack_len() == 2);
+    let e0 = any_untagged_event(1);
+    let e1 = any_untagged_event(2);
+    assert!(m.on_event(e0).is_none());
+    assert!(m.on_event(e1).is_none());
+    let expected_len = usize::from(!matches!(
+        e0,
+        CompactEvent::TokenUsage { turn_id: None, .. }
+    )) + usize::from(!matches!(
+        e1,
+        CompactEvent::TokenUsage { turn_id: None, .. }
+    ));
+    assert!(m.pre_ack_len() == expected_len);
     assert!(m.resolve_on_exit(kani::any()) == CompactExitResolution::Fallback);
 
     assert!(m.on_compact_ack(Some(pinned)).is_none());
@@ -1110,7 +1124,8 @@ fn verify_codex_compact_pending_untagged_err_and_item_started_guard() {
 /// Direct production proof over `CodexCompactMachine`: pre-ack `Err(t1)` +
 /// `ThreadCompacted(Some(t1))` (with `idle_post_ack_err == None` so nothing masks
 /// `legacy_turn_id`) preserves `Err(t1)` across subsequent `ThreadCompacted(Some(t2))`,
-/// untagged `ThreadCompacted(None)`, and untagged `CompactionItem(None, completed: true)`.
+/// untagged `ThreadCompacted(None)`, untagged `CompactionItem(None, completed: true)`,
+/// and tagged `CompactionItem(Some(t2), completed: true)`.
 #[kani::proof]
 #[kani::unwind(3)]
 fn verify_codex_compact_legacy_turn_id_preservation_direct() {
@@ -1142,11 +1157,15 @@ fn verify_codex_compact_legacy_turn_id_preservation_direct() {
         }
     ));
 
-    let res = match kani::any::<u8>() % 3 {
+    let res = match kani::any::<u8>() % 4 {
         0 => m.on_event(CompactEvent::ThreadCompacted(Some(t2))),
         1 => m.on_event(CompactEvent::ThreadCompacted(None)),
-        _ => m.on_event(CompactEvent::CompactionItem {
+        2 => m.on_event(CompactEvent::CompactionItem {
             turn_id: None,
+            completed: true,
+        }),
+        _ => m.on_event(CompactEvent::CompactionItem {
+            turn_id: Some(t2),
             completed: true,
         }),
     };
@@ -1163,8 +1182,8 @@ fn verify_codex_compact_legacy_turn_id_preservation_direct() {
 
 /// Direct production proof over `CodexCompactMachine`: pre-ack `TurnStarted(t2) -> Err(t1) ->
 /// ThreadCompacted(Some(t1)) -> ack({})` preserves failed legacy candidate `t1` across
-/// subsequent `ThreadCompacted(Some(t2))`, untagged `ThreadCompacted(None)`, and untagged
-/// `CompactionItem(None, completed: true)`.
+/// subsequent `ThreadCompacted(Some(t2))`, untagged `ThreadCompacted(None)`, untagged
+/// `CompactionItem(None, completed: true)`, and tagged `CompactionItem(Some(t2), completed: true)`.
 #[kani::proof]
 #[kani::unwind(4)]
 fn verify_codex_compact_legacy_turn_id_preservation_with_pre_ack_turn() {
@@ -1201,11 +1220,15 @@ fn verify_codex_compact_legacy_turn_id_preservation_with_pre_ack_turn() {
     assert!(m.is_key_live(t2));
     assert!(m.is_error_id_live(err1));
 
-    let res = match kani::any::<u8>() % 3 {
+    let res = match kani::any::<u8>() % 4 {
         0 => m.on_event(CompactEvent::ThreadCompacted(Some(t2))),
         1 => m.on_event(CompactEvent::ThreadCompacted(None)),
-        _ => m.on_event(CompactEvent::CompactionItem {
+        2 => m.on_event(CompactEvent::CompactionItem {
             turn_id: None,
+            completed: true,
+        }),
+        _ => m.on_event(CompactEvent::CompactionItem {
+            turn_id: Some(t2),
             completed: true,
         }),
     };
@@ -1291,24 +1314,70 @@ fn verify_codex_compact_active_turn_transport_error_preserved() {
     );
 }
 
-/// Direct production proof over `CodexCompactMachine`: bounded pre-ack queue overflow fails
-/// closed explicitly on lifecycle/terminal events (emitting terminal error at most once and
-/// NEVER resolving as `Ok`), while excess `TokenUsage` telemetry drops cleanly.
+/// Direct production proof over `CodexCompactMachine`:
+/// - `TokenUsage { turn_id: None, .. }` never consumes pre-ack capacity and is rejected by
+///   `should_accept_telemetry_for(None)`.
+/// - A queued `TokenUsage` entry is evicted by an incoming lifecycle event instead of
+///   overflowing.
+/// - Bounded pre-ack queue overflow fails closed explicitly ONLY when all queued entries are
+///   non-telemetry lifecycle events (emitting terminal error at most once and NEVER resolving `Ok`).
 #[kani::proof]
 #[kani::unwind(2)]
 fn verify_codex_compact_pre_ack_overflow_never_fails_open() {
     let is_close: bool = kani::any();
     let mut pre = CodexCompactMachine::<1, 1>::new();
-    assert!(pre.on_event(any_compact_event_two(1)).is_none());
-    assert!(pre.is_pre_ack_queue_full());
-    assert!(!pre.should_accept_telemetry_for(Some(TurnKey(1))));
+    assert!(!pre.should_accept_telemetry_for(None));
+    assert!(pre.should_accept_telemetry_for(Some(TurnKey(1))));
+
+    let first = any_compact_event_two(1);
+    assert!(pre.on_event(first).is_none());
+    let first_dropped = matches!(first, CompactEvent::TokenUsage { turn_id: None, .. });
+    if first_dropped {
+        assert!(pre.pre_ack_len() == 0);
+        assert!(!pre.is_pre_ack_queue_full());
+        assert!(pre.should_accept_telemetry_for(Some(TurnKey(1))));
+    } else {
+        assert!(pre.pre_ack_len() == 1);
+        assert!(pre.is_pre_ack_queue_full());
+        assert!(!pre.should_accept_telemetry_for(Some(TurnKey(1))));
+    }
+    assert!(!pre.should_accept_telemetry_for(None));
 
     let second = any_compact_event_two(2);
     let res = pre.on_event(second);
-    if matches!(second, CompactEvent::TokenUsage { .. }) {
+    if first_dropped {
+        assert!(res.is_none());
+        assert!(pre.is_awaiting_ack());
+        let expected = usize::from(!matches!(
+            second,
+            CompactEvent::TokenUsage { turn_id: None, .. }
+        ));
+        assert!(pre.pre_ack_len() == expected);
+    } else if matches!(second, CompactEvent::TokenUsage { .. }) {
         assert!(res.is_none());
         assert!(pre.is_awaiting_ack());
         assert!(pre.pre_ack_len() == 1);
+    } else if matches!(
+        first,
+        CompactEvent::TokenUsage {
+            turn_id: Some(_),
+            ..
+        }
+    ) {
+        // Lifecycle event evicts queued TokenUsage instead of overflowing.
+        assert!(res.is_none());
+        assert!(pre.is_awaiting_ack());
+        assert!(pre.pre_ack_len() == 1);
+        // Now the single slot holds a lifecycle event, so a second lifecycle event fails closed.
+        let third_res = pre.on_event(CompactEvent::TurnStarted(TurnKey(2)));
+        assert!(third_res == Some(Err(CompactErrorKind::PreAckQueueOverflow)));
+        assert!(pre.state() == CompactState::Overflowed(CompactErrorKind::PreAckQueueOverflow));
+        assert!(pre.terminal() == Some(Err(CompactErrorKind::PreAckQueueOverflow)));
+        assert!(!pre.should_arm_grace());
+        assert!(
+            pre.resolve_on_exit(is_close)
+                == CompactExitResolution::Failed(CompactErrorKind::PreAckQueueOverflow)
+        );
     } else {
         assert!(res == Some(Err(CompactErrorKind::PreAckQueueOverflow)));
         assert!(pre.state() == CompactState::Overflowed(CompactErrorKind::PreAckQueueOverflow));
@@ -1324,6 +1393,97 @@ fn verify_codex_compact_pre_ack_overflow_never_fails_open() {
             pre.resolve_on_transport_error()
                 == CompactTransportResolution::Failed(CompactErrorKind::PreAckQueueOverflow)
         );
+    }
+}
+
+/// Direct production proof over `CodexCompactMachine`: a pre-ack `TokenUsage` burst (both
+/// `turn_id: None` and `turn_id: Some(_)`) cannot cause real lifecycle events to hit
+/// `PreAckQueueOverflow`; incoming lifecycle events evict the oldest queued `TokenUsage`
+/// entry while preserving exact relative arrival order of remaining events.
+#[kani::proof]
+#[kani::unwind(3)]
+fn verify_codex_compact_pre_ack_telemetry_burst_eviction_order() {
+    let is_close: bool = kani::any();
+    let mut burst = CodexCompactMachine::<2, 2>::new();
+    let usage = CompactTokenUsage {
+        used_tokens: 700,
+        max_tokens: Some(10_000),
+    };
+    assert!(!burst.should_accept_telemetry_for(None));
+    assert!(
+        burst
+            .on_event(CompactEvent::TokenUsage {
+                turn_id: None,
+                usage,
+            })
+            .is_none()
+    );
+    assert!(burst.pre_ack_len() == 0);
+    assert!(
+        burst
+            .on_event(CompactEvent::TokenUsage {
+                turn_id: Some(TurnKey(1)),
+                usage,
+            })
+            .is_none()
+    );
+    assert!(
+        burst
+            .on_event(CompactEvent::TokenUsage {
+                turn_id: Some(TurnKey(2)),
+                usage,
+            })
+            .is_none()
+    );
+    assert!(burst.is_pre_ack_queue_full());
+    assert!(
+        burst
+            .on_event(CompactEvent::TokenUsage {
+                turn_id: Some(TurnKey(2)),
+                usage,
+            })
+            .is_none()
+    );
+    assert!(burst.is_awaiting_ack());
+    assert!(burst.pre_ack_len() == 2);
+
+    if kani::any::<bool>() {
+        // [TurnStarted(2), ThreadCompacted(None)] evicts both TokenUsage entries in order -> Ok.
+        assert!(
+            burst
+                .on_event(CompactEvent::TurnStarted(TurnKey(2)))
+                .is_none()
+        );
+        assert!(!burst.is_key_live(TurnKey(1)));
+        assert!(burst.is_key_live(TurnKey(2)));
+        assert!(
+            burst
+                .on_event(CompactEvent::ThreadCompacted(None))
+                .is_none()
+        );
+        assert!(burst.is_awaiting_ack());
+        assert!(burst.pre_ack_len() == 2);
+        assert!(burst.on_compact_ack(None).is_none());
+        assert!(burst.should_arm_grace());
+        assert!(burst.resolve_on_exit(is_close) == CompactExitResolution::Ok);
+    } else {
+        // [ThreadCompacted(None), TurnStarted(2)] evicts both TokenUsage entries in order -> Fallback.
+        assert!(
+            burst
+                .on_event(CompactEvent::ThreadCompacted(None))
+                .is_none()
+        );
+        assert!(!burst.is_key_live(TurnKey(1)));
+        assert!(
+            burst
+                .on_event(CompactEvent::TurnStarted(TurnKey(2)))
+                .is_none()
+        );
+        assert!(burst.is_awaiting_ack());
+        assert!(burst.pre_ack_len() == 2);
+        assert!(burst.on_compact_ack(None).is_none());
+        assert!(!burst.should_arm_grace());
+        assert!(burst.resolve_on_exit(is_close) == CompactExitResolution::Fallback);
     }
 }
 
@@ -1472,15 +1632,24 @@ fn verify_codex_compact_liveness_and_telemetry_admission_queries() {
     let e1 = CompactErrorId(1);
     let e2 = CompactErrorId(2);
 
-    // 1. AwaitingAck: pre-ack queue events keep keys and errors live; queue capacity gates telemetry.
+    // 1. AwaitingAck: pre-ack queue events keep keys and errors live; queue capacity gates
+    //    telemetry and `turn_id: None` telemetry is never accepted or queued.
     let mut pre = CodexCompactMachine::<1, 2>::new();
     assert!(pre.should_accept_telemetry_for(Some(t1)));
+    assert!(!pre.should_accept_telemetry_for(None));
     assert!(!pre.is_key_live(t1));
     assert!(!pre.is_error_id_live(e1));
 
     let pre_ev = any_compact_event_two(1);
     assert!(pre.on_event(pre_ev).is_none());
-    assert!(!pre.should_accept_telemetry_for(Some(t1)));
+    if matches!(pre_ev, CompactEvent::TokenUsage { turn_id: None, .. }) {
+        assert!(pre.pre_ack_len() == 0);
+        assert!(pre.should_accept_telemetry_for(Some(t1)));
+    } else {
+        assert!(pre.pre_ack_len() == 1);
+        assert!(!pre.should_accept_telemetry_for(Some(t1)));
+    }
+    assert!(!pre.should_accept_telemetry_for(None));
     match pre_ev {
         CompactEvent::TurnStarted(k)
         | CompactEvent::CompactionItem {

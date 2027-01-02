@@ -227,7 +227,7 @@ impl<const PRE_ACK_CAP: usize, const MAX_TURNS: usize> CodexCompactMachine<PRE_A
             return false;
         }
         match self.state {
-            CompactState::AwaitingAck => self.pre_ack_len < PRE_ACK_CAP,
+            CompactState::AwaitingAck => key.is_some() && self.pre_ack_len < PRE_ACK_CAP,
             CompactState::Overflowed(_) => false,
             CompactState::Pinned { turn_id, .. } => {
                 let Some(k) = key else {
@@ -324,26 +324,46 @@ impl<const PRE_ACK_CAP: usize, const MAX_TURNS: usize> CodexCompactMachine<PRE_A
 
     /// Processes an incoming compaction notification event.
     ///
-    /// Emits a terminal result at most once. When [`CompactState::AwaitingAck`] reaches
-    /// `PRE_ACK_CAP`:
-    /// - Pure telemetry (`CompactEvent::TokenUsage`) is dropped without failing compaction.
-    /// - Any lifecycle/marker/terminal event fails closed immediately with
-    ///   [`CompactErrorKind::PreAckQueueOverflow`] instead of silently dropping and hanging.
+    /// Emits a terminal result at most once. In [`CompactState::AwaitingAck`]:
+    /// - Untagged `CompactEvent::TokenUsage { turn_id: None, .. }` is dropped immediately without
+    ///   consuming pre-ack queue capacity.
+    /// - When `PRE_ACK_CAP` is reached:
+    ///   - Pure telemetry (`CompactEvent::TokenUsage`) is dropped without failing compaction.
+    ///   - Any lifecycle/marker/terminal event evicts the oldest queued
+    ///     `CompactEvent::TokenUsage` entry (shifting remaining entries to preserve relative
+    ///     arrival order) and buffers itself, failing closed with
+    ///     [`CompactErrorKind::PreAckQueueOverflow`] only if all `PRE_ACK_CAP` queued entries are
+    ///     non-telemetry lifecycle events.
     pub fn on_event(&mut self, ev: CompactEvent) -> Option<Result<(), CompactErrorKind>> {
         if self.terminal.is_some() {
             return None;
         }
         if matches!(self.state, CompactState::AwaitingAck) {
+            if matches!(ev, CompactEvent::TokenUsage { turn_id: None, .. }) {
+                return None;
+            }
+            if self.pre_ack_len < PRE_ACK_CAP {
+                self.pre_ack_queue[self.pre_ack_len] = Some(ev);
+                self.pre_ack_len += 1;
+                return None;
+            }
+            if matches!(ev, CompactEvent::TokenUsage { .. }) {
+                return None;
+            }
+            let mut evicted = false;
             let mut i = 0;
             while i < PRE_ACK_CAP {
-                if self.pre_ack_queue[i].is_none() {
-                    self.pre_ack_queue[i] = Some(ev);
-                    self.pre_ack_len = self.pre_ack_len.saturating_add(1);
-                    return None;
+                if !evicted {
+                    if matches!(self.pre_ack_queue[i], Some(CompactEvent::TokenUsage { .. })) {
+                        evicted = true;
+                    }
+                } else {
+                    self.pre_ack_queue[i - 1] = self.pre_ack_queue[i];
                 }
                 i += 1;
             }
-            if matches!(ev, CompactEvent::TokenUsage { .. }) {
+            if evicted {
+                self.pre_ack_queue[PRE_ACK_CAP - 1] = Some(ev);
                 return None;
             }
             return Some(Err(
@@ -818,6 +838,7 @@ impl<const PRE_ACK_CAP: usize, const MAX_TURNS: usize> CodexCompactMachine<PRE_A
                     }
                     CompactState::Unpinned {
                         active_turn,
+                        legacy_turn_id,
                         idle_post_ack_err,
                         pre_ack_untagged_err,
                         ..
@@ -843,6 +864,30 @@ impl<const PRE_ACK_CAP: usize, const MAX_TURNS: usize> CodexCompactMachine<PRE_A
                         } else {
                             None
                         };
+                        if (saw_marker || cached_outcome.is_some())
+                            && legacy_turn_id != Some(id)
+                            && self.failed_legacy_turn_err(legacy_turn_id).is_some()
+                        {
+                            if let Some(CompactTurnOutcome::Err(err)) = cached_outcome {
+                                let _ = self.take_turn_outcome(id);
+                                return Some(Err(CompactErrorKind::ProviderFailure(err)));
+                            }
+                            if let Some(err) = pending_untagged_err {
+                                return Some(Err(CompactErrorKind::ProviderFailure(err)));
+                            }
+                            if let CompactState::Unpinned {
+                                ref mut pre_ack_turn,
+                                ref mut untagged_active,
+                                ref mut legacy_completed,
+                                ..
+                            } = self.state
+                            {
+                                *pre_ack_turn = None;
+                                *untagged_active = false;
+                                *legacy_completed = true;
+                            }
+                            return None;
+                        }
                         self.state = CompactState::Pinned {
                             turn_id: id,
                             saw_marker,
@@ -1286,6 +1331,21 @@ mod tests {
     #[test]
     fn pre_ack_lifecycle_overflow_fails_closed_while_telemetry_drops() {
         let mut telemetry = CodexCompactMachine::<2, 2>::new();
+        assert!(!telemetry.should_accept_telemetry_for(None));
+        assert!(telemetry.should_accept_telemetry_for(Some(TurnKey(1))));
+        // Untagged TokenUsage is dropped immediately without consuming pre-ack capacity.
+        assert!(
+            telemetry
+                .on_event(CompactEvent::TokenUsage {
+                    turn_id: None,
+                    usage: CompactTokenUsage {
+                        used_tokens: 50,
+                        max_tokens: None,
+                    },
+                })
+                .is_none()
+        );
+        assert_eq!(telemetry.pre_ack_len(), 0);
         assert!(
             telemetry
                 .on_event(CompactEvent::TokenUsage {
@@ -1323,6 +1383,55 @@ mod tests {
         assert!(telemetry.on_compact_ack(None).is_none());
         assert_eq!(telemetry.tracked_turn_count(), 2);
 
+        // Pre-ack TokenUsage burst cannot cause real lifecycle events to hit PreAckQueueOverflow,
+        // evicts oldest TokenUsage first, and preserves relative arrival order of remaining events.
+        let mut evict_pre_ack = CodexCompactMachine::<2, 2>::new();
+        assert!(
+            evict_pre_ack
+                .on_event(CompactEvent::TokenUsage {
+                    turn_id: Some(TurnKey(1)),
+                    usage: CompactTokenUsage {
+                        used_tokens: 100,
+                        max_tokens: None,
+                    },
+                })
+                .is_none()
+        );
+        assert!(
+            evict_pre_ack
+                .on_event(CompactEvent::TokenUsage {
+                    turn_id: Some(TurnKey(2)),
+                    usage: CompactTokenUsage {
+                        used_tokens: 200,
+                        max_tokens: None,
+                    },
+                })
+                .is_none()
+        );
+        assert!(evict_pre_ack.is_pre_ack_queue_full());
+        assert!(
+            evict_pre_ack
+                .on_event(CompactEvent::TurnStarted(TurnKey(2)))
+                .is_none()
+        );
+        assert!(!evict_pre_ack.is_key_live(TurnKey(1)));
+        assert!(evict_pre_ack.is_key_live(TurnKey(2)));
+        assert!(
+            evict_pre_ack
+                .on_event(CompactEvent::ThreadCompacted(None))
+                .is_none()
+        );
+        assert!(evict_pre_ack.is_awaiting_ack());
+        assert_eq!(evict_pre_ack.pre_ack_len(), 2);
+        assert!(evict_pre_ack.on_compact_ack(None).is_none());
+        // Relative arrival order [TurnStarted(2), ThreadCompacted(None)] preserved -> Ok.
+        assert!(evict_pre_ack.should_arm_grace());
+        assert_eq!(
+            evict_pre_ack.resolve_on_exit(false),
+            CompactExitResolution::Ok
+        );
+
+        // All queued entries are non-telemetry lifecycle events -> fails closed with overflow.
         let mut overflow = CodexCompactMachine::<2, 2>::new();
         assert!(
             overflow
@@ -1434,6 +1543,10 @@ mod tests {
                 completed: true,
             },
             CompactEvent::ThreadCompacted(Some(turn_b)),
+            CompactEvent::CompactionItem {
+                turn_id: Some(turn_b),
+                completed: true,
+            },
         ] {
             let mut m = CodexCompactMachine::<4, 4>::new();
             assert!(m.on_event(CompactEvent::TurnStarted(turn_b)).is_none());
@@ -1466,6 +1579,52 @@ mod tests {
                 CompactTransportResolution::Failed(CompactErrorKind::ProviderFailure(err_a))
             );
         }
+
+        // Direct failed legacy candidate (no pre-ack TurnStarted) + cached Ok(turn_b) + tagged
+        // CompactionItem(turn_b, completed: true) must preserve err_a instead of emitting Ok.
+        let mut tagged_ok = CodexCompactMachine::<4, 4>::new();
+        assert!(
+            tagged_ok
+                .on_event(CompactEvent::TurnOutcome {
+                    turn_id: Some(turn_a),
+                    outcome: CompactTurnOutcome::Err(err_a),
+                })
+                .is_none()
+        );
+        assert!(
+            tagged_ok
+                .on_event(CompactEvent::ThreadCompacted(Some(turn_a)))
+                .is_none()
+        );
+        assert!(tagged_ok.on_compact_ack(None).is_none());
+        assert!(
+            tagged_ok
+                .on_event(CompactEvent::TurnOutcome {
+                    turn_id: Some(turn_b),
+                    outcome: CompactTurnOutcome::Ok,
+                })
+                .is_none()
+        );
+        assert!(
+            tagged_ok
+                .on_event(CompactEvent::CompactionItem {
+                    turn_id: Some(turn_b),
+                    completed: true,
+                })
+                .is_none()
+        );
+        assert_eq!(
+            tagged_ok.resolve_on_exit(true),
+            CompactExitResolution::Failed(CompactErrorKind::ProviderFailure(err_a))
+        );
+        assert_eq!(
+            tagged_ok.resolve_on_exit(false),
+            CompactExitResolution::Failed(CompactErrorKind::ProviderFailure(err_a))
+        );
+        assert_eq!(
+            tagged_ok.resolve_on_transport_error(),
+            CompactTransportResolution::Failed(CompactErrorKind::ProviderFailure(err_a))
+        );
     }
 
     #[test]

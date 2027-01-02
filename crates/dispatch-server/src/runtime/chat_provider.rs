@@ -17368,7 +17368,37 @@ impl HarnessProvider for AcpChatProvider {
                                 .await;
                             (Some(wire_option), None)
                         }
-                        AcpPermissionDecision::Decline { wire_option, .. } => {
+                        AcpPermissionDecision::Decline {
+                            wire_option,
+                            reason,
+                        } => {
+                            let (resolution, reason_text, log_msg) = match reason {
+                                AcpDeclineReason::ReadOnly => (
+                                    "declined_read_only",
+                                    "permission request blocked under plan_read_only autonomy",
+                                    "declined ACP permission request under plan_read_only",
+                                ),
+                                AcpDeclineReason::LeaseLost => (
+                                    "declined_lease_lost",
+                                    "permission request declined because turn lease was lost",
+                                    "declined ACP permission request because turn lease was lost",
+                                ),
+                                AcpDeclineReason::ApprovalRejected => (
+                                    "declined_approval_rejected",
+                                    "permission request declined by approval policy",
+                                    "declined ACP permission request due to rejected approval",
+                                ),
+                                AcpDeclineReason::ApprovalUnresolved => (
+                                    "declined_approval_unresolved",
+                                    "permission request declined because approval was unresolved",
+                                    "declined ACP permission request because approval was unresolved",
+                                ),
+                                AcpDeclineReason::MissingAllowOnce => (
+                                    "declined_missing_allow_once",
+                                    "persistent allow_always grants are not permitted for single-action approvals",
+                                    "declined ACP permission request because allow_once option was unavailable",
+                                ),
+                            };
                             let (tool_call_keys, safe_tool_name, safe_title) =
                                 redacted_acp_permission_log_fields(
                                     classification_params,
@@ -17376,22 +17406,21 @@ impl HarnessProvider for AcpChatProvider {
                                 );
                             tracing::warn!(
                                 runtime = %self.diagnostic_label,
+                                autonomy = %req.effective_autonomy.as_str(),
                                 comms_room_scoped = is_comms_room_scoped_mcp,
                                 tool_kind = %tool_kind,
                                 tool_name = %safe_tool_name,
                                 tool_call_keys = ?tool_call_keys,
                                 title = %safe_title,
-                                "declined ACP permission request under plan_read_only"
+                                decline_reason = ?reason,
+                                "{log_msg}"
                             );
                             let _ = event_tx
                                 .send(ChatTurnEvent::ApprovalResolved {
                                     decision_card_id: None,
                                     approved: false,
-                                    resolution: "declined_read_only".to_string(),
-                                    reason: Some(
-                                        "permission request blocked under plan_read_only autonomy"
-                                            .to_string(),
-                                    ),
+                                    resolution: resolution.to_string(),
+                                    reason: Some(reason_text.to_string()),
                                 })
                                 .await;
                             (Some(wire_option), None)
@@ -56849,6 +56878,52 @@ done
                 .is_err()
         );
 
+        // 1b. Pre-ack TokenUsage burst and untagged TokenUsage cannot trigger
+        //     PreAckQueueOverflow for real lifecycle events, and evicted telemetry keys are pruned.
+        let mut pre_telemetry_burst = CodexCompactTracker::default();
+        assert!(
+            pre_telemetry_burst
+                .on_event(CompactEvent::TokenUsage {
+                    turn_id: None,
+                    usage: (50, None),
+                })
+                .is_none()
+        );
+        assert_eq!(pre_telemetry_burst.core.pre_ack_len(), 0);
+        for i in 0..(MAX_PRE_ACK_COMPACT_EVENTS + 4) {
+            assert!(
+                pre_telemetry_burst
+                    .on_event(CompactEvent::TokenUsage {
+                        turn_id: Some(format!("burst_{i}")),
+                        usage: (100 + i as u64, Some(10_000)),
+                    })
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            pre_telemetry_burst.core.pre_ack_len(),
+            MAX_PRE_ACK_COMPACT_EVENTS
+        );
+        assert!(
+            pre_telemetry_burst
+                .on_event(CompactEvent::TurnStarted("real_compact_turn".to_string()))
+                .is_none()
+        );
+        assert!(!pre_telemetry_burst.turns.contains_key("burst_0"));
+        assert!(
+            pre_telemetry_burst
+                .on_event(CompactEvent::ThreadCompacted(None))
+                .is_none()
+        );
+        assert!(!pre_telemetry_burst.turns.contains_key("burst_1"));
+        assert!(pre_telemetry_burst.on_compact_ack(None).is_none());
+        assert!(pre_telemetry_burst.should_arm_grace());
+        assert!(
+            pre_telemetry_burst
+                .resolve_on_exit(false, mk_err("timeout"))
+                .is_ok()
+        );
+
         // 2. Bounded tracked-turn table fails closed when filled with lifecycle turns.
         let mut turn_overflow = CodexCompactTracker::default();
         assert!(turn_overflow.on_compact_ack(None).is_none());
@@ -57136,11 +57211,16 @@ done
         };
 
         // 1. Tracker regression for pre-ack TurnStarted(B) -> Err(A) -> ThreadCompacted(A) ->
-        //    ack({}) followed by untagged ThreadCompacted(None) or CompactionItem(None, true).
+        //    ack({}) followed by untagged ThreadCompacted(None), CompactionItem(None, true),
+        //    or tagged CompactionItem(Some(B), true).
         for followup in [
             CompactEvent::ThreadCompacted(None),
             CompactEvent::CompactionItem {
                 turn_id: None,
+                completed: true,
+            },
+            CompactEvent::CompactionItem {
+                turn_id: Some("turn_B".to_string()),
                 completed: true,
             },
         ] {
@@ -57184,6 +57264,50 @@ done
                     if reason.contains("legacy candidate A failed")
             ));
         }
+
+        // 1b. Direct failed legacy candidate (no pre-ack TurnStarted) + cached Ok(B) + tagged
+        //     CompactionItem(Some(B), true) preserves legacy candidate A failure.
+        let mut tagged_followup = CodexCompactTracker::default();
+        assert!(
+            tagged_followup
+                .on_event(CompactEvent::TurnOutcome {
+                    turn_id: Some("turn_A".to_string()),
+                    outcome: Err(mk_err("legacy candidate A failed")),
+                })
+                .is_none()
+        );
+        assert!(
+            tagged_followup
+                .on_event(CompactEvent::ThreadCompacted(Some("turn_A".to_string())))
+                .is_none()
+        );
+        assert!(tagged_followup.on_compact_ack(None).is_none());
+        assert!(
+            tagged_followup
+                .on_event(CompactEvent::TurnOutcome {
+                    turn_id: Some("turn_B".to_string()),
+                    outcome: Ok(()),
+                })
+                .is_none()
+        );
+        assert!(
+            tagged_followup
+                .on_event(CompactEvent::CompactionItem {
+                    turn_id: Some("turn_B".to_string()),
+                    completed: true,
+                })
+                .is_none()
+        );
+        assert!(matches!(
+            tagged_followup.resolve_on_exit(true, mk_err("closed")),
+            Err(ChatProviderError::Unavailable { ref reason, .. })
+                if reason.contains("legacy candidate A failed")
+        ));
+        assert!(matches!(
+            tagged_followup.resolve_on_transport_error(mk_err("ws reset")),
+            ChatProviderError::Unavailable { ref reason, .. }
+                if reason.contains("legacy candidate A failed")
+        ));
 
         // 2. Tracker regression for untagged Err + cached Ok(t1) + item/started(t1) failing closed
         //    and cached Ok(t1) + item/started(t1) requiring a completion marker.
