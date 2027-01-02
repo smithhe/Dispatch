@@ -38,7 +38,7 @@ const SAFE_INHERITED_ENV_ALLOWLIST: &[&str] = &[
 ];
 
 /// Bounded maximum time `StdAcpProcessTransport::force_kill` waits for a killed process and its
-/// process group to terminate before reporting `StillAlive`.
+/// process group to terminate before reporting `StillAlive` or `Unknown`.
 const FORCE_KILL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 const FORCE_KILL_REAP_POLL: Duration = Duration::from_millis(25);
 /// Strict upper bound on buffered bytes per stdout line (matches `DEFAULT_MAX_RESPONSE_BYTES` /
@@ -621,6 +621,8 @@ enum EntryExitState {
 struct ManagedChild {
     child: Child,
     reaped_status: Option<std::process::ExitStatus>,
+    #[cfg(all(test, unix))]
+    group_sigkill_failures_remaining: u32,
 }
 
 impl ManagedChild {
@@ -628,6 +630,8 @@ impl ManagedChild {
         Self {
             child,
             reaped_status: None,
+            #[cfg(all(test, unix))]
+            group_sigkill_failures_remaining: 0,
         }
     }
 
@@ -655,6 +659,18 @@ impl ManagedChild {
             return Ok(());
         }
         self.child.kill()
+    }
+
+    fn kill_process_group(&mut self, pgid: u32) -> Option<bool> {
+        if self.is_reaped() {
+            return None;
+        }
+        #[cfg(all(test, unix))]
+        if self.group_sigkill_failures_remaining > 0 {
+            self.group_sigkill_failures_remaining -= 1;
+            return None;
+        }
+        signal_process_group(pgid, "KILL")
     }
 
     #[cfg(all(test, unix))]
@@ -1693,57 +1709,53 @@ fn force_kill_managed_entry(
 
     // Leader is guaranteed un-reaped here (`!child.is_reaped()`), so POSIX pins `pgid` to our
     // process group and `SIGKILL` to `-pgid` cannot target a recycled PGID.
-    let _ = signal_process_group(pgid, "KILL");
+    let mut pgid_sigkill_confirmed = cfg!(not(unix)) || child.kill_process_group(pgid).is_some();
     let _ = child.kill();
 
     let deadline = Instant::now() + FORCE_KILL_REAP_TIMEOUT;
-
-    loop {
-        if !child.is_reaped() {
-            match entry.probe_unreaped_group_state() {
-                UnreapedGroupProbe::LeaderAlive | UnreapedGroupProbe::LeaderZombieGroupAlive => {
-                    if Instant::now() >= deadline {
-                        return ForceKillResult::StillAlive {
-                            detail: Some(format!(
-                                "process `{pid}` (pgid {pgid}) or descendants still alive after bounded kill wait"
-                            )),
-                        };
-                    }
-                    let _ = signal_process_group(pgid, "KILL");
-                    let _ = child.kill();
-                    std::thread::sleep(FORCE_KILL_REAP_POLL);
-                    continue;
-                }
-                UnreapedGroupProbe::ReadyToReap | UnreapedGroupProbe::Unavailable => {
-                    match child.try_wait() {
-                        Ok(Some(_)) => {}
-                        Ok(None) => {
-                            if Instant::now() >= deadline {
-                                return ForceKillResult::StillAlive {
-                                    detail: Some(format!(
-                                        "process `{pid}` (pgid {pgid}) or descendants still alive after bounded kill wait"
-                                    )),
-                                };
-                            }
-                            let _ = signal_process_group(pgid, "KILL");
-                            let _ = child.kill();
-                            std::thread::sleep(FORCE_KILL_REAP_POLL);
-                            continue;
-                        }
-                        Err(err) => {
-                            return ForceKillResult::Unknown {
-                                reason: format!("try_wait after kill failed for `{pid}`: {err}"),
-                            };
-                        }
-                    }
+    let status = loop {
+        let probe = entry.probe_unreaped_group_state();
+        // Killing only the leader cannot reach descendants. If inspection fails, keep the
+        // PGID pinned until group SIGKILL succeeds or reports that the group is gone.
+        let can_reap = match probe {
+            UnreapedGroupProbe::ReadyToReap => true,
+            UnreapedGroupProbe::Unavailable => pgid_sigkill_confirmed,
+            UnreapedGroupProbe::LeaderAlive | UnreapedGroupProbe::LeaderZombieGroupAlive => false,
+        };
+        if can_reap {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(err) => {
+                    return ForceKillResult::Unknown {
+                        reason: format!("try_wait after kill failed for `{pid}`: {err}"),
+                    };
                 }
             }
         }
 
-        // Leader is now reaped: NEVER issue `SIGKILL` to `-pgid` after this point.
-        let status = child
-            .reaped_status()
-            .expect("reaped_status set once leader is reaped");
+        if Instant::now() >= deadline {
+            if probe == UnreapedGroupProbe::Unavailable && !pgid_sigkill_confirmed {
+                return ForceKillResult::Unknown {
+                    reason: format!(
+                        "unable to confirm SIGKILL for process group {pgid} of `{pid}`; keeping leader unreaped for retry"
+                    ),
+                };
+            }
+            return ForceKillResult::StillAlive {
+                detail: Some(format!(
+                    "process `{pid}` (pgid {pgid}) or descendants still alive after bounded kill wait"
+                )),
+            };
+        }
+
+        pgid_sigkill_confirmed |= child.kill_process_group(pgid).is_some();
+        let _ = child.kill();
+        std::thread::sleep(FORCE_KILL_REAP_POLL);
+    };
+
+    // Leader is now reaped: NEVER issue `SIGKILL` to `-pgid` after this point.
+    loop {
         let group_alive = match signal_process_group(pgid, "0") {
             Some(alive) => alive,
             None => {
@@ -5962,6 +5974,71 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn unavailable_probe_keeps_zombie_pinned_until_group_sigkill_succeeds() {
+        let transport = StdAcpProcessTransport::new();
+        let receipt = transport
+            .spawn(test_acp_launch_spec(
+                "exec-retry-group-sigkill",
+                "sleep 30 </dev/null >/dev/null 2>&1 & exit 0",
+            ))
+            .await
+            .expect("spawn succeeds");
+        let pid = &receipt.process_id;
+        let entry = transport.get_child(pid).expect("live entry tracked");
+        let pgid = entry.pgid();
+        let ready_deadline = Instant::now() + Duration::from_secs(3);
+        while entry.probe_unreaped_group_state() != UnreapedGroupProbe::LeaderZombieGroupAlive {
+            assert!(
+                Instant::now() < ready_deadline,
+                "timed out waiting for zombie leader with surviving descendant"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        entry
+            .force_group_probe_unavailable
+            .store(true, Ordering::SeqCst);
+        entry.child.lock().unwrap().group_sigkill_failures_remaining = u32::MAX;
+        let first = transport.force_kill(pid).await.unwrap();
+        assert!(
+            matches!(first, ForceKillResult::Unknown { .. }),
+            "{first:?}"
+        );
+        assert!(transport.get_child(pid).is_some());
+        {
+            let mut child = entry.child.lock().unwrap();
+            assert!(
+                !child.is_reaped(),
+                "failed group SIGKILL must keep the PGID pinned"
+            );
+            assert!(
+                child.group_sigkill_failures_remaining < u32::MAX - 1,
+                "expected a retry"
+            );
+            // Fail once more, then let the next poll deliver a real group SIGKILL.
+            child.group_sigkill_failures_remaining = 1;
+        }
+        assert_eq!(
+            probe_unreaped_group_state(pgid, entry.start_ticks),
+            UnreapedGroupProbe::LeaderZombieGroupAlive
+        );
+        assert!(matches!(
+            probe_live_group_members(pgid, entry.start_ticks.unwrap()),
+            RestartProbe::Running
+        ));
+
+        let retry = transport.force_kill(pid).await.unwrap();
+        assert!(
+            matches!(retry, ForceKillResult::ConfirmedKilled { .. }),
+            "{retry:?}"
+        );
+        assert!(entry.child.lock().unwrap().is_reaped());
+        assert_eq!(signal_process_group(pgid, "0"), Some(false));
+        assert!(transport.get_child(pid).is_none());
+    }
+
     #[test]
     fn parse_ps_group_probe_output_classifies_leader_and_member_states() {
         assert_eq!(
@@ -6382,7 +6459,7 @@ mod tests {
              printf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":1}}}}\\n'; \
              IFS= read -r _new; \
              sh -c 'trap \"\" TERM; echo $$ > \"{p}.tmp\" && mv \"{p}.tmp\" \"{p}\"; exec sleep 30' </dev/null >/dev/null 2>&1 & \
-             while [ ! -f \"{p}\" ]; do :; done; \
+             while [ ! -f \"{p}\" ]; do sleep 0.01; done; \
              exit 1",
             p = disc_pid_file.display()
         );
@@ -6468,14 +6545,14 @@ mod tests {
              printf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":1}}}}\\n'; \
              IFS= read -r _new; \
              sh -c 'trap \"\" TERM; echo $$ > \"{p}.tmp\" && mv \"{p}.tmp\" \"{p}\"; exec sleep 30' </dev/null 2>/dev/null & \
-             while [ ! -f \"{p}\" ]; do :; done; \
+             while [ ! -f \"{p}\" ]; do sleep 0.01; done; \
              exit 1",
             p = to_pid_file.display()
         );
         let to_transport = Arc::new(
             StdAcpProcessTransport::new()
                 .with_force_group_probe_unavailable(true)
-                .with_handshake_timeout(Duration::from_millis(250)),
+                .with_handshake_timeout(Duration::from_millis(1_500)),
         );
         let to_cfg = AntigravityAdapterConfig {
             binary: "/bin/sh".to_string(),
@@ -6580,7 +6657,7 @@ mod tests {
         let post_prompt = format!(
             "IFS= read -r _cancel; \
              sh -c 'trap \"\" TERM; echo $$ > \"{p}.tmp\" && mv \"{p}.tmp\" \"{p}\"; exec sleep 30' </dev/null >/dev/null 2>&1 & \
-             while [ ! -f \"{p}\" ]; do :; done; \
+             while [ ! -f \"{p}\" ]; do sleep 0.01; done; \
              exit 0",
             p = desc_pid_file.display()
         );
@@ -6690,7 +6767,7 @@ mod tests {
              printf '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"sessionId\":\"acp-sess-1\"}}}}\\n'; \
              IFS= read -r _prompt; \
              sh -c 'trap \"\" TERM; echo $$ > \"{p}.tmp\" && mv \"{p}.tmp\" \"{p}\"; exec sleep 30' </dev/null >/dev/null 2>&1 & \
-             while [ ! -f \"{p}\" ]; do :; done; \
+             while [ ! -f \"{p}\" ]; do sleep 0.01; done; \
              exit 0",
             p = desc_pid_file.display()
         );
