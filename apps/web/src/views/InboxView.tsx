@@ -430,18 +430,28 @@ export function InboxView({
   const filters = `${statusFilter}:${kindFilter}`;
   const shown =
     shownRef.current?.filters === filters ? shownRef.current : null;
-  const activeCard: InboxCardItem | null =
-    [
-      shown?.pick === pick ? shown.cardId : null,
-      selectedCardId,
-      ...(shown
-        ? [shown.cardId, ...neighborIds(shown.queue, shown.cardId)]
-        : []),
-    ]
-      .map((id) => cards.find((c) => c.id === id))
-      .find((card) => card !== undefined) ??
-    cards[0] ??
-    null;
+  let activeCard: InboxCardItem | null = null;
+  const preferredId = shown?.pick === pick ? shown.cardId : null;
+  if (preferredId) {
+    activeCard = cards.find((c) => c.id === preferredId) ?? null;
+  }
+  if (!activeCard && selectedCardId) {
+    activeCard = cards.find((c) => c.id === selectedCardId) ?? null;
+  }
+  if (!activeCard && shown) {
+    const cardsById = new Map(cards.map((c) => [c.id, c]));
+    for (const id of [
+      shown.cardId,
+      ...neighborIds(shown.queue, shown.cardId),
+    ]) {
+      const match = cardsById.get(id);
+      if (match) {
+        activeCard = match;
+        break;
+      }
+    }
+  }
+  activeCard ??= cards[0] ?? null;
   const activeSource = activeCard ? conversationSource(activeCard) : null;
   const activeTarget = activeCard ? conversationTarget(activeCard) : null;
   const activeQuestions = activeCard ? promotedQuestions(activeCard) : [];
