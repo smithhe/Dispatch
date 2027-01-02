@@ -20,7 +20,7 @@ import {
   type SlashPaletteEntry,
 } from "../components/ChatComposer";
 import { CopyErrorButton } from "../components/CopyErrorButton";
-import { ErrorBanner } from "../components/ErrorBanner";
+import { ErrorBanner, StaleDataBanner } from "../components/ErrorBanner";
 import { InlineQuestionCard } from "../components/InlineQuestionCard";
 import { ModalLayer } from "../components/ModalLayer";
 import { SafeMarkdown } from "../components/SafeMarkdown";
@@ -3395,9 +3395,13 @@ export function AgentCommsView({
           </div>
 
           <div className="chat-hub-list" aria-label="Agent rooms list">
+            <StaleDataBanner
+              query={roomsQuery}
+              message="Unable to refresh rooms"
+            />
             {roomsQuery.isLoading ? (
               <div className="agent-chat-rail-empty">Loading rooms...</div>
-            ) : roomsQuery.isError ? (
+            ) : roomsQuery.isError && !roomsQuery.data ? (
               <div className="agent-chat-rail-empty" role="alert">
                 {roomsQuery.error instanceof ApiError
                   ? roomsQuery.error.message
@@ -4242,6 +4246,12 @@ export function AgentCommsView({
 
               {/* Pinned as one block, so the composer can never cover the banner's buttons */}
               <div className="comms-bottom-dock">
+                <StaleDataBanner
+                  query={detailQuery}
+                  message="Unable to refresh this room"
+                  className="comms-action-error"
+                  roomId={activeRoom.id}
+                />
                 {activeActionError ? (
                   <ErrorBanner
                     className="comms-action-error"

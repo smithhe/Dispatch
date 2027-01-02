@@ -20,6 +20,7 @@ import {
   GroupChatsPane,
   usePaneFocus,
 } from "../components/ChatWorkspace";
+import { StaleDataBanner } from "../components/ErrorBanner";
 import { ModalLayer } from "../components/ModalLayer";
 import {
   agentAuthStatusPillClass,
@@ -1477,9 +1478,13 @@ export function ChatHubView({
 
             {/* Thread List */}
             <div className="chat-hub-list" aria-label="Filtered chat threads">
+              <StaleDataBanner
+                query={sessionsQuery}
+                message="Unable to refresh threads"
+              />
               {sessionsQuery.isLoading ? (
                 <div className="agent-chat-rail-empty">Loading threads...</div>
-              ) : sessionsQuery.isError ? (
+              ) : sessionsQuery.isError && !sessionsQuery.data ? (
                 <div className="agent-chat-rail-empty" role="alert">
                   {sessionsQuery.error instanceof ApiError
                     ? sessionsQuery.error.message

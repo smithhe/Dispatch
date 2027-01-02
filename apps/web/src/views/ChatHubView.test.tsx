@@ -9,7 +9,13 @@ import type {
 } from "../api/client";
 import { App } from "../App";
 import { formatLocalDatetimeInputValue } from "../lib/chatRuntime";
-import { createFakeWorkspace, makeChatSession, NOW } from "../test/fakeClient";
+import {
+  apiError,
+  createFakeWorkspace,
+  makeChatEvent,
+  makeChatSession,
+  NOW,
+} from "../test/fakeClient";
 import { renderApp } from "../test/renderWithClient";
 import type {
   AgentChatEventItem,
@@ -2810,5 +2816,39 @@ describe("accessible names", () => {
     ).toBeVisible();
     // A landmark inside the dialog would be one more stop on the way to the threads.
     expect(within(dialog).queryByRole("region")).toBeNull();
+  });
+});
+
+describe("Chat Hub when a refresh fails", () => {
+  it("keeps the threads, and Retry brings them up to date", async () => {
+    const { client, state, chatStream } = createFakeWorkspace({
+      chatSessions: [makeChatSession({ title: "Plan the rollout" })],
+    });
+    const { user } = renderApp("/chat", client);
+    const hub = await screen.findByRole("complementary", {
+      name: "Chat threads hub",
+    });
+    const row = (name: RegExp) => within(hub).queryByRole("button", { name });
+    await waitFor(() => expect(row(/^Plan the rollout/)).toBeInTheDocument());
+    await waitFor(() => expect(chatStream.openCount()).toBe(1));
+
+    client.listChatSessions.mockRejectedValue(
+      apiError(503, "The store is offline."),
+    );
+    chatStream.emit(makeChatEvent({ kind: "session_updated" }));
+    const alert = await within(hub).findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "Unable to refresh threads: The store is offline.",
+    );
+    expect(row(/^Plan the rollout/)).toBeInTheDocument();
+    expect(chatStream.openCount()).toBe(1);
+
+    state.chatSessions = [makeChatSession({ title: "Ship the rollout" })];
+    client.listChatSessions.mockImplementation(async () => ({
+      sessions: state.chatSessions,
+    }));
+    await user.click(within(alert).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(row(/^Ship the rollout/)).toBeInTheDocument());
+    expect(within(hub).queryByRole("alert")).toBeNull();
   });
 });

@@ -82,7 +82,7 @@ import {
 import { ActionIcon, type ActionIconName } from "./ActionIcon";
 import { ChatComposer, type SlashPaletteEntry } from "./ChatComposer";
 import { CopyErrorButton } from "./CopyErrorButton";
-import { ErrorBanner } from "./ErrorBanner";
+import { ErrorBanner, StaleDataBanner } from "./ErrorBanner";
 import { InlineQuestionCard } from "./InlineQuestionCard";
 import { ModalLayer } from "./ModalLayer";
 import { SafeMarkdown } from "./SafeMarkdown";
@@ -1060,7 +1060,6 @@ export function AgentChatPanel({
   const streamStateRef = useRef<ChatStreamState>("closed");
   streamStateRef.current = streamState;
   const inFlightSendRef = useRef<Record<string, number>>({});
-  const didMountScopeEffectRef = useRef(false);
   const lastMarkedReadSeqRef = useRef<Record<string, number>>({});
   const pendingReadTimerRef = useRef<number | null>(null);
   const pendingReadTargetRef = useRef<{
@@ -1199,24 +1198,24 @@ export function AgentChatPanel({
     setActionError((prev) => (prev?.kind === kind ? null : prev));
   }
 
-  // `keepStream` is for resets that leave the open stream subscribed, which would
-  // not report its state again.
+  // `keepStream` is for resets that leave the same session open. Its stream would report
+  // neither its state nor its past events again.
   function resetSessionTransientState({ keepStream = false } = {}) {
     flushPendingMarkRead();
     clearTerminalRetryTimers();
     if (!keepStream) {
       setStreamState("closed");
       setStreamErrorAt(null);
+      setLiveEvents([]);
+      setLocalApprovalOverrides({});
+      setApprovalErrors({});
     }
     setRenaming(false);
     setRenameDraft("");
     setSnoozeMenuOpen(false);
     setCustomSnoozeError(null);
     setActionError(null);
-    setLiveEvents([]);
     setHasInteractedWithSession(false);
-    setLocalApprovalOverrides({});
-    setApprovalErrors({});
     setDiffTarget(null);
     setRollbackConfirmTarget(null);
     setRollbackNotice(null);
@@ -1241,12 +1240,23 @@ export function AgentChatPanel({
   const listFilterAgentId =
     filterByDefaultAgent && defaultAgentId ? defaultAgentId : undefined;
 
-  // Reset transient state whenever the panel's scope props change.
+  // Reset transient state whenever the panel's scope props change. StrictMode also runs this
+  // without a change.
+  const scopeKey = JSON.stringify([
+    isControlled,
+    orgId,
+    scopeKind,
+    productId,
+    projectId,
+    ticketId,
+    listFilterAgentId,
+    defaultAgentId,
+    defaultPinned,
+  ]);
+  const prevScopeKeyRef = useRef(scopeKey);
   useEffect(() => {
-    if (!didMountScopeEffectRef.current) {
-      didMountScopeEffectRef.current = true;
-      return;
-    }
+    if (prevScopeKeyRef.current === scopeKey) return;
+    prevScopeKeyRef.current = scopeKey;
     interactionEpochRef.current += 1;
     if (!isControlled) {
       setInternalSessionId(null);
@@ -1262,17 +1272,7 @@ export function AgentChatPanel({
     // If the session changes too, the effect below resets the stream.
     resetSessionTransientState({ keepStream: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    isControlled,
-    orgId,
-    scopeKind,
-    productId,
-    projectId,
-    ticketId,
-    listFilterAgentId,
-    defaultAgentId,
-    defaultPinned,
-  ]);
+  }, [scopeKey]);
 
   // Reset per-session transient view state when controlled session ID changes externally.
   const prevSessionIdRef = useRef<string | null>(activeSessionId);
@@ -2294,9 +2294,15 @@ export function AgentChatPanel({
   ]);
 
   function selectSession(sessionId: string) {
-    interactionEpochRef.current += 1;
-    setCreatingNew(false);
-    resetSessionTransientState({ keepStream: sessionId === activeSessionId });
+    // The open session has nothing to reset, only perhaps a new chat form to step back from.
+    const isOpen = sessionId === activeSessionId;
+    if (!isOpen || creatingNew) {
+      interactionEpochRef.current += 1;
+      setCreatingNew(false);
+    }
+    if (!isOpen) {
+      resetSessionTransientState();
+    }
     setActiveSessionId(sessionId);
   }
 
@@ -4386,9 +4392,13 @@ export function AgentChatPanel({
             </div>
 
             <div className="agent-chat-session-list">
+              <StaleDataBanner
+                query={sessionsQuery}
+                message="Unable to refresh chats"
+              />
               {sessionsQuery.isLoading ? (
                 <div className="agent-chat-rail-empty">Loading chats...</div>
-              ) : sessionsQuery.isError ? (
+              ) : sessionsQuery.isError && !sessionsQuery.data ? (
                 <div className="agent-chat-rail-empty" role="alert">
                   {sessionsQuery.error instanceof ApiError
                     ? sessionsQuery.error.message
@@ -4944,6 +4954,20 @@ export function AgentChatPanel({
                 </div>
               ) : null}
 
+              {/* A failed send already says what is wrong, and its Retry refreshes the chat too. */}
+              {failedSend ? null : (
+                <StaleDataBanner
+                  query={detailQuery}
+                  message="Unable to refresh this chat"
+                  className="agent-chat-inline-alert"
+                  sessionId={activeSession.id}
+                  onRetry={() => {
+                    void detailQuery.refetch();
+                    void turnsQuery.refetch();
+                  }}
+                />
+              )}
+
               {streamState === "error" && streamErrorAt ? (
                 <ErrorBanner
                   className="agent-chat-inline-alert"
@@ -4991,7 +5015,7 @@ export function AgentChatPanel({
                   <div className="agent-chat-empty-thread">
                     Loading transcript...
                   </div>
-                ) : detailQuery.isError ? (
+                ) : detailQuery.isError && !detailQuery.data ? (
                   <div className="form-error" role="alert">
                     {detailQuery.error instanceof ApiError
                       ? detailQuery.error.message

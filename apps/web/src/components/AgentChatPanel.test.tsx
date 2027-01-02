@@ -9,6 +9,7 @@ import {
 } from "../api/client";
 import { WorkspaceApiProvider } from "../api/workspace";
 import { makeQuestion } from "../test/agentQuestionFixture";
+import { makeAgent } from "../test/fakeClient";
 import type {
   AgentChatEventItem,
   AgentChatMessageItem,
@@ -117,7 +118,7 @@ function renderPanel({
     listAgentsAndTeams: vi.fn(async () => ({
       org_id: "org_demo",
       teams: [],
-      agents: [],
+      agents: [makeAgent()],
     })),
     listProviders: vi.fn(async () => ({ org_id: "org_demo", providers: [] })),
     listChatProviders: vi.fn(async () => ({ providers: [] })),
@@ -164,10 +165,17 @@ function renderPanel({
     ),
   };
   const queryClient = new QueryClient();
-  const panel = (sessionId: string) => (
+  const panel = (
+    sessionId: string,
+    changes: Partial<AgentChatPanelProps> = {},
+  ) => (
     <WorkspaceApiProvider client={client as unknown as DispatchApiClient}>
       <QueryClientProvider client={queryClient}>
-        <AgentChatPanel controlledSessionId={sessionId} {...props} />
+        <AgentChatPanel
+          controlledSessionId={sessionId}
+          {...props}
+          {...changes}
+        />
       </QueryClientProvider>
     </WorkspaceApiProvider>
   );
@@ -175,7 +183,8 @@ function renderPanel({
   return {
     user: userEvent.setup(),
     client,
-    showSession: (sessionId: string) => rerender(panel(sessionId)),
+    showSession: (sessionId: string, changes?: Partial<AgentChatPanelProps>) =>
+      rerender(panel(sessionId, changes)),
     emit: (item: AgentChatEventItem) => act(() => stream!.onEvent(item)),
     emitStreamState: (state: "open" | "error") =>
       act(() => stream!.onStateChange?.(state)),
@@ -553,5 +562,162 @@ describe("AgentChatPanel error banners", () => {
     );
     expect(screen.getByText("Live")).toBeInTheDocument();
     expect(client.openChatSessionStream).toHaveBeenCalledOnce();
+  });
+});
+
+describe("AgentChatPanel live turns", () => {
+  /** Renders a panel whose open chat has streamed text, a tool call, and an approval. */
+  async function renderLiveTurn(props: Partial<AgentChatPanelProps> = {}) {
+    const panel = renderPanel(props);
+    await screen.findByText("Live");
+    panel.emit(event(2, 5, "turn_started", {}, "turn_1"));
+    panel.emit(
+      event(3, 5, "delta_text", { delta: "Rolling out to" }, "turn_1"),
+    );
+    panel.emit(
+      event(
+        4,
+        5,
+        "tool_call_completed",
+        {
+          call_id: "call_1",
+          tool_name: "deploy",
+          succeeded: false,
+          summary: "deploy failed",
+        },
+        "turn_1",
+      ),
+    );
+    panel.emit(
+      event(
+        5,
+        5,
+        "approval_requested",
+        {
+          decision_card_id: "card_1",
+          action: "git_push",
+          summary: "Push the release branch",
+        },
+        "turn_1",
+      ),
+    );
+    expectLiveTurn();
+    return panel;
+  }
+  function expectLiveTurn() {
+    expect(screen.getByText("Rolling out to")).toBeInTheDocument();
+    expect(screen.getByText("deploy failed")).toBeInTheDocument();
+    expect(
+      screen.getByRole("region", { name: /^Approval request: / }),
+    ).toHaveTextContent("Push the release branch");
+  }
+  const openRow = () =>
+    screen.findByRole("button", { name: /^Release planning/ });
+
+  it("survive a click on the chat that is already open", async () => {
+    const onSessionSelect = vi.fn();
+    const { user, client, emit } = await renderLiveTurn({ onSessionSelect });
+    await user.click(await openRow());
+
+    expectLiveTurn();
+    expect(onSessionSelect).toHaveBeenCalledExactlyOnceWith("chat_1");
+    expect(client.openChatSessionStream).toHaveBeenCalledOnce();
+    emit(event(6, 5, "delta_text", { delta: " both regions" }, "turn_1"));
+    expect(screen.getByText("Rolling out to both regions")).toBeInTheDocument();
+  });
+
+  it("survive a detour through the new chat form", async () => {
+    const { user } = await renderLiveTurn();
+    await user.click(screen.getByRole("button", { name: "+ New Chat" }));
+    await screen.findByRole("form", { name: "New agent chat session" });
+    await user.click(await openRow());
+
+    expect(screen.queryByRole("form")).toBeNull();
+    expectLiveTurn();
+  });
+
+  it("survive a change of scope that keeps the chat open", async () => {
+    const { client, showSession } = await renderLiveTurn();
+    // As when the workspace's org becomes known.
+    showSession("chat_1", { orgId: "org_demo" });
+    await waitFor(() =>
+      expect(client.openChatSessionStream).toHaveBeenCalledTimes(2),
+    );
+    await screen.findByText("I will wait for you.");
+    expectLiveTurn();
+  });
+
+  it("do not follow the owner into another chat", async () => {
+    const { showSession } = await renderLiveTurn();
+    showSession("chat_2");
+    await screen.findByText("I will wait for you.");
+    for (const text of ["Rolling out to", "deploy failed"]) {
+      expect(screen.queryByText(text)).toBeNull();
+    }
+    expect(
+      screen.queryByRole("region", { name: /^Approval request: / }),
+    ).toBeNull();
+  });
+
+  it("stay on screen with the transcript when refreshing it fails", async () => {
+    const { user, client, emit } = await renderLiveTurn();
+    client.getChatSession.mockRejectedValue(
+      new ApiError(503, "unavailable", "The store is offline."),
+    );
+    emit(event(6, 5, "checkpoint_created", {}, "turn_1"));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "Unable to refresh this chat: The store is offline.",
+    );
+    expectLiveTurn();
+    expect(screen.getByText("I will wait for you.")).toBeInTheDocument();
+    emit(event(7, 5, "delta_text", { delta: " both regions" }, "turn_1"));
+    expect(screen.getByText("Rolling out to both regions")).toBeInTheDocument();
+
+    client.getChatSession.mockResolvedValue({
+      session,
+      messages: [message(3, 6, "Refreshed.")],
+      questions: [],
+      has_more: false,
+      oldest_seq: 3,
+    });
+    await user.click(within(alert).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Refreshed.")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("keeps the chat list when refreshing it fails", async () => {
+    const { user, client, emit } = await renderLiveTurn();
+    client.listChatSessions.mockRejectedValue(new TypeError("Failed to fetch"));
+    emit(event(6, 5, "checkpoint_created", {}, "turn_1"));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Unable to refresh chats.");
+    expect(await openRow()).toBeInTheDocument();
+
+    client.listChatSessions.mockResolvedValue({
+      org_id: "org_demo",
+      sessions: [session],
+    });
+    await user.click(within(alert).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+
+  it("gives the error the whole pane when there is nothing to keep", async () => {
+    const { client, showSession } = renderPanel();
+    await screen.findByText("I will wait for you.");
+    client.getChatSession.mockRejectedValue(
+      new ApiError(503, "unavailable", "The store is offline."),
+    );
+    showSession("chat_2");
+
+    expect(
+      await screen.findByText("Unable to load chat session"),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /^The store is offline\.$/,
+    );
+    expect(screen.queryByText("I will wait for you.")).toBeNull();
   });
 });

@@ -12,8 +12,16 @@ const MIN_FRAME_HEIGHT_PX = 80;
 const MAX_FRAME_HEIGHT_PX = 1400;
 const DEFAULT_FRAME_HEIGHT_PX = 240;
 
-const SANDBOX_CSP =
-  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: https:; font-src data:;";
+/** Lets a preview draw and run its own code, and fetch nothing. */
+const SANDBOX_CSP = [
+  "default-src 'none'",
+  "script-src 'unsafe-inline'",
+  "style-src 'unsafe-inline'",
+  "img-src data: blob:",
+  "font-src data:",
+  "base-uri 'none'",
+  "form-action 'none'",
+].join("; ");
 
 const HTML_PREVIEW_LANGUAGES = new Set([
   "html",
@@ -199,9 +207,13 @@ function collectActiveThemeVars(): Record<string, string> {
 /**
  * Builds an isolated HTML document for `<iframe sandbox="allow-scripts" srcDoc={...}>`
  * using an inert `DOMParser` (avoiding regex injection bypasses and `$` replacement
- * interpolation bugs). Strips any untrusted CSP `<meta>` or `<base>` elements,
+ * interpolation bugs). Strips any untrusted `<meta http-equiv>` or `<base>` elements,
  * prepends strict CSP + active Dispatch theme variables as the first children of `<head>`,
  * and appends a height-reporting `ResizeObserver` script to `<body>`.
+ *
+ * A document's own CSP cannot stop its scripts from navigating it (`location = ...`), which
+ * would carry data out in the URL. `frame-src 'none'` in `index.html` does: it governs every
+ * navigation of the frames in the page, and leaves `srcdoc` alone.
  */
 export function buildSandboxedHtmlSrcDoc(
   code: string,
@@ -266,17 +278,11 @@ svg { max-width: 100%; height: auto; }`;
   if (typeof DOMParser === "function") {
     const doc = new DOMParser().parseFromString(trimmed, "text/html");
 
-    // Strip any untrusted CSP meta tags or <base> elements anywhere in the document.
-    for (const meta of Array.from(doc.querySelectorAll("meta[http-equiv]"))) {
-      if (
-        (meta.getAttribute("http-equiv") ?? "").trim().toLowerCase() ===
-        "content-security-policy"
-      ) {
-        meta.remove();
-      }
-    }
-    for (const baseEl of Array.from(doc.querySelectorAll("base"))) {
-      baseEl.remove();
+    // Strip untrusted <base> and <meta http-equiv> elements (`refresh`, CSP, ...) anywhere.
+    for (const el of Array.from(
+      doc.querySelectorAll("meta[http-equiv], base"),
+    )) {
+      el.remove();
     }
 
     const head = doc.head ?? doc.createElement("head");

@@ -3,6 +3,16 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!--
+      Previews of agent-written HTML are `srcdoc` frames, which inherit this policy:
+      - script-src needs 'unsafe-inline' for their scripts, and for Vite's in development;
+      - frame-src 'none' still allows them, and stops them from navigating anywhere else.
+      connect-src stays open because the API may be on any origin (VITE_API_BASE_URL).
+    -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http: https: ws: wss: ipc:; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'"
+    />
     <meta name="color-scheme" content="dark light" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <title>Dispatch</title>

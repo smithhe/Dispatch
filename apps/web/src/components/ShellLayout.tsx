@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Outlet, useRouterState } from "@tanstack/react-router";
+import type { ChatStreamState } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import {
   isSessionAttentionOrUnread,
@@ -30,6 +31,7 @@ import {
 } from "../lib/chatWorkspace";
 import { roomNeedsAttention } from "../lib/commsRooms";
 import { initialAiDrawerOpen } from "../lib/layout";
+import { liveUpdatesHealth } from "../lib/liveUpdates";
 import { isServerMeta } from "../lib/meta";
 import { createQueryRefresher } from "../lib/queryRefresher";
 import { createStreamGreeting } from "../lib/streamGreeting";
@@ -38,6 +40,7 @@ import { AiDrawer } from "./AiDrawer";
 import { BrandMark } from "./BrandMark";
 import { ChatWorkspaceHeader } from "./ChatWorkspace";
 import { GlobalSearch } from "./GlobalSearch";
+import { LiveUpdatesNotice } from "./LiveUpdatesNotice";
 import { QuickAddModal } from "./QuickAddModal";
 
 const NAV_ITEMS: readonly {
@@ -149,6 +152,23 @@ export function ShellLayout() {
     retry: false,
   });
 
+  // One failed read must not say "API offline" for good: any later answer from the server
+  // shows that it is back, so ask again.
+  const { isError: isMetaFailed, refetch: refetchMeta } = metaQuery;
+  useEffect(() => {
+    if (!isMetaFailed) return;
+    return queryClient.getQueryCache().subscribe((event) => {
+      if (
+        event.type === "updated" &&
+        event.action.type === "success" &&
+        !event.action.manual &&
+        event.query.queryKey[0] !== "server-meta"
+      ) {
+        void refetchMeta({ cancelRefetch: false });
+      }
+    });
+  }, [isMetaFailed, queryClient, refetchMeta]);
+
   const dashboardQuery = useQuery({
     queryKey: ["dashboard"],
     queryFn: ({ signal }) => api.getDashboard(undefined, signal),
@@ -167,6 +187,9 @@ export function ShellLayout() {
     queryFn: ({ signal }) =>
       api.listChatSessions({ include_archived: true }, signal),
     staleTime: 15_000,
+    // The stream keeps this fresh, but nothing else would repeat a read that failed.
+    refetchInterval: (query) =>
+      query.state.status === "error" ? 20_000 : false,
     retry: false,
   });
 
@@ -293,7 +316,14 @@ export function ShellLayout() {
     }
   }, [api, cancelScheduledRefreshes, resolvedOrgId]);
 
-  const isGlobalStreamReady = chatSessionsBadgeQuery.isSuccess;
+  const [chatStreamState, setChatStreamState] =
+    useState<ChatStreamState>("connecting");
+  // Waits for the org so the stream is not opened twice at boot, unless no query can tell.
+  // `isFetched` stays true once a query settled, so a failed one, at boot or later, neither
+  // prevents live updates nor ends them.
+  const isGlobalStreamReady =
+    chatSessionsBadgeQuery.isFetched &&
+    (resolvedOrgId !== undefined || dashboardQuery.isFetched);
 
   // Single org-wide `/api/v1/chat/stream` connection shared by ShellLayout and ChatHubView.
   useEffect(() => {
@@ -311,9 +341,11 @@ export function ShellLayout() {
       }, 400);
     };
 
+    setChatStreamState("connecting");
     const subscription = api.openGlobalChatStream({
       orgId: resolvedOrgId,
       onStateChange: (state) => {
+        setChatStreamState(state);
         if (state === "reconnecting" || state === "error") {
           sawDisconnect = true;
           greeting.reset();
@@ -749,6 +781,8 @@ export function ShellLayout() {
   const conversationAttentionCount = chatAttentionCount + commsAttentionCount;
   const orgName = dashboard?.org_name;
 
+  const liveUpdates = liveUpdatesHealth(chatStreamState, commsStreamState);
+
   const shellWorkspaceValue = useMemo(
     () => ({
       chatAttentionCount,
@@ -756,12 +790,14 @@ export function ShellLayout() {
       inboxAttentionCount: attentionCount,
       orgName,
       backTarget,
+      liveUpdates,
     }),
     [
       attentionCount,
       backTarget,
       chatAttentionCount,
       commsAttentionCount,
+      liveUpdates,
       orgName,
     ],
   );
@@ -860,6 +896,8 @@ export function ShellLayout() {
                 );
               })}
             </nav>
+
+            <LiveUpdatesNotice health={liveUpdates} />
 
             <div className="sidebar-status">
               <div className="status-row">

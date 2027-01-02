@@ -25,6 +25,14 @@ import { WorkspaceApiProvider } from "../api/workspace";
 import { App } from "../App";
 import { createCommsStreamHub } from "../lib/globalCommsStream";
 import { makeQuestion } from "../test/agentQuestionFixture";
+import {
+  apiError,
+  createFakeWorkspace,
+  makeCommsEvent,
+  makeCommsRoom,
+  NOW,
+} from "../test/fakeClient";
+import { renderApp } from "../test/renderWithClient";
 import type {
   AgentChatEventItem,
   AgentChatMessageItem,
@@ -5503,5 +5511,71 @@ describe("createCommsStreamHub", () => {
     hub.subscribe(afterDrop);
     expect(afterDrop.onStateChange.mock.calls).toEqual([["reconnecting"]]);
     expect(afterDrop.onEvent).not.toHaveBeenCalled();
+  });
+});
+
+describe("Agent Rooms when a refresh fails", () => {
+  it("keeps the room list and the open transcript, each with its own Retry", async () => {
+    const room = makeCommsRoom({ title: "Release sync" });
+    const detail: CommsRoomDetailResponse = {
+      room,
+      participants: [],
+      messages: [
+        {
+          id: "cmsg_1",
+          room_id: room.id,
+          seq: 1,
+          sender_kind: "owner",
+          sender_name: "Owner",
+          content: "Ship on Monday.",
+          mentioned_agent_ids: [],
+          created_at: NOW,
+        },
+      ],
+      turns: [],
+      events: [],
+    };
+    const { client, commsStream } = createFakeWorkspace(
+      { commsRooms: [room] },
+      { getCommsRoomDetail: async () => detail },
+    );
+    const { user } = renderApp(`/comms?room=${room.id}`, client);
+    const list = await screen.findByLabelText("Agent rooms list");
+    const pane = screen.getByRole("region", {
+      name: "Agent communication room",
+    });
+    await within(list).findByText("Release sync");
+    await within(pane).findByText("Ship on Monday.");
+    await waitFor(() => expect(commsStream.openCount()).toBe(1));
+
+    const listRooms = client.listCommsRooms.getMockImplementation()!;
+    const offline = apiError(503, "The store is offline.");
+    client.listCommsRooms.mockRejectedValue(offline);
+    client.getCommsRoomDetail.mockRejectedValue(offline);
+    commsStream.emit(
+      makeCommsEvent({ event_type: "turn_queued", room_id: room.id, seq: 2 }),
+    );
+    const listAlert = await within(list).findByRole("alert");
+    const paneAlert = await within(pane).findByRole("alert");
+    expect(listAlert).toHaveTextContent(
+      "Unable to refresh rooms: The store is offline.",
+    );
+    expect(paneAlert).toHaveTextContent(
+      "Unable to refresh this room: The store is offline.",
+    );
+    expect(within(list).getByText("Release sync")).toBeInTheDocument();
+    expect(within(pane).getByText("Ship on Monday.")).toBeInTheDocument();
+
+    client.listCommsRooms.mockImplementation(listRooms);
+    client.getCommsRoomDetail.mockResolvedValue(detail);
+    for (const [region, alert] of [
+      [list, listAlert],
+      [pane, paneAlert],
+    ] as const) {
+      await user.click(within(alert).getByRole("button", { name: "Retry" }));
+      await waitFor(() =>
+        expect(within(region).queryByRole("alert")).toBeNull(),
+      );
+    }
   });
 });

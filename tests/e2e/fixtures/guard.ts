@@ -1,4 +1,4 @@
-import type { BrowserContext, Response } from "@playwright/test";
+import type { BrowserContext, Request, Response } from "@playwright/test";
 
 interface ExpectedError {
   status: number;
@@ -15,7 +15,9 @@ interface ExpectedError {
  */
 export class TrafficGuard {
   private readonly problems: string[] = [];
+  private readonly strayRequests = new Set<Request>();
   private readonly expected: ExpectedError[] = [];
+  private readonly expectedConsoleErrors: { text: RegExp; seen: number }[] = [];
   private readonly allowedOrigins: Set<string>;
   private offlineExpected = false;
 
@@ -31,7 +33,14 @@ export class TrafficGuard {
         message.type() === "error" &&
         !message.text().startsWith("Failed to load resource")
       ) {
-        this.problems.push(`console error: ${message.text()}`);
+        const rule = this.expectedConsoleErrors.find(({ text }) =>
+          text.test(message.text()),
+        );
+        if (rule) {
+          rule.seen += 1;
+        } else {
+          this.problems.push(`console error: ${message.text()}`);
+        }
       }
     });
     context.on("request", (request) => {
@@ -40,11 +49,16 @@ export class TrafficGuard {
         url.protocol.startsWith("http") &&
         !this.allowedOrigins.has(url.origin)
       ) {
-        this.problems.push(`request left the stack: ${request.url()}`);
+        this.strayRequests.add(request);
       }
     });
     context.on("requestfailed", (request) => {
       const reason = request.failure()?.errorText ?? "unknown";
+      if (reason === "csp") {
+        // Never sent. The browser reports it as a console error, which is judged there.
+        this.strayRequests.delete(request);
+        return;
+      }
       // Navigating away or unmounting a view aborts its in-flight requests and streams.
       const allowed =
         reason === "net::ERR_ABORTED" ||
@@ -61,6 +75,11 @@ export class TrafficGuard {
   /** For tests that cut the browser's network: requests may fail for that reason only. */
   expectOffline(): void {
     this.offlineExpected = true;
+  }
+
+  /** Allows, and requires, at least one matching console error, such as a CSP report. */
+  expectConsoleError(text: RegExp): void {
+    this.expectedConsoleErrors.push({ text, seen: 0 });
   }
 
   /** Allows, and requires, at least one `status` response to `method` on a matching path. */
@@ -80,7 +99,18 @@ export class TrafficGuard {
         (rule) =>
           `expected a ${rule.status} from ${rule.method} ${rule.path}, got none`,
       );
-    const all = [...this.problems, ...missing];
+    const missingConsoleErrors = this.expectedConsoleErrors
+      .filter((rule) => rule.seen === 0)
+      .map((rule) => `expected a console error matching ${rule.text}, got none`);
+    const strays = [...this.strayRequests].map(
+      (request) => `request left the stack: ${request.url()}`,
+    );
+    const all = [
+      ...this.problems,
+      ...strays,
+      ...missing,
+      ...missingConsoleErrors,
+    ];
     if (all.length > 0) {
       throw new Error(`Unexpected browser activity:\n- ${all.join("\n- ")}`);
     }

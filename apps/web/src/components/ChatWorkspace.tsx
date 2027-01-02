@@ -6,6 +6,7 @@ import {
 } from "../lib/chatWorkspace";
 import { ActionIcon } from "./ActionIcon";
 import { BrandMark } from "./BrandMark";
+import { LiveUpdatesNotice } from "./LiveUpdatesNotice";
 
 /** Below this width the workspace shows the list or the conversation, not both. */
 const SINGLE_PANE_QUERY = "(max-width: 900px)";
@@ -107,6 +108,7 @@ export function ChatWorkspaceHeader({
     chatAttentionCount,
     commsAttentionCount,
     inboxAttentionCount,
+    liveUpdates,
     orgName,
   } = useShellWorkspace();
   const context = SECTIONS.find(({ id }) => id === section)?.context;
@@ -179,6 +181,7 @@ export function ChatWorkspaceHeader({
       <p className="chat-section-context" title={context}>
         {context}
       </p>
+      <LiveUpdatesNotice health={liveUpdates} />
     </header>
   );
 }
@@ -192,6 +195,7 @@ export function ConversationBackBar({
   onBack: () => void;
 }) {
   const label = section === "direct" ? "Direct" : "Rooms";
+  const { liveUpdates } = useShellWorkspace();
   return (
     <div className="chat-back-bar">
       <button
@@ -203,6 +207,8 @@ export function ConversationBackBar({
         <ActionIcon name="back" />
         {label}
       </button>
+      {/* A direct chat shows the state of its own stream. */}
+      {section === "rooms" ? <LiveUpdatesNotice health={liveUpdates} /> : null}
       <span className="chat-back-context">
         <SectionGlyph section={section} />
         {section === "direct" ? "Private 1:1 chat" : "Observer view"}

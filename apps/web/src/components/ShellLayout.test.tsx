@@ -1,5 +1,5 @@
 import { act, screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   apiError,
   createDeferred,
@@ -196,6 +196,163 @@ describe("attention badges", () => {
     await act(async () => refresh.reject(apiError(503, "The store is offline.")));
 
     expect(screen.getByLabelText("2 items need attention")).toBeInTheDocument();
+  });
+});
+
+describe("live updates", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const unreadChats = [makeChatSession({ needs_attention: true })];
+  const chatBadge = () =>
+    screen.findByLabelText("1 need attention: 1 in Direct, 0 in Rooms");
+
+  it("outlive a failed refresh of the chats", async () => {
+    const workspace = createFakeWorkspace({ chatSessions: [makeChatSession()] });
+    renderApp("/board", workspace.client);
+    await waitFor(() => expect(workspace.chatStream.openCount()).toBe(1));
+    const { listChatSessions } = workspace.client;
+    listChatSessions.mockClear();
+    listChatSessions.mockRejectedValueOnce(apiError(503, "The store is offline."));
+
+    workspace.chatStream.emit(makeChatEvent({ kind: "session_updated" }));
+    await waitFor(() => expect(listChatSessions).toHaveBeenCalled());
+    await act(async () => {});
+
+    expect(workspace.chatStream.openCount()).toBe(1);
+    expect(workspace.chatStream.connections).toHaveLength(1);
+    workspace.chatStream.emit(
+      makeChatEvent({
+        kind: "message_completed",
+        latest_event_seq: 2,
+        needs_attention: true,
+      }),
+    );
+    expect(await chatBadge()).toBeInTheDocument();
+  });
+
+  it("start although the chats could not be loaded, and once only", async () => {
+    const dashboard = createDeferred<DashboardResponse>();
+    const workspace = createFakeWorkspace({ chatSessions: unreadChats });
+    const answer = await workspace.client.getDashboard();
+    workspace.client.getDashboard.mockReturnValueOnce(dashboard.promise);
+    workspace.client.listChatSessions.mockRejectedValueOnce(
+      apiError(503, "The store is offline."),
+    );
+    renderApp("/board", workspace.client);
+    await waitFor(() =>
+      expect(workspace.client.listChatSessions).toHaveBeenCalled(),
+    );
+    // Opening it now would mean opening it again once the org is known.
+    await act(async () => {});
+    expect(workspace.chatStream.connections).toHaveLength(0);
+
+    await act(async () => dashboard.resolve(answer));
+    await waitFor(() => expect(workspace.chatStream.openCount()).toBe(1));
+    expect(workspace.chatStream.connections).toEqual([
+      expect.objectContaining({ orgId: answer.org_id }),
+    ]);
+    // The first event makes up for the chats that are missing.
+    workspace.chatStream.emit(makeChatEvent({ kind: "session_snapshot" }));
+    expect(await chatBadge()).toBeInTheDocument();
+  });
+
+  it("start when nothing at all could be loaded", async () => {
+    const workspace = createFakeWorkspace();
+    for (const method of [
+      "getDashboard",
+      "listChatSessions",
+      "listCommsRooms",
+    ] as const) {
+      workspace.client[method].mockRejectedValue(apiError(503, "Starting up."));
+    }
+    renderApp("/board", workspace.client);
+
+    await waitFor(() => {
+      expect(workspace.chatStream.openCount()).toBe(1);
+      expect(workspace.commsStream.openCount()).toBe(1);
+    });
+  });
+
+  it("do not have to wait for an event to load the chats that failed", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const workspace = createFakeWorkspace({ chatSessions: unreadChats });
+    const { listChatSessions } = workspace.client;
+    listChatSessions.mockRejectedValueOnce(apiError(503, "Starting up."));
+    renderApp("/board", workspace.client);
+    await waitFor(() => expect(workspace.chatStream.openCount()).toBe(1));
+    expect(listChatSessions).toHaveBeenCalledTimes(1);
+
+    await act(() => vi.advanceTimersByTimeAsync(20_000));
+    expect(await chatBadge()).toBeInTheDocument();
+    // Once loaded, only the stream keeps them fresh.
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(listChatSessions).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["/board", "/chat", "/comms"])(
+    "say so on %s while a stream is down",
+    async (path) => {
+      const { client, chatStream, commsStream } = createFakeWorkspace();
+      renderApp(path, client);
+      await waitFor(() => {
+        expect(chatStream.openCount()).toBe(1);
+        expect(commsStream.openCount()).toBe(1);
+      });
+      const notices = () => screen.queryAllByText(/live updates/i);
+      chatStream.setState("connecting", "open");
+      commsStream.setState("connecting", "open");
+      expect(notices()).toEqual([]);
+
+      for (const stream of [chatStream, commsStream]) {
+        stream.setState("reconnecting");
+        expect(notices()[0]).toHaveTextContent("Reconnecting live updates");
+        expect(notices()[0]!.closest('[role="status"]')).not.toBeNull();
+        stream.setState("error");
+        expect(notices()[0]).toHaveTextContent("Live updates stopped");
+        stream.setState("reconnecting", "open");
+        expect(notices()).toEqual([]);
+      }
+    },
+  );
+});
+
+describe("server status", () => {
+  const refreshDashboard = (
+    { chatStream }: ReturnType<typeof createFakeWorkspace>,
+    seq: number,
+  ) =>
+    chatStream.emit(
+      makeChatEvent({ kind: "turn_completed", latest_event_seq: seq }),
+    );
+
+  it("is no longer offline once another request succeeds", async () => {
+    const workspace = createFakeWorkspace();
+    const { getMeta, getDashboard } = workspace.client;
+    const offline = new TypeError("Failed to fetch");
+    getMeta.mockRejectedValue(offline);
+    renderApp("/board", workspace.client);
+    await waitFor(() => expect(workspace.chatStream.openCount()).toBe(1));
+    await waitFor(() => expect(getMeta).toHaveBeenCalled());
+    expect(screen.getByText("API offline (fallback)")).toBeVisible();
+
+    // Failures prove nothing, so they must not ask again.
+    getDashboard.mockRejectedValueOnce(offline);
+    getDashboard.mockClear();
+    getMeta.mockClear();
+    refreshDashboard(workspace, 2);
+    await waitFor(() => expect(getDashboard).toHaveBeenCalledTimes(1));
+    await act(async () => {});
+    expect(getMeta).not.toHaveBeenCalled();
+    expect(screen.getByText("API offline (fallback)")).toBeVisible();
+
+    getMeta.mockReset();
+    getMeta.mockImplementation(createFakeWorkspace().client.getMeta);
+    refreshDashboard(workspace, 3);
+    expect(await screen.findByText("API v0.1.0")).toBeVisible();
+    expect(screen.queryByText("API offline (fallback)")).toBeNull();
+    expect(getMeta).toHaveBeenCalledTimes(1);
   });
 });
 
