@@ -812,6 +812,28 @@ describe.each(ORG_STREAMS)("$method", ({ method, path, events }) => {
     subscription.close();
   });
 
+  it("replaces an attempt that began without a network, however new it is", async () => {
+    const stream = createSseByteStream();
+    const onLine = vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+    const { subscription, requests, states } = openStream((attempt) =>
+      attempt === 1 ? new Promise<Response>(() => {}) : stream.response,
+    );
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(requests).toHaveLength(1);
+
+    onLine.mockReturnValue(true);
+    window.dispatchEvent(new Event("online"));
+    await settle();
+    expect(requests).toHaveLength(2);
+    expect(states).toEqual(["connecting", "reconnecting", "open"]);
+
+    // The new attempt began with a network, so it answers what follows.
+    window.dispatchEvent(new Event("online"));
+    await settle();
+    expect(requests).toHaveLength(2);
+    subscription.close();
+  });
+
   it("soon tries again when the connection it kept fails after all", async () => {
     const pending = createDeferred<Response>();
     const stream = createSseByteStream();

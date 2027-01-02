@@ -216,9 +216,12 @@ function stripUntrustedElements(root: ParentNode): void {
   )) {
     el.remove();
   }
-  // The content of a template is a document of its own, which selectors do not reach.
+  // The content of a template is a document of its own, which selectors do not reach. One in
+  // SVG or MathML is an ordinary element, without `content`, whose children they do reach.
   for (const template of Array.from(root.querySelectorAll("template"))) {
-    stripUntrustedElements(template.content);
+    if (template instanceof HTMLTemplateElement) {
+      stripUntrustedElements(template.content);
+    }
   }
 }
 

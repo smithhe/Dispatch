@@ -229,8 +229,11 @@ export function ShellLayout() {
 
   const commsAttentionCount = commsRoomsBadgeQuery.data?.attentionCount ?? 0;
 
+  // Whichever answers, so that one failed and one hanging request do not hold up live updates.
   const resolvedOrgId =
-    dashboard?.org_id ?? chatSessionsBadgeQuery.data?.org_id;
+    dashboard?.org_id ??
+    chatSessionsBadgeQuery.data?.org_id ??
+    commsRoomsBadgeQuery.data?.org_id;
 
   const knownSessionIdsRef = useRef<Set<string>>(new Set());
   const latestRunningSeqRef = useRef<Record<string, number>>({});
@@ -325,7 +328,8 @@ export function ShellLayout() {
 
   const [chatStreamState, setChatStreamState] =
     useState<ChatStreamState>("connecting");
-  // Waits for the org so the stream is not opened twice at boot, unless no query can tell.
+  // Waits for the org so the stream is not opened twice at boot, unless neither the dashboard
+  // nor the chats can tell. The rooms may, but are not waited for, since they may hang.
   // `isFetched` stays true once a query settled, so a failed one, at boot or later, neither
   // prevents live updates nor ends them.
   const isGlobalStreamReady =
@@ -545,10 +549,9 @@ export function ShellLayout() {
   const [commsStreamState, setCommsStreamState] = useState(commsHub.getState);
   // Bumped to reopen a stream that gave up retrying.
   const [commsStreamAttempt, setCommsStreamAttempt] = useState(0);
-  const commsOrgId = resolvedOrgId ?? commsRoomsBadgeQuery.data?.org_id;
   // Waits for the org so the stream is not opened twice at boot, unless no query can tell.
   const isCommsStreamReady =
-    commsOrgId !== undefined ||
+    resolvedOrgId !== undefined ||
     (dashboardQuery.isFetched &&
       chatSessionsBadgeQuery.isFetched &&
       commsRoomsBadgeQuery.isFetched);
@@ -581,7 +584,7 @@ export function ShellLayout() {
     };
 
     const subscription = api.openCommsEventsStream({
-      orgId: commsOrgId,
+      orgId: resolvedOrgId,
       onStateChange: (state) => {
         if (disposed) return;
         setCommsStreamState(state);
@@ -676,11 +679,11 @@ export function ShellLayout() {
   }, [
     api,
     commsHub,
-    commsOrgId,
     commsStreamAttempt,
     isCommsStreamReady,
     queryClient,
     refreshInboxCounts,
+    resolvedOrgId,
     scheduleCommsRoomsRefresh,
     schedulePresenceRefresh,
   ]);

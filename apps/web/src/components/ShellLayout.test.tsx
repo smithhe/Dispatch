@@ -246,6 +246,10 @@ describe("live updates", () => {
     workspace.client.listChatSessions.mockRejectedValueOnce(
       apiError(503, "The store is offline."),
     );
+    // The rooms could tell the org as well.
+    workspace.client.listCommsRooms.mockReturnValue(
+      createDeferred<CommsRoomListResponse>().promise,
+    );
     renderApp("/board", workspace.client);
     await waitFor(() =>
       expect(workspace.client.listChatSessions).toHaveBeenCalled(),
@@ -282,6 +286,26 @@ describe("live updates", () => {
     await act(async () => chats.resolve({ org_id: ORG_ID, sessions: [] }));
     await waitFor(() => expect(listChatSessions).toHaveBeenCalledTimes(2));
     expect(workspace.chatStream.connections).toHaveLength(1);
+  });
+
+  it("start with the org of the rooms when the dashboard fails and the chats hang", async () => {
+    const workspace = createFakeWorkspace();
+    workspace.client.getDashboard.mockRejectedValue(
+      apiError(503, "The store is offline."),
+    );
+    workspace.client.listChatSessions.mockReturnValue(
+      createDeferred<ChatSessionListResponse>().promise,
+    );
+    renderApp("/board", workspace.client);
+
+    await waitFor(() => expect(workspace.chatStream.openCount()).toBe(1));
+    expect(workspace.chatStream.connections).toEqual([
+      expect.objectContaining({ orgId: ORG_ID }),
+    ]);
+    workspace.chatStream.emit(
+      makeChatEvent({ kind: "message_completed", needs_attention: true }),
+    );
+    expect(await chatBadge()).toBeInTheDocument();
   });
 
   it("do not load the chats again for a snapshot of one that is loading", async () => {

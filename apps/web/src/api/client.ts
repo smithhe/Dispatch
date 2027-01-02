@@ -1220,7 +1220,10 @@ export function createApiClient(
     /** Counts the connections begun and dropped, so that each can tell it has been replaced. */
     let generation = 0;
     let lastActivityAt = 0;
-    /** When the current connection was begun, or opened. Zero if the network went away since. */
+    /**
+     * When the current connection was begun, or opened. Zero if it was begun without a network,
+     * or the network went away since.
+     */
     let freshSince = 0;
     let retryCount = 0;
     let isFirstAttempt = true;
@@ -1375,7 +1378,7 @@ export function createApiClient(
       const isStale = () => closed || generation !== attempt;
       const controller = new AbortController();
       activeController = controller;
-      freshSince = Date.now();
+      freshSince = globalThis.navigator?.onLine === false ? 0 : Date.now();
       noteActivity();
       const state = isFirstAttempt ? "connecting" : "reconnecting";
       isFirstAttempt = false;

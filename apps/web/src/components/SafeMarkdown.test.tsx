@@ -379,6 +379,14 @@ describe("SafeMarkdown", () => {
       "nested templates",
       '<template shadowrootmode="open"><template><base href="https://evil.test"></template></template>',
     ],
+    [
+      "an SVG template",
+      '<svg><template><base href="https://evil.test"></base></template></svg>',
+    ],
+    [
+      "a MathML template",
+      '<math><template><base href="https://evil.test"></base></template></math>',
+    ],
   ])("leaves no markup hidden in %s for the preview to find", (_where, hidden) => {
     const srcDoc = buildSandboxedHtmlSrcDoc(
       `${hidden}<p>Report</p>`,
