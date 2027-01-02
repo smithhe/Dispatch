@@ -949,14 +949,47 @@ mod tests {
             .trim()
             .parse()
             .expect("descendant pid file must contain background sleep PID");
-        let _ = Command::new("/bin/sh")
-            .args([
-                "-c",
-                "kill -KILL \"$1\" 2>/dev/null || true",
-                "_",
-                &desc_pid.to_string(),
-            ])
-            .status();
+        let kill_output = Command::new("/bin/sh")
+            .args(["-c", "kill -KILL \"$1\"", "_", &desc_pid.to_string()])
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .output()
+            .expect("invoke kill -KILL for descendant PID");
+        let kill_stderr = String::from_utf8_lossy(&kill_output.stderr);
+        let kill_already_dead = kill_output.status.code() == Some(1)
+            && kill_stderr.to_ascii_lowercase().contains("no such process");
+        assert!(
+            kill_output.status.success() || kill_already_dead,
+            "failed to kill descendant PID {desc_pid}: status={:?}, stderr={kill_stderr}",
+            kill_output.status
+        );
+        let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let probe = Command::new("/bin/sh")
+                .args(["-c", "kill -0 \"$1\"", "_", &desc_pid.to_string()])
+                .env("LC_ALL", "C")
+                .env("LANG", "C")
+                .output()
+                .expect("invoke kill -0 for descendant PID");
+            let probe_stderr = String::from_utf8_lossy(&probe.stderr);
+            if probe.status.code() == Some(1)
+                && probe_stderr
+                    .to_ascii_lowercase()
+                    .contains("no such process")
+            {
+                break;
+            }
+            assert!(
+                probe.status.success(),
+                "unexpected kill -0 failure for descendant PID {desc_pid}: status={:?}, stderr={probe_stderr}",
+                probe.status
+            );
+            assert!(
+                std::time::Instant::now() < exit_deadline,
+                "timed out waiting for descendant PID {desc_pid} to exit after SIGKILL"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert!(helper_truncated);
         assert_eq!(helper_out.len(), 1024);
         assert!(helper_out.bytes().all(|b| b == b'Z'));
