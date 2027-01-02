@@ -131,6 +131,36 @@ fn timestamp() -> DateTime<Utc> {
     DateTime::from_timestamp(1_700_000_000, 0).unwrap()
 }
 
+// Memory stamps these records internally and has no clock override.
+async fn wait_for_next_microsecond(previous: DateTime<Utc>) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while Utc::now().timestamp_micros() <= previous.timestamp_micros() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("UTC clock did not advance past the previous record");
+}
+
+// Assign times from oldest to newest and return them for full-record assertions.
+async fn set_postgres_order<const N: usize>(
+    repos: &Repositories,
+    update: &str,
+    ids: [&str; N],
+) -> Result<[DateTime<Utc>; N]> {
+    let times = std::array::from_fn(|i| timestamp() + TimeDelta::seconds(i as i64));
+    for (id, at) in ids.into_iter().zip(times) {
+        let result = sqlx::query(update)
+            .bind(at)
+            .bind(org().as_str())
+            .bind(id)
+            .execute(repos.pool())
+            .await?;
+        assert_eq!(result.rows_affected(), 1, "expected one row for {id}");
+    }
+    Ok(times)
+}
+
 // Organizations and teams have no create operation on OwnerBackend.
 fn organizations() -> [Organization; 2] {
     [
@@ -1036,8 +1066,19 @@ async fn chat_workspace_and_session_lifecycle(db: Store) -> Result<()> {
     db.mutate_chat_session(org, id, &edit).await?.unwrap();
     // Pinned sessions precede newer messages, then most recent activity wins.
     let older = db.create_chat_session(&chat("chat_zulu")).await?;
-    tokio::time::sleep(Duration::from_millis(1)).await;
+    if matches!(db.fixtures, Fixtures::Memory(_)) {
+        wait_for_next_microsecond(older.last_message_at).await;
+    }
     let newer = db.create_chat_session(&chat("chat_alpha")).await?;
+    if let Fixtures::Postgres(repos) = &db.fixtures {
+        set_postgres_order(
+            repos,
+            "UPDATE agent_chat_sessions SET created_at = $1, last_message_at = $1
+             WHERE org_id = $2 AND id = $3",
+            [id.as_str(), older.id.as_str(), newer.id.as_str()],
+        )
+        .await?;
+    }
     let sessions = db.list_chat_sessions_for_org(org).await?;
     assert_eq!(
         sessions.iter().map(|s| &s.id).collect::<Vec<_>>(),
@@ -1588,11 +1629,22 @@ async fn comms_claims_oldest_mention_and_queues_follow_up(db: Store) -> Result<(
     // Reverse lexical order so sorting by ID alone cannot pass.
     let (first, oldest) = mentions(room, "zulu", &[lead()]);
     let (second, next) = mentions(room, "alpha", &[agent()]);
-    db.append_comms_message_and_enqueue_turns(&first, &oldest)
+    let posted = db
+        .append_comms_message_and_enqueue_turns(&first, &oldest)
         .await?;
-    tokio::time::sleep(Duration::from_millis(1)).await;
+    if matches!(db.fixtures, Fixtures::Memory(_)) {
+        wait_for_next_microsecond(posted.enqueued_turns[0].created_at).await;
+    }
     db.append_comms_message_and_enqueue_turns(&second, &next)
         .await?;
+    if let Fixtures::Postgres(repos) = &db.fixtures {
+        set_postgres_order(
+            repos,
+            "UPDATE agent_comms_turns SET created_at = $1 WHERE org_id = $2 AND id = $3",
+            [oldest[0].id.as_str(), next[0].id.as_str()],
+        )
+        .await?;
+    }
     let turns = db.list_comms_turns(org, room).await?;
     assert_eq!(
         turns.iter().map(|t| &t.id).collect::<Vec<_>>(),
@@ -2252,13 +2304,24 @@ async fn pending_card_order_and_rejection_holds(db: Store) -> Result<()> {
     let project = create_project(&db, &policy, "main").await?;
     let ticket = blocked_ticket(&db, &project, "release").await?;
     let first = ticket_card(&db, &policy, &ticket, "zulu").await?;
-    tokio::time::sleep(Duration::from_millis(1)).await;
+    if matches!(db.fixtures, Fixtures::Memory(_)) {
+        let record = db.get_decision_card_record(org, first.id()).await?.unwrap();
+        wait_for_next_microsecond(record.created_at).await;
+    }
     let second = ticket_card(&db, &policy, &ticket, "alpha").await?;
     // Known divergence: memory sorts pending cards by ID alone. PostgreSQL
     // sorts by creation time, using ID only to break ties.
     let expected = match &db.fixtures {
         Fixtures::Memory(_) => [&second, &first],
-        Fixtures::Postgres(_) => [&first, &second],
+        Fixtures::Postgres(repos) => {
+            set_postgres_order(
+                repos,
+                "UPDATE decision_cards SET created_at = $1 WHERE org_id = $2 AND id = $3",
+                [first.id().as_str(), second.id().as_str()],
+            )
+            .await?;
+            [&first, &second]
+        }
     };
     assert_eq!(
         db.list_pending_decision_cards(org)
@@ -2536,17 +2599,27 @@ async fn questions_preserve_the_first_answer(db: Store) -> Result<()> {
     let org = &org();
     let session = db.create_chat_session(&chat("chat_questions")).await?;
     let request = chat_question(&session.id, "question_version");
-    let created = db.create_agent_question(request.clone()).await?;
+    let mut created = db.create_agent_question(request.clone()).await?;
     assert_eq!(created.status, AgentQuestionStatus::Pending);
     assert!(matches!(
         db.create_agent_question(request).await,
         Err(OwnerError::Conflict(_))
     ));
     let room = create_room(&db, 5).await?;
-    tokio::time::sleep(Duration::from_millis(1)).await;
-    let unrelated = db
+    if matches!(db.fixtures, Fixtures::Memory(_)) {
+        wait_for_next_microsecond(created.created_at).await;
+    }
+    let mut unrelated = db
         .create_agent_question(room_question(&room, "question_room"))
         .await?;
+    if let Fixtures::Postgres(repos) = &db.fixtures {
+        [created.created_at, unrelated.created_at] = set_postgres_order(
+            repos,
+            "UPDATE agent_questions SET created_at = $1 WHERE org_id = $2 AND id = $3",
+            [&created.id, &unrelated.id],
+        )
+        .await?;
+    }
     assert_eq!(
         db.list_pending_agent_questions_for_org(org).await?,
         [unrelated.clone(), created.clone()]
