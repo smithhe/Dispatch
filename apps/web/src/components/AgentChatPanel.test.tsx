@@ -9,7 +9,7 @@ import {
 } from "../api/client";
 import { WorkspaceApiProvider } from "../api/workspace";
 import { makeQuestion } from "../test/agentQuestionFixture";
-import { makeAgent } from "../test/fakeClient";
+import { createDeferred, makeAgent } from "../test/fakeClient";
 import type {
   AgentChatEventItem,
   AgentChatMessageItem,
@@ -147,6 +147,7 @@ function renderPanel({
     updateChatSession: vi.fn<DispatchApiClient["updateChatSession"]>(
       async () => session,
     ),
+    createChatSession: vi.fn<DispatchApiClient["createChatSession"]>(),
     createChatTurn: vi.fn<DispatchApiClient["createChatTurn"]>(),
     markChatSessionRead: vi.fn(async () => ({ session })),
     openChatSessionStream: vi.fn(
@@ -786,6 +787,83 @@ describe("AgentChatPanel live turns", () => {
       await within(card).findByRole("list", { name: "Selected answers" }),
     ).toBeInTheDocument();
     expectAlerts();
+  });
+
+  it.each(["getChatSession", "listChatTurns"] as const)(
+    "keeps saying that %s failed after a message is sent, until it succeeds",
+    async (read) => {
+      const { user, client, emit } = await renderLiveTurn();
+      const sent = message(3, 6, "Ship it", "owner");
+      const chat = await client.getChatSession("chat_1");
+      const refreshed = {
+        getChatSession: { ...chat, messages: [...chat.messages, sent] },
+        listChatTurns: await client.listChatTurns("chat_1"),
+      };
+      const refresh = createDeferred<never>();
+      client[read].mockRejectedValue(
+        new ApiError(503, "unavailable", "The store is offline."),
+      );
+      emit(event(6, 5, "turn_completed", {}, "turn_1"));
+      const alert = await screen.findByRole("alert");
+      const error = "Unable to refresh this chat: The store is offline.";
+      expect(alert).toHaveTextContent(error);
+
+      // No refetch may bring back an alert that the message took away.
+      client[read].mockClear();
+      client.getChatSession.mockResolvedValue(refreshed.getChatSession);
+      client[read].mockReturnValue(refresh.promise);
+      client.createChatTurn.mockResolvedValue({
+        session: { ...session, message_count: 3 },
+        owner_message: sent,
+        turn: turn(2, 6, "completed"),
+      });
+      const composer = screen.getByRole("textbox");
+      await user.type(composer, "Ship it{Enter}");
+      await waitFor(() => expect(composer).toHaveValue(""));
+      await waitFor(() => expect(client[read]).toHaveBeenCalled());
+      expect(screen.getByText("Ship it")).toBeInTheDocument();
+      expect(screen.getByText("I will wait for you.")).toBeInTheDocument();
+      expect(screen.getByRole("alert")).toBe(alert);
+      expect(alert).toHaveTextContent(error);
+
+      refresh.resolve(refreshed[read] as never);
+      await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    },
+  );
+
+  it("keeps saying that the chats could not be refreshed after one is started", async () => {
+    const { user, client, emit } = await renderLiveTurn();
+    client.listChatSessions.mockRejectedValue(
+      new ApiError(503, "unavailable", "The store is offline."),
+    );
+    emit(event(6, 5, "checkpoint_created", {}, "turn_1"));
+    const alert = await screen.findByRole("alert");
+    const error = "Unable to refresh chats: The store is offline.";
+    expect(alert).toHaveTextContent(error);
+
+    // No refetch may bring back an alert that the new chat took away.
+    const refresh =
+      createDeferred<Awaited<ReturnType<typeof client.listChatSessions>>>();
+    client.listChatSessions.mockReturnValue(refresh.promise);
+    const created = { ...session, id: "chat_2", title: "Release notes" };
+    client.createChatSession.mockResolvedValue({
+      session: created,
+      messages: [],
+    });
+    await user.click(screen.getByRole("button", { name: "+ New Chat" }));
+    const form = await screen.findByRole("form", {
+      name: "New agent chat session",
+    });
+    await user.click(within(form).getByRole("button", { name: "Start Chat" }));
+    expect(
+      await screen.findByRole("button", { name: /^Release notes/ }),
+    ).toBeInTheDocument();
+    expect(await openRow()).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toBe(alert);
+    expect(alert).toHaveTextContent(error);
+
+    refresh.resolve({ org_id: "org_demo", sessions: [created, session] });
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
   });
 
   it("gives the error the whole pane when there is nothing to keep", async () => {

@@ -2787,6 +2787,57 @@ describe("Chat Hub when a refresh fails", () => {
     expect(alert).toBeInTheDocument();
   });
 
+  it("stays visible when a thread is started afterwards, until a refresh succeeds", async () => {
+    const thread = makeChatSession();
+    const created = makeChatSession({ id: "chat_new", title: "Release notes" });
+    const { client, chatStream } = createFakeWorkspace(
+      { chatSessions: [thread] },
+      {
+        createChatSession: async () => ({ session: created, messages: [] }),
+        getChatSession: async (id) => ({
+          session: id === created.id ? created : thread,
+          messages: [],
+        }),
+      },
+    );
+    const { user } = renderApp("/chat", client);
+    const hub = await screen.findByRole("complementary", {
+      name: "Chat threads hub",
+    });
+    const row = (name: RegExp) => within(hub).findByRole("button", { name });
+    await row(/^Plan the rollout/);
+    await waitFor(() => expect(chatStream.openCount()).toBe(1));
+    client.listChatSessions.mockRejectedValue(
+      apiError(503, "The store is offline."),
+    );
+    chatStream.emit(makeChatEvent({ kind: "session_updated" }));
+    const alert = await within(hub).findByRole("alert");
+    const error = "Unable to refresh threads: The store is offline.";
+    expect(alert).toHaveTextContent(error);
+
+    // No refetch may bring back an alert that the new thread took away.
+    const refresh =
+      createDeferred<
+        Awaited<ReturnType<DispatchApiClient["listChatSessions"]>>
+      >();
+    client.listChatSessions.mockReturnValue(refresh.promise);
+    await user.click(within(hub).getByRole("button", { name: "New Chat" }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "New Agent Chat Thread",
+    });
+    await user.click(
+      within(dialog).getByRole("button", { name: "Start Chat" }),
+    );
+    expect(await row(/^Release notes/)).toBeInTheDocument();
+    expect(await row(/^Plan the rollout/)).toBeInTheDocument();
+    expect(within(hub).getByRole("alert")).toBe(alert);
+    expect(alert).toHaveTextContent(error);
+
+    refresh.resolve({ org_id: thread.org_id, sessions: [created, thread] });
+    await waitFor(() => expect(within(hub).queryByRole("alert")).toBeNull());
+    expect(await row(/^Release notes/)).toBeInTheDocument();
+  });
+
   it.each(["opening the thread", "its Mark Read action"])(
     "stays visible when a read receipt from %s arrives afterwards",
     async (source) => {

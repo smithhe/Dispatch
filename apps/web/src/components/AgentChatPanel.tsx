@@ -2391,19 +2391,31 @@ export function AgentChatPanel({
         (!ticketId || created.session.ticket_id === ticketId) &&
         (includeArchived || created.session.status === "active");
       if (matchesCurrentList && !hideSessionRail) {
+        // Starts a list that has not loaded with the new chat. One that has is only patched.
         queryClient.setQueryData<ChatSessionListResponse>(
           sessionsQueryKey,
-          (prev) => {
-            const existing = prev?.sessions ?? [];
-            const deduped = existing.filter((s) => s.id !== created.session.id);
-            const merged = [created.session, ...deduped].sort(
-              compareChatSessions,
-            );
-            return {
-              org_id: prev?.org_id ?? created.session.org_id,
-              sessions: merged,
-            };
-          },
+          (prev) =>
+            prev
+              ? undefined
+              : {
+                  org_id: created.session.org_id,
+                  sessions: [created.session],
+                },
+        );
+        patchQueriesData<ChatSessionListResponse>(
+          queryClient,
+          { queryKey: sessionsQueryKey, exact: true },
+          (prev) =>
+            prev
+              ? {
+                  ...prev,
+                  org_id: prev.org_id ?? created.session.org_id,
+                  sessions: [
+                    created.session,
+                    ...prev.sessions.filter((s) => s.id !== created.session.id),
+                  ].sort(compareChatSessions),
+                }
+              : prev,
         );
       }
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
@@ -2561,36 +2573,48 @@ export function AgentChatPanel({
         variables.requestOrgId,
       ] as const;
       await queryClient.cancelQueries({ queryKey: detailKey });
+      // Starts a chat that has not loaded with what was sent. One that has is only patched.
       queryClient.setQueryData<AgentChatSessionDetailResponse>(
         detailKey,
+        (prev) =>
+          prev
+            ? undefined
+            : { session: res.session, messages: [res.owner_message] },
+      );
+      patchQueriesData<AgentChatSessionDetailResponse>(
+        queryClient,
+        { queryKey: detailKey, exact: true },
         (prev) => {
-          const existing = prev?.messages ?? [];
-          const byId = new Map(existing.map((m) => [m.id, m]));
+          if (!prev) return prev;
+          const byId = new Map(prev.messages.map((m) => [m.id, m]));
           byId.set(res.owner_message.id, res.owner_message);
-          const merged = Array.from(byId.values()).sort(
-            (a, b) => a.seq - b.seq,
-          );
           return {
             ...prev,
-            session: prev
-              ? mergeSessionSummary(prev.session, res.session)
-              : res.session,
-            messages: merged,
+            session: mergeSessionSummary(prev.session, res.session),
+            messages: Array.from(byId.values()).sort((a, b) => a.seq - b.seq),
           };
         },
       );
-      queryClient.setQueryData<ChatTurnListResponse>(turnsKey, (prev) => {
-        const existing = prev?.turns ?? [];
-        const byId = new Map(existing.map((t) => [t.id, t]));
-        byId.set(res.turn.id, res.turn);
-        return {
-          ...prev,
-          session_id: variables.sessionId,
-          turns: Array.from(byId.values()).sort(
-            (a, b) => a.turn_seq - b.turn_seq,
-          ),
-        };
-      });
+      queryClient.setQueryData<ChatTurnListResponse>(turnsKey, (prev) =>
+        prev
+          ? undefined
+          : { session_id: variables.sessionId, turns: [res.turn] },
+      );
+      patchQueriesData<ChatTurnListResponse>(
+        queryClient,
+        { queryKey: turnsKey, exact: true },
+        (prev) => {
+          if (!prev) return prev;
+          const byId = new Map(prev.turns.map((t) => [t.id, t]));
+          byId.set(res.turn.id, res.turn);
+          return {
+            ...prev,
+            turns: Array.from(byId.values()).sort(
+              (a, b) => a.turn_seq - b.turn_seq,
+            ),
+          };
+        },
+      );
       void queryClient.invalidateQueries({ queryKey: detailKey });
       void queryClient.invalidateQueries({ queryKey: turnsKey });
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });

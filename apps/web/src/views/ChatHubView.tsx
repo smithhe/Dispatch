@@ -856,16 +856,28 @@ export function ChatHubView({
         ["chat-session-detail", created.session.id, null],
         created,
       );
+      // Starts a list that has not loaded with the new chat. One that has is only patched.
       queryClient.setQueryData<ChatSessionListResponse>(
         sessionsQueryKey,
-        (prev) => {
-          const existing = prev?.sessions ?? [];
-          const deduped = existing.filter((s) => s.id !== created.session.id);
-          return {
-            org_id: prev?.org_id ?? created.session.org_id,
-            sessions: [created.session, ...deduped],
-          };
-        },
+        (prev) =>
+          prev
+            ? undefined
+            : { org_id: created.session.org_id, sessions: [created.session] },
+      );
+      patchQueriesData<ChatSessionListResponse>(
+        queryClient,
+        { queryKey: sessionsQueryKey, exact: true },
+        (prev) =>
+          prev
+            ? {
+                ...prev,
+                org_id: prev.org_id ?? created.session.org_id,
+                sessions: [
+                  created.session,
+                  ...prev.sessions.filter((s) => s.id !== created.session.id),
+                ],
+              }
+            : prev,
       );
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       setNewChatOpen(false);
