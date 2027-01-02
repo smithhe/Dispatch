@@ -2719,6 +2719,8 @@ impl OwnerBackend for InMemoryOwnerBackend {
         org_id: &OrgId,
         session_id: &ChatSessionId,
     ) -> Result<ClaimNextChatTurnResult, OwnerError> {
+        #[cfg(test)]
+        self.check_failure("claim_next_queued_chat_turn")?;
         let mut guard = self.inner.write().await;
         let key = (org_id.clone(), session_id.clone());
         let Some(session) = guard.chat_sessions.get(&key).cloned() else {
@@ -2809,6 +2811,8 @@ impl OwnerBackend for InMemoryOwnerBackend {
     }
 
     async fn renew_chat_turn_lease(&self, claim: &AgentChatTurnRecord) -> Result<bool, OwnerError> {
+        #[cfg(test)]
+        self.check_failure("renew_chat_turn_lease")?;
         let mut guard = self.inner.write().await;
         let now = Utc::now();
         let Some(turn) = guard
@@ -4111,6 +4115,8 @@ impl OwnerBackend for InMemoryOwnerBackend {
         turns: &[EnqueueCommsTurnInput],
         claim: Option<&CommsTurnRecord>,
     ) -> Result<AppendCommsMessageResult, OwnerError> {
+        #[cfg(test)]
+        self.check_failure("append_comms_message_and_enqueue_turns_checked")?;
         let mut guard = self.inner.write().await;
         let key = (input.org_id.clone(), input.room_id.clone());
         let now = Utc::now();

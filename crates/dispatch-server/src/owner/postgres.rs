@@ -114,17 +114,47 @@ impl PostgresOwnerBackend {
             .execute(&mut conn)
             .await
             .map_err(|e| map_db_err(e.into()))?;
-        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-            .bind(self.lease_owner)
-            .fetch_one(&mut conn)
-            .await
-            .map_err(|e| map_db_err(e.into()))?;
-        if !locked {
-            return Err(OwnerError::ServiceUnavailable(
-                "could not establish turn lease owner",
-            ));
+        // Best effort on non-TCP connections and servers with restricted settings.
+        let _ = sqlx::query(
+            "SELECT set_config('tcp_keepalives_idle', '15', false),
+                    set_config('tcp_keepalives_interval', '5', false),
+                    set_config('tcp_keepalives_count', '3', false)",
+        )
+        .execute(&mut conn)
+        .await;
+        for attempt in 0..=10 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+                .bind(self.lease_owner)
+                .fetch_one(&mut conn)
+                .await
+                .map_err(|e| map_db_err(e.into()))?;
+            if locked {
+                return Ok(conn);
+            }
+            if attempt == 0 {
+                // A half-open connection can retain this backend's random key.
+                // Only signal its exclusive holder, never a shared recovery probe.
+                // The bigint namespace stores two unsigned OIDs and objsubid = 1.
+                sqlx::query(
+                    "SELECT pg_terminate_backend(pid) FROM pg_locks
+                     WHERE locktype = 'advisory' AND objsubid = 1
+                       AND mode = 'ExclusiveLock' AND granted AND pid <> pg_backend_pid()
+                       AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                       AND classid::bigint = (($1::bigint >> 32) & 4294967295)
+                       AND objid::bigint = ($1::bigint & 4294967295)",
+                )
+                .bind(self.lease_owner)
+                .execute(&mut conn)
+                .await
+                .map_err(|e| map_db_err(e.into()))?;
+            }
         }
-        Ok(conn)
+        Err(OwnerError::ServiceUnavailable(
+            "could not establish turn lease owner",
+        ))
     }
 }
 
@@ -6275,6 +6305,11 @@ impl OwnerBackend for PostgresOwnerBackend {
         turns: &[EnqueueCommsTurnInput],
         claim: Option<&CommsTurnRecord>,
     ) -> Result<AppendCommsMessageResult, OwnerError> {
+        // Reconnect before taking a pool slot and the room row lock. The
+        // transaction below still fences the reply against a superseded claim.
+        if claim.is_some() {
+            self.turn_lease_owner().await?;
+        }
         let mut tx = self
             .repos
             .pool()

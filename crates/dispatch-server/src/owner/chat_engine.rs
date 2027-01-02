@@ -37,6 +37,7 @@ use super::backend::{
     AgentChatSessionRecord, AgentChatTurnRecord, AppendChatEventInput, AppendChatMessageInput,
     ClaimNextChatTurnResult, CompleteChatTurnInput, DECISION_CARD_ALREADY_RESOLVED_ERR,
     DecisionCardRecord, EnqueueChatTurnInput, OwnerBackend, ResolveDecisionCardInput,
+    maintain_turn_lease,
 };
 use super::service::OwnerService;
 use super::types::{
@@ -379,7 +380,7 @@ pub struct ChatRuntimeEngine {
     shutting_down: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
     claims: tokio::sync::watch::Sender<()>,
-    lease_heartbeat: Duration,
+    lease_duration: Duration,
     #[cfg(test)]
     test_fail_post_acquire_get_agent_remaining: Arc<StdMutex<usize>>,
     #[cfg(test)]
@@ -444,7 +445,9 @@ impl ChatRuntimeEngine {
             shutting_down: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(Notify::new()),
             claims: tokio::sync::watch::Sender::new(()),
-            lease_heartbeat: Duration::from_secs(30),
+            lease_duration: super::backend::CHAT_LEASE
+                .to_std()
+                .expect("positive chat lease"),
             #[cfg(test)]
             test_fail_post_acquire_get_agent_remaining: Arc::new(StdMutex::new(0)),
             #[cfg(test)]
@@ -2854,6 +2857,7 @@ impl ChatRuntimeEngine {
             released: false,
         };
         let mut host_slot_db_retries: u32 = 0;
+        let mut claim_retries = 0;
 
         loop {
             if self.shutting_down.load(Ordering::SeqCst) {
@@ -2865,6 +2869,7 @@ impl ChatRuntimeEngine {
             // capped exponential backoff instead of stranding queued turns or claiming without a
             // permit) and never allow eligible (Active or Paused) agents to bypass host limits.
             let mut host_slot_permit: Option<HostSlotPermit> = None;
+            let mut claim_wait = None;
             let turns = match owner
                 .backend()
                 .list_chat_turns_for_session(&org_id, &session_id)
@@ -3091,7 +3096,7 @@ impl ChatRuntimeEngine {
                                 },
                             );
                         }
-                        let _wait_guard = SessionWaitNotifierGuard {
+                        let wait_guard = SessionWaitNotifierGuard {
                             notifiers: Arc::clone(&self.session_wait_notifiers),
                             key: key.clone(),
                         };
@@ -3204,11 +3209,12 @@ impl ChatRuntimeEngine {
                         host_slot_db_retries = 0;
                         match hosts
                             .scheduler()
-                            .acquire(org_id.clone(), host_id, db_limit, wait_notify)
+                            .acquire(org_id.clone(), host_id, db_limit, wait_notify.clone())
                             .await
                         {
                             HostSlotAcquireOutcome::Acquired(permit) => {
                                 host_slot_permit = Some(permit);
+                                claim_wait = Some((wait_guard, wait_notify));
                             }
                             HostSlotAcquireOutcome::Interrupted => {
                                 if self.shutting_down.load(Ordering::SeqCst) {
@@ -3237,12 +3243,17 @@ impl ChatRuntimeEngine {
                 key: key.clone(),
                 disarmed: false,
             };
-            let claim_result = match owner
+            let claim_result = owner
                 .backend()
                 .claim_next_queued_chat_turn(&org_id, &session_id)
-                .await
-            {
-                Ok(res) => res,
+                .await;
+            let claimed_at = tokio::time::Instant::now();
+            let claim_failed = claim_result.is_err();
+            let claim_result = match claim_result {
+                Ok(res) => {
+                    claim_retries = 0;
+                    res
+                }
                 Err(err) => {
                     tracing::error!(
                         org_id = %org_id,
@@ -3381,6 +3392,21 @@ impl ChatRuntimeEngine {
             else {
                 // Release any acquired host slot immediately before re-checking or exiting.
                 drop(host_slot_permit.take());
+                drop(_claim);
+                // Keep the session worker and its wake registration during backoff.
+                // Successful host checks must not reset consecutive claim failures.
+                if claim_failed
+                    && !self
+                        .wait_host_slot_db_backoff_with_cancel(
+                            &mut claim_retries,
+                            None,
+                            claim_wait.as_ref().map(|(_, notify)| notify.as_ref()),
+                        )
+                        .await
+                {
+                    break;
+                }
+                drop(claim_wait);
                 // Release worker slot and re-check once to prevent missed-wakeup races.
                 worker_guard.release();
                 let recheck = owner
@@ -3435,6 +3461,7 @@ impl ChatRuntimeEngine {
                 break;
             };
 
+            drop(claim_wait);
             if !interrupt_flag.load(Ordering::SeqCst)
                 && self
                     .stop_before_dispatch_on_shutdown(owner.backend().as_ref(), &turn)
@@ -3444,18 +3471,10 @@ impl ChatRuntimeEngine {
             }
 
             // Keep the claim alive through host reassignment, provider work and approval waits.
-            let heartbeat = async {
-                loop {
-                    tokio::time::sleep(self.lease_heartbeat).await;
-                    match owner.backend().renew_chat_turn_lease(&turn).await {
-                        Ok(true) => {}
-                        Ok(false) => return,
-                        Err(err) => {
-                            tracing::warn!(turn_id = %turn.id, error = ?err, "chat lease renewal failed")
-                        }
-                    }
-                }
-            };
+            let heartbeat =
+                maintain_turn_lease(turn.id.as_str(), claimed_at, self.lease_duration, || {
+                    owner.backend().renew_chat_turn_lease(&turn)
+                });
             let execute = self.execute_single_turn(
                 &owner,
                 &auth,
@@ -3470,7 +3489,7 @@ impl ChatRuntimeEngine {
             );
             tokio::pin!(execute);
             tokio::select! {
-                _ = &mut execute => {}
+                biased;
                 _ = heartbeat => {
                     *interrupt_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(ChatInterrupt::LeaseLost);
                     interrupt_flag.store(true, Ordering::SeqCst);
@@ -3486,6 +3505,7 @@ impl ChatRuntimeEngine {
                     tokio::join!(interrupt, execute);
                     self.finalize_lost_claim(&owner, &turn).await;
                 }
+                _ = &mut execute => {}
             }
             // `host_slot_permit` was owned by `execute_single_turn` and dropped when it returned,
             // ensuring other agents queued on the same host get fair FIFO access before we loop.
@@ -6714,10 +6734,79 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn claim_errors_back_off_without_holding_a_host_slot_and_wake_on_notify() {
+        let mut f = ChatFixture::new().await;
+        let hosts = HostService::in_memory_default();
+        f.engine = f.engine.with_host_service(hosts.clone());
+        let id = f.enqueue("retry").await;
+        f.backend.fail_after("claim_next_queued_chat_turn", 0);
+        let run = f.drain();
+        tokio::pin!(run);
+        // Three consecutive failures should sleep 100, 200, then 400 ms.
+        tokio::select! {
+            _ = &mut run => panic!("claim error stranded the queued turn"),
+            _ = tokio::time::sleep(Duration::from_millis(350)) => {}
+        }
+        assert_eq!(f.turn(&id).await.status, ChatTurnStatus::Queued);
+        assert_eq!(
+            hosts
+                .scheduler()
+                .snapshot(&f.org, &dispatch_core::HostId::local())
+                .active_runs,
+            0
+        );
+        f.backend.clear_failure();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut run)
+                .await
+                .is_err()
+        );
+        f.engine.notify_waiting_session(&f.org, &f.session);
+        tokio::time::timeout(Duration::from_millis(25), run)
+            .await
+            .unwrap();
+        assert_eq!(f.turn(&id).await.status, ChatTurnStatus::Completed);
+        assert_eq!(f.provider.calls().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn persistent_renewal_errors_interrupt_the_provider_at_the_chat_lease_deadline() {
+        let mut f = ChatFixture::new().await;
+        f.engine.lease_duration = Duration::from_millis(600);
+        let id = f.enqueue("outage").await;
+        f.provider
+            .push_behavior(crate::runtime::MockTurnBehavior::WaitForControl {
+                initial_events: vec![],
+                partial_text: "partial".into(),
+                max_wait: Duration::from_secs(60),
+                new_handle: None,
+            });
+        // Let pre-dispatch confirmation succeed. Simulate storage expiry separately
+        // because the in-memory backend uses UTC, independent of Tokio's test clock.
+        f.backend.fail_after("renew_chat_turn_lease", 1);
+        let run = f.drain();
+        tokio::pin!(run);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(590), &mut run)
+                .await
+                .is_err()
+        );
+        assert_eq!(f.provider.calls().len(), 1);
+        assert_eq!(f.turn(&id).await.status, ChatTurnStatus::Running);
+        f.backend.expire_chat_lease(&f.org, &f.session).await;
+        tokio::time::timeout(Duration::from_millis(25), run)
+            .await
+            .expect("lease loss must interrupt a provider waiting for control");
+        let turn = f.turn(&id).await;
+        assert_eq!(turn.status, ChatTurnStatus::Interrupted);
+        assert_eq!(turn.error_summary.as_deref(), Some(CHAT_LEASE_LOST));
+    }
+
     #[tokio::test]
     async fn heartbeat_interrupts_live_provider_and_records_lease_loss() {
         let mut f = ChatFixture::new().await;
-        f.engine.lease_heartbeat = Duration::from_millis(25);
+        f.engine.lease_duration = Duration::from_millis(75);
         let id = f.enqueue("live").await;
         f.provider
             .push_behavior(crate::runtime::MockTurnBehavior::WaitForControl {

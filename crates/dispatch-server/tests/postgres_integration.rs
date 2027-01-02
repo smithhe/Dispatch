@@ -262,6 +262,82 @@ mod turn_leases {
     }
 
     #[tokio::test]
+    async fn reconnect_replaces_only_the_stale_bigint_lease_holder() {
+        let Some(db) = TestDb::setup().await else {
+            return;
+        };
+        let Claims {
+            backend,
+            chat,
+            comms,
+        } = claim_both(&db).await;
+        let key: i64 = sqlx::query_scalar("SELECT lease_owner FROM agent_comms_turns")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert!(backend.requeue_claimed_chat_turn(&chat).await.unwrap());
+        disconnect_owner(&db, key).await;
+
+        // Simulate a dead client whose server-side session still owns our exact key.
+        let mut stale = db.pool.acquire().await.unwrap().detach();
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(key)
+            .execute(&mut stale)
+            .await
+            .unwrap();
+        // The two-int namespace can have identical classid/objid in pg_locks.
+        let mut unrelated = db.pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+            .bind((key >> 32) as i32)
+            .bind(key as i32)
+            .execute(&mut *unrelated)
+            .await
+            .unwrap();
+        let reclaimed = tokio::time::timeout(
+            Duration::from_secs(2),
+            backend.claim_next_queued_chat_turn(&chat.org_id, &chat.session_id),
+        )
+        .await
+        .expect("reconnect must not wait for TCP keepalive or lease expiry")
+        .unwrap()
+        .claimed
+        .unwrap();
+        assert_eq!(reclaimed.id, chat.id);
+        assert!(sqlx::query("SELECT 1").execute(&mut stale).await.is_err());
+        unrelated.commit().await.unwrap();
+
+        // A peer checking for orphans must survive a reconnect on the same key.
+        disconnect_owner(&db, key).await;
+        let mut probe = db.pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+            .bind(key)
+            .execute(&mut *probe)
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                backend.renew_chat_turn_lease(&reclaimed)
+            )
+            .await,
+            Ok(Err(OwnerError::ServiceUnavailable(_)))
+        ));
+        probe.commit().await.unwrap();
+        assert!(
+            backend
+                .renew_comms_turn_lease(
+                    &comms.org_id,
+                    &comms.room_id,
+                    &comms.id,
+                    ChronoDuration::seconds(60)
+                )
+                .await
+                .unwrap()
+        );
+        db.cleanup().await;
+    }
+
+    #[tokio::test]
     async fn migration_0019_claim_generation_and_shutdown_requeue_fence_stale_workers() {
         let Some(db) = TestDb::setup().await else {
             return;
@@ -416,6 +492,12 @@ mod turn_leases {
             1
         );
         assert_eq!(backend.list_comms_turns(org, room).await.unwrap().len(), 1);
+        // There is no intervening heartbeat after the provider returns.
+        let key: i64 = sqlx::query_scalar("SELECT lease_owner FROM agent_comms_turns")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        disconnect_owner(&db, key).await;
         let appended = backend
             .append_comms_message_and_enqueue_turns_checked(&message, &followups, Some(&comms))
             .await

@@ -1,6 +1,7 @@
 //! Persistence boundary and shared atomic workflow-transition planner for owner workspace endpoints.
 
 use std::collections::{BTreeSet, HashMap};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -1992,6 +1993,42 @@ pub struct AgentChatMessageRecord {
 
 pub(super) const CHAT_TURN_FINALIZED: &str = "chat turn is already finalized";
 pub(super) const CHAT_LEASE: ChronoDuration = ChronoDuration::seconds(90);
+
+/// Returns on confirmed loss or when the last confirmed lease expires. Race the
+/// deadline against both the retry delay and the storage call, which can stall.
+pub(super) async fn maintain_turn_lease<F: Future<Output = Result<bool, OwnerError>>>(
+    turn_id: &str,
+    mut last_renewed_at: tokio::time::Instant,
+    lease_duration: Duration,
+    renew: impl Fn() -> F,
+) {
+    let interval = (lease_duration / 3).min(Duration::from_secs(30));
+    let mut delay = interval.saturating_sub(last_renewed_at.elapsed());
+    let mut retry = Duration::from_millis(100);
+    loop {
+        let result = tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(last_renewed_at + lease_duration) => return,
+            result = async {
+                tokio::time::sleep(delay).await;
+                renew().await
+            } => result,
+        };
+        match result {
+            Ok(true) => {
+                last_renewed_at = tokio::time::Instant::now();
+                delay = interval;
+                retry = Duration::from_millis(100);
+            }
+            Ok(false) => return,
+            Err(err) => {
+                tracing::warn!(turn_id, error = ?err, "turn lease renewal failed");
+                delay = retry;
+                retry = (retry * 2).min(Duration::from_secs(2));
+            }
+        }
+    }
+}
 
 /// Persisted durable chat turn row in `agent_chat_turns`.
 #[derive(Debug, Clone, PartialEq, Eq)]
