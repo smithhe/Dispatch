@@ -98,6 +98,22 @@ const turn = (
   ...changes,
 });
 
+const steerableProvider: ChatProvidersResponse["providers"][number] = {
+  provider_id: "codex",
+  runtime_kind: "codex",
+  display_name: "Codex",
+  configured: true,
+  models: [],
+  capabilities: {
+    supports_streaming: true,
+    supports_session_resume: true,
+    supports_steer: true,
+    supports_interrupt: true,
+    supports_mcp: true,
+    supports_worktree_edits: true,
+  },
+};
+
 function renderPanel({
   messages = [
     message(1, 0, "Two regions are ready."),
@@ -161,6 +177,7 @@ function renderPanel({
     ),
     createChatSession: vi.fn<DispatchApiClient["createChatSession"]>(),
     createChatTurn: vi.fn<DispatchApiClient["createChatTurn"]>(),
+    steerChatTurn: vi.fn<DispatchApiClient["steerChatTurn"]>(),
     markChatSessionRead: vi.fn(async () => ({ session })),
     openChatSessionStream: vi.fn(
       (_id: string, options: ChatSessionStreamOptions) => {
@@ -586,23 +603,7 @@ describe("AgentChatPanel message length", () => {
   ])("is limited in UTF-8 bytes for %s", async (_script, text, count) => {
     const { user, client } = renderPanel({
       turns: [turn(1, 5, "running", { completed_at: undefined })],
-      chatProviders: [
-        {
-          provider_id: "codex",
-          runtime_kind: "codex",
-          display_name: "Codex",
-          configured: true,
-          models: [],
-          capabilities: {
-            supports_streaming: true,
-            supports_session_resume: true,
-            supports_steer: true,
-            supports_interrupt: true,
-            supports_mcp: true,
-            supports_worktree_edits: true,
-          },
-        },
-      ],
+      chatProviders: [steerableProvider],
     });
     const steer = async () => await screen.findByRole("button", { name: "Steer" });
     await screen.findByText("I will wait for you.");
@@ -637,6 +638,50 @@ describe("AgentChatPanel message length", () => {
         expect.anything(),
       ),
     );
+  });
+});
+
+describe("AgentChatPanel draft", () => {
+  // The server trims U+0085 off a message but leaves U+FEFF, unlike `String.prototype.trim`.
+  it.each([
+    ["Queue", "U+0085", "\u0085Go ahead\u0085", "Go ahead"],
+    ["Queue", "U+FEFF", "\uFEFFGo ahead\uFEFF", "\uFEFFGo ahead\uFEFF"],
+    ["Steer", "U+0085", "\u0085Go ahead\u0085", "Go ahead"],
+    ["Steer", "U+FEFF", "\uFEFFGo ahead\uFEFF", "\uFEFFGo ahead\uFEFF"],
+  ])("is cleared after %s with %s around it", async (action, _char, draft, content) => {
+    const running = turn(1, 5, "running", { completed_at: undefined });
+    const { user, client } = renderPanel({
+      turns: [running],
+      chatProviders: [steerableProvider],
+    });
+    const owner_message = message(3, 5, content, "owner");
+    client.createChatTurn.mockResolvedValue({
+      session,
+      owner_message,
+      turn: turn(2, 5, "queued", { completed_at: undefined }),
+    });
+    client.steerChatTurn.mockResolvedValue({
+      session,
+      owner_message,
+      steer_turn: turn(2, 5, "completed", { mode: "steer" }),
+      target_turn_id: running.id,
+      delivered: true,
+    });
+    await screen.findByText("I will wait for you.");
+    const composer = screen.getByRole("textbox");
+    fireEvent.change(composer, { target: { value: draft } });
+    await user.click(await screen.findByRole("button", { name: action }));
+
+    await waitFor(() => expect(composer).toHaveValue(""));
+    const [sent, unused] =
+      action === "Steer"
+        ? [client.steerChatTurn, client.createChatTurn]
+        : [client.createChatTurn, client.steerChatTurn];
+    expect(sent).toHaveBeenCalledOnce();
+    expect(sent.mock.lastCall).toContainEqual(
+      expect.objectContaining({ content }),
+    );
+    expect(unused).not.toHaveBeenCalled();
   });
 });
 

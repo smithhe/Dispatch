@@ -4495,6 +4495,61 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     );
   });
 
+  it("counts the mentions of an opening message as it is sent", async () => {
+    const user = userEvent.setup();
+    const { client } = createCommsMockHarness();
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({ initialEntries: ["/comms"] })}
+      />,
+    );
+    const newRoom = await screen.findByRole("button", { name: "New Room" });
+    await waitFor(() => expect(newRoom).toBeEnabled());
+    await user.click(newRoom);
+    const dialog = screen.getByRole("dialog", { name: "New Agent Room" });
+    const names = [
+      "Chief Executive",
+      "Lead Engineer",
+      "Systems Engineer",
+      "QA Lead",
+    ];
+    for (const name of names) {
+      await user.click(
+        within(dialog).getByRole("checkbox", { name: new RegExp(name) }),
+      );
+    }
+    fireEvent.change(within(dialog).getByLabelText("Room Title"), {
+      target: { value: "Sync" },
+    });
+    const opening = within(dialog).getByLabelText("Opening Message (optional)");
+    const create = within(dialog).getByRole<HTMLButtonElement>("button", {
+      name: "Create Room",
+    });
+    // U+0085 is trimmed off, which leaves the first name at the start of the message.
+    const mention = (count: number) =>
+      `\u0085${names.slice(0, count).map((name) => `@${name}`).join(" ")}`;
+    fireEvent.change(opening, { target: { value: mention(4) } });
+    expect(within(dialog).getByRole("alert")).toHaveTextContent(
+      "Mention at most 3 agents per message",
+    );
+    expect(create).toBeDisabled();
+    fireEvent.submit(create.form!);
+    expect(client.createCommsRoom).not.toHaveBeenCalled();
+
+    fireEvent.change(opening, { target: { value: mention(3) } });
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+    await user.click(create);
+    await waitFor(() =>
+      expect(client.createCommsRoom).toHaveBeenCalledWith(
+        expect.objectContaining({
+          initial_message: mention(3).slice(1),
+          mentioned_agent_ids: ["agent_ceo", "agent_lead", "agent_worker"],
+        }),
+      ),
+    );
+  });
+
   it("tells same-named agents apart in Invite Agent", async () => {
     const user = userEvent.setup();
     const { client } = createCommsMockHarness();
@@ -6040,11 +6095,12 @@ describe("Agent Rooms when a refresh fails", () => {
   });
 
   it.each([
-    ["reported", true],
-    ["missed", false],
+    ["reported", "kept"],
+    ["missed", "kept"],
+    ["missed", "dropped"],
   ])(
-    "does not show a turn as running again after leaving its room, with its end %s by the stream",
-    async (_end, isReported) => {
+    "does not show a turn as running again after leaving its room, with its end %s by the stream and the room %s by the cache",
+    async (end, cached) => {
       const other = makeCommsRoom({ id: "room_other", title: "Incident review" });
       let current = detail;
       const { client, commsStream } = createFakeWorkspace(
@@ -6054,7 +6110,23 @@ describe("Agent Rooms when a refresh fails", () => {
             id === other.id ? { ...detail, room: other, turns: [] } : current,
         },
       );
-      const { user } = renderApp(`/comms?room=${room.id}`, client);
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      if (cached === "dropped") {
+        // As when a room was left for longer than the cache keeps it.
+        queryClient.setQueryDefaults(["comms-room-detail"], { gcTime: 0 });
+      }
+      const user = userEvent.setup();
+      render(
+        <App
+          apiClient={client}
+          queryClient={queryClient}
+          history={createMemoryHistory({
+            initialEntries: [`/comms?room=${room.id}`],
+          })}
+        />,
+      );
       const row = await screen.findByRole("button", { name: /Release sync/ });
       await screen.findByText("Ship on Monday.");
       await waitFor(() => expect(commsStream.openCount()).toBe(1));
@@ -6088,14 +6160,30 @@ describe("Agent Rooms when a refresh fails", () => {
             content: "The release is tagged.",
           },
         ],
-        turns: [{ ...turn, status: "completed", completed_at: NOW }],
+        // More than are remembered of a room, with the newest last.
+        turns: [
+          ...Array.from({ length: 60 }, (_, index) => `cturn_old_${index}`),
+          turn.id,
+        ].map((id) => ({
+          ...turn,
+          id,
+          status: "completed",
+          completed_at: NOW,
+        })),
       };
-      emit(isReported ? "turn_completed" : "participant_invited");
+      emit(end === "reported" ? "turn_completed" : "participant_invited");
       await screen.findByText("The release is tagged.");
       expect(spinner()).toBeNull();
 
       await user.click(screen.getByRole("button", { name: /Incident review/ }));
       await screen.findByRole("heading", { name: "Incident review" });
+      await waitFor(() =>
+        expect(
+          queryClient.getQueriesData({
+            queryKey: ["comms-room-detail", room.id],
+          }),
+        ).toHaveLength(cached === "dropped" ? 0 : 1),
+      );
       emit("delta_text", { delta: "straggler" });
       expect(spinner()).toBeNull();
 

@@ -1198,8 +1198,8 @@ export function AgentCommsView({
   const [liveApprovalEventsByRoom, setLiveApprovalEventsByRoom] = useState<
     Record<string, CommsStreamEvent[]>
   >({});
-  // Turns the stream reported as ended. Kept once the persisted room shows it too: text can
-  // still trickle in after that, also while another room is open.
+  // Turns the stream or the persisted room reported as ended. Kept apart from that room, which
+  // leaves the cache a while after it was open: text can still trickle in after that.
   const [terminalTurnIdsByRoom, setTerminalTurnIdsByRoom] = useState<
     Record<string, string[]>
   >({});
@@ -1566,7 +1566,8 @@ export function AgentCommsView({
   }, [effectiveRoomId]);
 
   // Prune any buffered SSE live turn events once detail confirms those turns reached a terminal
-  // status. `dataUpdatedAt` covers refetches that only repeat what was already known.
+  // status, and remember that they did, as the stream may have missed their end. `dataUpdatedAt`
+  // covers refetches that only repeat what was already known.
   useEffect(() => {
     const loaded = detailQuery.data;
     if (!loaded) return;
@@ -1575,6 +1576,23 @@ export function AgentCommsView({
       loaded.turns.filter((t) => isTerminalTurnStatus(t.status)).map((t) => t.id),
     );
     if (terminalTurnIds.size === 0) return;
+    setTerminalTurnIdsByRoom((prev) => {
+      const existing = prev[roomId] ?? [];
+      // Oldest first, as the room lists them. What only the stream reported so far is newer.
+      const merged = [...new Set([...terminalTurnIds, ...existing])];
+      const kept = merged.slice(-MAX_TERMINAL_TURNS_PER_ROOM);
+      if (
+        kept.length === existing.length &&
+        kept.every((id, index) => id === existing[index])
+      ) {
+        return prev;
+      }
+      return boundInactiveRoomBuffers(
+        withRoomBuffer(prev, roomId, kept),
+        roomId,
+        MAX_TERMINAL_TURNS_PER_ROOM,
+      );
+    });
     setLiveTurnEventsByRoom((prev) => {
       const roomTurns = prev[roomId];
       if (!roomTurns) return prev;
@@ -2036,7 +2054,7 @@ export function AgentCommsView({
     [agentsById, newParticipantIds],
   );
   const newMentionProblem = mentionProblem(
-    newInitialMessage,
+    trimMessage(newInitialMessage),
     newRoomParticipants,
     knownMentionAgents,
   );

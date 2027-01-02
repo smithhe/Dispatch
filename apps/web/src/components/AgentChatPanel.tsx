@@ -988,7 +988,7 @@ export function AgentChatPanel({
     (requestOrgId: string | null, sessionId: string, content: string) => {
       const key = sendFlightKey(requestOrgId, sessionId);
       setDraftsBySession((drafts) => {
-        if (drafts[key]?.trim() !== content) return drafts;
+        if (trimMessage(drafts[key] ?? "") !== content) return drafts;
         const { [key]: _submitted, ...rest } = drafts;
         return rest;
       });
