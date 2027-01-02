@@ -2592,3 +2592,108 @@ async fn oidc_discovery_failure_backoff_and_backward_clock_jump_recovery() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn per_ip_rate_limit_blocks_single_ip_flood_without_exhausting_pending_flows_for_others() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    use axum::extract::ConnectInfo;
+    use dispatch_server::auth::DEFAULT_AUTH_RATE_LIMIT_BURST;
+
+    let clock = TestClock::new(Utc::now());
+    let idp = MockOidcProvider::start(clock.clone()).await;
+    let (app, _state) = build_test_app(https_env(&idp.issuer), &clock, AuthPolicy::default());
+
+    let attacker_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 41000);
+    let victim_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)), 42000);
+
+    // Flood 512 requests from a single attacker IP (matching `MAX_PENDING_FLOWS`):
+    // only the burst allowance succeeds; all subsequent requests return 429 immediately.
+    let mut allowed_count = 0u32;
+    let mut throttled_count = 0u32;
+    for i in 0..512u32 {
+        let mut req = Request::builder()
+            .uri("/api/v1/auth/login")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+            attacker_ip.ip(),
+            attacker_ip.port().wrapping_add(i as u16),
+        )));
+        let res = app.clone().oneshot(req).await.unwrap();
+        match res.status() {
+            StatusCode::FOUND => allowed_count += 1,
+            StatusCode::TOO_MANY_REQUESTS => {
+                assert!(res.headers().get(header::RETRY_AFTER).is_some());
+                throttled_count += 1;
+            }
+            other => panic!("unexpected status during flood at iter {i}: {other}"),
+        }
+    }
+
+    assert_eq!(allowed_count, DEFAULT_AUTH_RATE_LIMIT_BURST);
+    assert_eq!(throttled_count, 512 - DEFAULT_AUTH_RATE_LIMIT_BURST);
+
+    // Legitimate user from another IP is NOT throttled and PendingFlowStore is NOT exhausted.
+    let mut victim_req = Request::builder()
+        .uri("/api/v1/auth/login")
+        .body(Body::empty())
+        .unwrap();
+    victim_req.extensions_mut().insert(ConnectInfo(victim_ip));
+    let victim_res = app.clone().oneshot(victim_req).await.unwrap();
+    assert_eq!(victim_res.status(), StatusCode::FOUND);
+
+    // Desktop start + exchange endpoints are also rate-limited cleanly even without ConnectInfo.
+    for _ in 0..DEFAULT_AUTH_RATE_LIMIT_BURST {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/auth/desktop/start")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    let throttled_desktop_start = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/desktop/start")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        throttled_desktop_start.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    let throttled_desktop_exchange = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/desktop/exchange")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "code": "c",
+                        "state": "s",
+                        "flow_verifier": "v"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        throttled_desktop_exchange.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}

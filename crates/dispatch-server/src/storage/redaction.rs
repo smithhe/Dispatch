@@ -1164,6 +1164,10 @@ const CRED_SUFFIXES: &[&str] = &[
     "refresh_token",
     "id_token",
     "auth_token",
+    "host_token",
+    "pairing_token",
+    "worker_token",
+    "bearer_token",
     "password",
     "passwd",
     "pwd",
@@ -3435,8 +3439,10 @@ fn collect_cookie_value_spans(
 }
 
 static DISPATCH_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"dsp_(?:sess|own|wrk|csrf|tx|fv)_[A-Za-z0-9_~+/=-]+(?:\.[A-Za-z0-9_~+/=-]+)*")
-        .expect("valid dispatch token regex")
+    Regex::new(
+        r"(?:dsp_(?:sess|own|wrk|csrf|tx|fv)_|dpair_|dhost_)[A-Za-z0-9_~+/=-]+(?:\.[A-Za-z0-9_~+/=-]+)*",
+    )
+    .expect("valid dispatch token regex")
 });
 
 static LINEAR_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {

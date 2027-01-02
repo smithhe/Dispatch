@@ -661,6 +661,7 @@ pub(crate) fn run_acp_prompt_blocking(
             cmd.env(allowed, val);
         }
     }
+    let mut isolated_home_abs: Option<PathBuf> = None;
     if config.inherit_user_home {
         for allowed in OPT_IN_USER_HOME_ENV_ALLOWLIST {
             if let Some(val) = std::env::var_os(allowed) {
@@ -668,6 +669,39 @@ pub(crate) fn run_acp_prompt_blocking(
             }
         }
         cmd.env("TMPDIR", &sandbox.tmp);
+    } else if let Some(ref isolated_home) = config.isolated_home_dir {
+        let raw = isolated_home.to_string_lossy();
+        if raw.trim().is_empty()
+            || raw.bytes().any(|b| b.is_ascii_control())
+            || isolated_home
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(WritingHarnessError::Transport {
+                message: "ACP isolated_home_dir must be non-empty without `..` or control chars"
+                    .to_string(),
+                retryable: false,
+            });
+        }
+        let abs_home = resolve_explicit_cwd(isolated_home)?;
+        let iso_config = abs_home.join("config");
+        let iso_cache = abs_home.join("cache");
+        for dir in [&abs_home, &iso_config, &iso_cache] {
+            crate::runtime::ensure_persistent_restricted_dir(dir).map_err(|err| {
+                WritingHarnessError::Transport {
+                    message: redact_error_message(&format!(
+                        "failed preparing ACP isolated directory `{}`: {err}",
+                        dir.display()
+                    )),
+                    retryable: false,
+                }
+            })?;
+        }
+        cmd.env("HOME", &abs_home);
+        cmd.env("XDG_CONFIG_HOME", &iso_config);
+        cmd.env("XDG_CACHE_HOME", &iso_cache);
+        cmd.env("TMPDIR", &sandbox.tmp);
+        isolated_home_abs = Some(abs_home);
     } else {
         cmd.env("HOME", &sandbox.home);
         cmd.env("XDG_CONFIG_HOME", &sandbox.xdg_config);
@@ -689,6 +723,47 @@ pub(crate) fn run_acp_prompt_blocking(
         cmd.process_group(0);
     }
 
+    // Apply kernel-enforced workspace-write confinement (Linux Landlock LSM) when not inheriting
+    // the host user's real `$HOME`, matching `runtime::chat_provider`.
+    #[cfg(target_os = "linux")]
+    let prepared_landlock = if !config.inherit_user_home {
+        let mut writable_dirs = vec![cwd_path.clone(), sandbox.tmp.clone()];
+        if let Some(ref abs_home) = isolated_home_abs {
+            writable_dirs.push(abs_home.clone());
+        } else {
+            writable_dirs.push(sandbox.home.clone());
+            writable_dirs.push(sandbox.xdg_config.clone());
+            writable_dirs.push(sandbox.xdg_cache.clone());
+        }
+        match dispatch_os_sandbox::prepare_linux_landlock_workspace_sandbox(&writable_dirs) {
+            Ok(Some(prepared)) => {
+                let abi_version = prepared.abi_version();
+                prepared.apply_to_command(&mut cmd);
+                Some((prepared, abi_version))
+            }
+            Ok(None) => {
+                tracing::warn!(
+                    client = client_name,
+                    "Linux Landlock LSM unavailable on running kernel; spawning writing ACP subprocess without OS sandbox"
+                );
+                None
+            }
+            Err(err) => {
+                return Err(WritingHarnessError::Transport {
+                    message: redact_error_message(&format!(
+                        "failed preparing Linux Landlock workspace sandbox: {err}"
+                    )),
+                    retryable: false,
+                });
+            }
+        }
+    } else {
+        None
+    };
+
+    #[cfg(not(target_os = "linux"))]
+    let _ = &isolated_home_abs;
+
     let mut child = cmd.spawn().map_err(|err| {
         let retryable = !matches!(
             err.kind(),
@@ -702,6 +777,17 @@ pub(crate) fn run_acp_prompt_blocking(
             retryable,
         }
     })?;
+
+    #[cfg(target_os = "linux")]
+    if let Some((prepared, abi_version)) = prepared_landlock {
+        drop(prepared);
+        tracing::debug!(
+            client = client_name,
+            abi_version,
+            cwd = %cwd_path.display(),
+            "applied Linux Landlock workspace sandbox to writing ACP subprocess"
+        );
+    }
 
     let pgid = child.id();
     let stdin_tx = child.stdin.take().map(spawn_stdin_writer_thread);

@@ -416,12 +416,19 @@ impl DispatchWorkerClient {
         {
             out = out.replace(secret, "[REDACTED]");
         }
-        // Scrub every accidental `dsp_wrk_` token occurrence in the text.
-        while let Some(idx) = out.find("dsp_wrk_") {
-            let end = out[idx..]
-                .find(|c: char| !c.is_ascii_graphic())
-                .map_or(out.len(), |offset| idx + offset);
-            out.replace_range(idx..end, "[REDACTED]");
+        // Scrub every accidental Dispatch token occurrence in the text.
+        const DISPATCH_TOKEN_PREFIXES: &[&str] =
+            &["dsp_wrk_", "dsp_sess_", "dsp_own_", "dhost_", "dpair_"];
+        for prefix in DISPATCH_TOKEN_PREFIXES {
+            while let Some(idx) = out.find(prefix) {
+                let end = out[idx..]
+                    .find(|c: char| {
+                        !c.is_ascii_graphic()
+                            || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '>' | '<')
+                    })
+                    .map_or(out.len(), |offset| idx + offset);
+                out.replace_range(idx..end, "[REDACTED]");
+            }
         }
         out
     }
@@ -497,6 +504,35 @@ mod tests {
         assert!(!scrubbed.contains("one_123"));
         assert!(!scrubbed.contains("two_456"));
         assert!(!scrubbed.contains("primary_secret"));
+    }
+
+    #[test]
+    fn redact_secret_scrubs_host_pairing_session_and_owner_tokens() {
+        let cfg = McpConfig::new("http://127.0.0.1:8080", "dsp_wrk_primary_secret").unwrap();
+        let client = DispatchWorkerClient::from_config(&cfg).unwrap();
+        let raw = r#"{"host":"dhost_0123456789abcdef","pair":"dpair_fedcba9876543210","sess":"dsp_sess_web_secret_1","own":"dsp_own_native_secret_2","wrk":"dsp_wrk_worker_secret_3"}"#;
+        let scrubbed = client.redact_secret(raw);
+        for forbidden in [
+            "dhost_",
+            "dpair_",
+            "dsp_sess_",
+            "dsp_own_",
+            "dsp_wrk_",
+            "0123456789abcdef",
+            "fedcba9876543210",
+            "web_secret_1",
+            "native_secret_2",
+            "worker_secret_3",
+        ] {
+            assert!(
+                !scrubbed.contains(forbidden),
+                "MCP client scrubber leaked `{forbidden}`: {scrubbed}"
+            );
+        }
+        assert_eq!(
+            scrubbed,
+            r#"{"host":"[REDACTED]","pair":"[REDACTED]","sess":"[REDACTED]","own":"[REDACTED]","wrk":"[REDACTED]"}"#
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@ pub mod crypto;
 pub mod extractors;
 pub mod handlers;
 pub mod oidc;
+pub mod rate_limit;
 pub mod session;
 pub mod worker;
 
@@ -27,6 +28,10 @@ use utoipa::ToSchema;
 pub use crypto::{CryptoError, SecretCipher, SecretToken};
 pub use extractors::{OwnerPrincipal, WorkerPrincipal};
 pub use oidc::{MAX_PENDING_FLOWS, OidcAuthenticator, OidcFailure, VerifiedIdentity};
+pub use rate_limit::{
+    AuthRateLimiter, DEFAULT_AUTH_RATE_LIMIT_BURST, DEFAULT_AUTH_RATE_LIMIT_REFILL_INTERVAL,
+    RateLimitClientKey,
+};
 pub use session::{AuthStoreError, InMemorySessionStore, OwnerSession, SessionKind, SessionStore};
 pub use worker::{
     InMemoryWorkerTokenStore, IssuedWorkerToken, WorkerTokenRecord, WorkerTokenStore,
@@ -283,6 +288,7 @@ pub struct AuthService {
     cookie_security: CookieSecurityPolicy,
     oidc: OidcAuthenticator,
     pending_flows: Arc<PendingFlowStore>,
+    rate_limiter: Arc<AuthRateLimiter>,
     sessions: Arc<dyn SessionStore>,
     worker_tokens: Arc<dyn WorkerTokenStore>,
     clock: Clock,
@@ -332,6 +338,7 @@ impl AuthService {
             cookie_security,
             oidc,
             pending_flows: Arc::new(PendingFlowStore::with_capacity(policy.max_pending_flows)),
+            rate_limiter: Arc::new(AuthRateLimiter::new()),
             sessions,
             worker_tokens,
             clock,
@@ -340,6 +347,15 @@ impl AuthService {
 
     pub fn cookie_security(&self) -> CookieSecurityPolicy {
         self.cookie_security
+    }
+
+    pub fn rate_limiter(&self) -> &Arc<AuthRateLimiter> {
+        &self.rate_limiter
+    }
+
+    pub fn with_rate_limiter(mut self, rate_limiter: Arc<AuthRateLimiter>) -> Self {
+        self.rate_limiter = rate_limiter;
+        self
     }
 
     pub fn sessions(&self) -> &Arc<dyn SessionStore> {

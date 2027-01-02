@@ -42,7 +42,15 @@ pub enum CryptoError {
     InvalidNonce,
     #[error("secret master key could not be persisted or read")]
     KeyPersistenceFailed,
+    #[error(
+        "secret master key file has overly permissive permissions (mode {mode:04o}; expected 0600)"
+    )]
+    InsecureKeyFilePermissions { mode: u32 },
+    #[error("secret master key file rejected: {reason}")]
+    InvalidKeyFile { reason: &'static str },
 }
+
+const MAX_KEY_FILE_BYTES: usize = 1024;
 
 const PROVIDER_SECRET_HKDF_SALT: &[u8] = b"dispatch:provider-secrets-master-key:v1";
 const PROVIDER_SECRET_HKDF_INFO: &[u8] = b"dispatch:aes-256-gcm:v1";
@@ -147,40 +155,22 @@ impl SecretCipher {
             return Ok(Self::from_env_value(raw));
         }
         if let Some(path) = key_file_path {
-            match std::fs::read_to_string(path) {
-                Ok(existing) => {
-                    let existing = Zeroizing::new(existing);
-                    if existing.trim().is_empty() {
-                        return Err(CryptoError::KeyPersistenceFailed);
-                    }
-                    return Ok(Self::from_env_value(existing.as_str()));
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Err(CryptoError::KeyPersistenceFailed),
+            if let Some(existing) = read_restricted_secret_file(path)? {
+                return Ok(Self::from_env_value(existing.as_str()));
             }
             let generated = Self::generate_ephemeral()?;
             if let Some(parent) = path.parent()
                 && !parent.as_os_str().is_empty()
             {
-                std::fs::create_dir_all(parent).map_err(|_| CryptoError::KeyPersistenceFailed)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-                        .map_err(|_| CryptoError::KeyPersistenceFailed)?;
-                }
+                ensure_key_parent_dir(parent)?;
             }
             let encoded = Zeroizing::new(URL_SAFE_NO_PAD.encode(generated.key_bytes.as_slice()));
             match write_restricted_secret_file(path, encoded.as_bytes()) {
                 Ok(()) => return Ok(generated),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let existing = Zeroizing::new(
-                        std::fs::read_to_string(path)
-                            .map_err(|_| CryptoError::KeyPersistenceFailed)?,
-                    );
-                    if existing.trim().is_empty() {
+                    let Some(existing) = read_restricted_secret_file(path)? else {
                         return Err(CryptoError::KeyPersistenceFailed);
-                    }
+                    };
                     return Ok(Self::from_env_value(existing.as_str()));
                 }
                 Err(_) => return Err(CryptoError::KeyPersistenceFailed),
@@ -251,6 +241,190 @@ impl hkdf::KeyType for HkdfKeyLen32 {
     }
 }
 
+fn read_restricted_secret_file(
+    path: &std::path::Path,
+) -> Result<Option<Zeroizing<String>>, CryptoError> {
+    use std::io::Read as _;
+
+    let sym_meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(CryptoError::KeyPersistenceFailed),
+    };
+    if sym_meta.file_type().is_symlink() {
+        return Err(CryptoError::InvalidKeyFile {
+            reason: "key file must not be a symlink",
+        });
+    }
+    if !sym_meta.file_type().is_file() {
+        return Err(CryptoError::InvalidKeyFile {
+            reason: "key file must be a regular file",
+        });
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+
+    let file = match opts.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(CryptoError::InvalidKeyFile {
+                reason: "key file must not be a symlink",
+            });
+        }
+        Err(_) => return Err(CryptoError::KeyPersistenceFailed),
+    };
+
+    let fmeta = file
+        .metadata()
+        .map_err(|_| CryptoError::KeyPersistenceFailed)?;
+    if !fmeta.file_type().is_file() {
+        return Err(CryptoError::InvalidKeyFile {
+            reason: "key file must be a regular file",
+        });
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fmeta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(CryptoError::InsecureKeyFilePermissions { mode });
+        }
+    }
+
+    let mut buf = Zeroizing::new(Vec::new());
+    file.take((MAX_KEY_FILE_BYTES as u64) + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| CryptoError::KeyPersistenceFailed)?;
+    if buf.len() > MAX_KEY_FILE_BYTES {
+        return Err(CryptoError::InvalidKeyFile {
+            reason: "key file exceeds maximum allowed size (1024 bytes)",
+        });
+    }
+
+    let text = Zeroizing::new(String::from_utf8(std::mem::take(&mut *buf)).map_err(|_| {
+        CryptoError::InvalidKeyFile {
+            reason: "key file is not valid UTF-8",
+        }
+    })?);
+    if text.trim().is_empty() {
+        return Err(CryptoError::InvalidKeyFile {
+            reason: "key file must not be empty",
+        });
+    }
+    Ok(Some(text))
+}
+
+#[cfg(unix)]
+fn is_shared_system_dir(path: &std::path::Path, meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // Sticky-bit directories (for example `/tmp`, `/var/tmp`, `/dev/shm`) are shared.
+    if meta.permissions().mode() & 0o1000 != 0 {
+        return true;
+    }
+
+    let is_known_shared = |p: &std::path::Path| -> bool {
+        p.parent().is_none()
+            || matches!(
+                p.to_str(),
+                Some(
+                    "/" | "/tmp"
+                        | "/private/tmp"
+                        | "/var"
+                        | "/var/tmp"
+                        | "/private/var/tmp"
+                        | "/dev"
+                        | "/dev/shm"
+                        | "/etc"
+                        | "/usr"
+                        | "/home"
+                        | "/Users"
+                        | "/run"
+                )
+            )
+    };
+
+    if is_known_shared(path) {
+        return true;
+    }
+
+    let env_tmp = std::env::temp_dir();
+    if path == env_tmp {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        if is_known_shared(&canon) {
+            return true;
+        }
+        if let Ok(canon_tmp) = std::fs::canonicalize(&env_tmp)
+            && canon == canon_tmp
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn ensure_key_parent_dir(parent: &std::path::Path) -> Result<(), CryptoError> {
+    let pre_existing_meta = match std::fs::symlink_metadata(parent) {
+        Ok(meta) => Some(meta),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err(CryptoError::KeyPersistenceFailed),
+    };
+
+    match pre_existing_meta {
+        None => {
+            std::fs::create_dir_all(parent).map_err(|_| CryptoError::KeyPersistenceFailed)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let created_meta = std::fs::symlink_metadata(parent)
+                    .map_err(|_| CryptoError::KeyPersistenceFailed)?;
+                if !created_meta.file_type().is_symlink()
+                    && created_meta.is_dir()
+                    && !is_shared_system_dir(parent, &created_meta)
+                {
+                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                        .map_err(|_| CryptoError::KeyPersistenceFailed)?;
+                }
+            }
+        }
+        Some(meta) => {
+            if meta.file_type().is_symlink() {
+                // Never chmod through a symlink; just verify the target resolves to a directory.
+                let resolved =
+                    std::fs::metadata(parent).map_err(|_| CryptoError::KeyPersistenceFailed)?;
+                if !resolved.is_dir() {
+                    return Err(CryptoError::KeyPersistenceFailed);
+                }
+            } else if !meta.is_dir() {
+                return Err(CryptoError::KeyPersistenceFailed);
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if !is_shared_system_dir(parent, &meta)
+                        && (meta.permissions().mode() & 0o077 != 0)
+                    {
+                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                            .map_err(|_| CryptoError::KeyPersistenceFailed)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn write_restricted_secret_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut opts = std::fs::OpenOptions::new();
@@ -259,8 +433,14 @@ fn write_restricted_secret_file(path: &std::path::Path, bytes: &[u8]) -> std::io
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
     let mut file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
@@ -466,5 +646,104 @@ mod tests {
         assert!(matches!(err, CryptoError::KeyPersistenceFailed));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_cipher_load_or_generate_works_in_tempdir_and_rejects_oversized_empty_and_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let key_path = tmp.path().join("secrets.key");
+
+        let c1 = SecretCipher::load_or_generate(None, Some(&key_path)).expect("create in tempdir");
+        let c2 = SecretCipher::load_or_generate(None, Some(&key_path)).expect("reload in tempdir");
+        let (ct, nonce) = c1.encrypt(b"aad", b"payload").expect("encrypt");
+        let pt = c2.decrypt(b"aad", &ct, &nonce).expect("decrypt");
+        assert_eq!(pt.as_slice(), b"payload");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let file_mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+        }
+
+        // Directory path must be rejected as non-regular file.
+        let dir_err = SecretCipher::load_or_generate(None, Some(tmp.path())).unwrap_err();
+        assert!(matches!(dir_err, CryptoError::InvalidKeyFile { .. }));
+
+        // Oversized (> 1 KiB) key file must be rejected even with 0600 permissions.
+        let oversized = tmp.path().join("oversized.key");
+        write_restricted_secret_file(&oversized, &vec![b'a'; MAX_KEY_FILE_BYTES + 1])
+            .expect("write oversized");
+        let over_err = SecretCipher::load_or_generate(None, Some(&oversized)).unwrap_err();
+        assert!(matches!(over_err, CryptoError::InvalidKeyFile { .. }));
+
+        // Empty key file must be rejected.
+        let empty = tmp.path().join("empty.key");
+        write_restricted_secret_file(&empty, b"   \n").expect("write empty");
+        let empty_err = SecretCipher::load_or_generate(None, Some(&empty)).unwrap_err();
+        assert!(matches!(empty_err, CryptoError::InvalidKeyFile { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_cipher_rejects_symlinks_permissive_modes_and_preserves_symlink_parent_perms() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let valid_key = tmp.path().join("valid.key");
+        let _ = SecretCipher::load_or_generate(None, Some(&valid_key)).expect("create valid key");
+
+        // 1. Symlink to a valid 0600 key file must be rejected.
+        let symlink_key = tmp.path().join("link.key");
+        std::os::unix::fs::symlink(&valid_key, &symlink_key).expect("create symlink");
+        let sym_err = SecretCipher::load_or_generate(None, Some(&symlink_key)).unwrap_err();
+        assert!(
+            matches!(sym_err, CryptoError::InvalidKeyFile { reason } if reason.contains("symlink")),
+            "expected symlink rejection, got: {sym_err}"
+        );
+
+        // 2. Dangling symlink must also be rejected instead of created through the symlink.
+        let dangling_link = tmp.path().join("dangling.key");
+        std::os::unix::fs::symlink(tmp.path().join("does-not-exist.key"), &dangling_link)
+            .expect("create dangling symlink");
+        let dangling_err = SecretCipher::load_or_generate(None, Some(&dangling_link)).unwrap_err();
+        assert!(
+            matches!(dangling_err, CryptoError::InvalidKeyFile { reason } if reason.contains("symlink")),
+            "expected dangling symlink rejection, got: {dangling_err}"
+        );
+
+        // 3. Group/world-readable key files (`0644`, `0640`, `0604`) must be rejected.
+        for bad_mode in [0o644, 0o640, 0o604] {
+            let perm_key = tmp.path().join(format!("perm-{bad_mode:o}.key"));
+            write_restricted_secret_file(&perm_key, b"0123456789abcdef0123456789abcdef")
+                .expect("write key");
+            std::fs::set_permissions(&perm_key, std::fs::Permissions::from_mode(bad_mode))
+                .expect("chmod");
+            let err = SecretCipher::load_or_generate(None, Some(&perm_key)).unwrap_err();
+            assert!(
+                matches!(err, CryptoError::InsecureKeyFilePermissions { mode } if mode == bad_mode),
+                "expected InsecureKeyFilePermissions({bad_mode:o}), got: {err}"
+            );
+        }
+
+        // 4. Symlinked parent directory must NOT have its target chmodded to 0700.
+        let real_parent = tmp.path().join("real-parent");
+        std::fs::create_dir(&real_parent).expect("mkdir");
+        std::fs::set_permissions(&real_parent, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 0755");
+        let link_parent = tmp.path().join("link-parent");
+        std::os::unix::fs::symlink(&real_parent, &link_parent).expect("symlink parent");
+        let through_link = link_parent.join("created.key");
+        let _ = SecretCipher::load_or_generate(None, Some(&through_link))
+            .expect("create key under symlink parent");
+        let parent_mode = std::fs::metadata(&real_parent)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            parent_mode, 0o755,
+            "load_or_generate must not blindly chmod through a symlinked parent directory"
+        );
     }
 }

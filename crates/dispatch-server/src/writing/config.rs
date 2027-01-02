@@ -264,6 +264,7 @@ impl WritingPipelineConfig {
     /// - `DISPATCH_WRITING_ACP_ARGS` (comma-separated)
     /// - `DISPATCH_WRITING_ACP_CWD`
     /// - `DISPATCH_WRITING_ACP_INHERIT_HOME` (`true`/`false`, default `false`)
+    /// - `DISPATCH_WRITING_ACP_ISOLATED_HOME_DIR`
     /// - `DISPATCH_WRITING_ACP_HANDSHAKE_TIMEOUT_MS`
     /// - `DISPATCH_WRITING_ACP_CANCEL_GRACE_MS`
     pub fn from_map(env: &HashMap<String, String>) -> Result<Self, WritingError> {
@@ -355,6 +356,9 @@ impl WritingPipelineConfig {
         }
         if let Some(raw) = non_empty_env(env, "DISPATCH_WRITING_ACP_INHERIT_HOME") {
             cfg.acp.inherit_user_home = parse_bool("DISPATCH_WRITING_ACP_INHERIT_HOME", raw)?;
+        }
+        if let Some(raw) = non_empty_env(env, "DISPATCH_WRITING_ACP_ISOLATED_HOME_DIR") {
+            cfg.acp.isolated_home_dir = Some(PathBuf::from(raw));
         }
         if let Some(raw) = non_empty_env(env, "DISPATCH_WRITING_ACP_HANDSHAKE_TIMEOUT_MS") {
             cfg.acp.handshake_timeout =
