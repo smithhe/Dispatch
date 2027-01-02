@@ -1,3 +1,4 @@
+use dispatch_kernels::domain::guardrails as kernels;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use utoipa::ToSchema;
@@ -129,19 +130,47 @@ pub enum GuardrailError {
     NegativeMeasurement,
 }
 
+impl From<kernels::GuardrailKernelError> for GuardrailError {
+    fn from(value: kernels::GuardrailKernelError) -> Self {
+        match value {
+            kernels::GuardrailKernelError::InvalidExecutionOrdering => {
+                Self::InvalidExecutionOrdering
+            }
+            kernels::GuardrailKernelError::InvalidProjectAllowances => {
+                Self::InvalidProjectAllowances
+            }
+            kernels::GuardrailKernelError::NegativeMeasurement => Self::NegativeMeasurement,
+        }
+    }
+}
+
+impl From<kernels::ExecutionGuardrailStatus> for ExecutionGuardrailStatus {
+    fn from(value: kernels::ExecutionGuardrailStatus) -> Self {
+        match value {
+            kernels::ExecutionGuardrailStatus::Healthy => Self::Healthy,
+            kernels::ExecutionGuardrailStatus::SoftCheckpointReached => Self::SoftCheckpointReached,
+            kernels::ExecutionGuardrailStatus::Stalled => Self::Stalled,
+            kernels::ExecutionGuardrailStatus::HardCeilingReached => Self::HardCeilingReached,
+        }
+    }
+}
+
 impl ExecutionGuardrails {
     pub fn new(
         stall_timeout_secs: i64,
         soft_checkpoint_secs: i64,
         hard_ceiling_secs: i64,
     ) -> Result<Self, GuardrailError> {
-        let candidate = Self {
+        let validated = kernels::validate_execution_guardrails(
             stall_timeout_secs,
             soft_checkpoint_secs,
             hard_ceiling_secs,
-        };
-        candidate.validate()?;
-        Ok(candidate)
+        )?;
+        Ok(Self {
+            stall_timeout_secs: validated.stall_timeout_secs(),
+            soft_checkpoint_secs: validated.soft_checkpoint_secs(),
+            hard_ceiling_secs: validated.hard_ceiling_secs(),
+        })
     }
 
     pub const fn stall_timeout_secs(self) -> i64 {
@@ -157,14 +186,11 @@ impl ExecutionGuardrails {
     }
 
     pub fn validate(self) -> Result<(), GuardrailError> {
-        if self.stall_timeout_secs <= 0
-            || self.soft_checkpoint_secs <= 0
-            || self.hard_ceiling_secs <= 0
-            || self.stall_timeout_secs >= self.soft_checkpoint_secs
-            || self.soft_checkpoint_secs > self.hard_ceiling_secs
-        {
-            return Err(GuardrailError::InvalidExecutionOrdering);
-        }
+        kernels::validate_execution_guardrails(
+            self.stall_timeout_secs,
+            self.soft_checkpoint_secs,
+            self.hard_ceiling_secs,
+        )?;
         Ok(())
     }
 
@@ -176,19 +202,12 @@ impl ExecutionGuardrails {
         idle_secs: i64,
         active_secs: i64,
     ) -> Result<ExecutionGuardrailStatus, GuardrailError> {
-        if idle_secs < 0 || active_secs < 0 {
-            return Err(GuardrailError::NegativeMeasurement);
-        }
-        if active_secs >= self.hard_ceiling_secs {
-            return Ok(ExecutionGuardrailStatus::HardCeilingReached);
-        }
-        if idle_secs >= self.stall_timeout_secs {
-            return Ok(ExecutionGuardrailStatus::Stalled);
-        }
-        if active_secs >= self.soft_checkpoint_secs {
-            return Ok(ExecutionGuardrailStatus::SoftCheckpointReached);
-        }
-        Ok(ExecutionGuardrailStatus::Healthy)
+        let policy = kernels::validate_execution_guardrails(
+            self.stall_timeout_secs,
+            self.soft_checkpoint_secs,
+            self.hard_ceiling_secs,
+        )?;
+        Ok(kernels::evaluate_execution_guardrails(policy, idle_secs, active_secs)?.into())
     }
 }
 
@@ -198,13 +217,13 @@ impl ProjectGuardrails {
         max_attempts: i32,
         max_review_rounds: i32,
     ) -> Result<Self, GuardrailError> {
-        let candidate = Self {
-            max_active_secs,
-            max_attempts,
-            max_review_rounds,
-        };
-        candidate.validate()?;
-        Ok(candidate)
+        let validated =
+            kernels::validate_project_guardrails(max_active_secs, max_attempts, max_review_rounds)?;
+        Ok(Self {
+            max_active_secs: validated.max_active_secs(),
+            max_attempts: validated.max_attempts(),
+            max_review_rounds: validated.max_review_rounds(),
+        })
     }
 
     pub const fn max_active_secs(self) -> i64 {
@@ -220,34 +239,45 @@ impl ProjectGuardrails {
     }
 
     pub fn validate(self) -> Result<(), GuardrailError> {
-        if self.max_active_secs <= 0 || self.max_attempts <= 0 || self.max_review_rounds <= 0 {
-            return Err(GuardrailError::InvalidProjectAllowances);
-        }
+        kernels::validate_project_guardrails(
+            self.max_active_secs,
+            self.max_attempts,
+            self.max_review_rounds,
+        )?;
         Ok(())
     }
 
     /// Evaluates cumulative project usage against configured project-wide allowances.
     pub fn evaluate(self, usage: ProjectUsage) -> Result<ProjectGuardrailStatus, GuardrailError> {
-        if usage.active_secs < 0 || usage.attempts < 0 || usage.review_rounds < 0 {
-            return Err(GuardrailError::NegativeMeasurement);
+        let policy = kernels::validate_project_guardrails(
+            self.max_active_secs,
+            self.max_attempts,
+            self.max_review_rounds,
+        )?;
+        let mask = kernels::evaluate_project_guardrails_mask(
+            policy,
+            kernels::ProjectUsageKernel {
+                active_secs: usage.active_secs,
+                attempts: usage.attempts,
+                review_rounds: usage.review_rounds,
+            },
+        )?;
+
+        if mask == 0 {
+            return Ok(ProjectGuardrailStatus::WithinAllowance);
         }
 
-        let mut reasons = Vec::new();
-        if usage.active_secs >= self.max_active_secs {
+        let mut reasons = Vec::with_capacity(3);
+        if (mask & kernels::LIMIT_MAX_ACTIVE_SECS) != 0 {
             reasons.push(ProjectLimitExceeded::MaxActiveSecs);
         }
-        if usage.attempts >= self.max_attempts {
+        if (mask & kernels::LIMIT_MAX_ATTEMPTS) != 0 {
             reasons.push(ProjectLimitExceeded::MaxAttempts);
         }
-        if usage.review_rounds >= self.max_review_rounds {
+        if (mask & kernels::LIMIT_MAX_REVIEW_ROUNDS) != 0 {
             reasons.push(ProjectLimitExceeded::MaxReviewRounds);
         }
-
-        if reasons.is_empty() {
-            Ok(ProjectGuardrailStatus::WithinAllowance)
-        } else {
-            Ok(ProjectGuardrailStatus::Exceeded { reasons })
-        }
+        Ok(ProjectGuardrailStatus::Exceeded { reasons })
     }
 }
 

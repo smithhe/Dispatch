@@ -19,6 +19,7 @@ Dispatch organizes work across four canonical levels:
 
 ## Workspace Layout
 
+- `crates/dispatch-kernels` — Zero-dependency, `#![no_std]`-compatible domain decision kernels and Kani formal-verification proof harnesses.
 - `crates/dispatch-core` — Core domain models, canonical 6-stage workflow state machine, execution guardrails, and configuration.
 - `crates/dispatch-server` — Rust Axum HTTP API server and orchestration coordinator.
 - `crates/dispatch-mcp` — Standalone stdio MCP bridge binary for agent execution runtimes.

@@ -6,6 +6,7 @@ on:
     branches:
       - main
     paths:
+      - "crates/dispatch-kernels/**"
       - "crates/dispatch-core/**"
       - "verification/kani/**"
       - "Cargo.toml"
@@ -14,6 +15,7 @@ on:
       - ".github/workflows/kani.yml"
   pull_request:
     paths:
+      - "crates/dispatch-kernels/**"
       - "crates/dispatch-core/**"
       - "verification/kani/**"
       - "Cargo.toml"
@@ -34,7 +36,7 @@ env:
 
 jobs:
   kani:
-    name: Kani Formal Verification (dispatch-core)
+    name: Kani Formal Verification (dispatch-kernels)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -55,12 +57,16 @@ jobs:
             ~/.cargo/bin/cargo-kani
             ~/.cargo/bin/kani
             ~/.rustup/toolchains/nightly-*
-          key: kani-${{ runner.os }}-${{ env.KANI_VERSION }}
+          key: kani-${{ runner.os }}-${{ runner.arch }}-${{ env.KANI_VERSION }}
 
       - name: Install Kani verifier
         run: |
-          if ! command -v cargo-kani >/dev/null 2>&1; then
-            cargo install --locked --version "${KANI_VERSION}" kani-verifier
+          installed_version=""
+          if command -v cargo-kani >/dev/null 2>&1; then
+            installed_version="$(cargo kani --version 2>/dev/null | awk 'NR==1 {print $4}')"
+          fi
+          if [[ "${installed_version}" != "${KANI_VERSION}" ]]; then
+            cargo install --locked --force --version "${KANI_VERSION}" kani-verifier
           fi
           if [[ ! -d "${HOME}/.kani/kani-${KANI_VERSION}/toolchain/bin" ]]; then
             cargo kani setup

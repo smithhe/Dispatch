@@ -11,6 +11,7 @@ description = "Core domain models, workflow state machines, guardrails, and conf
 workspace = true
 
 [dependencies]
+dispatch-kernels.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 url.workspace = true
