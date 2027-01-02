@@ -63,7 +63,10 @@ test("Antigravity has no native compaction: it continues in a new session from a
   const outcomes = (await control.getHarnessCalls()).map(
     ({ compact_outcome }) => compact_outcome,
   );
-  expect(outcomes, "the harness is never asked to compact").not.toContain("ok");
+  expect(
+    outcomes.filter(Boolean),
+    "the harness is never asked to compact",
+  ).toEqual([]);
 });
 
 test("Codex falls back to a summary when its session has expired", async ({
@@ -80,6 +83,13 @@ test("Codex falls back to a summary when its session has expired", async ({
   const after = await readHandle(chat);
   expect(after).toMatchObject({ use: "FRESH", summary: "yes" });
   expect(after.id).not.toBe(before.id);
+  const outcomes = (await control.getHarnessCalls()).map(
+    ({ compact_outcome }) => compact_outcome,
+  );
+  expect(
+    outcomes.filter(Boolean),
+    "native compaction is tried once, then given up on",
+  ).toEqual(["expired"]);
 });
 
 test("a failed compaction says so, keeps the session, and can be retried", async ({

@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createSseByteStream } from "../test/fakeClient";
+import {
+  createDeferred,
+  createSseByteStream,
+  makeChatEvent,
+  makeCommsEvent,
+} from "../test/fakeClient";
 import {
   ApiError,
   createApiClient,
@@ -155,6 +160,41 @@ describe("mutation authentication", () => {
     ).rejects.toMatchObject({ status: 401, code: "unauthorized" });
     expect(requests.map(({ path }) => path)).toEqual(["/api/v1/auth/csrf"]);
   });
+
+  it("keeps the tokens of simultaneous mutations apart", async () => {
+    const tokens = [1, 2, 3].map(() => createDeferred<Response>());
+    let fetched = 0;
+    const { client, requests } = createTestClient((path) =>
+      path === "/api/v1/auth/csrf"
+        ? tokens[fetched++]!.promise
+        : jsonResponse({}),
+    );
+    const sent = () =>
+      requests
+        .filter(({ method }) => method === "PATCH")
+        .map(({ path, headers }) => [path, headers.get(CSRF_HEADER)]);
+
+    const [first, second, third] = ["tkt_1", "tkt_2", "tkt_3"].map((id) =>
+      client.updateTicket(id, { title: "Ship it" }),
+    );
+    await vi.waitFor(() => expect(requests).toHaveLength(3));
+    expect(sent(), "nothing is sent without a token").toEqual([]);
+
+    // Answered out of order, and one of them refused.
+    tokens[2]!.resolve(jsonResponse({ csrf_token: "csrf-3" }));
+    await third;
+    tokens[1]!.resolve(
+      jsonResponse({ error: "unauthorized", message: "Sign in first." }, 401),
+    );
+    await expect(second).rejects.toMatchObject({ status: 401 });
+    tokens[0]!.resolve(jsonResponse({ csrf_token: "csrf-1" }));
+    await first;
+
+    expect(sent()).toEqual([
+      ["/api/v1/tickets/tkt_3", "csrf-3"],
+      ["/api/v1/tickets/tkt_1", "csrf-1"],
+    ]);
+  });
 });
 
 describe("API errors", () => {
@@ -193,7 +233,8 @@ describe("API errors", () => {
   });
 });
 
-describe("chat session stream", () => {
+/** Puts the retry delays of a stream under the control of the test. */
+function useStreamClock(): void {
   beforeEach(() => {
     vi.useFakeTimers();
     // The middle of the jitter range leaves every retry delay as it is.
@@ -203,9 +244,13 @@ describe("chat session stream", () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
   });
+}
 
-  /** Lets pending reads and responses settle without reaching the next retry. */
-  const settle = () => vi.advanceTimersByTimeAsync(0);
+/** Lets pending reads and responses settle without reaching the next retry. */
+const settle = () => vi.advanceTimersByTimeAsync(0);
+
+describe("chat session stream", () => {
+  useStreamClock();
 
   function frame(seq: number, delta = `part ${seq}`, newline = "\n"): string {
     const event = {
@@ -422,5 +467,98 @@ describe("chat session stream", () => {
     expect(requests).toHaveLength(1);
     expect(states).toEqual(["connecting", "open", "closed"]);
     expect(errors).toEqual([]);
+  });
+});
+
+const ORG_STREAMS = [
+  {
+    method: "openGlobalChatStream",
+    path: "/api/v1/chat/stream?org_id=org_1",
+    events: [
+      makeChatEvent({ kind: "turn_started" }),
+      makeChatEvent({ kind: "turn_completed", latest_event_seq: 2 }),
+    ],
+  },
+  {
+    method: "openCommsEventsStream",
+    path: "/api/v1/comms/events/stream?org_id=org_1",
+    events: [
+      makeCommsEvent({ event_type: "turn_started" }),
+      makeCommsEvent({ event_type: "turn_completed" }),
+    ],
+  },
+] as const;
+
+describe.each(ORG_STREAMS)("$method", ({ method, path, events }) => {
+  useStreamClock();
+
+  function openStream(respond: (attempt: number) => Response) {
+    let attempts = 0;
+    const { client, requests } = createTestClient(() => respond(++attempts));
+    const received: unknown[] = [];
+    const states: ChatStreamState[] = [];
+    const errors: unknown[] = [];
+    const subscription = client[method]({
+      orgId: "org_1",
+      initialRetryMs: 1_000,
+      onEvent: (event: unknown) => received.push(event),
+      onStateChange: (state) => states.push(state),
+      onError: (error) => errors.push(error),
+    });
+    return { subscription, requests, received, states, errors };
+  }
+  const frame = (event: unknown) => `data: ${JSON.stringify(event)}\n\n`;
+  const refusal = (status: number) =>
+    jsonResponse({ error: "refused", message: "Not now." }, status);
+
+  it("reconnects when the server ends the stream, until it is closed", async () => {
+    const streams = [createSseByteStream(), createSseByteStream()];
+    const { subscription, requests, received, states } = openStream(
+      (attempt) => streams[attempt - 1]!.response,
+    );
+    await settle();
+    streams[0]!.push(frame(events[0]));
+    streams[0]!.end();
+    await settle();
+    expect(states).toEqual(["connecting", "open", "reconnecting"]);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    streams[1]!.push(frame(events[1]));
+    await settle();
+    expect(states.at(-1)).toBe("open");
+    expect(received).toEqual(events);
+    // These streams have no sequence to resume from, so every connection asks for the same.
+    expect(requests.map((request) => request.path)).toEqual([path, path]);
+
+    subscription.close();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(requests).toHaveLength(2);
+    expect(states.at(-1)).toBe("closed");
+  });
+
+  it.each([408, 429])("tries again after a %i", async (status) => {
+    const stream = createSseByteStream();
+    const { subscription, requests, states, errors } = openStream((attempt) =>
+      attempt === 1 ? refusal(status) : stream.response,
+    );
+    await settle();
+    expect(states).toEqual(["connecting", "reconnecting"]);
+    expect(errors).toEqual([expect.objectContaining({ status })]);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(requests).toHaveLength(2);
+    expect(states.at(-1)).toBe("open");
+    subscription.close();
+  });
+
+  it.each([400, 401, 403, 404])("gives up after a %i", async (status) => {
+    const { requests, states, errors } = openStream(() => refusal(status));
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(requests).toHaveLength(1);
+    expect(states).toEqual(["connecting", "error"]);
+    expect(errors).toEqual([
+      expect.objectContaining({ status, code: "refused" }),
+    ]);
   });
 });

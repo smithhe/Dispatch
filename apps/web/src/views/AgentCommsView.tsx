@@ -3983,6 +3983,7 @@ export function AgentCommsView({
                                 ? "is-system"
                                 : `is-agent${speakerClass(msg.sender_agent_id)}`
                           }`}
+                          aria-label={`${senderName} message`}
                         >
                           <div className="comms-msg-head">
                             <div className="comms-msg-sender">

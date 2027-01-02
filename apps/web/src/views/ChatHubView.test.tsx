@@ -2801,8 +2801,14 @@ describe("accessible names", () => {
     }
 
     await user.click(screen.getByRole("button", { name: "Filter threads" }));
+    const dialog = screen.getByRole("dialog", { name: "Thread filters" });
+    const filters = within(dialog).getByRole("group", {
+      name: "Filter threads",
+    });
     expect(
-      screen.getByRole("region", { name: "Active thread filters" }),
+      within(filters).getByRole("combobox", { name: "Filter by Agent" }),
     ).toBeVisible();
+    // A landmark inside the dialog would be one more stop on the way to the threads.
+    expect(within(dialog).queryByRole("region")).toBeNull();
   });
 });

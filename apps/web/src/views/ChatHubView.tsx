@@ -1390,8 +1390,8 @@ export function ChatHubView({
                   {/* Entity Filters */}
                   <div
                     className="chat-hub-filters"
-                    role="region"
-                    aria-label="Active thread filters"
+                    role="group"
+                    aria-label="Filter threads"
                   >
                     <select
                       aria-label="Filter by Agent"

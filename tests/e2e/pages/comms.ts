@@ -1,5 +1,5 @@
 import { expect, type Locator, type Page } from "@playwright/test";
-import { AGENTS, escapeRegExp, type AgentKey } from "./chat.ts";
+import { AGENTS, type AgentKey } from "./chat.ts";
 
 export class CommsPage {
   readonly rooms: Locator;
@@ -82,17 +82,8 @@ export class CommsPage {
   /** Posted messages by `sender` whose whole body is `text`. */
   message(sender: string, text: string): Locator {
     return this.transcript
-      .getByRole("article")
-      .filter({
-        has: this.page.getByRole("strong").filter({
-          hasText: new RegExp(`^${escapeRegExp(sender)}$`),
-        }),
-      })
-      .filter({
-        has: this.page.getByRole("paragraph").filter({
-          hasText: new RegExp(`^${escapeRegExp(text)}$`),
-        }),
-      });
+      .getByRole("article", { name: `${sender} message`, exact: true })
+      .filter({ has: this.page.getByText(text, { exact: true }) });
   }
 
   /** The bubble of a turn that is still streaming. */

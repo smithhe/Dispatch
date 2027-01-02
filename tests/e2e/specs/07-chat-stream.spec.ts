@@ -68,9 +68,13 @@ test("tool results stay with their turn after a reload", async ({
     await expect(groups.nth(0)).not.toContainText("failed");
     await expect(groups.nth(1)).toContainText(/1 tool call\s*\(1 failed\)/);
     // A failure is never folded away; a success is one click away.
-    await expect(chat.transcript).toContainText("deploy failed");
+    await expect(chat.transcript.getByText("deploy failed")).toBeVisible();
+    const success = chat.transcript.getByText("lint succeeded");
+    await expect(groups.nth(0)).toHaveAttribute("aria-expanded", "false");
+    await expect(success).toBeHidden();
     await groups.nth(0).click();
-    await expect(chat.transcript.getByText(/\blint\b/).first()).toBeVisible();
+    await expect(groups.nth(0)).toHaveAttribute("aria-expanded", "true");
+    await expect(success).toBeVisible();
   }
 });
 

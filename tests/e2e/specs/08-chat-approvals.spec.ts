@@ -115,6 +115,45 @@ test.describe("an approval in a product chat", () => {
   });
 });
 
+test("a question the agent asks is answered in the chat, and the answer starts its next turn", async ({
+  chat,
+  control,
+}) => {
+  const title = "Which log format?";
+  const card = chat.question(title);
+  const submit = card.getByRole("button", { name: "Submit answer" });
+  await chat.start({ agent: "codex", title: "Needs an answer" });
+  await chat.send(`[[e2e:question text="${title}"]]`);
+  for (const reload of [false, true]) {
+    if (reload) await chat.reload();
+    await expect(card).toContainText("Needs your answer");
+    await expect(submit).toBeDisabled();
+    await chat.expectIdle();
+  }
+  expect(await control.getHarnessCalls()).toHaveLength(1);
+
+  await card.getByRole("radio", { name: "Option B", exact: true }).check();
+  await submit.click();
+  for (const reload of [false, true]) {
+    if (reload) await chat.reload();
+    await expect(card).toContainText("Answered");
+    await expect(
+      card.getByRole("list", { name: "Selected answers" }),
+    ).toHaveText("Option B");
+    await expect(submit).toBeHidden();
+    await expect(chat.ownerMessages).toHaveCount(2);
+    await expect(chat.agentMessages).toHaveCount(2);
+    for (const message of [chat.ownerMessages.last(), chat.lastReply]) {
+      await expect(message).toContainText(`Owner answered: ${title}`);
+      await expect(message).toContainText("Option B");
+    }
+    await chat.expectIdle();
+  }
+  const calls = await control.getHarnessCalls();
+  expect(calls, "the answer is delivered once").toHaveLength(2);
+  expect(calls[1]!.prompt_snippet).toContain("Option B");
+});
+
 test("an approval in a workspace chat never reaches the inbox", async ({
   page,
   chat,

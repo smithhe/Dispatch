@@ -7,6 +7,14 @@ const { codex, antigravity, cursor } = AGENTS;
 const agentCard = (page: Page, name: string): Locator =>
   page.getByRole("article", { name: `Agent ${name}`, exact: true });
 
+/** What the agent's card lists for `term`, such as its model. Meant for `expect.poll`. */
+const property = (page: Page, name: string, term: string) => async () => {
+  const card = agentCard(page, name);
+  const terms = await card.getByRole("term").allTextContents();
+  const definitions = await card.getByRole("definition").allTextContents();
+  return definitions[terms.indexOf(term)];
+};
+
 async function configure(page: Page, name: string): Promise<Locator> {
   await agentCard(page, name).getByRole("button", { name: "Configure" }).click();
   const dialog = page.getByRole("dialog", { name: `Agent Settings — ${name}` });
@@ -95,10 +103,12 @@ test.describe("agents and teams", () => {
     await saveConfig(dialog);
 
     await page.reload();
-    await expect(agentCard(page, antigravity.name)).toContainText(
-      `Reports to${codex.name}`,
-    );
-    await expect(agentCard(page, codex.name)).toContainText("Direct reports");
+    await expect
+      .poll(property(page, antigravity.name, "Reports to"))
+      .toBe(codex.name);
+    await expect
+      .poll(property(page, codex.name, "Direct reports"))
+      .toBe(antigravity.name);
 
     dialog = await configure(page, codex.name);
     const managers = dialog.getByRole("combobox", { name: "Reports To" });
@@ -111,8 +121,8 @@ test.describe("agents and teams", () => {
   test("the model list comes from the agent's host, and the choice persists", async ({
     page,
   }) => {
-    const card = agentCard(page, antigravity.name);
-    await expect(card).toContainText("ModelDefault");
+    const shownModel = property(page, antigravity.name, "Model");
+    await expect.poll(shownModel).toBe("Default");
     let dialog = await configure(page, antigravity.name);
     let model = dialog.getByRole("combobox", { name: "Model", exact: true });
     await expect(model.getByRole("option")).toHaveText([
@@ -124,8 +134,7 @@ test.describe("agents and teams", () => {
     await saveConfig(dialog);
 
     await page.reload();
-    await expect(card).not.toContainText("ModelDefault");
-    await expect(card).toContainText(/e2e[- ]deep/i);
+    await expect.poll(shownModel).toMatch(/^e2e[- ]deep$/i);
     dialog = await configure(page, antigravity.name);
     model = dialog.getByRole("combobox", { name: "Model", exact: true });
     await expect(model).toHaveValue("e2e-deep");
@@ -159,9 +168,9 @@ test.describe("agents and teams", () => {
         .getByRole("combobox", { name: "Availability" })
         .selectOption({ label });
       await saveConfig(dialog);
-      await expect(agentCard(page, codex.name)).toContainText(
-        `Availability${label}`,
-      );
+      await expect
+        .poll(property(page, codex.name, "Availability"))
+        .toBe(label);
     };
     await setAvailability("Disabled");
 

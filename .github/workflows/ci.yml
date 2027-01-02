@@ -156,7 +156,8 @@ jobs:
         run: pnpm --filter @dispatch/e2e exec playwright install --with-deps chromium
 
       - name: Run Playwright E2E suite
-        run: pnpm test:e2e
+        # Runs against the two artifacts built above; `pnpm test:e2e` would build them again.
+        run: pnpm test:e2e:ci
 
       - name: Upload Playwright report and traces
         if: failure()

@@ -50,12 +50,10 @@ test("a message reaches only the agents it mentions", async ({
   for (const reload of [false, true]) {
     if (reload) await page.reload();
     await expect(
-      comms.transcript.getByRole("paragraph").filter({ hasText: /^All good$/ }),
+      comms.transcript.getByText("All good", { exact: true }),
     ).toHaveCount(1);
     await expect(
-      comms.transcript
-        .getByRole("paragraph")
-        .filter({ hasText: /^ACK: All good$/ }),
+      comms.transcript.getByText("ACK: All good", { exact: true }),
     ).toHaveCount(1);
   }
   calls = await control.getHarnessCalls();
@@ -312,8 +310,9 @@ test("an invited agent can be mentioned, and an opening message starts the room"
   control,
 }) => {
   await comms.goto();
-  // The gate keeps the first turn open until the page shows the room. A turn that ends sooner,
-  // before the page has handled the "room created" response, is only shown after a reload.
+  // The gate works around a known race in the web app that this suite does not cover: the page
+  // caches the "room created" response without refetching it, so a reply that finishes before that
+  // response is handled stays hidden until a reload. Here the reply waits until the room is shown.
   await comms.createRoom(
     "Growing room",
     ["codex"],

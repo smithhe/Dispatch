@@ -38,20 +38,25 @@ test.describe("blocking", () => {
     page,
     board,
   }) => {
-    await board.move(TICKETS.ready.title, "Blocked");
-    await expect(board.blockDialog).toBeVisible();
-
+    const alert = board.blockDialog.getByRole("alert");
     const missing: Partial<typeof BLOCKER>[] = [
       { ...BLOCKER, reason: " " },
       { ...BLOCKER, owner: " " },
       { ...BLOCKER, nextAction: " " },
     ];
     for (const fields of missing) {
+      // The dialog keeps its alert until it is closed, so each field gets a dialog of its own.
+      await board.move(TICKETS.ready.title, "Blocked");
+      await expect(board.blockDialog).toBeVisible();
+      await expect(alert).toBeHidden();
       await board.fillBlocker(fields);
       await board.confirmBlock();
-      await expect(board.blockDialog.getByRole("alert")).toBeVisible();
+      await expect(alert).toBeVisible();
+      await board.blockDialog.getByRole("button", { name: "Cancel" }).click();
+      await expect(board.blockDialog).toBeHidden();
     }
 
+    await board.move(TICKETS.ready.title, "Blocked");
     await board.fillBlocker(BLOCKER);
     await board.confirmBlock();
     await expect(board.blockDialog).toBeHidden();
@@ -106,6 +111,7 @@ test.describe("blocking", () => {
 
 test.describe("completing", () => {
   test("needs the verification confirmation, then is final", async ({
+    page,
     board,
     ticket,
     api,
@@ -132,8 +138,20 @@ test.describe("completing", () => {
     await board.goto("?includeCompleted=true");
     await board.expectInColumn(title, "Done");
     await expect(board.stageSelect(title)).toBeDisabled();
+    // Dropping the card elsewhere sends nothing. The server would refuse the move, and the card
+    // would then end up in the same place.
+    const moves: string[] = [];
+    page.on("request", (request) => {
+      const { pathname } = new URL(request.url());
+      if (request.method() === "POST" && STAGE_PATH.test(pathname)) {
+        moves.push(pathname);
+      }
+    });
     await board.drag(title, "Ready");
     await board.expectInColumn(title, "Done");
+    await page.reload();
+    await board.expectInColumn(title, "Done");
+    expect(moves).toEqual([]);
 
     await ticket.goto(id);
     await expect(ticket.stage).toBeDisabled();
@@ -154,8 +172,13 @@ test.describe("completing", () => {
     guard.expectHttpError(409, "POST", STAGE_PATH);
     await board.move(TICKETS.inProgress.title, "Done");
     const dialog = board.completeDialog;
-    for (const box of await dialog.getByRole("checkbox").all()) {
-      await box.check();
+    await expect(dialog).toBeVisible();
+    // Everything the owner can confirm is confirmed. Only the server knows nothing was merged.
+    for (const name of [
+      "Verification checks completed",
+      "Pull request merged with unlocked review gate",
+    ]) {
+      await expect(dialog.getByRole("checkbox", { name })).toBeChecked();
     }
     await dialog.getByRole("button", { name: "Mark Done" }).click();
     await expect(dialog.getByRole("alert")).toBeVisible();

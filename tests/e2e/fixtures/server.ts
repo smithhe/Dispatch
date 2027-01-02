@@ -5,7 +5,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -20,6 +20,8 @@ const FAKE_CLI_DIR = fileURLToPath(new URL("./bin", import.meta.url));
 const STARTUP_TIMEOUT_MS = 30_000;
 const SHUTDOWN_TIMEOUT_MS = 10_000;
 const MAX_LOG_LINES = 400;
+/** How often to start over when another process takes the port picked for the web app. */
+const MAX_PORT_ATTEMPTS = 5;
 
 interface Readiness {
   app_url: string;
@@ -49,7 +51,7 @@ function serverBinary(): string {
     configured || path.join(targetDir, "debug", "dispatch-e2e-server");
   if (!existsSync(binary)) {
     throw new Error(
-      `dispatch-e2e-server not found at ${binary}. Run \`cargo build -p dispatch-e2e-server\` or set DISPATCH_E2E_SERVER_BIN.`,
+      `dispatch-e2e-server not found at ${binary}. Run \`pnpm build:e2e\` or set DISPATCH_E2E_SERVER_BIN.`,
     );
   }
   return binary;
@@ -57,13 +59,14 @@ function serverBinary(): string {
 
 function assertWebBuild(): void {
   if (!existsSync(path.join(WEB_ROOT, "dist/index.html"))) {
-    throw new Error(
-      "apps/web/dist is missing. Run `VITE_API_BASE_URL= pnpm --filter @dispatch/web build`.",
-    );
+    throw new Error("apps/web/dist is missing. Run `pnpm build:e2e`.");
   }
 }
 
-/** Asks the OS for a free port. `vite preview --strictPort` fails loudly if it gets taken. */
+/**
+ * Asks the OS for a free port. Another process can still take it before `vite preview` does;
+ * `--strictPort` turns that into a failure, which `launchStack` answers with a new port.
+ */
 async function freePort(): Promise<number> {
   const probe = createServer();
   probe.listen(0, "localhost");
@@ -77,6 +80,34 @@ async function freePort(): Promise<number> {
   return address.port;
 }
 
+/** The port picked for the web app was taken before `vite preview` could listen on it. */
+class PortTakenError extends Error {}
+
+/** Reads the server's one-line announcement, or says what was wrong with it. */
+function parseReadiness(line: string): Readiness {
+  let parsed: Partial<Record<keyof Readiness, unknown>> | null;
+  try {
+    parsed = JSON.parse(line) as typeof parsed;
+  } catch {
+    throw new Error(`dispatch-e2e-server announced invalid JSON: ${line}`);
+  }
+  const { app_url, idp_url, control_url } = parsed ?? {};
+  if (
+    typeof app_url !== "string" ||
+    typeof idp_url !== "string" ||
+    typeof control_url !== "string"
+  ) {
+    throw new Error(`dispatch-e2e-server announced incomplete URLs: ${line}`);
+  }
+  return { app_url, idp_url, control_url };
+}
+
+/** The port in a `Local: http://localhost:4173/` line. Vite may print the address instead. */
+function announcedPort(line: string): number | undefined {
+  const match = /https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):(\d+)/.exec(line);
+  return match ? Number(match[1]) : undefined;
+}
+
 /** A child process whose output is always drained, so a full pipe can never block it. */
 class ManagedProcess {
   readonly child: ChildProcess;
@@ -88,7 +119,12 @@ class ManagedProcess {
     readonly name: string,
     command: string,
     args: string[],
-    options: { cwd: string; env: NodeJS.ProcessEnv },
+    private readonly options: {
+      cwd: string;
+      env: NodeJS.ProcessEnv;
+      /** Exit codes that mean SIGTERM was handled. */
+      cleanExitCodes: number[];
+    },
     onStdoutLine?: (line: string) => void,
   ) {
     this.child = spawn(command, args, {
@@ -123,10 +159,12 @@ class ManagedProcess {
     }
   }
 
+  /** Ends the process, and throws unless it was still running and then left cleanly. */
   async stop(): Promise<void> {
-    this.stopping = true;
     process.removeListener("exit", this.killOnExit);
+    this.assertAlive();
     if (this.exited) return;
+    this.stopping = true;
     const exited = once(this.child, "exit");
     this.child.kill("SIGTERM");
     const timer = setTimeout(() => {
@@ -135,9 +173,10 @@ class ManagedProcess {
     }, SHUTDOWN_TIMEOUT_MS);
     await exited;
     clearTimeout(timer);
-    if (this.child.signalCode === "SIGKILL") {
+    const { exitCode, signalCode } = this.child;
+    if (exitCode === null || !this.options.cleanExitCodes.includes(exitCode)) {
       throw new Error(
-        `${this.name} ignored SIGTERM and had to be killed:\n${this.output()}`,
+        `${this.name} did not shut down cleanly (code ${exitCode}, signal ${signalCode}):\n${this.output()}`,
       );
     }
   }
@@ -148,7 +187,7 @@ class ManagedProcess {
   }
 }
 
-/** Rejects when `proc` exits or the startup budget runs out before `ready` settles. */
+/** Rejects when `proc` ends or the startup budget runs out before `ready` settles. */
 async function whenReady<T>(
   proc: ManagedProcess,
   ready: Promise<T>,
@@ -157,7 +196,8 @@ async function whenReady<T>(
   try {
     return await Promise.race([
       ready,
-      once(proc.child, "exit").then(() => {
+      // Unlike "exit", "close" waits for the last of the output, which says why it ended.
+      once(proc.child, "close").then(() => {
         throw new Error(`${proc.name} exited during startup:\n${proc.output()}`);
       }),
       new Promise<never>((_resolve, reject) => {
@@ -177,42 +217,75 @@ async function whenReady<T>(
   }
 }
 
+/** Stops both processes and removes the sandbox, each of them even if an earlier step fails. */
+async function tearDown(
+  preview: ManagedProcess | undefined,
+  server: ManagedProcess | undefined,
+  sandbox: string,
+): Promise<void> {
+  try {
+    // The proxy goes first: it holds the connections the server would wait for.
+    await preview?.stop();
+  } finally {
+    try {
+      await server?.stop();
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }
+}
+
 export async function launchStack(): Promise<Stack> {
   const binary = serverBinary();
   assertWebBuild();
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await launchOnPort(binary, await freePort());
+    } catch (error) {
+      if (!(error instanceof PortTakenError) || attempt === MAX_PORT_ATTEMPTS) {
+        throw error;
+      }
+    }
+  }
+}
 
+async function launchOnPort(binary: string, port: number): Promise<Stack> {
   // The server must know the browser-facing origin up front: it is where the identity provider
-  // sends the browser back to, and the only origin allowed to mutate with the session cookie.
-  const port = await freePort();
+  // sends the browser back to, and the only origin allowed to mutate with the session cookie. A
+  // new port therefore takes a new server too.
   const webOrigin = `http://localhost:${port}`;
 
   // The server looks for agent CLIs to list their models and skills. It gets an empty home and a
   // PATH with one scripted CLI, so the ones installed on this machine are never started and cannot
-  // change results.
+  // change results. Its temporary files go in here too, and so are removed with the rest.
   const sandbox = await mkdtemp(path.join(tmpdir(), "dispatch-e2e-home-"));
 
-  let announce!: (readiness: Readiness) => void;
-  const announced = new Promise<Readiness>((resolve) => (announce = resolve));
-  const server = new ManagedProcess(
-    "dispatch-e2e-server",
-    binary,
-    [
-      "--web-origin",
-      webOrigin,
-      "--oidc-redirect-uri",
-      `${webOrigin}/api/v1/auth/callback`,
-    ],
-    {
-      cwd: sandbox,
-      env: { HOME: sandbox, PATH: FAKE_CLI_DIR, TMPDIR: tmpdir() },
-    },
-    // Readiness is a single JSON line on stdout; everything else goes to stderr.
-    (line) => announce(JSON.parse(line) as Readiness),
-  );
-
+  let server: ManagedProcess | undefined;
   let preview: ManagedProcess | undefined;
   try {
-    const readiness = await whenReady(server, announced);
+    const sandboxTmp = path.join(sandbox, "tmp");
+    await mkdir(sandboxTmp);
+
+    let announce!: (line: string) => void;
+    const announced = new Promise<string>((resolve) => (announce = resolve));
+    server = new ManagedProcess(
+      "dispatch-e2e-server",
+      binary,
+      [
+        "--web-origin",
+        webOrigin,
+        "--oidc-redirect-uri",
+        `${webOrigin}/api/v1/auth/callback`,
+      ],
+      {
+        cwd: sandbox,
+        env: { HOME: sandbox, PATH: FAKE_CLI_DIR, TMPDIR: sandboxTmp },
+        cleanExitCodes: [0],
+      },
+      // Readiness is a single JSON line on stdout; everything else goes to stderr.
+      announce,
+    );
+    const readiness = await whenReady(server, announced.then(parseReadiness));
 
     let listening!: () => void;
     const previewReady = new Promise<void>((resolve) => (listening = resolve));
@@ -237,12 +310,21 @@ export async function launchStack(): Promise<Stack> {
           FORCE_COLOR: undefined,
           NO_COLOR: "1",
         },
+        // Vite handles SIGTERM, then exits with the code a shell would report for it.
+        cleanExitCodes: [0, 143],
       },
       (line) => {
-        if (line.includes(webOrigin)) listening();
+        if (announcedPort(line) === port) listening();
       },
     );
-    await whenReady(preview, previewReady);
+    try {
+      await whenReady(preview, previewReady);
+    } catch (error) {
+      if (/EADDRINUSE|Port \d+ is already in use/.test(preview.output())) {
+        throw new PortTakenError(`port ${port} was taken`, { cause: error });
+      }
+      throw error;
+    }
 
     // Proves the whole chain: preview server, proxy, and the intended Dispatch server behind it.
     const health = await fetch(`${webOrigin}/healthz`);
@@ -250,24 +332,19 @@ export async function launchStack(): Promise<Stack> {
       throw new Error(`/healthz through the preview proxy: ${health.status}`);
     }
 
-    const processes = [preview, server];
+    const processes = [server, preview];
     return {
       webOrigin,
       appUrl: readiness.app_url,
       idpUrl: readiness.idp_url,
       control: new ControlClient(readiness.control_url),
-      logs: () => [server, processes[0]!].map((p) => p.output()).join("\n"),
-      assertAlive: () => processes.forEach((p) => p.assertAlive()),
-      stop: async () => {
-        // The proxy goes first: it holds the connections the server would wait for.
-        for (const proc of processes) await proc.stop();
-        await rm(sandbox, { recursive: true, force: true });
-      },
+      logs: () => processes.map((proc) => proc.output()).join("\n"),
+      assertAlive: () => processes.forEach((proc) => proc.assertAlive()),
+      stop: () => tearDown(preview, server, sandbox),
     };
   } catch (error) {
-    await preview?.stop();
-    await server.stop();
-    await rm(sandbox, { recursive: true, force: true });
+    // What went wrong first is what matters: a process that failed to start also fails to stop.
+    await tearDown(preview, server, sandbox).catch(() => undefined);
     throw error;
   }
 }

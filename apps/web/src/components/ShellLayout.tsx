@@ -847,7 +847,11 @@ export function ShellLayout() {
                     {item.id === "inbox" && attentionCount > 0 ? (
                       <span
                         className="nav-badge"
-                        aria-label={`${attentionCount} items need attention`}
+                        aria-label={
+                          attentionCount === 1
+                            ? "1 item needs attention"
+                            : `${attentionCount} items need attention`
+                        }
                       >
                         {attentionCount}
                       </span>

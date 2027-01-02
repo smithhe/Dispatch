@@ -1,6 +1,9 @@
+import { render } from "@testing-library/react";
+import { createElement, useEffect } from "react";
 import { describe, expect, it } from "vitest";
 import { createApiClient } from "../api/client";
 import {
+  assertNoUnstubbedCalls,
   createFakeClient,
   createFakeWorkspace,
   ORG_ID,
@@ -22,6 +25,27 @@ describe("createFakeClient", () => {
     );
     // Forgotten here, or the check after each test would fail this one.
     expect(takeUnstubbedCalls()).toEqual(["listProducts"]);
+  });
+
+  it("catches a call made while the page unmounts", () => {
+    const client = createFakeClient();
+    const Page = () => {
+      useEffect(
+        () => () => {
+          // Swallowed, as React Query swallows what a query throws.
+          try {
+            void client.listProducts();
+          } catch {}
+        },
+        [],
+      );
+      return null;
+    };
+    render(createElement(Page));
+
+    expect(assertNoUnstubbedCalls).toThrow(
+      "Unstubbed ApiClient method: listProducts",
+    );
   });
 
   it("answers from a stub", async () => {

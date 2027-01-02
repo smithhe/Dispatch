@@ -1,5 +1,6 @@
 import { expect, test } from "../fixtures/index.ts";
 import { SEED_CARD, TICKETS } from "../fixtures/seed.ts";
+import { AGENTS } from "../pages/chat.ts";
 import { InboxPage } from "../pages/inbox.ts";
 
 const RESOLVE_PATH = /^\/api\/v1\/inbox\/[^/]+\/resolve$/;
@@ -71,7 +72,7 @@ test("asking a question keeps the card pending and records the exchange", async 
   await expectResolved(inbox, "Accepted");
 });
 
-test("a new worker question arrives, and answering it updates the ticket", async ({
+test("a question already asked by a worker is queued, and answering it updates the ticket", async ({
   control,
   inbox,
   ticket,
@@ -85,22 +86,62 @@ test("a new worker question arrives, and answering it updates the ticket", async
   });
   await inbox.goto();
   await inbox.expectCounts(2, 0);
-  const queued = inbox.queue
-    .getByRole("option")
-    .filter({ hasNotText: title });
-  await expect(queued).toHaveCount(1);
+  await expect(inbox.queueItem("Pick a log format")).toBeVisible();
 
   await inbox.goto(asked.decision_card_id);
-  const cards = inbox.page.getByRole("region", { name: /^Decision Card: / });
-  await expect(cards).toContainText("Should the audit log be JSON or plain text?");
-  await cards.getByRole("button", { name: "Choose alternative" }).click();
-  await cards.getByRole("radio", { name: "JSON", exact: true }).check();
-  await cards.getByRole("button", { name: "Submit alternative" }).click();
+  await expect(inbox.card("Pick a log format")).toContainText(
+    "Should the audit log be JSON or plain text?",
+  );
+  await inbox.chooseAlternative("Pick a log format", "JSON");
   await inbox.expectCounts(1, 1);
 
   await ticket.goto(TICKETS.ready.id);
   await ticket.openTab("Questions");
   await expect(ticket.pane.getByText("Answer: JSON")).toBeVisible();
+});
+
+test("an approval requested while the Inbox is open shows up by itself", async ({
+  page,
+  api,
+  inbox,
+}) => {
+  const { id, name } = AGENTS.codex;
+  const created = await api.mutate("POST", "/api/v1/comms/rooms", {
+    data: {
+      title: "Release room",
+      product_id: "prod_dispatch",
+      participant_agent_ids: [id],
+    },
+  });
+  expect(created.ok(), await created.text()).toBe(true);
+  const { room } = (await created.json()) as { room: { id: string } };
+
+  // The stream opens with the state of the room, so its response means the page is subscribed.
+  const subscribed = page.waitForResponse(/\/api\/v1\/comms\/events\/stream/);
+  await inbox.goto();
+  await inbox.expectCounts(1, 0);
+  await subscribed;
+
+  const posted = await api.mutate(
+    "POST",
+    `/api/v1/comms/rooms/${room.id}/messages`,
+    {
+      data: {
+        content: `@${name} [[e2e:approval action="cargo test"]]`,
+        mentioned_agent_ids: [id],
+      },
+    },
+  );
+  expect(posted.ok(), await posted.text()).toBe(true);
+  // Nothing from here on navigates or refreshes the page.
+  const approval = "Room Approval Request: Release room";
+  await expect(inbox.queueItem(approval)).toBeVisible();
+  await inbox.expectCounts(2, 0);
+
+  await inbox.select(approval);
+  await inbox.accept(approval);
+  await inbox.expectCounts(1, 1);
+  await expect(inbox.queueItem(approval)).toBeHidden();
 });
 
 test("a deep link to a resolved card opens it read-only", async ({ inbox }) => {

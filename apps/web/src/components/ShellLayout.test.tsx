@@ -111,7 +111,7 @@ describe("attention badges", () => {
     renderApp("/board", client);
     await waitFor(() => expect(chatStream.openCount()).toBe(1));
 
-    expect(within(primaryNav()).queryByLabelText(/need attention/)).toBeNull();
+    expect(within(primaryNav()).queryByLabelText(/needs? attention/)).toBeNull();
   });
 
   it("counts Inbox items, chats, and rooms", async () => {
@@ -152,7 +152,7 @@ describe("attention badges", () => {
     });
     renderApp("/board", workspace.client);
     expect(
-      await screen.findByLabelText("1 items need attention"),
+      await screen.findByLabelText("1 item needs attention"),
     ).toBeInTheDocument();
     await waitFor(() => {
       expect(workspace.chatStream.openCount()).toBe(1);

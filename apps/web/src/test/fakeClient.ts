@@ -1,8 +1,7 @@
-import { act } from "@testing-library/react";
+import { act, cleanup } from "@testing-library/react";
 import { afterEach, vi, type Mock } from "vitest";
 import {
   ApiError,
-  createApiClient,
   type ChatStreamState,
   type CommsEventsStreamOptions,
   type DispatchApiClient,
@@ -48,12 +47,115 @@ export type FakeApiClient = {
   [Method in keyof DispatchApiClient]: Mock<DispatchApiClient[Method]>;
 };
 
-/** Read off a real client, so the fake can never drift from `client.ts`. */
-const CLIENT_METHODS = Object.keys(
-  createApiClient({
-    fetchImpl: () => Promise.reject(new Error("The fake client never fetches.")),
-  }),
-) as (keyof DispatchApiClient)[];
+/**
+ * Every method of `DispatchApiClient`, by name. A method missing here, or one the client no longer
+ * has, is a type error, and `fakeClient.test.ts` compares the list with the real client.
+ */
+const CLIENT_METHODS = {
+  getHealth: true,
+  getMeta: true,
+  getAuthMe: true,
+  getCsrfToken: true,
+  logout: true,
+  startDesktopLogin: true,
+  exchangeDesktopCode: true,
+  issueWorkerToken: true,
+  revokeWorkerToken: true,
+  getWorkerMe: true,
+  getDashboard: true,
+  listTickets: true,
+  createTicket: true,
+  getTicketDetail: true,
+  updateTicket: true,
+  transitionTicketStage: true,
+  stopTicket: true,
+  resumeTicket: true,
+  searchWorkspace: true,
+  listSavedViews: true,
+  createSavedView: true,
+  deleteSavedView: true,
+  listInbox: true,
+  resolveInboxCard: true,
+  listAgentsAndTeams: true,
+  createAgent: true,
+  updateAgentConfig: true,
+  updateTeam: true,
+  rotateAgentToken: true,
+  createRosterRequest: true,
+  listProjects: true,
+  createProject: true,
+  stopProject: true,
+  resumeProject: true,
+  listRoutines: true,
+  createRoutine: true,
+  updateRoutine: true,
+  listProducts: true,
+  createProduct: true,
+  updateProduct: true,
+  updateProductPolicy: true,
+  getSettings: true,
+  updateLinearMappings: true,
+  listProviders: true,
+  updateProvider: true,
+  startProviderAuth: true,
+  getProviderAuthStatus: true,
+  submitProviderAuthCode: true,
+  cancelProviderAuth: true,
+  testProvider: true,
+  deleteProviderCredentials: true,
+  listHosts: true,
+  createHostPairingToken: true,
+  updateHost: true,
+  renameHost: true,
+  unlinkHost: true,
+  getAgentAuth: true,
+  updateAgentAuth: true,
+  startAgentAuth: true,
+  getAgentAuthStatus: true,
+  submitAgentAuthCode: true,
+  cancelAgentAuth: true,
+  testAgentAuth: true,
+  signOutAgentAuth: true,
+  listAgentModels: true,
+  getModelPolicy: true,
+  updateModelPolicy: true,
+  sendAiChat: true,
+  listChatSessions: true,
+  createChatSession: true,
+  getChatSession: true,
+  updateChatSession: true,
+  postChatMessage: true,
+  listChatProviders: true,
+  listChatSkills: true,
+  compactChatSession: true,
+  createChatTurn: true,
+  listChatTurns: true,
+  interruptChatTurn: true,
+  steerChatTurn: true,
+  listChatEvents: true,
+  markChatSessionRead: true,
+  getChatTurnDiff: true,
+  rollbackChatCheckpoint: true,
+  resolveChatApproval: true,
+  chatSessionStreamUrl: true,
+  chatSessionWsUrl: true,
+  orgChatStreamUrl: true,
+  openChatSessionStream: true,
+  openGlobalChatStream: true,
+  listCommsRooms: true,
+  createCommsRoom: true,
+  getCommsRoomDetail: true,
+  postCommsRoomMessage: true,
+  pauseCommsRoom: true,
+  continueCommsRoom: true,
+  closeCommsRoom: true,
+  resolveCommsRoomApproval: true,
+  answerQuestion: true,
+  dismissQuestion: true,
+  inviteCommsRoomParticipant: true,
+  commsEventsStreamUrl: true,
+  openCommsEventsStream: true,
+} satisfies Record<keyof DispatchApiClient, true>;
 
 const unstubbedCalls: string[] = [];
 
@@ -62,14 +164,20 @@ export function takeUnstubbedCalls(): string[] {
   return unstubbedCalls.splice(0);
 }
 
-// React Query catches what a query throws and the page shows it as an outage, so an
-// unstubbed call has to fail the test here too.
-afterEach(() => {
+/** Unmounts what the test rendered, then throws if any unstubbed method was called. */
+export function assertNoUnstubbedCalls(): void {
+  // Hooks run last-registered first, so the unmount in `setup.ts` has not happened yet. A call made
+  // while unmounting would otherwise be blamed on the next test.
+  cleanup();
   const methods = [...new Set(takeUnstubbedCalls())];
   if (methods.length > 0) {
     throw new Error(`Unstubbed ApiClient method: ${methods.join(", ")}`);
   }
-});
+}
+
+// React Query catches what a query throws and the page shows it as an outage, so an
+// unstubbed call has to fail the test here too.
+afterEach(assertNoUnstubbedCalls);
 
 /** A client whose methods all throw, apart from those given. */
 export function createFakeClient(
@@ -80,10 +188,12 @@ export function createFakeClient(
     throw new Error(`Unstubbed ApiClient method: ${method}`);
   };
   return Object.fromEntries(
-    CLIENT_METHODS.map((method) => [
-      method,
-      vi.fn((stubs[method] as Mock | undefined) ?? unstubbed(method)),
-    ]),
+    (Object.keys(CLIENT_METHODS) as (keyof DispatchApiClient)[]).map(
+      (method) => [
+        method,
+        vi.fn((stubs[method] as Mock | undefined) ?? unstubbed(method)),
+      ],
+    ),
   ) as unknown as FakeApiClient;
 }
 

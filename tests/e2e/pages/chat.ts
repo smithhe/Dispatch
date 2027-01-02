@@ -79,7 +79,7 @@ export class ChatPage {
 
   async expectOpen(title: string): Promise<void> {
     await expect(
-      this.panel.getByRole("heading", { level: 3, name: title, exact: true }),
+      this.panel.getByRole("heading", { name: title, exact: true }),
     ).toBeVisible();
     await expect(this.composer).toBeVisible();
   }
@@ -118,15 +118,18 @@ export class ChatPage {
     });
   }
 
+  /** The card of a question the agent asked with this title. */
+  question(title: string): Locator {
+    return this.transcript.getByRole("region", { name: title, exact: true });
+  }
+
   get lastReply(): Locator {
     return this.agentMessages.last();
   }
 
-  /** The rendered text of each agent message, without author, model, or time. */
+  /** Agent messages whose whole body is `text`. */
   replyText(text: string): Locator {
-    return this.agentMessages.getByRole("paragraph").filter({
-      hasText: new RegExp(`^${escapeRegExp(text)}$`),
-    });
+    return this.agentMessages.getByText(text, { exact: true });
   }
 
   /** No turn is running or queued any more. */
@@ -135,11 +138,11 @@ export class ChatPage {
     await expect(this.button("Send")).toBeVisible();
   }
 
+  /** The button that opens a thread. Its name also carries the agent, status, and age. */
   thread(title: string): Locator {
-    return this.hub
-      .getByRole("button")
-      .filter({ hasNotText: "···" })
-      .filter({ hasText: title });
+    return this.hub.getByRole("button", {
+      name: new RegExp(`^(?!Thread actions for ).*${escapeRegExp(title)}`),
+    });
   }
 
   threadGroup(name: "Pinned" | "Active"): Locator {
