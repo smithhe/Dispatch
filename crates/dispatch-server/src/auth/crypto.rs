@@ -163,13 +163,20 @@ impl SecretCipher {
                 return Ok(Self::from_env_value(existing.as_str()));
             }
             let generated = Self::generate_ephemeral()?;
+            #[cfg(unix)]
+            let expected_euid = rustix::process::geteuid().as_raw();
             if let Some(parent) = path.parent()
                 && !parent.as_os_str().is_empty()
             {
-                ensure_key_parent_dir(path, parent)?;
+                ensure_key_parent_dir(
+                    path,
+                    parent,
+                    #[cfg(unix)]
+                    expected_euid,
+                )?;
             } else {
                 #[cfg(unix)]
-                validate_key_parent_dir_on_load(path)?;
+                validate_key_parent_dir_on_load(path, expected_euid)?;
             }
             let encoded = Zeroizing::new(URL_SAFE_NO_PAD.encode(generated.key_bytes.as_slice()));
             match write_restricted_secret_file(path, encoded.as_bytes()) {
@@ -260,11 +267,22 @@ fn normalize_key_parent_dir(parent: &std::path::Path) -> std::path::PathBuf {
 }
 
 #[cfg(unix)]
+fn is_trusted_parent_uid(parent_uid: u32, expected_euid: u32) -> bool {
+    parent_uid == expected_euid || parent_uid == 0
+}
+
+#[cfg(unix)]
+fn is_allowed_intermediate_symlink_uid(symlink_uid: u32) -> bool {
+    symlink_uid == 0
+}
+
+#[cfg(unix)]
 fn validate_key_parent_metadata(
     key_path: &std::path::Path,
     parent_meta: &std::fs::Metadata,
+    expected_euid: u32,
 ) -> Result<(), CryptoError> {
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     if parent_meta.file_type().is_symlink() {
         return Err(CryptoError::InvalidKeyFile {
@@ -276,6 +294,12 @@ fn validate_key_parent_metadata(
         return Err(CryptoError::InvalidKeyFile {
             path: key_path.to_path_buf(),
             reason: "key file parent must be a directory",
+        });
+    }
+    if !is_trusted_parent_uid(parent_meta.uid(), expected_euid) {
+        return Err(CryptoError::InvalidKeyFile {
+            path: key_path.to_path_buf(),
+            reason: "key file parent directory must be owned by the current effective user or root",
         });
     }
     let parent_mode = parent_meta.permissions().mode();
@@ -291,14 +315,17 @@ fn validate_key_parent_metadata(
 }
 
 #[cfg(unix)]
-fn validate_key_parent_dir_on_load(key_path: &std::path::Path) -> Result<(), CryptoError> {
+fn validate_key_parent_dir_on_load(
+    key_path: &std::path::Path,
+    expected_euid: u32,
+) -> Result<(), CryptoError> {
     let parent = match key_path.parent() {
         Some(p) if !p.as_os_str().is_empty() => normalize_key_parent_dir(p),
         _ => std::path::PathBuf::from("."),
     };
     let parent_meta =
         std::fs::symlink_metadata(&parent).map_err(|_| CryptoError::KeyPersistenceFailed)?;
-    validate_key_parent_metadata(key_path, &parent_meta)
+    validate_key_parent_metadata(key_path, &parent_meta, expected_euid)
 }
 
 fn read_restricted_secret_file(
@@ -335,7 +362,7 @@ fn read_restricted_secret_file_inner(
         Err(_) => return Err(CryptoError::KeyPersistenceFailed),
     };
     #[cfg(unix)]
-    validate_key_parent_dir_on_load(path)?;
+    validate_key_parent_dir_on_load(path, expected_euid)?;
 
     if sym_meta.file_type().is_symlink() {
         return Err(CryptoError::InvalidKeyFile {
@@ -477,73 +504,137 @@ fn is_shared_system_dir(path: &std::path::Path, meta: &std::fs::Metadata) -> boo
     false
 }
 
-fn ensure_key_parent_dir(
+#[cfg(unix)]
+fn open_key_parent_dir_nofollow(
     key_path: &std::path::Path,
     parent: &std::path::Path,
-) -> Result<(), CryptoError> {
-    // Strip trailing `/` and `.` segments before `symlink_metadata` so POSIX `lstat` never
-    // follows a symlinked parent directory via `/path/link/` or `/path/link/.`.
-    let norm_parent = normalize_key_parent_dir(parent);
-    let pre_existing_meta = match std::fs::symlink_metadata(&norm_parent) {
-        Ok(meta) => Some(meta),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => return Err(CryptoError::KeyPersistenceFailed),
-    };
+) -> Result<Option<std::fs::File>, CryptoError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
 
-    match pre_existing_meta {
-        None => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(&norm_parent)
-                    .map_err(|_| CryptoError::KeyPersistenceFailed)?;
-                let created_meta = std::fs::symlink_metadata(&norm_parent)
-                    .map_err(|_| CryptoError::KeyPersistenceFailed)?;
-                validate_key_parent_metadata(key_path, &created_meta)?;
-                if !is_shared_system_dir(&norm_parent, &created_meta)
-                    && (created_meta.permissions().mode() & 0o077 != 0)
-                {
-                    std::fs::set_permissions(&norm_parent, std::fs::Permissions::from_mode(0o700))
-                        .map_err(|_| CryptoError::KeyPersistenceFailed)?;
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                std::fs::create_dir_all(&norm_parent)
-                    .map_err(|_| CryptoError::KeyPersistenceFailed)?;
-                let created_meta = std::fs::symlink_metadata(&norm_parent)
-                    .map_err(|_| CryptoError::KeyPersistenceFailed)?;
-                if created_meta.file_type().is_symlink() {
-                    return Err(CryptoError::InvalidKeyFile {
-                        path: key_path.to_path_buf(),
-                        reason: "key file parent directory must not be a symlink",
-                    });
-                }
-                if !created_meta.is_dir() {
-                    return Err(CryptoError::InvalidKeyFile {
-                        path: key_path.to_path_buf(),
-                        reason: "key file parent must be a directory",
-                    });
-                }
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(parent)
+    {
+        Ok(file) => Ok(Some(file)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => Err(CryptoError::InvalidKeyFile {
+            path: key_path.to_path_buf(),
+            reason: "key file parent directory must not be a symlink",
+        }),
+        Err(err) if err.raw_os_error() == Some(libc::ENOTDIR) => {
+            match std::fs::symlink_metadata(parent) {
+                Ok(meta) if meta.file_type().is_symlink() => Err(CryptoError::InvalidKeyFile {
+                    path: key_path.to_path_buf(),
+                    reason: "key file parent directory must not be a symlink",
+                }),
+                Ok(meta) if !meta.is_dir() => Err(CryptoError::InvalidKeyFile {
+                    path: key_path.to_path_buf(),
+                    reason: "key file parent must be a directory",
+                }),
+                _ => Err(CryptoError::KeyPersistenceFailed),
             }
         }
-        Some(meta) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                validate_key_parent_metadata(key_path, &meta)?;
-                if !is_shared_system_dir(&norm_parent, &meta)
-                    && (meta.permissions().mode() & 0o077 != 0)
-                {
-                    std::fs::set_permissions(&norm_parent, std::fs::Permissions::from_mode(0o700))
-                        .map_err(|_| CryptoError::KeyPersistenceFailed)?;
-                }
+        Err(_) => Err(CryptoError::KeyPersistenceFailed),
+    }
+}
+
+#[cfg(unix)]
+fn create_missing_key_parent_dir(
+    key_path: &std::path::Path,
+    norm_parent: &std::path::Path,
+    expected_euid: u32,
+) -> Result<std::path::PathBuf, CryptoError> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+
+    let components: Vec<_> = norm_parent.components().collect();
+    if components.is_empty() {
+        return Err(CryptoError::KeyPersistenceFailed);
+    }
+    if components
+        .iter()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(CryptoError::InvalidKeyFile {
+            path: key_path.to_path_buf(),
+            reason: "key file parent directory must not contain `..`",
+        });
+    }
+
+    let mut current = std::path::PathBuf::new();
+    let mut creating = false;
+
+    for (idx, comp) in components.iter().enumerate() {
+        let is_last = idx + 1 == components.len();
+        match comp {
+            std::path::Component::RootDir => {
+                current.push(comp);
+                continue;
             }
-            #[cfg(not(unix))]
-            {
+            std::path::Component::CurDir => {
+                if current.as_os_str().is_empty() {
+                    current.push(".");
+                }
+                continue;
+            }
+            std::path::Component::Normal(seg) => {
+                current.push(seg);
+            }
+            _ => {
+                return Err(CryptoError::InvalidKeyFile {
+                    path: key_path.to_path_buf(),
+                    reason: "key file parent directory contains invalid path component",
+                });
+            }
+        }
+
+        if !creating {
+            match std::fs::symlink_metadata(&current) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        if is_last {
+                            return Err(CryptoError::InvalidKeyFile {
+                                path: key_path.to_path_buf(),
+                                reason: "key file parent directory must not be a symlink",
+                            });
+                        }
+                        if !is_allowed_intermediate_symlink_uid(meta.uid()) {
+                            return Err(CryptoError::InvalidKeyFile {
+                                path: key_path.to_path_buf(),
+                                reason: "key file parent path must not traverse a non-root-owned symlink",
+                            });
+                        }
+                        let canonical = std::fs::canonicalize(&current)
+                            .map_err(|_| CryptoError::KeyPersistenceFailed)?;
+                        if !canonical.is_dir() {
+                            return Err(CryptoError::InvalidKeyFile {
+                                path: key_path.to_path_buf(),
+                                reason: "key file parent must be a directory",
+                            });
+                        }
+                        current = canonical;
+                        continue;
+                    }
+                    if !meta.is_dir() {
+                        return Err(CryptoError::InvalidKeyFile {
+                            path: key_path.to_path_buf(),
+                            reason: "key file parent must be a directory",
+                        });
+                    }
+                    continue;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    creating = true;
+                }
+                Err(_) => return Err(CryptoError::KeyPersistenceFailed),
+            }
+        }
+
+        match std::fs::DirBuilder::new().mode(0o700).create(&current) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = std::fs::symlink_metadata(&current)
+                    .map_err(|_| CryptoError::KeyPersistenceFailed)?;
                 if meta.file_type().is_symlink() {
                     return Err(CryptoError::InvalidKeyFile {
                         path: key_path.to_path_buf(),
@@ -556,10 +647,87 @@ fn ensure_key_parent_dir(
                         reason: "key file parent must be a directory",
                     });
                 }
+                if !is_trusted_parent_uid(meta.uid(), expected_euid) {
+                    return Err(CryptoError::InvalidKeyFile {
+                        path: key_path.to_path_buf(),
+                        reason: "key file parent directory must be owned by the current effective user or root",
+                    });
+                }
             }
+            Err(_) => return Err(CryptoError::KeyPersistenceFailed),
         }
     }
-    Ok(())
+
+    Ok(current)
+}
+
+fn ensure_key_parent_dir(
+    key_path: &std::path::Path,
+    parent: &std::path::Path,
+    #[cfg(unix)] expected_euid: u32,
+) -> Result<(), CryptoError> {
+    // Strip trailing `/` and `.` segments before `O_NOFOLLOW` / `symlink_metadata` so POSIX
+    // path resolution never follows a symlinked parent directory via `/path/link/` or
+    // `/path/link/.`.
+    let norm_parent = normalize_key_parent_dir(parent);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (target_dir, file) = match open_key_parent_dir_nofollow(key_path, &norm_parent)? {
+            Some(file) => (norm_parent, file),
+            None => {
+                let created_dir =
+                    create_missing_key_parent_dir(key_path, &norm_parent, expected_euid)?;
+                let file = open_key_parent_dir_nofollow(key_path, &created_dir)?
+                    .ok_or(CryptoError::KeyPersistenceFailed)?;
+                (created_dir, file)
+            }
+        };
+
+        let meta = file
+            .metadata()
+            .map_err(|_| CryptoError::KeyPersistenceFailed)?;
+        validate_key_parent_metadata(key_path, &meta, expected_euid)?;
+        if !is_shared_system_dir(&target_dir, &meta) && (meta.permissions().mode() & 0o077 != 0) {
+            file.set_permissions(std::fs::Permissions::from_mode(0o700))
+                .map_err(|_| CryptoError::KeyPersistenceFailed)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        let pre_existing_meta = match std::fs::symlink_metadata(&norm_parent) {
+            Ok(meta) => Some(meta),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Err(CryptoError::KeyPersistenceFailed),
+        };
+
+        let meta = match pre_existing_meta {
+            None => {
+                std::fs::create_dir_all(&norm_parent)
+                    .map_err(|_| CryptoError::KeyPersistenceFailed)?;
+                std::fs::symlink_metadata(&norm_parent)
+                    .map_err(|_| CryptoError::KeyPersistenceFailed)?
+            }
+            Some(meta) => meta,
+        };
+        if meta.file_type().is_symlink() {
+            return Err(CryptoError::InvalidKeyFile {
+                path: key_path.to_path_buf(),
+                reason: "key file parent directory must not be a symlink",
+            });
+        }
+        if !meta.is_dir() {
+            return Err(CryptoError::InvalidKeyFile {
+                path: key_path.to_path_buf(),
+                reason: "key file parent must be a directory",
+            });
+        }
+        Ok(())
+    }
 }
 
 fn write_restricted_secret_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -915,11 +1083,13 @@ mod tests {
         );
 
         // Trailing `/` and `/.` on a symlinked parent must also be rejected consistently.
+        let current_euid = rustix::process::geteuid().as_raw();
         for normalized_candidate in [
             std::path::PathBuf::from(format!("{}/", link_parent.display())),
             std::path::PathBuf::from(format!("{}/.", link_parent.display())),
         ] {
-            let err = ensure_key_parent_dir(&through_link, &normalized_candidate).unwrap_err();
+            let err = ensure_key_parent_dir(&through_link, &normalized_candidate, current_euid)
+                .unwrap_err();
             assert!(
                 matches!(err, CryptoError::InvalidKeyFile { reason, .. } if reason.contains("symlink")),
                 "ensure_key_parent_dir must reject symlinked parent `{}`: {err}",
@@ -1084,5 +1254,165 @@ mod tests {
             mode_after, 0o1777,
             "is_shared_system_dir must preserve 0o1777 sticky directory permissions without chmodding"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_cipher_rejects_untrusted_parent_uid_and_non_root_intermediate_symlinks() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        // Pure owner/symlink policy predicates work identically regardless of runner UID.
+        assert!(is_trusted_parent_uid(1000, 1000));
+        assert!(is_trusted_parent_uid(0, 1000));
+        assert!(!is_trusted_parent_uid(1001, 1000));
+        assert!(!is_trusted_parent_uid(1000, 0));
+        assert!(is_allowed_intermediate_symlink_uid(0));
+        assert!(!is_allowed_intermediate_symlink_uid(1000));
+
+        let current_euid = rustix::process::geteuid().as_raw();
+        let tmp = restricted_tempdir();
+
+        // 1. Multi-segment missing parent under a real directory succeeds and sets 0o700 on leaf.
+        let nested_parent = tmp.path().join("nested-a").join("nested-b");
+        let nested_key = nested_parent.join("secrets.key");
+        let c1 = SecretCipher::load_or_generate(None, Some(&nested_key))
+            .expect("multi-segment missing parent must be created cleanly");
+        let c2 = SecretCipher::load_or_generate(None, Some(&nested_key))
+            .expect("reload from multi-segment parent must succeed");
+        let (ct, nonce) = c1.encrypt(b"aad", b"nested-ok").expect("encrypt");
+        assert_eq!(
+            c2.decrypt(b"aad", &ct, &nonce).expect("decrypt").as_slice(),
+            b"nested-ok"
+        );
+        let nested_mode = std::fs::metadata(&nested_parent)
+            .expect("nested parent metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(nested_mode, 0o700);
+
+        // 2. Root-owned sticky system directory (e.g. canonical `/tmp` or `/private/tmp`) stays
+        //    accepted even when `expected_euid` is a non-root UID.
+        if let Ok(canon_tmp) = std::fs::canonicalize(std::env::temp_dir())
+            && let Ok(tmp_meta) = std::fs::symlink_metadata(&canon_tmp)
+            && !tmp_meta.file_type().is_symlink()
+            && tmp_meta.is_dir()
+            && tmp_meta.uid() == 0
+            && (tmp_meta.permissions().mode() & 0o1000 != 0)
+        {
+            let synthetic_key = canon_tmp.join("dispatch-parent-uid-check.key");
+            validate_key_parent_metadata(&synthetic_key, &tmp_meta, 12_345)
+                .expect("root-owned sticky system dir must remain accepted");
+            validate_key_parent_dir_on_load(&synthetic_key, 12_345)
+                .expect("root-owned sticky system dir must pass load validation");
+
+            // Also verify file-owner UID check independently of parent UID when parent is root.
+            if current_euid != 0 {
+                let key_in_tmp = tempfile::Builder::new()
+                    .prefix("dispatch-file-uid-test-")
+                    .tempfile_in(&canon_tmp)
+                    .expect("tempfile in canonical tmp");
+                std::fs::write(key_in_tmp.path(), b"0123456789abcdef0123456789abcdef")
+                    .expect("write key");
+                std::fs::set_permissions(key_in_tmp.path(), std::fs::Permissions::from_mode(0o600))
+                    .expect("chmod 0o600");
+                let foreign_euid = current_euid.wrapping_add(1).max(1);
+                let file_owner_err =
+                    read_restricted_secret_file_with_expected_euid(key_in_tmp.path(), foreign_euid)
+                        .expect_err("file owned by another UID in root-owned dir must fail closed");
+                assert!(
+                    matches!(
+                        file_owner_err,
+                        CryptoError::InvalidKeyFile { ref path, reason }
+                        if path == key_in_tmp.path()
+                            && reason == "key file must be owned by the current effective user"
+                    ),
+                    "expected file-owner InvalidKeyFile, got: {file_owner_err}"
+                );
+            }
+        }
+
+        // 3. Untrusted parent directory UID (non-root, != expected_euid) must fail closed on
+        //    validate_key_parent_metadata, validate_key_parent_dir_on_load, and
+        //    ensure_key_parent_dir without mutating parent permissions.
+        if current_euid != 0 {
+            let foreign_euid = if current_euid == u32::MAX {
+                1
+            } else {
+                current_euid + 1
+            };
+            let parent_dir = tmp.path().join("foreign-uid-parent");
+            std::fs::create_dir(&parent_dir).expect("mkdir parent_dir");
+            std::fs::set_permissions(&parent_dir, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod 0o755");
+            let key_in_parent = parent_dir.join("secrets.key");
+            let parent_meta = std::fs::symlink_metadata(&parent_dir).expect("parent meta");
+
+            let meta_err = validate_key_parent_metadata(&key_in_parent, &parent_meta, foreign_euid)
+                .expect_err("untrusted parent UID must fail metadata validation");
+            assert!(
+                matches!(
+                    meta_err,
+                    CryptoError::InvalidKeyFile { ref path, reason }
+                    if path == &key_in_parent && reason.contains("parent directory") && reason.contains("owned")
+                ),
+                "expected untrusted parent UID error, got: {meta_err}"
+            );
+
+            let load_err = validate_key_parent_dir_on_load(&key_in_parent, foreign_euid)
+                .expect_err("untrusted parent UID must fail load validation");
+            assert!(
+                matches!(
+                    load_err,
+                    CryptoError::InvalidKeyFile { ref path, reason }
+                    if path == &key_in_parent && reason.contains("parent directory") && reason.contains("owned")
+                ),
+                "expected untrusted parent UID load error, got: {load_err}"
+            );
+
+            let ensure_err = ensure_key_parent_dir(&key_in_parent, &parent_dir, foreign_euid)
+                .expect_err("untrusted parent UID must fail ensure_key_parent_dir");
+            assert!(
+                matches!(
+                    ensure_err,
+                    CryptoError::InvalidKeyFile { ref path, reason }
+                    if path == &key_in_parent && reason.contains("parent directory") && reason.contains("owned")
+                ),
+                "expected untrusted parent UID ensure error, got: {ensure_err}"
+            );
+            let mode_after = std::fs::metadata(&parent_dir)
+                .expect("metadata after rejected ensure")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode_after, 0o755,
+                "rejected untrusted-UID parent must not have permissions mutated"
+            );
+
+            // 4. Missing multi-segment parent traversing a non-root-owned intermediate symlink
+            //    must fail closed without creating subdirectories inside the symlink target.
+            let symlink_target = tmp.path().join("intermediate-target");
+            std::fs::create_dir(&symlink_target).expect("mkdir intermediate target");
+            let intermediate_link = tmp.path().join("user-intermediate-link");
+            std::os::unix::fs::symlink(&symlink_target, &intermediate_link)
+                .expect("symlink intermediate");
+            let missing_via_link = intermediate_link.join("sub-a").join("sub-b");
+            let key_via_link = missing_via_link.join("secrets.key");
+            let inter_err = ensure_key_parent_dir(&key_via_link, &missing_via_link, current_euid)
+                .expect_err("non-root-owned intermediate symlink must be rejected");
+            assert!(
+                matches!(
+                    inter_err,
+                    CryptoError::InvalidKeyFile { ref path, reason }
+                    if path == &key_via_link && reason.contains("symlink")
+                ),
+                "expected intermediate symlink rejection, got: {inter_err}"
+            );
+            assert!(
+                !symlink_target.join("sub-a").exists(),
+                "must not create missing subdirectories through a non-root-owned intermediate symlink"
+            );
+        }
     }
 }

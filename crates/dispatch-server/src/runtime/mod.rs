@@ -175,19 +175,105 @@ pub fn ensure_persistent_restricted_dir_under(
         }
     }
 
-    let final_meta = std::fs::symlink_metadata(&current)?;
-    if final_meta.file_type().is_symlink() || !final_meta.is_dir() {
+    restrict_existing_dir_fd(&current)?;
+    Ok(())
+}
+
+fn normalize_restricted_dir_path(path: &std::path::Path) -> std::path::PathBuf {
+    let normalized: std::path::PathBuf = path.components().collect();
+    if normalized.as_os_str().is_empty() {
+        std::path::PathBuf::from(".")
+    } else {
+        normalized
+    }
+}
+
+/// Opens an existing real directory without following symlinks (`O_NOFOLLOW | O_DIRECTORY`),
+/// verifies metadata on the opened descriptor (`fstat`), and tightens its mode to `0o700` via
+/// `fchmod` so validation and permission tightening operate on the exact same inode.
+///
+/// Returns `Ok(true)` when the directory existed and was restricted, `Ok(false)` when the path
+/// does not exist (`NotFound`), or `Err` when the target is a symlink, non-directory, or
+/// inaccessible.
+#[cfg(unix)]
+fn try_restrict_existing_dir_fd(path: &std::path::Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refusing to use symlinked directory `{}`", path.display()),
+            ));
+        }
+        Err(err) if err.raw_os_error() == Some(libc::ENOTDIR) => {
+            return match std::fs::symlink_metadata(path) {
+                Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("refusing to use symlinked directory `{}`", path.display()),
+                )),
+                Ok(meta) if !meta.is_dir() => Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("path `{}` exists and is not a directory", path.display()),
+                )),
+                _ => Err(err),
+            };
+        }
+        Err(err) => return Err(err),
+    };
+
+    let meta = file.metadata()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            format!("path `{}` is not a real directory", current.display()),
+            format!("path `{}` is not a real directory", path.display()),
         ));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o700))?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    Ok(true)
+}
+
+#[cfg(not(unix))]
+fn try_restrict_existing_dir_fd(path: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("refusing to use symlinked directory `{}`", path.display()),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("path `{}` exists and is not a directory", path.display()),
+                ));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
     }
-    Ok(())
+}
+
+fn restrict_existing_dir_fd(path: &std::path::Path) -> std::io::Result<()> {
+    if try_restrict_existing_dir_fd(path)? {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "directory `{}` disappeared before restricting permissions",
+                path.display()
+            ),
+        ))
+    }
 }
 
 /// Ensures a persistent directory exists as a real (non-symlink) directory with `0o700`
@@ -214,37 +300,20 @@ pub(crate) fn ensure_persistent_restricted_dir(path: &std::path::Path) -> std::i
         ));
     }
 
-    // Fast path: if the target already exists, verify the target itself is a real directory
-    // (not a symlink or file) and enforce 0o700.
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("refusing to use symlinked directory `{}`", path.display()),
-                ));
-            }
-            if !meta.is_dir() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    format!("path `{}` exists and is not a directory", path.display()),
-                ));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-            }
-            return Ok(());
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
+    // Strip trailing `/` and `.` segments so `O_NOFOLLOW` never traverses a symlinked target via
+    // `/path/link/` or `/path/link/.`.
+    let norm_path = normalize_restricted_dir_path(path);
+
+    // Fast path: if the target already exists, open with `O_NOFOLLOW | O_DIRECTORY`, verify
+    // metadata on the opened descriptor, and enforce 0o700 via `fchmod` on the exact same inode.
+    if try_restrict_existing_dir_fd(&norm_path)? {
+        return Ok(());
     }
 
     // Locate the longest existing ancestor and canonicalize it so OS symlink mounts
     // (e.g. `/tmp -> /private/tmp`) resolve cleanly, then create every missing segment
     // iteratively while rejecting any symlink or non-directory encountered along the tail.
-    let mut ancestor = path.to_path_buf();
+    let mut ancestor = norm_path;
     let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
     loop {
         match std::fs::symlink_metadata(&ancestor) {
@@ -319,18 +388,7 @@ pub(crate) fn ensure_persistent_restricted_dir(path: &std::path::Path) -> std::i
         }
     }
 
-    let final_meta = std::fs::symlink_metadata(&ancestor)?;
-    if final_meta.file_type().is_symlink() || !final_meta.is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("path `{}` is not a real directory", ancestor.display()),
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(0o700))?;
-    }
+    restrict_existing_dir_fd(&ancestor)?;
     Ok(())
 }
 
@@ -1224,5 +1282,75 @@ mod tests {
         assert_eq!(classify_kill_output(Some(2), "No such process"), None);
         assert_eq!(classify_kill_output(Some(127), "kill: not found"), None);
         assert_eq!(classify_kill_output(None, "No such process"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_persistent_restricted_dir_uses_nofollow_fchmod_and_rejects_symlinks_and_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Existing 0o755 directory is tightened to 0o700 via descriptor-based fchmod.
+        let existing = dir.path().join("existing-0755");
+        std::fs::create_dir(&existing).expect("mkdir existing");
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 0o755");
+        ensure_persistent_restricted_dir(&existing).expect("existing dir should tighten");
+        let existing_mode = std::fs::metadata(&existing)
+            .expect("metadata existing")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(existing_mode, 0o700);
+
+        // 2. Symlinked target (including trailing `/` and `/.`) fails closed with PermissionDenied
+        //    without altering target directory permissions.
+        let target = dir.path().join("symlink-target-0755");
+        std::fs::create_dir(&target).expect("mkdir target");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod target 0o755");
+        let link = dir.path().join("dir-link");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        for candidate in [
+            link.clone(),
+            std::path::PathBuf::from(format!("{}/", link.display())),
+            std::path::PathBuf::from(format!("{}/.", link.display())),
+        ] {
+            let err = ensure_persistent_restricted_dir(&candidate)
+                .expect_err("symlinked dir must be rejected");
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "expected PermissionDenied for `{}`: {err}",
+                candidate.display()
+            );
+        }
+        let target_mode = std::fs::metadata(&target)
+            .expect("metadata target")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            target_mode, 0o755,
+            "symlinked target directory must not have permissions mutated"
+        );
+
+        // 3. Regular file at target path fails closed with AlreadyExists.
+        let reg_file = dir.path().join("not-a-dir");
+        std::fs::write(&reg_file, b"hello").expect("write file");
+        let file_err =
+            ensure_persistent_restricted_dir(&reg_file).expect_err("regular file must be rejected");
+        assert_eq!(file_err.kind(), std::io::ErrorKind::AlreadyExists);
+
+        // 4. Multi-segment missing directory is created and restricted to 0o700.
+        let nested = dir.path().join("nested").join("leaf");
+        ensure_persistent_restricted_dir(&nested).expect("nested dir creation");
+        let nested_mode = std::fs::metadata(&nested)
+            .expect("metadata nested")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(nested_mode, 0o700);
     }
 }
