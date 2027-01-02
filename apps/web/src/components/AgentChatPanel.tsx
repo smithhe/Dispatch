@@ -59,6 +59,7 @@ import {
 import { formatAgentRoleLabel } from "../lib/formatRole";
 import { formatModelDisplayLabel } from "../lib/modelOptions";
 import { useGlobalChatStream } from "../lib/globalChatStream";
+import { patchQueriesData } from "../lib/queryRefresher";
 import type {
   AgentChatEventItem,
   AgentChatMessageItem,
@@ -1119,8 +1120,15 @@ export function AgentChatPanel({
           lastReadSeq: res.session.last_read_seq ?? 0,
           updatedAt: res.session.updated_at,
         });
-        queryClient.setQueryData<AgentChatSessionDetailResponse>(
-          ["chat-session-detail", pending.sessionId, pending.orgId ?? null],
+        patchQueriesData<AgentChatSessionDetailResponse>(
+          queryClient,
+          {
+            queryKey: [
+              "chat-session-detail",
+              pending.sessionId,
+              pending.orgId ?? null,
+            ],
+          },
           (prev) =>
             prev
               ? {
@@ -1130,7 +1138,8 @@ export function AgentChatPanel({
               : prev,
         );
         // Monotonically patch cached session lists even after unmount so ShellLayout's nav badge stays fresh.
-        queryClient.setQueriesData<ChatSessionListResponse>(
+        patchQueriesData<ChatSessionListResponse>(
+          queryClient,
           { queryKey: ["chat-sessions"] },
           (prev) =>
             prev

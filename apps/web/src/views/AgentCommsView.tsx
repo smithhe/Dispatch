@@ -67,6 +67,7 @@ import {
   type MentionParticipant,
 } from "../lib/mentions";
 import { formatModelDisplayLabel } from "../lib/modelOptions";
+import { patchQueriesData } from "../lib/queryRefresher";
 import type {
   AgentQuestionItem,
   CommsEventItem,
@@ -1854,8 +1855,9 @@ export function AgentCommsView({
           case "message_posted": {
             const msg = payload.message;
             if (isCommsMessageObject(msg)) {
-              queryClient.setQueryData<CommsRoomDetailResponse>(
-                ["comms-room-detail", roomId],
+              patchQueriesData<CommsRoomDetailResponse>(
+                queryClient,
+                { queryKey: ["comms-room-detail", roomId] },
                 (prev) => {
                   if (!prev) return prev;
                   if (prev.messages.some((m) => m.id === msg.id)) return prev;
@@ -1902,8 +1904,9 @@ export function AgentCommsView({
           case "question_answered": {
             const { question } = payload;
             if (isAgentQuestionItem(question)) {
-              queryClient.setQueryData<CommsRoomDetailResponse>(
-                ["comms-room-detail", roomId],
+              patchQueriesData<CommsRoomDetailResponse>(
+                queryClient,
+                { queryKey: ["comms-room-detail", roomId] },
                 (prev) =>
                   prev && {
                     ...prev,

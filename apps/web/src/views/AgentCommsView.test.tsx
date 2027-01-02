@@ -5701,6 +5701,35 @@ describe("Agent Rooms when a refresh fails", () => {
     ).toBeNull();
   });
 
+  it("goes on saying so while the stream adds to the room", async () => {
+    const { client, user, pane, emit } = await openDuringOutage();
+    emit("turn_queued", { turn_id: "cturn_2" });
+    const alert = await within(pane).findByRole("alert");
+
+    // The refetch that each event asks for does not answer, so it cannot repeat the error.
+    client.getCommsRoomDetail.mockReturnValue(new Promise(() => {}));
+    emit("message_posted", {
+      message: { ...ownerMessage, id: "cmsg_2", seq: 2, content: "Hold on." },
+    });
+    expect(await within(pane).findByText("Hold on.")).toBeVisible();
+    expect(alert).toBeInTheDocument();
+    emit("question_requested", {
+      question: makeQuestion({ source_kind: "comms", comms_room_id: room.id }),
+    });
+    expect(
+      await within(pane).findByRole("region", { name: "Pick a rollout plan" }),
+    ).toBeVisible();
+    expect(alert).toBeInTheDocument();
+
+    client.getCommsRoomDetail.mockRejectedValue(offline);
+    emit("turn_queued", { turn_id: "cturn_3" });
+    const retry = within(alert).getByRole("button", { name: "Retry" });
+    await waitFor(() => expect(retry).toBeEnabled());
+    client.getCommsRoomDetail.mockResolvedValue(detail);
+    await user.click(retry);
+    await waitFor(() => expect(within(pane).queryByRole("alert")).toBeNull());
+  });
+
   it("does not bring back a turn that the room already shows as ended", async () => {
     const { client, pane, emit } = await openDuringOutage();
     const failed: CommsRoomDetailResponse = {

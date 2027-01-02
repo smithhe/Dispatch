@@ -1,6 +1,6 @@
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { describe, expect, it, vi } from "vitest";
-import { createQueryRefresher } from "./queryRefresher";
+import { createQueryRefresher, patchQueriesData } from "./queryRefresher";
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -92,5 +92,59 @@ describe("createQueryRefresher", () => {
     loads[0]!.resolve("stale");
     await flush();
     expect(queryFn).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("patchQueriesData", () => {
+  const shout = (data: string | undefined) => data && `${data}!`;
+
+  it("keeps the error of a failed refresh until a refresh succeeds", async () => {
+    const { queryClient, loads, observer } = setup();
+    loads[0]!.resolve("first");
+    await flush();
+    void observer.refetch();
+    loads[1]!.reject(new Error("offline"));
+    await flush();
+    const failed = observer.getCurrentResult();
+    expect(failed).toMatchObject({ status: "error", data: "first" });
+
+    // Also while the next attempt is under way.
+    patchQueriesData(queryClient, { queryKey: ["agents"] }, shout);
+    void observer.refetch();
+    patchQueriesData(queryClient, { queryKey: ["agents"] }, shout);
+    await flush();
+    expect(observer.getCurrentResult()).toMatchObject({
+      status: "error",
+      error: failed.error,
+      errorUpdatedAt: failed.errorUpdatedAt,
+      dataUpdatedAt: failed.dataUpdatedAt,
+      isStale: true,
+      data: "first!!",
+    });
+
+    loads[2]!.resolve("current");
+    await flush();
+    expect(observer.getCurrentResult()).toMatchObject({
+      status: "success",
+      error: null,
+      data: "current",
+    });
+  });
+
+  it("patches what is loaded, and adds nothing to what is not", async () => {
+    const { queryClient, loads, observer } = setup();
+    patchQueriesData(queryClient, { queryKey: ["agents"] }, shout);
+    patchQueriesData(queryClient, { queryKey: ["teams"] }, () => "new");
+    expect(observer.getCurrentResult().status).toBe("pending");
+    expect(queryClient.getQueryState(["teams"])).toBeUndefined();
+
+    loads[0]!.resolve("first");
+    await flush();
+    patchQueriesData(queryClient, { queryKey: ["agents"] }, shout);
+    await flush();
+    expect(observer.getCurrentResult()).toMatchObject({
+      status: "success",
+      data: "first!",
+    });
   });
 });

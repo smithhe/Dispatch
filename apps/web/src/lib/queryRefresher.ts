@@ -1,4 +1,9 @@
-import type { Query, QueryClient, QueryKey } from "@tanstack/react-query";
+import type {
+  Query,
+  QueryClient,
+  QueryFilters,
+  QueryKey,
+} from "@tanstack/react-query";
 import { isTransientError } from "../api/client";
 
 const FAILED_READ_RETRY_MS = 20_000;
@@ -14,6 +19,26 @@ export function refetchAfterTransientError(query: {
   return status === "error" && isTransientError(error)
     ? FAILED_READ_RETRY_MS
     : false;
+}
+
+/**
+ * `setQueriesData` for news that reaches the page by itself, such as a read receipt or a stream
+ * event. `setQueriesData` also marks a query as loaded, which would hide that its last refresh
+ * failed, and end the retries of `refetchAfterTransientError`. This leaves both to a refresh.
+ */
+export function patchQueriesData<Data>(
+  queryClient: QueryClient,
+  filters: QueryFilters,
+  update: (data: Data | undefined) => Data | undefined,
+): void {
+  for (const query of queryClient.getQueryCache().findAll(filters)) {
+    if (query.state.status !== "error") {
+      queryClient.setQueryData<Data>(query.queryKey, update);
+      continue;
+    }
+    const data = update(query.state.data as Data | undefined);
+    if (data !== undefined) query.setState({ data });
+  }
 }
 
 export interface QueryRefresher {

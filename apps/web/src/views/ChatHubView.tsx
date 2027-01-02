@@ -49,7 +49,10 @@ import {
 } from "../lib/chatRuntime";
 import { formatRuntimeLabel } from "../lib/format";
 import { useGlobalChatStream } from "../lib/globalChatStream";
-import { refetchAfterTransientError } from "../lib/queryRefresher";
+import {
+  patchQueriesData,
+  refetchAfterTransientError,
+} from "../lib/queryRefresher";
 import type {
   AgentChatSessionDetailResponse,
   AgentChatSessionSummary,
@@ -808,7 +811,8 @@ export function ChatHubView({
       });
       closeRowMenu(false);
       setHubActionError(null);
-      queryClient.setQueriesData<ChatSessionListResponse>(
+      patchQueriesData<ChatSessionListResponse>(
+        queryClient,
         { queryKey: ["chat-sessions"] },
         (prev) =>
           prev
@@ -822,8 +826,9 @@ export function ChatHubView({
               }
             : prev,
       );
-      queryClient.setQueryData<AgentChatSessionDetailResponse>(
-        ["chat-session-detail", res.session.id, null],
+      patchQueriesData<AgentChatSessionDetailResponse>(
+        queryClient,
+        { queryKey: ["chat-session-detail", res.session.id, null] },
         (prev) =>
           prev
             ? {
