@@ -1,4 +1,5 @@
 import { createContext, useContext } from "react";
+import type { LiveUpdatesHealth } from "./liveUpdates";
 
 /** The three kinds of conversation in the full-page Chat workspace. */
 export type ChatWorkspaceSection = "direct" | "groups" | "rooms";
@@ -91,6 +92,7 @@ export interface ShellWorkspaceContextValue {
   orgName?: string;
   /** Last page visited outside the Chat workspace. */
   backTarget: ReturnTarget;
+  liveUpdates: LiveUpdatesHealth;
 }
 
 /** Live shell values for the Chat workspace, which hides the shell's own navigation. */
@@ -99,6 +101,7 @@ export const ShellWorkspaceContext = createContext<ShellWorkspaceContextValue>({
   commsAttentionCount: 0,
   inboxAttentionCount: 0,
   backTarget: DEFAULT_RETURN_TARGET,
+  liveUpdates: "live",
 });
 
 export function useShellWorkspace(): ShellWorkspaceContextValue {

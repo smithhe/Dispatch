@@ -111,6 +111,8 @@ export interface ChatSessionStreamOptions {
   initialRetryMs?: number;
   maxRetryMs?: number;
   maxRetries?: number;
+  /** How long the connection may stay silent before it is replaced. */
+  keepaliveTimeoutMs?: number;
   onEvent: (event: components["schemas"]["AgentChatEventItem"]) => void;
   onOpen?: () => void;
   onError?: (error: unknown) => void;
@@ -123,6 +125,8 @@ export interface GlobalChatStreamOptions {
   initialRetryMs?: number;
   maxRetryMs?: number;
   maxRetries?: number;
+  /** How long the connection may stay silent before it is replaced. */
+  keepaliveTimeoutMs?: number;
   onEvent: (event: components["schemas"]["OrgChatStreamEvent"]) => void;
   onOpen?: () => void;
   onError?: (error: unknown) => void;
@@ -141,6 +145,8 @@ export interface CommsEventsStreamOptions {
   initialRetryMs?: number;
   maxRetryMs?: number;
   maxRetries?: number;
+  /** How long the connection may stay silent before it is replaced. */
+  keepaliveTimeoutMs?: number;
   onEvent: (event: components["schemas"]["CommsStreamEvent"]) => void;
   onOpen?: () => void;
   onError?: (error: unknown) => void;
@@ -155,6 +161,42 @@ export interface ParsedSseFrame {
 
 const MAX_SSE_BUFFER_CHARS = 2 * 1024 * 1024;
 const SSE_STABLE_OPEN_RESET_MS = 5_000;
+const SSE_MAX_RETRY_MS = 30_000;
+/** Three of the keepalives the server sends every 15 seconds. */
+const SSE_KEEPALIVE_TIMEOUT_MS = 45_000;
+/** How long a refused stream may take to say why. */
+const SSE_ERROR_BODY_TIMEOUT_MS = 2_000;
+/** A device waking up fires several events. A connection this recent has answered them all. */
+const SSE_WAKE_COALESCE_MS = 5_000;
+
+/** Whether a request may succeed later as it is. Other 4xx answers are final. */
+function isTransientStatus(status: number): boolean {
+  return status < 400 || status >= 500 || status === 408 || status === 429;
+}
+
+/** Whether repeating a failed read may help: it got no answer, or not a final one. */
+export function isTransientError(error: unknown): boolean {
+  return !(error instanceof ApiError) || isTransientStatus(error.status);
+}
+
+/** The JSON body of a refusal, or `null` without one, or once `timeoutMs` or `signal` ends the wait. */
+function readErrorBody(
+  response: Response,
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<unknown> {
+  return new Promise((resolve) => {
+    const settle = (body: unknown) => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", giveUp);
+      resolve(body);
+    };
+    const giveUp = () => settle(null);
+    const timer = setTimeout(giveUp, timeoutMs);
+    signal.addEventListener("abort", giveUp, { once: true });
+    response.json().then(settle, giveUp);
+  });
+}
 
 function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -1149,12 +1191,21 @@ export function createApiClient(
     return parsed as T;
   }
 
+  /**
+   * Keeps one SSE connection alive until it is closed. Lost connections are retried with
+   * capped backoff, without limit by default. A connection that goes silent is replaced, and
+   * the browser coming back online or the tab becoming visible skips the rest of any wait.
+   *
+   * Every callback may close the stream, or set off a new connection, before it returns. So
+   * whatever runs after one first checks that it has not been replaced.
+   */
   function openSseStream<T>(config: {
     buildUrl: () => string;
     signal?: AbortSignal;
     initialRetryMs?: number;
     maxRetryMs?: number;
     maxRetries?: number;
+    keepaliveTimeoutMs?: number;
     onFrame: (payload: T, frame: ParsedSseFrame) => void;
     onOpen?: () => void;
     onError?: (error: unknown) => void;
@@ -1165,16 +1216,35 @@ export function createApiClient(
     let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let stableOpenTimer: ReturnType<typeof setTimeout> | null = null;
+    let keepaliveTimer: ReturnType<typeof setTimeout> | null = null;
+    /** Counts the connections begun and dropped, so that each can tell it has been replaced. */
+    let generation = 0;
+    let lastActivityAt = 0;
+    /**
+     * When the current connection was begun, or opened. Zero if it was begun without a network,
+     * or the network went away since.
+     */
+    let freshSince = 0;
     let retryCount = 0;
+    let isFirstAttempt = true;
 
     const initialRetryMs = Math.max(50, config.initialRetryMs ?? 1_000);
-    const maxRetryMs = Math.max(initialRetryMs, config.maxRetryMs ?? 15_000);
-    const maxRetries = config.maxRetries ?? 12;
+    const maxRetryMs = Math.max(
+      initialRetryMs,
+      config.maxRetryMs ?? SSE_MAX_RETRY_MS,
+    );
+    const maxRetries = config.maxRetries ?? Number.POSITIVE_INFINITY;
+    const keepaliveTimeoutMs =
+      config.keepaliveTimeoutMs ?? SSE_KEEPALIVE_TIMEOUT_MS;
 
-    const clearStableTimer = () => {
+    const clearConnectionTimers = () => {
       if (stableOpenTimer !== null) {
         clearTimeout(stableOpenTimer);
         stableOpenTimer = null;
+      }
+      if (keepaliveTimer !== null) {
+        clearTimeout(keepaliveTimer);
+        keepaliveTimer = null;
       }
     };
 
@@ -1184,10 +1254,10 @@ export function createApiClient(
       }
     };
 
-    const close = () => {
-      if (closed) return;
-      closed = true;
-      clearStableTimer();
+    /** Ends the current attempt or wait. The `connect` call behind it returns quietly. */
+    const dropConnection = () => {
+      generation += 1;
+      clearConnectionTimers();
       if (retryTimer !== null) {
         clearTimeout(retryTimer);
         retryTimer = null;
@@ -1199,6 +1269,48 @@ export function createApiClient(
       }
       activeController?.abort();
       activeController = null;
+    };
+
+    const reconnectNow = () => {
+      dropConnection();
+      retryCount = 0;
+      void connect();
+    };
+
+    const onOnline = () => {
+      if (
+        activeController !== null &&
+        Date.now() - freshSince < SSE_WAKE_COALESCE_MS
+      ) {
+        // Should it fail after all, the next attempt must not wait for long.
+        retryCount = 0;
+        return;
+      }
+      reconnectNow();
+    };
+
+    const onOffline = () => {
+      freshSince = 0;
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== "visible") return;
+      // Timers stand still while a device sleeps, so the clock tells more than the watchdog.
+      const isSilent = Date.now() - lastActivityAt > keepaliveTimeoutMs / 2;
+      if (activeController === null || isSilent) {
+        reconnectNow();
+      }
+    };
+
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      dropConnection();
+      if (typeof window !== "undefined") {
+        window.removeEventListener("online", onOnline);
+        window.removeEventListener("offline", onOffline);
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
       config.signal?.removeEventListener("abort", close);
       setState("closed");
     };
@@ -1208,11 +1320,19 @@ export function createApiClient(
       return { close };
     }
     config.signal?.addEventListener("abort", close, { once: true });
+    if (typeof window !== "undefined") {
+      window.addEventListener("online", onOnline);
+      window.addEventListener("offline", onOffline);
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
 
     const scheduleReconnect = (err: unknown) => {
-      clearStableTimer();
+      clearConnectionTimers();
       if (closed) return;
+      const attempt = generation;
+      const isReplaced = () => closed || generation !== attempt;
       config.onError?.(err);
+      if (isReplaced()) return;
       if (retryCount >= maxRetries) {
         setState("error");
         return;
@@ -1227,6 +1347,7 @@ export function createApiClient(
       );
       retryCount += 1;
       setState("reconnecting");
+      if (isReplaced()) return;
       retryTimer = setTimeout(() => {
         retryTimer = null;
         if (!closed) {
@@ -1235,19 +1356,44 @@ export function createApiClient(
       }, jitteredDelay);
     };
 
+    /** Restarts the watchdog, which replaces a connection that is open but dead. */
+    const noteActivity = () => {
+      lastActivityAt = Date.now();
+      if (keepaliveTimer !== null) {
+        clearTimeout(keepaliveTimer);
+      }
+      keepaliveTimer = setTimeout(() => {
+        keepaliveTimer = null;
+        dropConnection();
+        scheduleReconnect(
+          new Error(`SSE stream was silent for ${keepaliveTimeoutMs}ms.`),
+        );
+      }, keepaliveTimeoutMs);
+    };
+
     const connect = async () => {
       if (closed) return;
+      generation += 1;
+      const attempt = generation;
+      const isStale = () => closed || generation !== attempt;
       const controller = new AbortController();
       activeController = controller;
-      setState(retryCount === 0 ? "connecting" : "reconnecting");
+      freshSince = globalThis.navigator?.onLine === false ? 0 : Date.now();
+      noteActivity();
+      const state = isFirstAttempt ? "connecting" : "reconnecting";
+      isFirstAttempt = false;
+      setState(state);
 
       try {
+        if (isStale()) {
+          return;
+        }
         // Keep headers strictly within the backend CORS allowlist (Accept + optional Authorization).
         const headers = new Headers({
           Accept: "text/event-stream",
         });
         const bearer = await resolveOptionalToken(options.getBearerToken);
-        if (closed || controller.signal.aborted) {
+        if (isStale()) {
           return;
         }
         if (bearer !== undefined) {
@@ -1270,18 +1416,21 @@ export function createApiClient(
           signal: controller.signal,
         });
 
-        if (closed || controller.signal.aborted) {
+        if (isStale()) {
           return;
         }
 
         if (!response.ok) {
-          let parsedError: unknown = null;
-          try {
-            parsedError = await response.json();
-          } catch {
-            // Non-JSON error body
-          }
-          if (closed || controller.signal.aborted) {
+          // The status alone decides what happens next. Its body only explains it, so neither
+          // the watchdog nor a body that never ends may turn a final answer into a retry.
+          const isFinal = !isTransientStatus(response.status);
+          clearConnectionTimers();
+          const parsedError = await readErrorBody(
+            response,
+            SSE_ERROR_BODY_TIMEOUT_MS,
+            controller.signal,
+          );
+          if (isStale()) {
             return;
           }
           const apiErr = isErrorResponse(parsedError)
@@ -1295,18 +1444,14 @@ export function createApiClient(
                 "http_error",
                 `Stream request to ${url} failed with HTTP ${response.status}.`,
               );
-          // Do not spin-retry deterministic 4xx client/auth errors (except 408/429).
-          if (
-            response.status >= 400 &&
-            response.status < 500 &&
-            response.status !== 408 &&
-            response.status !== 429
-          ) {
-            config.onError?.(apiErr);
-            setState("error");
+          if (!isFinal) {
+            scheduleReconnect(apiErr);
             return;
           }
-          scheduleReconnect(apiErr);
+          config.onError?.(apiErr);
+          if (!isStale()) {
+            setState("error");
+          }
           return;
         }
 
@@ -1323,34 +1468,47 @@ export function createApiClient(
         }
 
         // Only reset retry backoff after a valid event frame arrives or the stream stays open >= 5s.
-        clearStableTimer();
+        freshSince = Date.now();
+        noteActivity();
         stableOpenTimer = setTimeout(() => {
           stableOpenTimer = null;
-          if (!closed) {
-            retryCount = 0;
-          }
+          retryCount = 0;
         }, SSE_STABLE_OPEN_RESET_MS);
 
         setState("open");
+        if (isStale()) {
+          return;
+        }
         config.onOpen?.();
+        if (isStale()) {
+          return;
+        }
 
         const parser = createSseParser((frame) => {
-          if (closed || !frame.data) return;
+          if (isStale() || !frame.data) return;
+          let payload: unknown;
           try {
-            const payload: unknown = JSON.parse(frame.data);
-            if (!isPlainJsonObject(payload)) {
-              return;
-            }
-            retryCount = 0;
-            config.onFrame(payload as T, frame);
+            payload = JSON.parse(frame.data);
           } catch {
             // Ignore malformed SSE JSON frames rather than tearing down the stream.
+            return;
+          }
+          if (!isPlainJsonObject(payload)) {
+            return;
+          }
+          retryCount = 0;
+          try {
+            config.onFrame(payload as T, frame);
+          } catch (err) {
+            // A bug in the handler says nothing about the stream: report it and read on.
+            console.error("Stream event handler failed.", err);
+            config.onError?.(err);
           }
         });
 
         if (!response.body) {
           const text = await response.text();
-          if (!closed) {
+          if (!isStale()) {
             parser.push(text);
             parser.flush();
           }
@@ -1359,14 +1517,13 @@ export function createApiClient(
           activeReader = reader;
           const decoder = new TextDecoder();
           try {
-            while (!closed) {
+            while (!isStale()) {
               const { done, value } = await reader.read();
-              if (done) break;
-              if (value) {
-                parser.push(decoder.decode(value, { stream: true }));
-              }
+              if (done || isStale()) break;
+              noteActivity();
+              parser.push(decoder.decode(value, { stream: true }));
             }
-            if (!closed) {
+            if (!isStale()) {
               parser.push(decoder.decode());
               parser.flush();
             }
@@ -1382,18 +1539,21 @@ export function createApiClient(
           }
         }
 
-        if (!closed && !controller.signal.aborted) {
+        if (!isStale()) {
           scheduleReconnect(new Error("SSE stream closed by server."));
         }
       } catch (err) {
-        if (closed || isAbortError(err, controller.signal)) {
+        if (isStale()) {
           return;
         }
         scheduleReconnect(err);
       } finally {
-        clearStableTimer();
+        // Releases a response that was never read to its end.
+        controller.abort();
+        // A replaced connection must leave its successor's timers alone.
         if (activeController === controller) {
           activeController = null;
+          clearConnectionTimers();
         }
       }
     };
@@ -2481,6 +2641,7 @@ export function createApiClient(
         initialRetryMs: streamOpts.initialRetryMs,
         maxRetryMs: streamOpts.maxRetryMs,
         maxRetries: streamOpts.maxRetries,
+        keepaliveTimeoutMs: streamOpts.keepaliveTimeoutMs,
         onOpen: streamOpts.onOpen,
         onError: streamOpts.onError,
         onStateChange: streamOpts.onStateChange,
@@ -2512,6 +2673,7 @@ export function createApiClient(
         initialRetryMs: streamOpts.initialRetryMs,
         maxRetryMs: streamOpts.maxRetryMs,
         maxRetries: streamOpts.maxRetries,
+        keepaliveTimeoutMs: streamOpts.keepaliveTimeoutMs,
         onOpen: streamOpts.onOpen,
         onError: streamOpts.onError,
         onStateChange: streamOpts.onStateChange,
@@ -2711,6 +2873,7 @@ export function createApiClient(
         initialRetryMs: streamOpts.initialRetryMs,
         maxRetryMs: streamOpts.maxRetryMs,
         maxRetries: streamOpts.maxRetries,
+        keepaliveTimeoutMs: streamOpts.keepaliveTimeoutMs,
         onOpen: streamOpts.onOpen,
         onError: streamOpts.onError,
         onStateChange: streamOpts.onStateChange,

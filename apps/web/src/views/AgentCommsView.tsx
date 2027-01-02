@@ -20,7 +20,7 @@ import {
   type SlashPaletteEntry,
 } from "../components/ChatComposer";
 import { CopyErrorButton } from "../components/CopyErrorButton";
-import { ErrorBanner } from "../components/ErrorBanner";
+import { ErrorBanner, StaleDataBanner } from "../components/ErrorBanner";
 import { InlineQuestionCard } from "../components/InlineQuestionCard";
 import { ModalLayer } from "../components/ModalLayer";
 import { SafeMarkdown } from "../components/SafeMarkdown";
@@ -67,6 +67,7 @@ import {
   type MentionParticipant,
 } from "../lib/mentions";
 import { formatModelDisplayLabel } from "../lib/modelOptions";
+import { patchQueriesData } from "../lib/queryRefresher";
 import type {
   AgentQuestionItem,
   CommsEventItem,
@@ -101,6 +102,15 @@ const SCROLL_KEYS: ReadonlySet<string> = new Set([
 
 type NoticeTurnStatus = "failed" | "interrupted" | "cancelled";
 type NoticeJumpKind = NoticeTurnStatus | "approval" | "question";
+type EndedTurnStatus = NoticeTurnStatus | "completed";
+
+/** How a turn ended, by the event that says so. */
+const TURN_END_EVENTS: Record<string, EndedTurnStatus | undefined> = {
+  turn_completed: "completed",
+  turn_failed: "failed",
+  turn_interrupted: "interrupted",
+  turn_cancelled: "cancelled",
+};
 
 const TURN_NOTICES: Record<
   NoticeTurnStatus,
@@ -171,6 +181,8 @@ interface LiveCommsTurnOverlay {
   streamingText: string;
   toolCalls: LiveCommsToolCall[];
   startedAt: string;
+  /** Set when the turn is over, but the loaded room does not show it yet. */
+  endedAs?: EndedTurnStatus;
 }
 
 /** Turns the server adds when an owner continues a room that hit its limit. */
@@ -1035,8 +1047,10 @@ function foldTurnOverlay(
     merged[0]?.created_at ??
     "";
   let toolCalls: LiveCommsToolCall[] = [];
+  let endedAs: EndedTurnStatus | undefined;
 
   for (const ev of merged) {
+    endedAs = TURN_END_EVENTS[ev.event_type] ?? endedAs;
     const payload = asRecord(ev.payload_json);
     const payloadAgentId = asString(payload.target_agent_id);
     if (!targetAgentId && payloadAgentId) {
@@ -1129,6 +1143,7 @@ function foldTurnOverlay(
     streamingText,
     toolCalls,
     startedAt,
+    endedAs,
   };
 }
 
@@ -1166,7 +1181,7 @@ export function AgentCommsView({
     Record<string, Record<string, CommsStreamEvent[]>>
   >({});
 
-  // Kept apart from turn events, which are dropped as soon as their turn ends.
+  // Kept apart from turn events, which are dropped once their turn has ended.
   const [liveApprovalEventsByRoom, setLiveApprovalEventsByRoom] = useState<
     Record<string, CommsStreamEvent[]>
   >({});
@@ -1351,12 +1366,11 @@ export function AgentCommsView({
   }, [roomsQuery.data]);
 
   function upsertRoomInListCache(updatedRoom: CommsRoomSummary) {
-    queryClient.setQueryData<CommsRoomListResponse>(
-      ["comms-rooms", "all-buckets"],
+    patchQueriesData<CommsRoomListResponse>(
+      queryClient,
+      { queryKey: ["comms-rooms", "all-buckets"] },
       (prev) => {
-        if (!prev) {
-          return { org_id: updatedRoom.org_id, rooms: [updatedRoom] };
-        }
+        if (!prev) return prev;
         const exists = prev.rooms.some((r) => r.id === updatedRoom.id);
         return {
           ...prev,
@@ -1527,7 +1541,8 @@ export function AgentCommsView({
     lastJumpedNoticeRef.current = {};
   }, [effectiveRoomId]);
 
-  // Prune any buffered SSE live turn events once detail confirms those turns reached a terminal status
+  // Prune any buffered SSE live turn events once detail confirms those turns reached a terminal
+  // status. `dataUpdatedAt` covers refetches that only repeat what was already known.
   useEffect(() => {
     const loaded = detailQuery.data;
     if (!loaded) return;
@@ -1557,7 +1572,7 @@ export function AgentCommsView({
       if (!changed) return prev;
       return { ...prev, [roomId]: nextRoomTurns };
     });
-  }, [detailQuery.data]);
+  }, [detailQuery.data, detailQuery.dataUpdatedAt]);
 
   // Drop approval state the persisted room now reflects. `dataUpdatedAt` covers refetches
   // that return unchanged data after a live event was buffered.
@@ -1725,6 +1740,33 @@ export function AgentCommsView({
       });
     };
 
+    /**
+     * What a turn streamed is all there is of it until the room is refetched, which may keep
+     * failing. So it stays on screen, marked as ended, until the room shows how the turn ended.
+     */
+    const endLiveTurn = (
+      roomId: string,
+      turnId: string,
+      event: CommsStreamEvent,
+    ) => {
+      markTurnTerminal(roomId, turnId);
+      if (roomId !== selectedRoomIdRef.current) {
+        // Refetched when it is opened, so nothing would prune its turns until then.
+        clearLiveTurn(roomId, turnId);
+        return;
+      }
+      setLiveTurnEventsByRoom((prev) => {
+        const roomTurns = prev[roomId] ?? {};
+        const events = roomTurns[turnId];
+        // The reply of a completed turn has already taken the place of what it streamed.
+        if (!events && event.event_type === "turn_completed") return prev;
+        return {
+          ...prev,
+          [roomId]: { ...roomTurns, [turnId]: [...(events ?? []), event] },
+        };
+      });
+    };
+
     const listener: Required<CommsStreamListener> = {
       onStateChange: (state) => {
         if (state === "reconnecting" || state === "error") {
@@ -1812,8 +1854,9 @@ export function AgentCommsView({
           case "message_posted": {
             const msg = payload.message;
             if (isCommsMessageObject(msg)) {
-              queryClient.setQueryData<CommsRoomDetailResponse>(
-                ["comms-room-detail", roomId],
+              patchQueriesData<CommsRoomDetailResponse>(
+                queryClient,
+                { queryKey: ["comms-room-detail", roomId] },
                 (prev) => {
                   if (!prev) return prev;
                   if (prev.messages.some((m) => m.id === msg.id)) return prev;
@@ -1840,8 +1883,7 @@ export function AgentCommsView({
           case "turn_interrupted":
           case "turn_cancelled": {
             if (turnId) {
-              markTurnTerminal(roomId, turnId);
-              clearLiveTurn(roomId, turnId);
+              endLiveTurn(roomId, turnId, event);
             }
             scheduleRoomsRefresh();
             void queryClient.invalidateQueries({
@@ -1861,8 +1903,9 @@ export function AgentCommsView({
           case "question_answered": {
             const { question } = payload;
             if (isAgentQuestionItem(question)) {
-              queryClient.setQueryData<CommsRoomDetailResponse>(
-                ["comms-room-detail", roomId],
+              patchQueriesData<CommsRoomDetailResponse>(
+                queryClient,
+                { queryKey: ["comms-room-detail", roomId] },
                 (prev) =>
                   prev && {
                     ...prev,
@@ -1970,6 +2013,14 @@ export function AgentCommsView({
         ["comms-room-detail", created.room.id],
         created,
       );
+      // Starts a list that has not loaded with the new room. One that has is only patched.
+      queryClient.setQueryData<CommsRoomListResponse>(
+        ["comms-rooms", "all-buckets"],
+        (prev) =>
+          prev
+            ? undefined
+            : { org_id: created.room.org_id, rooms: [created.room] },
+      );
       upsertRoomInListCache(created.room);
       syncUrlSearch({ room: created.room.id, status: "all" });
       void queryClient.invalidateQueries({ queryKey: ["comms-rooms"] });
@@ -2037,8 +2088,9 @@ export function AgentCommsView({
     onSuccess: (res, vars) => {
       clearRoomDraft(vars.roomId);
       upsertRoomInListCache(res.room);
-      queryClient.setQueryData<CommsRoomDetailResponse>(
-        ["comms-room-detail", vars.roomId],
+      patchQueriesData<CommsRoomDetailResponse>(
+        queryClient,
+        { queryKey: ["comms-room-detail", vars.roomId] },
         (prev) => {
           if (!prev) return prev;
           const nextMsgs = prev.messages.some((m) => m.id === res.message.id)
@@ -2333,7 +2385,8 @@ export function AgentCommsView({
       }
     }
     for (const turnId of Object.keys(liveMap)) {
-      if (!endedTurnIds.has(turnId)) turnIds.add(turnId);
+      const status = turnsById.get(turnId)?.status;
+      if (!status || !isTerminalTurnStatus(status)) turnIds.add(turnId);
     }
 
     const eventsByTurnId = new Map<string, CommsEventItem[]>();
@@ -2347,15 +2400,19 @@ export function AgentCommsView({
 
     const overlays: LiveCommsTurnOverlay[] = [];
     for (const turnId of turnIds) {
-      overlays.push(
-        foldTurnOverlay(
-          effectiveRoomId,
-          turnId,
-          turnsById.get(turnId),
-          eventsByTurnId.get(turnId) ?? [],
-          liveMap[turnId] ?? [],
-        ),
+      const overlay = foldTurnOverlay(
+        effectiveRoomId,
+        turnId,
+        turnsById.get(turnId),
+        eventsByTurnId.get(turnId) ?? [],
+        liveMap[turnId] ?? [],
       );
+      // All that is worth keeping of a turn that is over is what it said, and not even that
+      // once its reply is posted, should anything still trickle in.
+      const isKept = overlay.endedAs
+        ? overlay.streamingText !== ""
+        : !endedTurnIds.has(turnId);
+      if (isKept) overlays.push(overlay);
     }
     return overlays;
   }, [detail, effectiveRoomId, endedTurnIds, liveTurnEventsByRoom]);
@@ -2428,9 +2485,11 @@ export function AgentCommsView({
     () => (detail?.room.id === effectiveRoomId ? (detail.questions ?? []) : []),
     [detail, effectiveRoomId],
   );
-  // Cards of a turn still on screen as a live overlay are shown inside it instead.
+  // Cards of a turn still running in a live overlay are shown inside it instead.
   const transcriptTimeline = useMemo(() => {
-    const liveTurnIds = new Set(activeLiveTurns.map((t) => t.turnId));
+    const liveTurnIds = new Set(
+      activeLiveTurns.filter((t) => !t.endedAs).map((t) => t.turnId),
+    );
     return buildTranscriptTimeline(
       detail?.messages ?? [],
       terminalNoticeTurns,
@@ -3228,7 +3287,9 @@ export function AgentCommsView({
     const isClosed = room.status === "closed";
     const hasLiveTurn =
       room.active_turn_count > 0 ||
-      Object.keys(liveTurnEventsByRoom[room.id] ?? {}).length > 0;
+      Object.values(liveTurnEventsByRoom[room.id] ?? {}).some(
+        (events) => !events.some((e) => e.event_type in TURN_END_EVENTS),
+      );
     const participantLabel =
       room.participants.length > 0
         ? room.participants.map((p) => p.agent_name).join(", ")
@@ -3395,9 +3456,13 @@ export function AgentCommsView({
           </div>
 
           <div className="chat-hub-list" aria-label="Agent rooms list">
+            <StaleDataBanner
+              query={roomsQuery}
+              message="Unable to refresh rooms"
+            />
             {roomsQuery.isLoading ? (
               <div className="agent-chat-rail-empty">Loading rooms...</div>
-            ) : roomsQuery.isError ? (
+            ) : roomsQuery.isError && !roomsQuery.data ? (
               <div className="agent-chat-rail-empty" role="alert">
                 {roomsQuery.error instanceof ApiError
                   ? roomsQuery.error.message
@@ -4102,26 +4167,32 @@ export function AgentCommsView({
                     })
                   )}
 
-                  {/* Live Streaming Turns */}
+                  {/* Live Streaming Turns, and ended ones until the room shows how they ended */}
                   {activeLiveTurns.map((turn) => {
                     const participant = participantsById.get(turn.targetAgentId);
                     const displayName =
                       participant?.agent_name ?? turn.targetAgentName;
-                    const turnApprovals = approvalCards.filter(
-                      (card) => card.turnId === turn.turnId,
-                    );
+                    const { endedAs } = turn;
+                    const turnApprovals = endedAs
+                      ? []
+                      : approvalCards.filter(
+                          (card) => card.turnId === turn.turnId,
+                        );
+                    const toolCalls = endedAs
+                      ? turn.toolCalls.filter((t) => t.status !== "running")
+                      : turn.toolCalls;
                     const isAwaitingApproval = turnApprovals.some(
                       (card) => card.status === "pending",
                     );
                     return (
                       <article
                         key={`live-${turn.turnId}`}
-                        className={`comms-msg-card is-agent is-streaming${speakerClass(turn.targetAgentId)}`}
-                        aria-label={`Live response from ${displayName}`}
+                        className={`comms-msg-card is-agent${endedAs ? "" : " is-streaming"}${speakerClass(turn.targetAgentId)}`}
+                        aria-label={`${endedAs ? "Ended" : "Live"} response from ${displayName}`}
                       >
                         <div className="comms-msg-head">
                           <div className="comms-msg-sender">
-                            {isAwaitingApproval ? null : (
+                            {isAwaitingApproval || endedAs ? null : (
                               <span
                                 className="chat-hub-row-spinner"
                                 aria-hidden="true"
@@ -4162,7 +4233,19 @@ export function AgentCommsView({
                                 </span>
                               </>
                             ) : null}
-                            {isAwaitingApproval ? (
+                            {endedAs ? (
+                              <span
+                                className={
+                                  endedAs === "completed"
+                                    ? "pill"
+                                    : TURN_NOTICES[endedAs].pillClass
+                                }
+                              >
+                                {endedAs === "completed"
+                                  ? "Completed"
+                                  : TURN_NOTICES[endedAs].label}
+                              </span>
+                            ) : isAwaitingApproval ? (
                               <span className="pill pill-blocked">
                                 Awaiting Approval
                               </span>
@@ -4174,12 +4257,12 @@ export function AgentCommsView({
                           </div>
                         </div>
 
-                        {turn.toolCalls.length > 0 ? (
+                        {toolCalls.length > 0 ? (
                           <div
                             className="comms-tool-cards"
                             aria-label="Live tool activity"
                           >
-                            {turn.toolCalls.map((tool) => (
+                            {toolCalls.map((tool) => (
                               <div
                                 key={tool.callId}
                                 className={`comms-tool-card is-${tool.status}`}
@@ -4206,7 +4289,7 @@ export function AgentCommsView({
                           {turn.streamingText ? (
                             <SafeMarkdown
                               content={turn.streamingText}
-                              isStreaming
+                              isStreaming={!endedAs}
                             />
                           ) : (
                             <p className="comms-streaming-placeholder">
@@ -4242,6 +4325,12 @@ export function AgentCommsView({
 
               {/* Pinned as one block, so the composer can never cover the banner's buttons */}
               <div className="comms-bottom-dock">
+                <StaleDataBanner
+                  query={detailQuery}
+                  message="Unable to refresh this room"
+                  className="comms-action-error"
+                  roomId={activeRoom.id}
+                />
                 {activeActionError ? (
                   <ErrorBanner
                     className="comms-action-error"

@@ -1,7 +1,9 @@
 import {
   Children,
+  createContext,
   isValidElement,
   memo,
+  useContext,
   useEffect,
   useRef,
   useState,
@@ -16,6 +18,9 @@ import {
 } from "./SandboxedHtmlPreview";
 
 const REMARK_PLUGINS = [remarkGfm];
+
+/** True inside a link, which must not contain another one. */
+const InsideLinkContext = createContext(false);
 
 /**
  * Strictly validates that a link or image destination uses `https:` or `http:`
@@ -109,6 +114,29 @@ function FencedCodeBlock({ language, code }: CodeBlockProps) {
   );
 }
 
+/**
+ * Stands in for an image, which is never loaded: agents write this markdown, and requesting
+ * an address of their choosing would send whatever it contains to its host unasked.
+ */
+function ImageLink({ src, alt }: { src: string; alt?: string }) {
+  const isInsideLink = useContext(InsideLinkContext);
+  const label = alt?.trim() || "Image";
+  // A click follows the link around the image, so naming the image's host would mislead.
+  return isInsideLink ? (
+    <span className="md-image-link">{label}</span>
+  ) : (
+    <a
+      href={src}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="md-link md-image-link"
+      title="Images are not loaded automatically. Opens in a new tab."
+    >
+      {label} <span className="md-image-host">({new URL(src).host})</span>
+    </a>
+  );
+}
+
 function extractTextFromChildren(children: ReactNode): string {
   if (typeof children === "string") return children;
   if (typeof children === "number") return String(children);
@@ -194,7 +222,9 @@ const MARKDOWN_COMPONENTS: Components = {
         rel="noopener noreferrer"
         className="md-link"
       >
-        {children}
+        <InsideLinkContext.Provider value={true}>
+          {children}
+        </InsideLinkContext.Provider>
       </a>
     );
   },
@@ -205,15 +235,7 @@ const MARKDOWN_COMPONENTS: Components = {
         <span className="md-blocked-link">{alt || "[blocked image]"}</span>
       );
     }
-    return (
-      <img
-        src={safeSrc}
-        alt={alt ?? ""}
-        loading="lazy"
-        referrerPolicy="no-referrer"
-        className="md-image"
-      />
-    );
+    return <ImageLink src={safeSrc} alt={alt} />;
   },
   code: ({ children }) => <code className="md-inline-code">{children}</code>,
   pre: ({ children }) => {
@@ -251,8 +273,9 @@ export interface SafeMarkdownProps {
 /**
  * XSS-safe GitHub Flavored Markdown renderer built on `react-markdown` + `remark-gfm`
  * (pure React elements, no raw HTML parsing, no `rehype-raw`).
- * Strictly validates all URLs to `http://` / `https://` without credentials and
- * renders HTML/SVG visual blocks in an opaque-origin sandboxed iframe.
+ * Strictly validates all URLs to `http://` / `https://` without credentials, links to
+ * images instead of loading them, and renders HTML/SVG visual blocks in an opaque-origin
+ * sandboxed iframe.
  */
 export const SafeMarkdown = memo(function SafeMarkdown({
   content,

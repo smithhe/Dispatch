@@ -81,7 +81,7 @@ jobs:
           REQUIRE_POSTGRES_TESTS: "1"
         run: |
           cargo test -p dispatch-server --test postgres_integration --locked
-          cargo test -p dispatch-server --test runtime_adapters_integration --test behavioral_contracts_integration --locked postgres
+          cargo test -p dispatch-server --test runtime_adapters_integration --test behavioral_contracts_integration --test owner_storage_parity_integration --locked postgres
 
   web:
     name: Web (typecheck, build)
