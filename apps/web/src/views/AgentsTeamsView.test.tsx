@@ -777,6 +777,31 @@ describe("agent settings", () => {
     });
   });
 
+  it("drops the host change hint when a background refresh already moved the agent there", async () => {
+    const workspace = createFakeWorkspace({
+      hosts: [
+        makeHost(),
+        makeHost({ id: "host_lab", name: "Lab", kind: "remote" }),
+      ],
+    });
+    const { user, dialog } = await openSettings(workspace);
+    await dialog.findByRole("option", { name: /^Lab/ });
+    const hostPicker = dialog.getByRole("combobox", { name: "Assigned Host" });
+    const hint = /^Listed models reflect .* until you save the host change\.$/;
+
+    await user.selectOptions(hostPicker, "host_lab");
+    expect(dialog.getByText(hint)).toBeVisible();
+
+    await changeElsewhere(workspace, user, {
+      status: "disabled",
+      host_id: "host_lab",
+      host_name: "Lab",
+    });
+
+    expect(hostPicker).toHaveValue("host_lab");
+    expect(dialog.queryByText(hint)).not.toBeInTheDocument();
+  });
+
   it("closes without a request when nothing was changed", async () => {
     const workspace = createFakeWorkspace({
       agents: [makeAgent({ chat_autonomy_mode: "auto_approve" })],

@@ -773,7 +773,8 @@ export function AgentsTeamsView({
                 const pendingHostChange =
                   !agent.active_execution &&
                   !pendingRuntimeChange &&
-                  draftHostId !== opened.hostId;
+                  draftHostId !== opened.hostId &&
+                  draftHostId !== (agent.host_id ?? LOCAL_HOST_ID);
                 const allowlistActive = Boolean(
                   agentModelsQuery.data?.allowlist_active,
                 );

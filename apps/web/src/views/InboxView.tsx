@@ -417,7 +417,7 @@ export function InboxView({
     deepLinkUndecided &&
     !deepLinkPresent &&
     selectedCardId === initialCardId &&
-    !inboxQuery.isError;
+    (!inboxQuery.isError || inboxQuery.isFetching);
 
   // A link to an already-resolved card opens under All. This is decided once per
   // link, from fresh Pending and (if needed) All lists requested after the link

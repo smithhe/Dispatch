@@ -455,6 +455,86 @@ describe("InboxView links opened over a cached Pending list", () => {
     ]);
   });
 
+  it("refetches a cached All list that is still fresh before deciding on a link", async () => {
+    const otherCard = makeCard("other");
+    const { client } = renderInbox(
+      [otherCard, resolvedCard],
+      "/inbox?card=old",
+      undefined,
+      undefined,
+      { cards: [otherCard] },
+    );
+    const allGate = makeGate();
+    const list = client.listInbox.getMockImplementation()!;
+    client.listInbox.mockImplementation(async (params, signal) => {
+      if (params?.status === "all") {
+        await allGate.opened;
+      }
+      return list(params, signal);
+    });
+
+    await waitFor(() =>
+      expect(client.listInbox.mock.calls.map(([p]) => p?.status)).toEqual([
+        "pending",
+        "all",
+      ]),
+    );
+    expect(tab(/^All/)).toHaveAttribute("aria-selected", "true");
+    expect(
+      screen.getByText("Loading Decision Inbox cards..."),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
+
+    allGate.open();
+    await viewer("old");
+    expect(screen.getByLabelText("Resolution summary")).toBeInTheDocument();
+    expect(client.listInbox).toHaveBeenCalledTimes(2);
+  });
+
+  it("opens a resolved card once a cached All list that failed before recovers", async () => {
+    const otherCard = makeCard("other");
+    const { user, client, history } = renderInbox(
+      [otherCard, resolvedCard],
+      "/inbox",
+      undefined,
+      undefined,
+      { cards: [otherCard], updatedAt: 0 },
+    );
+    const allGate = makeGate();
+    const list = client.listInbox.getMockImplementation()!;
+    let allRequests = 0;
+    client.listInbox.mockImplementation(async (params, signal) => {
+      if (params?.status === "all") {
+        allRequests += 1;
+        if (allRequests === 1) throw new Error("offline");
+        await allGate.opened;
+      }
+      return list(params, signal);
+    });
+    const refreshFailed = /^Unable to refresh Decision Inbox/;
+
+    await viewer("other");
+    await user.click(tab(/^All/));
+    expect(await screen.findByText(refreshFailed)).toBeInTheDocument();
+    await user.click(tab(/^Pending/));
+    await viewer("other");
+
+    act(() => history.push("/inbox?card=old"));
+    await waitFor(() => expect(allRequests).toBe(2));
+    // The earlier failure still shows while the list is requested again.
+    expect(screen.getByText(refreshFailed)).toBeInTheDocument();
+    expect(
+      screen.getByText("Loading Decision Inbox cards..."),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
+
+    allGate.open();
+    await viewer("old");
+    expect(screen.getByLabelText("Resolution summary")).toBeInTheDocument();
+    expect(screen.queryByText(refreshFailed)).toBeNull();
+    expect(allRequests).toBe(2);
+  });
+
   it("falls back cleanly under All when a deep-linked card does not exist", async () => {
     const otherCard = makeCard("other");
     const { client } = renderInbox(
