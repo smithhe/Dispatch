@@ -44,6 +44,7 @@ import type {
   CommsRoomDetailResponse,
   CommsRoomSummary,
   CommsStreamEvent,
+  CommsTurnItem,
   DashboardResponse,
   InboxCardItem,
   OrgChatStreamEvent,
@@ -5515,30 +5516,43 @@ describe("createCommsStreamHub", () => {
 });
 
 describe("Agent Rooms when a refresh fails", () => {
-  it("keeps the room list and the open transcript, each with its own Retry", async () => {
-    const room = makeCommsRoom({ title: "Release sync" });
-    const detail: CommsRoomDetailResponse = {
-      room,
-      participants: [],
-      messages: [
-        {
-          id: "cmsg_1",
-          room_id: room.id,
-          seq: 1,
-          sender_kind: "owner",
-          sender_name: "Owner",
-          content: "Ship on Monday.",
-          mentioned_agent_ids: [],
-          created_at: NOW,
-        },
-      ],
-      turns: [],
-      events: [],
-    };
-    const { client, commsStream } = createFakeWorkspace(
+  const room = makeCommsRoom({ title: "Release sync" });
+  const ownerMessage: CommsMessageItem = {
+    id: "cmsg_1",
+    room_id: room.id,
+    seq: 1,
+    sender_kind: "owner",
+    sender_name: "Owner",
+    content: "Ship on Monday.",
+    mentioned_agent_ids: [],
+    created_at: NOW,
+  };
+  const turn: CommsTurnItem = {
+    id: "cturn_1",
+    room_id: room.id,
+    triggered_by_message_id: ownerMessage.id,
+    target_agent_id: "agent_1",
+    target_agent_name: "Ada",
+    status: "running",
+    created_at: NOW,
+    started_at: NOW,
+  };
+  const detail: CommsRoomDetailResponse = {
+    room,
+    participants: [],
+    messages: [ownerMessage],
+    turns: [turn],
+    events: [],
+  };
+  const offline = apiError(503, "The store is offline.");
+
+  /** Opens the room while Ada's turn streams into it, and then takes the store offline. */
+  async function openDuringOutage() {
+    const workspace = createFakeWorkspace(
       { commsRooms: [room] },
       { getCommsRoomDetail: async () => detail },
     );
+    const { client, commsStream } = workspace;
     const { user } = renderApp(`/comms?room=${room.id}`, client);
     const list = await screen.findByLabelText("Agent rooms list");
     const pane = screen.getByRole("region", {
@@ -5548,13 +5562,31 @@ describe("Agent Rooms when a refresh fails", () => {
     await within(pane).findByText("Ship on Monday.");
     await waitFor(() => expect(commsStream.openCount()).toBe(1));
 
+    let seq = 1;
+    const emit = (event_type: string, payload_json: object = {}) =>
+      commsStream.emit(
+        makeCommsEvent({
+          event_type,
+          room_id: room.id,
+          turn_id: turn.id,
+          seq: (seq += 1),
+          payload_json: { turn_id: turn.id, ...payload_json },
+        }),
+      );
+    emit("delta_text", { delta: "Tagging the " });
+    emit("delta_text", { delta: "release now" });
+    expect(within(pane).getByText("Tagging the release now")).toBeVisible();
+
     const listRooms = client.listCommsRooms.getMockImplementation()!;
-    const offline = apiError(503, "The store is offline.");
     client.listCommsRooms.mockRejectedValue(offline);
     client.getCommsRoomDetail.mockRejectedValue(offline);
-    commsStream.emit(
-      makeCommsEvent({ event_type: "turn_queued", room_id: room.id, seq: 2 }),
-    );
+    return { client, user, list, pane, emit, listRooms };
+  }
+
+  it("keeps the room list and the open transcript, each with its own Retry", async () => {
+    const { client, user, list, pane, emit, listRooms } =
+      await openDuringOutage();
+    emit("turn_queued", { turn_id: "cturn_2" });
     const listAlert = await within(list).findByRole("alert");
     const paneAlert = await within(pane).findByRole("alert");
     expect(listAlert).toHaveTextContent(
@@ -5565,6 +5597,13 @@ describe("Agent Rooms when a refresh fails", () => {
     );
     expect(within(list).getByText("Release sync")).toBeInTheDocument();
     expect(within(pane).getByText("Ship on Monday.")).toBeInTheDocument();
+    const live = within(pane).getByRole("article", {
+      name: "Live response from Ada",
+    });
+    expect(live).toHaveTextContent("Tagging the release now");
+    // The stream goes on under the banner.
+    emit("delta_text", { delta: ", both regions" });
+    expect(live).toHaveTextContent("Tagging the release now, both regions");
 
     client.listCommsRooms.mockImplementation(listRooms);
     client.getCommsRoomDetail.mockResolvedValue(detail);
@@ -5577,5 +5616,116 @@ describe("Agent Rooms when a refresh fails", () => {
         expect(within(region).queryByRole("alert")).toBeNull(),
       );
     }
+  });
+
+  it.each([
+    ["turn_failed", "failed", "Failed"],
+    ["turn_interrupted", "interrupted", "Interrupted"],
+    ["turn_cancelled", "cancelled", "Cancelled"],
+  ] as const)(
+    "keeps what a turn streamed after a %s, until the room shows how it ended",
+    async (eventType, status, label) => {
+      const { client, user, list, pane, emit } = await openDuringOutage();
+      emit("tool_call_started", { call_id: "call_1", tool_name: "git_tag" });
+      expect(within(pane).getByText("git_tag")).toBeVisible();
+      expect(within(list).getByLabelText("Agent turn running")).toBeVisible();
+      emit(eventType);
+      const alert = await within(pane).findByRole("alert");
+
+      const ended = within(pane).getByRole("article", {
+        name: "Ended response from Ada",
+      });
+      expect(ended).toHaveTextContent("Tagging the release now");
+      expect(within(ended).getByText(label)).toBeVisible();
+      // It is over, whatever it was doing.
+      for (const sign of ["Responding…", "Running", "git_tag"]) {
+        expect(within(pane).queryByText(sign)).toBeNull();
+      }
+      expect(within(list).queryByLabelText("Agent turn running")).toBeNull();
+
+      // Another refetch that fails changes nothing.
+      client.getCommsRoomDetail.mockClear();
+      await user.click(within(alert).getByRole("button", { name: "Retry" }));
+      await waitFor(() =>
+        expect(client.getCommsRoomDetail).toHaveBeenCalledOnce(),
+      );
+      await act(async () => {});
+      expect(ended).toBeInTheDocument();
+
+      client.getCommsRoomDetail.mockResolvedValue({
+        ...detail,
+        turns: [
+          {
+            ...turn,
+            status,
+            error_message: "The provider hung up.",
+            completed_at: NOW,
+          },
+        ],
+      });
+      await user.click(
+        within(await within(pane).findByRole("alert")).getByRole("button", {
+          name: "Retry",
+        }),
+      );
+      expect(
+        await within(pane).findByText("The provider hung up."),
+      ).toBeVisible();
+      expect(within(pane).queryByText("Tagging the release now")).toBeNull();
+      expect(within(pane).queryByRole("alert")).toBeNull();
+    },
+  );
+
+  it("does not repeat a reply that was posted during the outage", async () => {
+    const { pane, emit } = await openDuringOutage();
+    emit("message_posted", {
+      message: {
+        ...ownerMessage,
+        id: "cmsg_2",
+        seq: 2,
+        sender_kind: "agent",
+        sender_agent_id: "agent_1",
+        sender_name: "Ada",
+        content: "Tagging the release now",
+      } satisfies CommsMessageItem,
+    });
+    emit("turn_completed");
+    emit("delta_text", { delta: "straggler" });
+    await within(pane).findByRole("alert");
+
+    expect(within(pane).getAllByText("Tagging the release now")).toHaveLength(
+      1,
+    );
+    expect(
+      within(pane).queryByRole("article", { name: /response from/ }),
+    ).toBeNull();
+  });
+
+  it("does not bring back a turn that the room already shows as ended", async () => {
+    const { client, pane, emit } = await openDuringOutage();
+    const failed: CommsRoomDetailResponse = {
+      ...detail,
+      turns: [
+        {
+          ...turn,
+          status: "failed",
+          error_message: "The provider hung up.",
+          completed_at: NOW,
+        },
+      ],
+    };
+    client.getCommsRoomDetail.mockResolvedValue(failed);
+    // Some other event refetches the room before the end of the turn is reported.
+    emit("turn_queued", { turn_id: "cturn_2" });
+    await within(pane).findByText("The provider hung up.");
+    client.getCommsRoomDetail.mockClear();
+    emit("delta_text", { delta: "late" });
+    emit("turn_failed");
+    await waitFor(() => expect(client.getCommsRoomDetail).toHaveBeenCalled());
+    await act(async () => {});
+
+    expect(
+      within(pane).queryByRole("article", { name: /response from/ }),
+    ).toBeNull();
   });
 });

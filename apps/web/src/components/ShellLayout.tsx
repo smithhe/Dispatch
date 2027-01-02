@@ -33,7 +33,10 @@ import { roomNeedsAttention } from "../lib/commsRooms";
 import { initialAiDrawerOpen } from "../lib/layout";
 import { liveUpdatesHealth } from "../lib/liveUpdates";
 import { isServerMeta } from "../lib/meta";
-import { createQueryRefresher } from "../lib/queryRefresher";
+import {
+  createQueryRefresher,
+  refetchAfterTransientError,
+} from "../lib/queryRefresher";
 import { createStreamGreeting } from "../lib/streamGreeting";
 import type { NavSection, OrgChatStreamEvent } from "../types";
 import { AiDrawer } from "./AiDrawer";
@@ -152,22 +155,28 @@ export function ShellLayout() {
     retry: false,
   });
 
-  // One failed read must not say "API offline" for good: any later answer from the server
-  // shows that it is back, so ask again.
-  const { isError: isMetaFailed, refetch: refetchMeta } = metaQuery;
+  // One failed read must not say "API offline" for good: any other answer from the server
+  // shows that it is back, so ask again. This watches the cache itself, since an answer can
+  // arrive before the failure is rendered, or while the server is being asked.
+  const { refetch: refetchMeta } = metaQuery;
   useEffect(() => {
-    if (!isMetaFailed) return;
+    let hasAnsweredSince = false;
     return queryClient.getQueryCache().subscribe((event) => {
-      if (
-        event.type === "updated" &&
-        event.action.type === "success" &&
-        !event.action.manual &&
-        event.query.queryKey[0] !== "server-meta"
-      ) {
-        void refetchMeta({ cancelRefetch: false });
+      if (event.type !== "updated") return;
+      const { action, query } = event;
+      if (query.queryKey[0] === "server-meta") {
+        if (action.type === "fetch") hasAnsweredSince = false;
+      } else if (action.type === "success" && !action.manual) {
+        hasAnsweredSince = true;
+      }
+      if (!hasAnsweredSince) return;
+      const meta = queryClient.getQueryState(["server-meta"]);
+      // Asking resets the flag, so answers that arrive together ask only once.
+      if (meta?.status === "error" && meta.fetchStatus === "idle") {
+        void refetchMeta();
       }
     });
-  }, [isMetaFailed, queryClient, refetchMeta]);
+  }, [queryClient, refetchMeta]);
 
   const dashboardQuery = useQuery({
     queryKey: ["dashboard"],
@@ -187,9 +196,7 @@ export function ShellLayout() {
     queryFn: ({ signal }) =>
       api.listChatSessions({ include_archived: true }, signal),
     staleTime: 15_000,
-    // The stream keeps this fresh, but nothing else would repeat a read that failed.
-    refetchInterval: (query) =>
-      query.state.status === "error" ? 20_000 : false,
+    refetchInterval: refetchAfterTransientError,
     retry: false,
   });
 
@@ -322,8 +329,8 @@ export function ShellLayout() {
   // `isFetched` stays true once a query settled, so a failed one, at boot or later, neither
   // prevents live updates nor ends them.
   const isGlobalStreamReady =
-    chatSessionsBadgeQuery.isFetched &&
-    (resolvedOrgId !== undefined || dashboardQuery.isFetched);
+    resolvedOrgId !== undefined ||
+    (dashboardQuery.isFetched && chatSessionsBadgeQuery.isFetched);
 
   // Single org-wide `/api/v1/chat/stream` connection shared by ShellLayout and ChatHubView.
   useEffect(() => {
@@ -333,12 +340,26 @@ export function ShellLayout() {
     let invalidateTimer: number | null = null;
     let sawDisconnect = false;
     const greeting = createStreamGreeting();
-    const scheduleSessionsRefresh = () => {
+    let isSessionsRefreshDue = false;
+    const unknownSessionIds = new Set<string>();
+    const startSessionsRefreshTimer = () => {
       if (invalidateTimer !== null) return;
       invalidateTimer = window.setTimeout(() => {
         invalidateTimer = null;
-        void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+        // The stream may open before the chats are loaded. By now they may be known.
+        const isDue =
+          isSessionsRefreshDue ||
+          [...unknownSessionIds].some(
+            (id) => !knownSessionIdsRef.current.has(id),
+          );
+        isSessionsRefreshDue = false;
+        unknownSessionIds.clear();
+        if (isDue) queryRefresher.refresh(["chat-sessions"]);
       }, 400);
+    };
+    const scheduleSessionsRefresh = () => {
+      isSessionsRefreshDue = true;
+      startSessionsRefreshTimer();
     };
 
     setChatStreamState("connecting");
@@ -357,6 +378,13 @@ export function ShellLayout() {
           scheduleSessionsRefresh();
           void queryClient.invalidateQueries({ queryKey: ["chat-turns"] });
           schedulePresenceRefresh();
+        } else if (state === "open") {
+          // The server is there, so a list that failed to load need not wait for an event.
+          const failedLists = queryClient.getQueryCache().findAll({
+            queryKey: ["chat-sessions"],
+            predicate: (query) => query.state.status === "error",
+          });
+          if (failedLists.length > 0) scheduleSessionsRefresh();
         }
       },
       onEvent: (event) => {
@@ -446,8 +474,11 @@ export function ShellLayout() {
             queryKey: ["chat-turns", event.session_id],
           });
         }
+        if (!knownSessionIdsRef.current.has(event.session_id)) {
+          unknownSessionIds.add(event.session_id);
+          startSessionsRefreshTimer();
+        }
         if (
-          !knownSessionIdsRef.current.has(event.session_id) ||
           event.kind === "session_updated" ||
           event.kind === "turn_completed" ||
           event.kind === "turn_failed" ||
@@ -503,6 +534,7 @@ export function ShellLayout() {
     api,
     isGlobalStreamReady,
     queryClient,
+    queryRefresher,
     refreshInboxCounts,
     resolvedOrgId,
     scheduleCommsRoomsRefresh,

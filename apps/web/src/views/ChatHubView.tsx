@@ -49,6 +49,7 @@ import {
 } from "../lib/chatRuntime";
 import { formatRuntimeLabel } from "../lib/format";
 import { useGlobalChatStream } from "../lib/globalChatStream";
+import { refetchAfterTransientError } from "../lib/queryRefresher";
 import type {
   AgentChatSessionDetailResponse,
   AgentChatSessionSummary,
@@ -467,6 +468,7 @@ export function ChatHubView({
     queryFn: ({ signal }) =>
       api.listChatSessions({ include_archived: true }, signal),
     staleTime: 10_000,
+    refetchInterval: refetchAfterTransientError,
     retry: false,
   });
 

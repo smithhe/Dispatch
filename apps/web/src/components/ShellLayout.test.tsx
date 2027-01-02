@@ -7,9 +7,15 @@ import {
   makeChatEvent,
   makeChatSession,
   makeCommsRoom,
+  ORG_ID,
 } from "../test/fakeClient";
 import { currentUrl, renderApp } from "../test/renderWithClient";
-import type { DashboardResponse } from "../types";
+import type {
+  ApiMetaResponse,
+  ChatSessionListResponse,
+  CommsRoomListResponse,
+  DashboardResponse,
+} from "../types";
 
 const primaryNav = () =>
   screen.getByRole("navigation", { name: "Primary navigation" });
@@ -258,6 +264,51 @@ describe("live updates", () => {
     expect(await chatBadge()).toBeInTheDocument();
   });
 
+  it("do not wait for chats that are still loading", async () => {
+    const chats = createDeferred<ChatSessionListResponse>();
+    const workspace = createFakeWorkspace();
+    const { listChatSessions } = workspace.client;
+    listChatSessions.mockReturnValueOnce(chats.promise);
+    renderApp("/board", workspace.client);
+
+    await waitFor(() => expect(workspace.chatStream.openCount()).toBe(1));
+    workspace.chatStream.emit(
+      makeChatEvent({ kind: "message_completed", needs_attention: true }),
+    );
+    expect(await chatBadge()).toBeInTheDocument();
+    expect(listChatSessions).toHaveBeenCalledTimes(1);
+
+    // The answer may be older than the event, so it is not the last word.
+    await act(async () => chats.resolve({ org_id: ORG_ID, sessions: [] }));
+    await waitFor(() => expect(listChatSessions).toHaveBeenCalledTimes(2));
+    expect(workspace.chatStream.connections).toHaveLength(1);
+  });
+
+  it("do not load the chats again for a snapshot of one that is loading", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const chats = createDeferred<ChatSessionListResponse>();
+    const workspace = createFakeWorkspace();
+    const { listChatSessions } = workspace.client;
+    listChatSessions.mockReturnValueOnce(chats.promise);
+    renderApp("/board", workspace.client);
+    await waitFor(() => expect(workspace.chatStream.openCount()).toBe(1));
+
+    workspace.chatStream.emit(makeChatEvent({ kind: "session_snapshot" }));
+    await act(async () =>
+      chats.resolve({ org_id: ORG_ID, sessions: unreadChats }),
+    );
+    expect(await chatBadge()).toBeInTheDocument();
+    await act(() => vi.advanceTimersByTimeAsync(5_000));
+    expect(listChatSessions).toHaveBeenCalledTimes(1);
+
+    // One that is not in the answer is new.
+    workspace.chatStream.emit(
+      makeChatEvent({ kind: "session_snapshot", session_id: "chat_new" }),
+    );
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    expect(listChatSessions).toHaveBeenCalledTimes(2);
+  });
+
   it("start when nothing at all could be loaded", async () => {
     const workspace = createFakeWorkspace();
     for (const method of [
@@ -290,6 +341,34 @@ describe("live updates", () => {
     await act(() => vi.advanceTimersByTimeAsync(60_000));
     expect(listChatSessions).toHaveBeenCalledTimes(2);
   });
+
+  it.each([401, 403, 404])(
+    "do not keep asking for chats that were refused with a %i",
+    async (status) => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const { client, chatStream } = createFakeWorkspace();
+      client.listChatSessions.mockRejectedValue(apiError(status, "No."));
+      renderApp("/board", client);
+      await waitFor(() => expect(chatStream.openCount()).toBe(1));
+
+      await act(() => vi.advanceTimersByTimeAsync(5 * 60_000));
+      expect(client.listChatSessions).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([408, 429, 500, 503])(
+    "keep asking for chats after a %i",
+    async (status) => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const { client, chatStream } = createFakeWorkspace();
+      client.listChatSessions.mockRejectedValue(apiError(status, "Not now."));
+      renderApp("/board", client);
+      await waitFor(() => expect(chatStream.openCount()).toBe(1));
+
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(client.listChatSessions).toHaveBeenCalledTimes(4);
+    },
+  );
 
   it.each(["/board", "/chat", "/comms"])(
     "say so on %s while a stream is down",
@@ -329,7 +408,7 @@ describe("server status", () => {
 
   it("is no longer offline once another request succeeds", async () => {
     const workspace = createFakeWorkspace();
-    const { getMeta, getDashboard } = workspace.client;
+    const { getMeta, getDashboard, listChatSessions } = workspace.client;
     const offline = new TypeError("Failed to fetch");
     getMeta.mockRejectedValue(offline);
     renderApp("/board", workspace.client);
@@ -337,12 +416,20 @@ describe("server status", () => {
     await waitFor(() => expect(getMeta).toHaveBeenCalled());
     expect(screen.getByText("API offline (fallback)")).toBeVisible();
 
-    // Failures prove nothing, so they must not ask again.
+    // Let the page finish loading, so that only the refreshes below are left to answer.
+    await act(async () => {});
+    // Failures prove nothing, so they must not ask again. The event refreshes the chats too,
+    // a little later than the dashboard.
     getDashboard.mockRejectedValueOnce(offline);
-    getDashboard.mockClear();
-    getMeta.mockClear();
+    listChatSessions.mockRejectedValueOnce(offline);
+    for (const read of [getDashboard, listChatSessions, getMeta]) {
+      read.mockClear();
+    }
     refreshDashboard(workspace, 2);
-    await waitFor(() => expect(getDashboard).toHaveBeenCalledTimes(1));
+    await waitFor(() => {
+      expect(getDashboard).toHaveBeenCalledTimes(1);
+      expect(listChatSessions).toHaveBeenCalledTimes(1);
+    });
     await act(async () => {});
     expect(getMeta).not.toHaveBeenCalled();
     expect(screen.getByText("API offline (fallback)")).toBeVisible();
@@ -353,6 +440,74 @@ describe("server status", () => {
     expect(await screen.findByText("API v0.1.0")).toBeVisible();
     expect(screen.queryByText("API offline (fallback)")).toBeNull();
     expect(getMeta).toHaveBeenCalledTimes(1);
+  });
+
+  /** A workspace whose boot requests are answered by the test, in any order it likes. */
+  function renderBooting() {
+    const workspace = createFakeWorkspace();
+    const { client } = workspace;
+    const boot = {
+      meta: createDeferred<ApiMetaResponse>(),
+      dashboard: createDeferred<DashboardResponse>(),
+      sessions: createDeferred<ChatSessionListResponse>(),
+      rooms: createDeferred<CommsRoomListResponse>(),
+    };
+    client.getMeta.mockReturnValueOnce(boot.meta.promise);
+    client.getDashboard.mockReturnValueOnce(boot.dashboard.promise);
+    client.listChatSessions.mockReturnValueOnce(boot.sessions.promise);
+    client.listCommsRooms.mockReturnValue(boot.rooms.promise);
+    renderApp("/settings", client);
+    return { client, boot };
+  }
+  const answer = createFakeWorkspace().client;
+  const offline = () => new TypeError("Failed to fetch");
+
+  it.each([
+    ["just after it failed, before that is shown", ["meta", "dashboard"]],
+    ["while the server is being asked", ["dashboard", "meta"]],
+  ] as const)("notices a request that succeeds %s", async (_when, order) => {
+    const { client, boot } = renderBooting();
+    await waitFor(() => expect(client.getDashboard).toHaveBeenCalled());
+    const dashboard = await answer.getDashboard();
+    // Everything has settled before React gets to render any of it.
+    await act(async () => {
+      for (const settled of order) {
+        if (settled === "meta") boot.meta.reject(offline());
+        else boot.dashboard.resolve(dashboard);
+        await Promise.resolve();
+      }
+    });
+
+    expect(await screen.findByText("API v0.1.0")).toBeVisible();
+    expect(client.getMeta).toHaveBeenCalledTimes(2);
+  });
+
+  it("is asked once however many requests succeed together", async () => {
+    const { client, boot } = renderBooting();
+    client.getMeta.mockRejectedValue(offline());
+    boot.meta.reject(offline());
+    // The page's own reads succeed, and each asks again in vain.
+    await waitFor(() => expect(client.getSettings).toHaveBeenCalled());
+    expect(await screen.findByText("API offline (fallback)")).toBeVisible();
+    const again = createDeferred<ApiMetaResponse>();
+    client.getMeta.mockReset().mockReturnValueOnce(again.promise);
+
+    const [dashboard, sessions, rooms] = await Promise.all([
+      answer.getDashboard(),
+      answer.listChatSessions(),
+      answer.listCommsRooms(),
+    ]);
+    await act(async () => {
+      boot.dashboard.resolve(dashboard);
+      boot.sessions.resolve(sessions);
+      boot.rooms.resolve(rooms);
+    });
+    expect(client.getMeta).toHaveBeenCalledTimes(1);
+
+    await act(async () => again.resolve(await answer.getMeta()));
+    expect(await screen.findByText("API v0.1.0")).toBeVisible();
+    await act(async () => {});
+    expect(client.getMeta).toHaveBeenCalledTimes(1);
   });
 });
 

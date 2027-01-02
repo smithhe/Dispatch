@@ -4957,7 +4957,7 @@ export function AgentChatPanel({
               {/* A failed send already says what is wrong, and its Retry refreshes the chat too. */}
               {failedSend ? null : (
                 <StaleDataBanner
-                  query={detailQuery}
+                  query={detailQuery.isError ? detailQuery : turnsQuery}
                   message="Unable to refresh this chat"
                   className="agent-chat-inline-alert"
                   sessionId={activeSession.id}

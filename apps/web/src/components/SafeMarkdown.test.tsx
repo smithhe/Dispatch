@@ -362,6 +362,36 @@ describe("SafeMarkdown", () => {
     expect(parsed.querySelector("p")?.textContent).toBe("Report");
   });
 
+  it.each([
+    [
+      "a noscript",
+      '<body><noscript><p title="</noscript><meta http-equiv=refresh content=0;url=https://evil.test>">x</p></noscript>',
+    ],
+    [
+      "a noscript in the head",
+      '<head><noscript><style title="</noscript><base href=https://evil.test>"></style></noscript></head>',
+    ],
+    [
+      "a noscript in a template",
+      '<template><noscript><p title="</noscript></template><meta http-equiv=refresh content=0;url=https://evil.test>"></p></noscript></template>',
+    ],
+    [
+      "nested templates",
+      '<template shadowrootmode="open"><template><base href="https://evil.test"></template></template>',
+    ],
+  ])("leaves no markup hidden in %s for the preview to find", (_where, hidden) => {
+    const srcDoc = buildSandboxedHtmlSrcDoc(
+      `${hidden}<p>Report</p>`,
+      "sbx_sec_3",
+      {},
+    );
+
+    // Neither as markup nor as text that another parser could take for markup.
+    expect(srcDoc).not.toContain("evil.test");
+    expect(srcDoc).not.toMatch(/<\/?noscript/i);
+    expect(srcDoc).toContain("<p>Report</p>");
+  });
+
   it("links to images instead of loading them", () => {
     const { container } = render(
       <SafeMarkdown
@@ -398,16 +428,15 @@ describe("SafeMarkdown", () => {
     }
   });
 
-  it("names a linked image without nesting links", () => {
+  it("names a linked image without nesting links or naming another host", () => {
     const consoleError = vi.spyOn(console, "error");
     render(
       <SafeMarkdown content="[![Build status](https://img.example.org/b.svg)](https://ci.example.org/runs)" />,
     );
 
-    const link = screen.getByRole("link", {
-      name: "Build status (img.example.org)",
-    });
+    const link = screen.getByRole("link", { name: "Build status" });
     expect(link).toHaveAttribute("href", "https://ci.example.org/runs");
+    expect(link).not.toHaveTextContent("img.example.org");
     expect(screen.getAllByRole("link")).toHaveLength(1);
     // React reports links inside links.
     expect(consoleError).not.toHaveBeenCalled();

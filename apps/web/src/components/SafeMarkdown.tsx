@@ -120,12 +120,8 @@ function FencedCodeBlock({ language, code }: CodeBlockProps) {
  */
 function ImageLink({ src, alt }: { src: string; alt?: string }) {
   const isInsideLink = useContext(InsideLinkContext);
-  const label = (
-    <>
-      {alt?.trim() || "Image"}{" "}
-      <span className="md-image-host">({new URL(src).host})</span>
-    </>
-  );
+  const label = alt?.trim() || "Image";
+  // A click follows the link around the image, so naming the image's host would mislead.
   return isInsideLink ? (
     <span className="md-image-link">{label}</span>
   ) : (
@@ -136,7 +132,7 @@ function ImageLink({ src, alt }: { src: string; alt?: string }) {
       className="md-link md-image-link"
       title="Images are not loaded automatically. Opens in a new tab."
     >
-      {label}
+      {label} <span className="md-image-host">({new URL(src).host})</span>
     </a>
   );
 }

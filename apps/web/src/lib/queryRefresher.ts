@@ -1,4 +1,20 @@
 import type { Query, QueryClient, QueryKey } from "@tanstack/react-query";
+import { isTransientError } from "../api/client";
+
+const FAILED_READ_RETRY_MS = 20_000;
+
+/**
+ * A `refetchInterval` for data that events keep fresh, when nothing else would repeat a read
+ * that failed. One that was refused for good is left alone.
+ */
+export function refetchAfterTransientError(query: {
+  state: { status: string; error: Error | null };
+}): number | false {
+  const { status, error } = query.state;
+  return status === "error" && isTransientError(error)
+    ? FAILED_READ_RETRY_MS
+    : false;
+}
 
 export interface QueryRefresher {
   /** Invalidates every query under the key, including ones still loading for the first time. */

@@ -289,23 +289,37 @@ test("live updates say when they are down, and resume with the network", async (
     expect((await api.mutate("POST", path, { data })).ok()).toBe(true);
   }
   const orgStreams = /\/api\/v1\/(chat|comms\/events)\/stream/;
+  const refusals = {
+    "/api/v1/chat/stream": 0,
+    "/api/v1/comms/events/stream": 0,
+  };
   guard.expectHttpError(503, "GET", /^\/api\/v1\/chat\/stream$/);
   guard.expectHttpError(503, "GET", /^\/api\/v1\/comms\/events\/stream$/);
-  await page.route(orgStreams, (route) =>
-    route.fulfill({
+  await page.route(orgStreams, async (route) => {
+    await route.fulfill({
       status: 503,
       json: { error: "unavailable", message: "Restarting." },
-    }),
-  );
+    });
+    const { pathname } = new URL(route.request().url());
+    refusals[pathname as keyof typeof refusals] += 1;
+  });
   await page.goto("/board");
   const notice = page.getByText("Reconnecting live updates");
   await expect(notice).toBeVisible();
   await shell.open("Chat");
   await expect(notice).toBeVisible();
 
+  // After its fourth refusal, a stream waits for at least 6 seconds. So one that is back within
+  // 3 seconds has not just been retried in time: it was the network that brought it back.
+  await expect
+    .poll(() => Math.min(...Object.values(refusals)), {
+      intervals: [100],
+      timeout: 20_000,
+    })
+    .toBeGreaterThanOrEqual(4);
   await page.unroute(orgStreams);
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
-  await expect(notice).toBeHidden();
+  await expect(notice).toBeHidden({ timeout: 3_000 });
 });
 
 test("nothing an agent writes reaches another host by itself", async ({
@@ -324,15 +338,19 @@ test("nothing an agent writes reaches another host by itself", async ({
   const origin = `http://127.0.0.1:${(elsewhere.address() as AddressInfo).port}`;
   const preview = (...lines: string[]) =>
     ["```html-preview", ...lines, "```"].join("\n");
+  // Names the host, so that a request to any other one is not taken for these.
+  const url = `${origin.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/`;
   const blocked = (directive: string) =>
-    new RegExp(`violates the following Content Security Policy directive: "${directive}`);
+    new RegExp(
+      `'${url}[^']*' violates the following Content Security Policy directive: "${directive}`,
+    );
 
   try {
     await chat.start({ agent: "codex", title: "Hostile content" });
     guard.expectConsoleError(blocked("frame-src 'none'"));
     guard.expectConsoleError(blocked("img-src"));
     guard.expectConsoleError(blocked("default-src 'none'"));
-    guard.expectConsoleError(/^Fetch API cannot load/);
+    guard.expectConsoleError(new RegExp(`^Fetch API cannot load ${url}`));
     // Codex replies with what it was sent, so each of these is in its message too.
     await chat.composer.fill(
       [

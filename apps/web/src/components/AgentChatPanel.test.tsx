@@ -682,9 +682,47 @@ describe("AgentChatPanel live turns", () => {
       has_more: false,
       oldest_seq: 3,
     });
+    client.listChatTurns.mockClear();
     await user.click(within(alert).getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("Refreshed.")).toBeInTheDocument();
     expect(screen.queryByRole("alert")).toBeNull();
+    expect(client.listChatTurns).toHaveBeenCalledOnce();
+  });
+
+  it("stay on screen when only the turns cannot be refreshed", async () => {
+    const { user, client, emit } = await renderLiveTurn();
+    const listTurns = client.listChatTurns.getMockImplementation()!;
+    client.listChatTurns.mockRejectedValue(
+      new ApiError(503, "unavailable", "The store is offline."),
+    );
+    emit(event(6, 5, "checkpoint_created", {}, "turn_1"));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "Unable to refresh this chat: The store is offline.",
+    );
+    expectLiveTurn();
+    expect(screen.getByText("I will wait for you.")).toBeInTheDocument();
+
+    // Still failing, and still saying so.
+    client.listChatTurns.mockClear();
+    await user.click(within(alert).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(client.listChatTurns).toHaveBeenCalledOnce());
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole("alert")).getByRole("button", {
+          name: "Retry",
+        }),
+      ).toBeEnabled(),
+    );
+
+    client.listChatTurns.mockImplementation(listTurns);
+    await user.click(
+      within(screen.getByRole("alert")).getByRole("button", { name: "Retry" }),
+    );
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(client.listChatTurns).toHaveBeenCalledTimes(2);
+    expectLiveTurn();
   });
 
   it("keeps the chat list when refreshing it fails", async () => {

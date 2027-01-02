@@ -1,7 +1,7 @@
 import { createMemoryHistory } from "@tanstack/react-router";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   ChatSessionStreamOptions,
   DispatchApiClient,
@@ -2816,6 +2816,73 @@ describe("accessible names", () => {
     ).toBeVisible();
     // A landmark inside the dialog would be one more stop on the way to the threads.
     expect(within(dialog).queryByRole("region")).toBeNull();
+  });
+});
+
+describe("Chat Hub when the threads could not be loaded", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** Opens the hub with its list, and the one behind the badge, refused. */
+  async function openRefused(status: number) {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const workspace = createFakeWorkspace({
+      chatSessions: [makeChatSession({ title: "Plan the rollout" })],
+    });
+    const { client, chatStream } = workspace;
+    const listSessions = client.listChatSessions.getMockImplementation()!;
+    client.listChatSessions.mockRejectedValue(
+      apiError(status, "The store is offline."),
+    );
+    renderApp("/chat", client);
+    const hub = await screen.findByRole("complementary", {
+      name: "Chat threads hub",
+    });
+    expect(await within(hub).findByRole("alert")).toHaveTextContent(
+      "The store is offline.",
+    );
+    await waitFor(() => expect(chatStream.openCount()).toBe(1));
+    return {
+      ...workspace,
+      repair: () => client.listChatSessions.mockImplementation(listSessions),
+      expectThreads: () => {
+        expect(
+          within(hub).getByRole("button", { name: /^Plan the rollout/ }),
+        ).toBeInTheDocument();
+        expect(within(hub).queryByRole("alert")).toBeNull();
+      },
+    };
+  }
+
+  it.each([
+    ["opens", ["open"], 401],
+    ["opens", ["open"], 503],
+    ["reconnects", ["reconnecting", "open"], 503],
+  ] as const)(
+    "loads them once the live stream %s (%#)",
+    async (_event, states, status) => {
+      const { chatStream, repair, expectThreads } = await openRefused(status);
+      repair();
+      chatStream.setState(...states);
+      await act(() => vi.advanceTimersByTimeAsync(1_000));
+      expectThreads();
+    },
+  );
+
+  it("loads them by itself once the server has recovered", async () => {
+    const { client, chatStream, repair, expectThreads } =
+      await openRefused(503);
+    // The stream is back before the store is.
+    chatStream.setState("open");
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    repair();
+    await act(() => vi.advanceTimersByTimeAsync(20_000));
+    expectThreads();
+
+    client.listChatSessions.mockClear();
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(client.listChatSessions).not.toHaveBeenCalled();
   });
 });
 

@@ -429,7 +429,7 @@ describe("chat session stream", () => {
   });
 
   it("gives up at once when access is denied", async () => {
-    const { requests, states, errors } = openStream(() =>
+    const { subscription, requests, states, errors } = openStream(() =>
       jsonResponse({ error: "forbidden", message: "Not your chat." }, 403),
     );
     await vi.advanceTimersByTimeAsync(60_000);
@@ -443,6 +443,7 @@ describe("chat session stream", () => {
         message: "Not your chat.",
       }),
     ]);
+    subscription.close();
   });
 
   it("stops retrying when aborted between attempts", async () => {
@@ -508,27 +509,42 @@ describe.each(ORG_STREAMS)("$method", ({ method, path, events }) => {
     respond: (attempt: number) => Response | Promise<Response>,
     options: Pick<
       GlobalChatStreamOptions,
-      "maxRetries" | "keepaliveTimeoutMs"
-    > & { onEvent?: (event: unknown) => void } = {},
+      "maxRetries" | "keepaliveTimeoutMs" | "onOpen"
+    > & {
+      onEvent?: (event: unknown) => void;
+      /** Called after the state or the error has been recorded. */
+      onState?: (state: ChatStreamState) => void;
+      onFailure?: () => void;
+    } = {},
   ) {
     let attempts = 0;
     const { client, requests } = createTestClient(() => respond(++attempts));
     const received: unknown[] = [];
     const states: ChatStreamState[] = [];
     const errors: unknown[] = [];
+    const { onState, onFailure, ...streamOptions } = options;
     const subscription = client[method]({
       orgId: "org_1",
       initialRetryMs: 1_000,
       onEvent: (event: unknown) => received.push(event),
-      ...options,
-      onStateChange: (state) => states.push(state),
-      onError: (error) => errors.push(error),
+      ...streamOptions,
+      onStateChange: (state) => {
+        states.push(state);
+        onState?.(state);
+      },
+      onError: (error) => {
+        errors.push(error);
+        onFailure?.();
+      },
     });
     return { subscription, requests, received, states, errors };
   }
   const frame = (event: unknown) => `data: ${JSON.stringify(event)}\n\n`;
   const refusal = (status: number) =>
     jsonResponse({ error: "refused", message: "Not now." }, status);
+  /** A refusal whose headers arrive, but whose body never does. */
+  const stalledRefusal = (status: number) =>
+    new Response(new ReadableStream<Uint8Array>(), { status });
 
   it("reconnects when the server ends the stream, until it is closed", async () => {
     const streams = [createSseByteStream(), createSseByteStream()];
@@ -571,7 +587,9 @@ describe.each(ORG_STREAMS)("$method", ({ method, path, events }) => {
   });
 
   it.each([400, 401, 403, 404])("gives up after a %i", async (status) => {
-    const { requests, states, errors } = openStream(() => refusal(status));
+    const { subscription, requests, states, errors } = openStream(() =>
+      refusal(status),
+    );
     await vi.advanceTimersByTimeAsync(60_000);
 
     expect(requests).toHaveLength(1);
@@ -579,6 +597,55 @@ describe.each(ORG_STREAMS)("$method", ({ method, path, events }) => {
     expect(errors).toEqual([
       expect.objectContaining({ status, code: "refused" }),
     ]);
+    subscription.close();
+  });
+
+  it.each([401, 403, 404])(
+    "gives up after a %i whose body never ends",
+    async (status) => {
+      const { subscription, requests, states, errors } = openStream(
+        () => stalledRefusal(status),
+        // Even a watchdog that is due first must leave the answer alone.
+        { keepaliveTimeoutMs: 1_000 },
+      );
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(states).toEqual(["connecting", "error"]);
+
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(requests).toHaveLength(1);
+      expect(states).toEqual(["connecting", "error"]);
+      expect(errors).toEqual([
+        expect.objectContaining({ status, code: "http_error" }),
+      ]);
+      subscription.close();
+    },
+  );
+
+  it("does not wait for the body of a 503 before it tries again", async () => {
+    const stream = createSseByteStream();
+    const { subscription, requests, states, errors } = openStream((attempt) =>
+      attempt === 1 ? stalledRefusal(503) : stream.response,
+    );
+    // Two seconds for the body, then the usual first wait.
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(errors).toEqual([expect.objectContaining({ status: 503 })]);
+    expect(requests).toHaveLength(2);
+    expect(states.at(-1)).toBe("open");
+    subscription.close();
+  });
+
+  it("says nothing more when closed while it reads a refusal", async () => {
+    const { subscription, requests, states, errors } = openStream(() =>
+      stalledRefusal(401),
+    );
+    await vi.advanceTimersByTimeAsync(1_000);
+    subscription.close();
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(requests).toHaveLength(1);
+    expect(states).toEqual(["connecting", "closed"]);
+    expect(errors).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("keeps trying through a long outage, never more than 30 seconds apart", async () => {
@@ -668,7 +735,7 @@ describe.each(ORG_STREAMS)("$method", ({ method, path, events }) => {
     const { subscription, requests, received, states } = openStream(
       (attempt) => (attempt === 1 ? late.promise : streams[1]!.response),
     );
-    await settle();
+    await vi.advanceTimersByTimeAsync(10_000);
     window.dispatchEvent(new Event("online"));
     await settle();
     expect(states).toEqual(["connecting", "reconnecting", "open"]);
@@ -689,7 +756,7 @@ describe.each(ORG_STREAMS)("$method", ({ method, path, events }) => {
     const { subscription, requests, states } = openStream(
       (attempt) => streams[attempt - 1]!.response,
     );
-    await settle();
+    await vi.advanceTimersByTimeAsync(10_000);
     window.dispatchEvent(new Event("online"));
     await settle();
 
@@ -697,6 +764,202 @@ describe.each(ORG_STREAMS)("$method", ({ method, path, events }) => {
     // Consumers refetch what they missed after a "reconnecting".
     expect(states).toEqual(["connecting", "open", "reconnecting", "open"]);
     subscription.close();
+  });
+
+  it.each([
+    ["while it is still connecting", 0],
+    ["once it is open", 1_000],
+  ])(
+    "answers all the events of a device waking up with one connection, %s",
+    async (_when, onlineAfterMs) => {
+      const streams = [createSseByteStream(), createSseByteStream()];
+      const { subscription, requests, received, states } = openStream(
+        (attempt) => streams[attempt - 1]!.response,
+      );
+      await settle();
+      const visibility = vi.spyOn(document, "visibilityState", "get");
+      visibility.mockReturnValue("hidden");
+      await vi.advanceTimersByTimeAsync(40_000);
+      visibility.mockReturnValue("visible");
+      document.dispatchEvent(new Event("visibilitychange"));
+      if (onlineAfterMs > 0) await vi.advanceTimersByTimeAsync(onlineAfterMs);
+      window.dispatchEvent(new Event("online"));
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("online"));
+      await settle();
+
+      expect(requests).toHaveLength(2);
+      expect(states).toEqual(["connecting", "open", "reconnecting", "open"]);
+      streams[1]!.push(frame(events[0]));
+      await settle();
+      expect(received).toEqual([events[0]]);
+      subscription.close();
+    },
+  );
+
+  it("replaces a connection that is older than the outage, however new it is", async () => {
+    const streams = [createSseByteStream(), createSseByteStream()];
+    const { subscription, requests, states } = openStream(
+      (attempt) => streams[attempt - 1]!.response,
+    );
+    await vi.advanceTimersByTimeAsync(1_000);
+    window.dispatchEvent(new Event("offline"));
+    window.dispatchEvent(new Event("online"));
+    await settle();
+
+    expect(requests).toHaveLength(2);
+    expect(states.at(-1)).toBe("open");
+    subscription.close();
+  });
+
+  it("soon tries again when the connection it kept fails after all", async () => {
+    const pending = createDeferred<Response>();
+    const stream = createSseByteStream();
+    const { subscription, requests, states } = openStream((attempt) => {
+      if (attempt < 6) return refusal(503);
+      return attempt === 6 ? pending.promise : stream.response;
+    });
+    // Attempts after 0, 1, 3, 7, 15, and 31 seconds.
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(requests).toHaveLength(6);
+
+    window.dispatchEvent(new Event("online"));
+    pending.reject(new TypeError("network changed"));
+    await settle();
+    expect(requests).toHaveLength(6);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(requests).toHaveLength(7);
+    expect(states.at(-1)).toBe("open");
+    subscription.close();
+  });
+
+  describe("when a callback acts on the stream itself", () => {
+    const wakeUp = () => {
+      window.dispatchEvent(new Event("offline"));
+      window.dispatchEvent(new Event("online"));
+    };
+    /** Runs `action` the first time it is called. */
+    const once = (action: () => void) => {
+      let isDue = true;
+      return () => {
+        if (!isDue) return;
+        isDue = false;
+        action();
+      };
+    };
+
+    it.each(["onFailure", "onState"] as const)(
+      "keeps a single connection when %s reconnects after a failure",
+      async (callback) => {
+        const stream = createSseByteStream();
+        const reconnect = once(wakeUp);
+        const { subscription, requests, received, states } = openStream(
+          (attempt) => (attempt === 1 ? refusal(503) : stream.response),
+          {
+            [callback]: (state?: ChatStreamState) => {
+              if (callback === "onFailure" || state === "reconnecting") {
+                reconnect();
+              }
+            },
+          },
+        );
+        await settle();
+        expect(requests).toHaveLength(2);
+        expect(states.at(-1)).toBe("open");
+
+        // No retry of the first attempt is left to replace or double the second.
+        for (let waited = 0; waited < 60_000; waited += 15_000) {
+          stream.push(": keepalive\n\n");
+          await vi.advanceTimersByTimeAsync(15_000);
+        }
+        stream.push(frame(events[0]));
+        await settle();
+        expect(requests).toHaveLength(2);
+        expect(states.at(-1)).toBe("open");
+        expect(received).toEqual([events[0]]);
+        subscription.close();
+        expect(vi.getTimerCount()).toBe(0);
+      },
+    );
+
+    it("does not report a refusal that a reconnect has replaced", async () => {
+      const stream = createSseByteStream();
+      const { subscription, requests, states } = openStream(
+        (attempt) => (attempt === 1 ? refusal(401) : stream.response),
+        { onFailure: once(wakeUp) },
+      );
+      await settle();
+
+      expect(requests).toHaveLength(2);
+      expect(states).toEqual(["connecting", "reconnecting", "open"]);
+      subscription.close();
+    });
+
+    it.each(["onState", "onOpen"] as const)(
+      "reads only the newest connection when %s reconnects on opening",
+      async (callback) => {
+        const streams = [createSseByteStream(), createSseByteStream()];
+        const reconnect = once(wakeUp);
+        const { subscription, requests, received, states } = openStream(
+          (attempt) => streams[attempt - 1]!.response,
+          {
+            [callback]: (state?: ChatStreamState) => {
+              if (callback === "onOpen" || state === "open") reconnect();
+            },
+          },
+        );
+        await settle();
+        expect(requests).toHaveLength(2);
+        expect(streams[0]!.response.body!.locked).toBe(false);
+        expect(streams[1]!.response.body!.locked).toBe(true);
+
+        streams[0]!.push(frame(events[0]));
+        streams[1]!.push(frame(events[1]));
+        await settle();
+        expect(received).toEqual([events[1]]);
+        expect(states.at(-1)).toBe("open");
+
+        // The reader belongs to the new connection, so closing it ends the reading.
+        subscription.close();
+        await settle();
+        expect(streams[1]!.response.body!.locked).toBe(false);
+        expect(vi.getTimerCount()).toBe(0);
+      },
+    );
+
+    it.each(["connecting", "reconnecting", "open"] as const)(
+      "stays closed when it is closed on %s",
+      async (closeOn) => {
+        const controller = new AbortController();
+        let opened = 0;
+        const stream = createSseByteStream();
+        const { client, requests } = createTestClient(() => {
+          return requests.length === 1 && closeOn === "reconnecting"
+            ? refusal(503)
+            : stream.response;
+        });
+        const states: ChatStreamState[] = [];
+        client[method]({
+          orgId: "org_1",
+          initialRetryMs: 1_000,
+          signal: controller.signal,
+          onEvent: () => {},
+          onOpen: () => {
+            opened += 1;
+          },
+          onStateChange: (state) => {
+            states.push(state);
+            if (state === closeOn) controller.abort();
+          },
+        });
+        await vi.advanceTimersByTimeAsync(60_000);
+
+        expect(requests).toHaveLength(closeOn === "connecting" ? 0 : 1);
+        expect(states.slice(-2)).toEqual([closeOn, "closed"]);
+        expect(opened).toBe(0);
+        expect(vi.getTimerCount()).toBe(0);
+      },
+    );
   });
 
   it("does not wait out the backoff once the tab is visible again", async () => {

@@ -205,9 +205,27 @@ function collectActiveThemeVars(): Record<string, string> {
 }
 
 /**
+ * Removes the elements that could steer a preview from anywhere in it: `<base>` and
+ * `<meta http-equiv>` (`refresh`, CSP, ...), and `<noscript>`. Scripts are off while this parses
+ * and on in the preview, which would read the same `<noscript>` as text, up to the first
+ * `</noscript>` even inside an attribute, and the rest as markup nobody has looked at.
+ */
+function stripUntrustedElements(root: ParentNode): void {
+  for (const el of Array.from(
+    root.querySelectorAll("meta[http-equiv], base, noscript"),
+  )) {
+    el.remove();
+  }
+  // The content of a template is a document of its own, which selectors do not reach.
+  for (const template of Array.from(root.querySelectorAll("template"))) {
+    stripUntrustedElements(template.content);
+  }
+}
+
+/**
  * Builds an isolated HTML document for `<iframe sandbox="allow-scripts" srcDoc={...}>`
  * using an inert `DOMParser` (avoiding regex injection bypasses and `$` replacement
- * interpolation bugs). Strips any untrusted `<meta http-equiv>` or `<base>` elements,
+ * interpolation bugs). Strips any untrusted `<meta http-equiv>`, `<base>`, or `<noscript>`,
  * prepends strict CSP + active Dispatch theme variables as the first children of `<head>`,
  * and appends a height-reporting `ResizeObserver` script to `<body>`.
  *
@@ -278,12 +296,7 @@ svg { max-width: 100%; height: auto; }`;
   if (typeof DOMParser === "function") {
     const doc = new DOMParser().parseFromString(trimmed, "text/html");
 
-    // Strip untrusted <base> and <meta http-equiv> elements (`refresh`, CSP, ...) anywhere.
-    for (const el of Array.from(
-      doc.querySelectorAll("meta[http-equiv], base"),
-    )) {
-      el.remove();
-    }
+    stripUntrustedElements(doc);
 
     const head = doc.head ?? doc.createElement("head");
     if (!doc.head) {
