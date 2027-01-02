@@ -901,6 +901,28 @@ impl OrgRoster {
         (agent_ids, kernel_agents)
     }
 
+    fn manager_graph_projection(&self) -> (Vec<&AgentId>, Vec<kernels::DelegationAgent<(), ()>>) {
+        let agent_ids: Vec<&AgentId> = self.agents.keys().collect();
+        let kernel_agents = self
+            .agents
+            .values()
+            .map(|agent| {
+                let reports_to = agent
+                    .reports_to
+                    .as_ref()
+                    .and_then(|mgr_id| agent_ids.binary_search(&mgr_id).ok());
+                kernels::DelegationAgent {
+                    org_id: (),
+                    team_id: (),
+                    reports_to,
+                    status: kernels::AgentStatus::Active,
+                    perms_mask: 0,
+                }
+            })
+            .collect();
+        (agent_ids, kernel_agents)
+    }
+
     /// Returns true if `manager_id` is a direct or transitive manager of `subordinate_id`.
     pub fn is_manager_of(
         &self,
@@ -910,21 +932,52 @@ impl OrgRoster {
         if !self.agents.contains_key(manager_id) {
             return Err(RosterError::AgentNotFound(manager_id.clone()));
         }
-        if !self.agents.contains_key(subordinate_id) {
+        let Some(subordinate) = self.agents.get(subordinate_id) else {
             return Err(RosterError::AgentNotFound(subordinate_id.clone()));
+        };
+
+        // Project only the traversed `reports_to` chain starting from `subordinate`
+        // (at most chain depth + 1 nodes; zero unused permission masks or unrelated agents).
+        let mut chain = Vec::new();
+        let mut visited: BTreeMap<&AgentId, usize> = BTreeMap::new();
+        chain.push(kernels::DelegationAgent {
+            org_id: (),
+            team_id: (),
+            reports_to: None,
+            status: kernels::AgentStatus::Active,
+            perms_mask: 0,
+        });
+        visited.insert(&subordinate.id, 0);
+
+        let mut cur_idx = 0usize;
+        let mut cursor = subordinate.reports_to.as_ref();
+        while let Some(next_id) = cursor {
+            if let Some(&existing_idx) = visited.get(next_id) {
+                chain[cur_idx].reports_to = Some(existing_idx);
+                break;
+            }
+            let Some(next_agent) = self.agents.get(next_id) else {
+                break;
+            };
+            let next_idx = chain.len();
+            chain[cur_idx].reports_to = Some(next_idx);
+            chain.push(kernels::DelegationAgent {
+                org_id: (),
+                team_id: (),
+                reports_to: None,
+                status: kernels::AgentStatus::Active,
+                perms_mask: 0,
+            });
+            visited.insert(&next_agent.id, next_idx);
+            if next_id == manager_id {
+                break;
+            }
+            cur_idx = next_idx;
+            cursor = next_agent.reports_to.as_ref();
         }
-        let (agent_ids, kernel_agents) = self.delegation_kernel_projection();
-        let mgr_idx = agent_ids
-            .binary_search(&manager_id)
-            .map_err(|_| RosterError::AgentNotFound(manager_id.clone()))?;
-        let sub_idx = agent_ids
-            .binary_search(&subordinate_id)
-            .map_err(|_| RosterError::AgentNotFound(subordinate_id.clone()))?;
-        Ok(kernels::is_manager_of_kernel(
-            &kernel_agents,
-            mgr_idx,
-            sub_idx,
-        ))
+
+        let mgr_idx = visited.get(manager_id).copied().unwrap_or(chain.len());
+        Ok(kernels::is_manager_of_kernel(&chain, mgr_idx, 0))
     }
 
     /// Returns the **only** credentials usable by `agent_id`.
@@ -1151,12 +1204,52 @@ impl OrgRoster {
         if let Some(ref lead_id) = team.lead_agent_id {
             self.is_manager_of(agent_id, lead_id).unwrap_or(false)
         } else {
-            self.agents.values().any(|member| {
-                member.org_id == agent.org_id
-                    && member.team_id == *team_id
-                    && self.is_manager_of(agent_id, &member.id).unwrap_or(false)
-            })
+            let (agent_ids, kernel_agents) = self.manager_graph_projection();
+            let Ok(agent_idx) = agent_ids.binary_search(&agent_id) else {
+                return false;
+            };
+            self.agents
+                .values()
+                .enumerate()
+                .any(|(member_idx, member)| {
+                    member.org_id == agent.org_id
+                        && member.team_id == *team_id
+                        && kernels::is_manager_of_kernel(&kernel_agents, agent_idx, member_idx)
+                })
         }
+    }
+
+    fn is_executive_in_graph(
+        &self,
+        agent: &Agent,
+        agent_ids: &[&AgentId],
+        kernel_agents: &[kernels::DelegationAgent<(), ()>],
+        agent_idx: usize,
+    ) -> bool {
+        let manages_any_team_lead = self.teams.values().any(|team| {
+            team.org_id == agent.org_id
+                && team.lead_agent_id.as_ref().is_some_and(|lead_id| {
+                    agent_ids.binary_search(&lead_id).is_ok_and(|lead_idx| {
+                        kernels::is_manager_of_kernel(kernel_agents, agent_idx, lead_idx)
+                    })
+                })
+        });
+        if manages_any_team_lead {
+            return true;
+        }
+        agent.reports_to.is_none()
+            && self
+                .agents
+                .values()
+                .enumerate()
+                .any(|(member_idx, member)| {
+                    member.org_id == agent.org_id
+                        && member.team_id != agent.team_id
+                        && self.teams.get(&member.team_id).is_some_and(|team| {
+                            team.org_id == agent.org_id && team.lead_agent_id.is_none()
+                        })
+                        && kernels::is_manager_of_kernel(kernel_agents, agent_idx, member_idx)
+                })
     }
 
     /// Returns `true` if `agent_id` is an active executive supervising at least one team lead
@@ -1168,22 +1261,11 @@ impl OrgRoster {
         if agent.status != AgentStatus::Active {
             return false;
         }
-        let manages_any_team_lead = self.teams.values().any(|team| {
-            team.org_id == agent.org_id
-                && team
-                    .lead_agent_id
-                    .as_ref()
-                    .is_some_and(|lead_id| self.is_manager_of(agent_id, lead_id).unwrap_or(false))
-        });
-        if manages_any_team_lead {
-            return true;
-        }
-        agent.reports_to.is_none()
-            && self.teams.values().any(|team| {
-                team.org_id == agent.org_id
-                    && team.id != agent.team_id
-                    && self.is_executive_above(agent_id, &team.id)
-            })
+        let (agent_ids, kernel_agents) = self.manager_graph_projection();
+        let Ok(agent_idx) = agent_ids.binary_search(&agent_id) else {
+            return false;
+        };
+        self.is_executive_in_graph(agent, &agent_ids, &kernel_agents, agent_idx)
     }
 
     /// Returns `true` if `agent_id` may bridge cross-team rooms (either a Team Lead or Executive).
@@ -1214,9 +1296,14 @@ impl OrgRoster {
             });
         }
 
-        let cross_team_privileged = self.can_bridge_cross_team(requester_id);
+        let (agent_ids, kernel_agents) = self.manager_graph_projection();
+        let requester_idx = agent_ids
+            .binary_search(&requester_id)
+            .map_err(|_| RosterError::AgentNotFound(requester_id.clone()))?;
+        let cross_team_privileged = self.is_team_lead(requester_id)
+            || self.is_executive_in_graph(requester, &agent_ids, &kernel_agents, requester_idx);
         let mut reachable = Vec::new();
-        for target in self.agents.values() {
+        for (target_idx, target) in self.agents.values().enumerate() {
             if target.org_id != requester.org_id
                 || target.id == requester.id
                 || target.status != AgentStatus::Active
@@ -1231,9 +1318,7 @@ impl OrgRoster {
                 true
             } else if cross_team_privileged {
                 self.is_team_lead(&target.id)
-                    || self
-                        .is_manager_of(requester_id, &target.id)
-                        .unwrap_or(false)
+                    || kernels::is_manager_of_kernel(&kernel_agents, requester_idx, target_idx)
             } else {
                 false
             };
@@ -2376,5 +2461,127 @@ mod tests {
                 status: AgentStatus::Paused,
             })
         );
+    }
+
+    #[test]
+    fn manager_chain_projection_and_leadless_executive_topology_are_exact() {
+        let mut roster = OrgRoster::new();
+        let org_id = OrgId::new("org_acme").unwrap();
+        let team_exec = TeamId::new("team_exec").unwrap();
+        let team_leadless = TeamId::new("team_leadless").unwrap();
+        let team_other = TeamId::new("team_other").unwrap();
+
+        roster
+            .register_organization(Organization::new(org_id.clone(), "Acme", "acme").unwrap())
+            .unwrap();
+        roster
+            .register_team(Team::new(team_exec.clone(), org_id.clone(), "Exec", "EXEC").unwrap())
+            .unwrap();
+        roster
+            .register_team(
+                Team::new(team_leadless.clone(), org_id.clone(), "Leadless", "LL").unwrap(),
+            )
+            .unwrap();
+        roster
+            .register_team(Team::new(team_other.clone(), org_id.clone(), "Other", "OTH").unwrap())
+            .unwrap();
+
+        let ceo = AgentId::new("agent_ceo").unwrap();
+        let dir = AgentId::new("agent_dir").unwrap();
+        let ic = AgentId::new("agent_ic").unwrap();
+        let peer_other = AgentId::new("agent_other").unwrap();
+
+        roster
+            .register_agent(
+                Agent::new(
+                    ceo.clone(),
+                    org_id.clone(),
+                    team_exec.clone(),
+                    "CEO",
+                    "ceo",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        roster
+            .register_agent(
+                Agent::new(
+                    dir.clone(),
+                    org_id.clone(),
+                    team_leadless.clone(),
+                    "Director",
+                    "director",
+                    RuntimeKind::Codex,
+                )
+                .unwrap()
+                .with_manager(ceo.clone())
+                .unwrap(),
+            )
+            .unwrap();
+        roster
+            .register_agent(
+                Agent::new(
+                    ic.clone(),
+                    org_id.clone(),
+                    team_leadless.clone(),
+                    "IC",
+                    "engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap()
+                .with_manager(dir.clone())
+                .unwrap(),
+            )
+            .unwrap();
+        roster
+            .register_agent(
+                Agent::new(
+                    peer_other.clone(),
+                    org_id,
+                    team_other.clone(),
+                    "Other IC",
+                    "engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+        // Direct, transitive, self, reverse, and unrelated chain checks.
+        assert!(roster.is_manager_of(&ceo, &dir).unwrap());
+        assert!(roster.is_manager_of(&ceo, &ic).unwrap());
+        assert!(roster.is_manager_of(&dir, &ic).unwrap());
+        assert!(!roster.is_manager_of(&ceo, &ceo).unwrap());
+        assert!(!roster.is_manager_of(&ic, &ceo).unwrap());
+        assert!(!roster.is_manager_of(&ceo, &peer_other).unwrap());
+        assert!(!roster.is_manager_of(&peer_other, &ic).unwrap());
+
+        // Missing agent precedence: manager checked before subordinate.
+        let missing_mgr = AgentId::new("agent_missing_mgr").unwrap();
+        let missing_sub = AgentId::new("agent_missing_sub").unwrap();
+        assert_eq!(
+            roster.is_manager_of(&missing_mgr, &missing_sub),
+            Err(RosterError::AgentNotFound(missing_mgr))
+        );
+        assert_eq!(
+            roster.is_manager_of(&ceo, &missing_sub),
+            Err(RosterError::AgentNotFound(missing_sub))
+        );
+
+        // Root executive above a leadless team is recognized as executive without team leads.
+        assert!(roster.is_executive_above(&ceo, &team_leadless));
+        assert!(!roster.is_executive_above(&ceo, &team_other));
+        assert!(roster.is_executive(&ceo));
+        assert!(!roster.is_executive(&dir));
+        assert!(!roster.is_executive(&peer_other));
+
+        let ceo_reachable: BTreeSet<&AgentId> = roster
+            .reachable_agents_for(&ceo)
+            .unwrap()
+            .into_iter()
+            .map(Agent::id)
+            .collect();
+        assert_eq!(ceo_reachable, BTreeSet::from([&dir, &ic]));
     }
 }

@@ -267,7 +267,7 @@ pub const fn transition_outcome(
             ExecutionOutcome::Running => Ok(TransitionResult {
                 next: OutcomeState {
                     outcome: ExecutionOutcome::Cancelling,
-                    stop_requested: Some(scope),
+                    stop_requested: Some(upgrade_stop_scope(current.stop_requested, scope)),
                 },
                 release_locks: false,
             }),
@@ -480,5 +480,18 @@ mod tests {
         assert!(done.release_locks);
         assert_eq!(done.next.outcome, ExecutionOutcome::Cancelled);
         assert_eq!(done.next.stop_requested, Some(StopScope::Project));
+
+        // Running arm preserves monotonicity even if stop_requested was already Project.
+        let anomalous_running = OutcomeState {
+            outcome: ExecutionOutcome::Running,
+            stop_requested: Some(StopScope::Project),
+        };
+        let cancelled = transition_outcome(
+            anomalous_running,
+            ExecutionTransition::RequestCancel(StopScope::Ticket),
+        )
+        .expect("monotonic running cancel");
+        assert_eq!(cancelled.next.outcome, ExecutionOutcome::Cancelling);
+        assert_eq!(cancelled.next.stop_requested, Some(StopScope::Project));
     }
 }

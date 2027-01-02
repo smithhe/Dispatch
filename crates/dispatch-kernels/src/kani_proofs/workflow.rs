@@ -63,6 +63,36 @@ fn verify_ticket_workflow_restore_without_blocker() {
                     wf_restored.transition_to(target),
                     Err(WorkflowKernelError::MustUnblockFirst)
                 ));
+                assert!(wf_restored.stage() == TicketStage::Blocked);
+
+                let verified: bool = kani::any();
+                match wf_restored.complete_with_gates(CompletionGateInput::NonCode { verified }) {
+                    Err(WorkflowKernelError::CodeTicketRequiresPrMerge) => {
+                        assert!(kind == TicketKind::Code);
+                    }
+                    Err(WorkflowKernelError::MustUnblockFirst) => {
+                        assert!(kind == TicketKind::NonCode);
+                    }
+                    _ => unreachable!(),
+                }
+                assert!(wf_restored.stage() == TicketStage::Blocked);
+                assert!(wf_restored.prior_stage() == prior);
+
+                let pr_matches: bool = kani::any();
+                let review_gate_ok: bool = kani::any();
+                let pr_merged: bool = kani::any();
+                assert!(matches!(
+                    wf_restored.complete_with_gates(CompletionGateInput::CodeWithReviewGate {
+                        pr_matches,
+                        review_gate_ok,
+                        pr_merged,
+                        verified,
+                    }),
+                    Err(WorkflowKernelError::MustUnblockFirst)
+                ));
+                assert!(wf_restored.stage() == TicketStage::Blocked);
+                assert!(wf_restored.prior_stage() == prior);
+
                 let Ok(restored_prior) = wf_restored.unblock() else {
                     unreachable!()
                 };
@@ -102,6 +132,29 @@ fn verify_ticket_workflow_restore_without_blocker() {
                     }) => {
                         assert!(kind == TicketKind::NonCode);
                         assert!(stage == TicketStage::Done && err_kind == TicketKind::NonCode);
+                    }
+                    _ => unreachable!(),
+                }
+                assert!(wf_restored.stage() == TicketStage::Done);
+
+                let pr_matches: bool = kani::any();
+                let review_gate_ok: bool = kani::any();
+                let pr_merged: bool = kani::any();
+                match wf_restored.complete_with_gates(CompletionGateInput::CodeWithReviewGate {
+                    pr_matches,
+                    review_gate_ok,
+                    pr_merged,
+                    verified,
+                }) {
+                    Err(WorkflowKernelError::NonCodeTicketCannotUseReviewGate) => {
+                        assert!(kind == TicketKind::NonCode);
+                    }
+                    Err(WorkflowKernelError::InvalidCompletionStage {
+                        stage,
+                        kind: err_kind,
+                    }) => {
+                        assert!(kind == TicketKind::Code);
+                        assert!(stage == TicketStage::Done && err_kind == TicketKind::Code);
                     }
                     _ => unreachable!(),
                 }

@@ -32,8 +32,17 @@ impl ActionType {
         Self::ManageTickets,
     ];
 
-    /// Bitmask covering all 11 canonical [`ActionType`] variants.
-    pub const ALL_MASK: u16 = 0x07FF;
+    /// Bitmask covering all 11 canonical [`ActionType`] variants, derived directly from
+    /// [`Self::ALL`] and [`Self::bit`].
+    pub const ALL_MASK: u16 = {
+        let mut mask = 0u16;
+        let mut i = 0;
+        while i < Self::ALL.len() {
+            mask |= Self::ALL[i].bit();
+            i += 1;
+        }
+        mask
+    };
 
     /// Bitmask covering all privileged [`ActionType`] variants (`MergePullRequest`,
     /// `DeployProduction`, `ModifyInfrastructure`), derived directly from [`Self::is_privileged`].
@@ -364,6 +373,15 @@ pub const fn check_scope_authorization(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn action_type_all_mask_covers_all_variants() {
+        assert_eq!(ActionType::ALL_MASK, (1u16 << ActionType::ALL.len()) - 1);
+        for (idx, action) in ActionType::ALL.iter().copied().enumerate() {
+            assert_eq!(action.bit(), 1u16 << idx);
+            assert_eq!(ActionType::from_lowest_bit(action.bit()), Some(action));
+        }
+    }
 
     #[test]
     fn scope_narrowing_rejects_org_mismatch_and_tier_spoofing() {

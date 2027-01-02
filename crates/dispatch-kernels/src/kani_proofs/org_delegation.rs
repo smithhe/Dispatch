@@ -2,7 +2,7 @@ use crate::domain::org_delegation::{
     AgentStatus, DelegationAgent, DelegationError, authorize_delegation_kernel,
     is_manager_of_kernel,
 };
-use crate::domain::policy_scope::{ActionType, slice_contains};
+use crate::domain::policy_scope::ActionType;
 
 const NUM_AGENTS: usize = 4;
 
@@ -59,6 +59,29 @@ fn any_creds() -> [u8; 2] {
     [kani::any::<u8>() & 0b11, kani::any::<u8>() & 0b11]
 }
 
+/// Independent unrolled 3-hop `reports_to` reachability oracle for `NUM_AGENTS = 4`.
+fn spec_is_manager_of(
+    agents: &[DelegationAgent<u8, u8>; NUM_AGENTS],
+    manager: usize,
+    subordinate: usize,
+) -> bool {
+    let hop1 = agents[subordinate].reports_to;
+    let hop2 = match hop1 {
+        Some(p1) => agents[p1].reports_to,
+        None => None,
+    };
+    let hop3 = match hop2 {
+        Some(p2) => agents[p2].reports_to,
+        None => None,
+    };
+    hop1 == Some(manager) || hop2 == Some(manager) || hop3 == Some(manager)
+}
+
+/// Independent 2-element credential membership oracle.
+fn spec_has_cred(asg_creds: &[u8; 2], c: u8) -> bool {
+    asg_creds[0] == c || asg_creds[1] == c
+}
+
 /// Direct production proof over `org_delegation::authorize_delegation_kernel`:
 /// EVERY authorized delegation satisfies identity, org, lifecycle, hierarchy/peer eligibility,
 /// and strict non-transfer of credentials and permissions.
@@ -69,6 +92,16 @@ fn verify_delegation_eligibility_and_non_transfer() {
     let requester: usize = kani::any();
     let assignee: usize = kani::any();
     kani::assume(requester < NUM_AGENTS && assignee < NUM_AGENTS);
+
+    // Universal equivalence between production `is_manager_of_kernel` and independent oracle.
+    assert!(
+        is_manager_of_kernel(&agents, requester, assignee)
+            == spec_is_manager_of(&agents, requester, assignee)
+    );
+    assert!(
+        is_manager_of_kernel(&agents, assignee, requester)
+            == spec_is_manager_of(&agents, assignee, requester)
+    );
 
     let req_creds = any_creds();
     let asg_creds = any_creds();
@@ -96,16 +129,16 @@ fn verify_delegation_eligibility_and_non_transfer() {
 
         // 2. Never upward; must be either a reporting manager or a same-team peer sharing a
         //    concrete reporting manager (unmanaged root peers `reports_to == None` are excluded).
-        assert!(!is_manager_of_kernel(&agents, assignee, requester));
-        let is_manager = is_manager_of_kernel(&agents, requester, assignee);
+        assert!(!spec_is_manager_of(&agents, assignee, requester));
+        let is_manager = spec_is_manager_of(&agents, requester, assignee);
         let is_same_team_peer = req_agent.team_id == target_agent.team_id
             && req_agent.reports_to.is_some()
             && req_agent.reports_to == target_agent.reports_to;
         assert!(is_manager || is_same_team_peer);
 
         // 3. Zero credential or permission transfer: assignee directly holds every required grant.
-        assert!(slice_contains(&asg_creds, &req_creds[0]));
-        assert!(slice_contains(&asg_creds, &req_creds[1]));
+        assert!(spec_has_cred(&asg_creds, req_creds[0]));
+        assert!(spec_has_cred(&asg_creds, req_creds[1]));
         assert!((req_actions & !target_agent.perms_mask) == 0);
     }
 }
@@ -119,6 +152,12 @@ fn verify_delegation_confused_deputy_and_privileged_guard() {
     let requester: usize = kani::any();
     let assignee: usize = kani::any();
     kani::assume(requester < NUM_AGENTS && assignee < NUM_AGENTS);
+
+    // Universal equivalence between production `is_manager_of_kernel` and independent oracle.
+    assert!(
+        is_manager_of_kernel(&agents, requester, assignee)
+            == spec_is_manager_of(&agents, requester, assignee)
+    );
 
     let req_creds = any_creds();
     let asg_creds = any_creds();
@@ -135,8 +174,11 @@ fn verify_delegation_confused_deputy_and_privileged_guard() {
     .is_ok()
     {
         let req_agent = agents[requester];
-        let is_manager = is_manager_of_kernel(&agents, requester, assignee);
+        let is_manager = spec_is_manager_of(&agents, requester, assignee);
         let has_manage = (req_agent.perms_mask & ActionType::ManageTickets.bit()) != 0;
+
+        assert!(spec_has_cred(&asg_creds, req_creds[0]));
+        assert!(spec_has_cred(&asg_creds, req_creds[1]));
 
         let probe_idx: u8 = kani::any();
         kani::assume((probe_idx as usize) < ActionType::ALL.len());

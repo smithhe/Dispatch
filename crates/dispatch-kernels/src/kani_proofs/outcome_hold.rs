@@ -95,6 +95,42 @@ fn verify_cancelling_and_unknown_hold_monotonic_multi_step_trace() {
         match transition_outcome(prev, transition) {
             Ok(result) => {
                 assert!(!prev.outcome.is_terminal());
+                match transition {
+                    ExecutionTransition::ReconcileHold(term) => {
+                        assert!(prev.outcome == ExecutionOutcome::UnknownHold);
+                        assert!(result.next.outcome == ExecutionOutcome::from(term));
+                        assert!(result.release_locks);
+                    }
+                    ExecutionTransition::Finish(term) => {
+                        assert!(matches!(
+                            prev.outcome,
+                            ExecutionOutcome::Running | ExecutionOutcome::Cancelling
+                        ));
+                        assert!(result.next.outcome == ExecutionOutcome::from(term));
+                        assert!(result.release_locks);
+                    }
+                    ExecutionTransition::MarkUnknownHold => {
+                        assert!(matches!(
+                            prev.outcome,
+                            ExecutionOutcome::Running | ExecutionOutcome::Cancelling
+                        ));
+                        assert!(result.next.outcome == ExecutionOutcome::UnknownHold);
+                        assert!(!result.release_locks);
+                    }
+                    ExecutionTransition::RequestCancel(scope) => {
+                        assert!(matches!(
+                            prev.outcome,
+                            ExecutionOutcome::Running
+                                | ExecutionOutcome::Cancelling
+                                | ExecutionOutcome::UnknownHold
+                        ));
+                        assert!(!result.release_locks);
+                        assert!(
+                            StopScope::rank(result.next.stop_requested)
+                                >= StopScope::rank(Some(scope))
+                        );
+                    }
+                }
                 assert!(result.release_locks == result.next.allows_slot_release());
                 assert!(result.next.is_consistent());
                 assert!(!result.next.allows_auto_replay());

@@ -29,8 +29,12 @@ fn any_action() -> ActionType {
 /// Direct production proof over `policy_scope::ActionType`.
 #[kani::proof]
 fn verify_action_type_classification_invariants() {
-    let action = any_action();
+    let idx: u8 = kani::any();
+    kani::assume((idx as usize) < ActionType::ALL.len());
+    let action = ActionType::ALL[idx as usize];
 
+    assert!(action.bit() == (1u16 << idx));
+    assert!(ActionType::from_lowest_bit(action.bit()) == Some(action));
     assert!(action.bit() != 0);
     assert!((action.bit() & (action.bit() - 1)) == 0);
     assert!((action.bit() & !ActionType::ALL_MASK) == 0);
@@ -374,15 +378,25 @@ fn verify_stop_project_blocks_all_child_dispatches() {
             project.actions,
         )
         .is_ok();
+        let duplicate_exec_id: bool = kani::any();
+        let ticket_stopped: bool = kani::any();
+        let ancestor_ticket_stopped: bool = kani::any();
+        let ticket_slot_occupied: bool = kani::any();
+        let agent_slot_occupied: bool = kani::any();
         let acquire_res = check_acquire_slot(SlotAcquireContext {
-            duplicate_exec_id: false,
+            duplicate_exec_id,
             project_stopped: true,
-            ticket_stopped: false,
-            ancestor_ticket_stopped: false,
-            ticket_slot_occupied: false,
-            agent_slot_occupied: false,
+            ticket_stopped,
+            ancestor_ticket_stopped,
+            ticket_slot_occupied,
+            agent_slot_occupied,
         });
-        assert!(acquire_res == Err(SlotAcquireRejection::ProjectStopped));
+        let expected_acquire = if duplicate_exec_id {
+            Err(SlotAcquireRejection::DuplicateExecutionId)
+        } else {
+            Err(SlotAcquireRejection::ProjectStopped)
+        };
+        assert!(acquire_res == expected_acquire);
         if req_ok && scope_ok && acquire_res.is_ok() {
             started += 1;
         }
