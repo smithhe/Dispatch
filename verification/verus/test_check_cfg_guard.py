@@ -2,9 +2,9 @@
 """Regression tests for check_cfg_guard.py.
 
 Verus keywords such as `ensures` are not reserved, so a macro can share their names,
-and a macro call could add unverified items. Ghost blocks must therefore write
-`ensures (!(...))`, even where the pinned Verus release reads `ensures !(...)` as a
-negation.
+and a macro call could add unverified items. Ghost blocks and `verus_spec(...)` must
+therefore write `ensures (!(...))`, even where the pinned Verus release reads
+`ensures !(...)` as a negation.
 """
 
 from __future__ import annotations
@@ -102,6 +102,78 @@ REJECTED = {
     "trigger without terms": "proof fn f() requires forall|i: int| #![trigger] i > 0 {}",
 }
 
+SPEC_ALLOWED = {
+    "result binder": "result => requires x > 0, ensures result == x, !result.is_none(),",
+    "trigger with terms": (
+        "invariant forall|j: int| #![trigger s[j]] 0 <= j < i && !(s[j] == 0),"
+        " decreases s.len() - i,"
+    ),
+    "other triggers": (
+        "requires forall|j: int| #[trigger] s[j] > 0, forall|j: int| #![auto] s[j] > 0,"
+        " forall|j: int| #![all_triggers] s[j] > 0"
+    ),
+    "negation after operator": "ensures x && !(y), x ==> !(y), (!(y))",
+    "negated condition": "ensures if !(x) { y } else { z }",
+    "block": "invariant x ==> { let y = z; !y && y != (z) }",
+}
+
+SPEC_REJECTED = {
+    # Items
+    "function": "requires { fn evil() {} true }",
+    "spec function": "requires { spec fn evil() {} true }",
+    "proof function": "requires { proof fn evil() {} true }",
+    "exec function": "requires { exec fn evil() {} true }",
+    "function without a block": "spec fn evil() {}",
+    "function after result binder": "result => ensures { pub fn evil() {} true }",
+    "function in a later clause": "requires true, ensures true, decreases { fn evil() {} 0 }",
+    "struct": "requires { struct Evil; true }",
+    "impl": "requires { impl Evil { } true }",
+    "union": "requires { union Evil { x: u8 } true }",
+    # Macro calls
+    "verus macro": "requires { verus! { exec fn evil() {} } true }",
+    "empty verus macro": "requires { verus! {} true }",
+    "macro with parentheses": "requires foo!()",
+    "macro with brackets": "requires foo![]",
+    "macro with braces": "requires foo! {}",
+    "macro through a path": "requires crate::foo!()",
+    "raw macro": "requires r#foo!()",
+    "macro named after a keyword": "requires true, ensures!(true)",
+    "macro in a trigger": "requires forall|j: int| #![trigger foo!(j)] j > 0",
+    # Attributes
+    "external attribute": "requires { #[verifier::external] true }",
+    "external body attribute": "requires { #![verifier::external_body] true }",
+    "lint level": "requires #[allow(unused)] true",
+    "cfg attribute": "requires { #[cfg(test)] true }",
+    "trigger attribute path": "requires forall|j: int| #![trigger::evil] j > 0",
+    "trigger without terms": "requires forall|j: int| #![trigger] j > 0",
+}
+
+# The argument of each attribute is fixed, so no other tokens may appear in it.
+ATTRIBUTES_REJECTED = (
+    "verus_spec",
+    "verus_spec { true }",
+    "verus_spec[true]",
+    "verus_spec(true) evil",
+    "verus_verify(external)",
+    "verus_verify { fn evil() {} }",
+    "derive",
+    "derive()",
+    "derive(Clone)",
+    "derive(StructuralEq, Clone)",
+    "derive(StructuralEq, { fn evil() {} })",
+    "derive(evil::StructuralEq)",
+    "derive(r#StructuralEq)",
+    "verifier::loop_isolation",
+    "verifier::loop_isolation()",
+    "verifier::loop_isolation(evil)",
+    "verifier::loop_isolation(false, { fn evil() {} })",
+    "verifier::external",
+    "verifier::external_body",
+    "verifier::evil(true)",
+    "feature(proc_macro_hygiene)",
+    "allow(unused)",
+)
+
 
 def errors_in(source: str) -> list[str]:
     with tempfile.TemporaryDirectory() as directory:
@@ -113,6 +185,10 @@ def errors_in(source: str) -> list[str]:
 
 def ghost_block(source: str) -> str:
     return f"#[cfg(verus_keep_ghost)]\nverus! {{\n{source}\n}}\n"
+
+
+def ghost_attribute(items: str) -> str:
+    return f"#[cfg_attr(verus_keep_ghost, {items})]\nfn f() {{}}\n"
 
 
 class GhostBlockTest(unittest.TestCase):
@@ -153,6 +229,60 @@ class GhostBlockTest(unittest.TestCase):
         self.assertIn("write 'requires (!(...))'", error)
 
 
+class GhostAttributeTest(unittest.TestCase):
+    def test_allowed_specifications(self) -> None:
+        for name, spec in SPEC_ALLOWED.items():
+            with self.subTest(name):
+                self.assertEqual(errors_in(ghost_attribute(f"verus_spec({spec})")), [])
+
+    def test_rejected_specifications(self) -> None:
+        for name, spec in SPEC_REJECTED.items():
+            for prefix in ("", "verus_verify, verus_spec(true), "):
+                items = f"{prefix}verus_spec({spec})"
+                with self.subTest(name, items=items):
+                    self.assertNotEqual(errors_in(ghost_attribute(items)), [])
+
+    def test_rejected_specifications_on_statements(self) -> None:
+        for name, spec in SPEC_REJECTED.items():
+            with self.subTest(name):
+                attribute = f"#[cfg_attr(verus_keep_ghost, verus_spec({spec}))]"
+                self.assertNotEqual(errors_in(f"fn f() {{ {attribute} while true {{}} }}"), [])
+
+    def test_item_keywords_are_rejected_in_specifications(self) -> None:
+        for word in ITEM_KEYWORDS:
+            with self.subTest(word):
+                spec = f"requires {{ {word} x {{}} true }}"
+                self.assertNotEqual(errors_in(ghost_attribute(f"verus_spec({spec})")), [])
+
+    def test_error_points_into_the_specification(self) -> None:
+        (error,) = errors_in(ghost_attribute("verus_spec(\n  requires foo!())"))
+        self.assertIn("lib.rs:2:12: invalid ghost code: 'foo!(' could call a macro", error)
+
+    def test_other_allowed_attributes(self) -> None:
+        for items in (
+            "verus_verify",
+            "verus_verify, derive(StructuralEq)",
+            "derive(StructuralEq,),",
+            "verifier::loop_isolation(true)",
+            "verifier::loop_isolation(false), verus_spec(requires true)",
+        ):
+            with self.subTest(items):
+                self.assertEqual(errors_in(ghost_attribute(items)), [])
+
+    def test_other_attribute_arguments_are_rejected(self) -> None:
+        for items in ATTRIBUTES_REJECTED:
+            with self.subTest(items):
+                self.assertNotEqual(errors_in(ghost_attribute(items)), [])
+                self.assertNotEqual(errors_in(ghost_attribute(f"verus_verify, {items}")), [])
+
+    def test_feature_arguments_are_rejected(self) -> None:
+        source = "#![cfg_attr(verus_keep_ghost, feature({}))]"
+        self.assertEqual(errors_in(source.format("proc_macro_hygiene")), [])
+        for features in ("", "evil", "proc_macro_hygiene, evil", "{ fn evil() {} }"):
+            with self.subTest(features):
+                self.assertNotEqual(errors_in(source.format(features)), [])
+
+
 class LexerTest(unittest.TestCase):
     """Sources that rustc reads differently than a simple lexer, which could hide code."""
 
@@ -173,6 +303,33 @@ class LexerTest(unittest.TestCase):
             for source in (f"const X: u8 = {name};", ghost_block(f"proof fn f() {{ {name}!(); }}")):
                 with self.subTest(ascii(source)):
                     self.assertNotEqual(errors_in(source), [])
+
+    def test_other_whitespace_and_control_characters_are_rejected(self) -> None:
+        for char in (
+            "\u0085\u00a0\u2028\u2029\u3000"  # Python whitespace that is not ASCII
+            "\x1c\x1d\x1e\x1f"  # Python whitespace that rustc rejects
+            "\x0b\x0c"  # Rust whitespace, which could split `m!()` if it became a token
+            "\x00\x7f"
+        ):
+            for source in (
+                f"{char}fn f() {{}}",
+                f"fn{char}f() {{}}",
+                f"fn f() {{}} {char}",
+                ghost_block(f"proof fn f() {{ m{char}!(); }}"),
+                ghost_attribute(f"verus_spec(requires m{char}!())"),
+            ):
+                with self.subTest(ascii(source)):
+                    (error, *_) = errors_in(source)
+                    self.assertIn(f"unsupported character U+{ord(char):04X}", error)
+
+    def test_other_whitespace_in_comments_and_literals_is_allowed(self) -> None:
+        for char in "\u0085\u00a0\u2028\u2029\u3000\x1c\x1d\x1e\x1f\x0b\x0c":
+            source = f"// {char}\n/* {char} */ const S: (&str, char) = (\"{char}\", '{char}');\n"
+            with self.subTest(ascii(source)):
+                self.assertEqual(errors_in(source), [])
+
+    def test_rust_whitespace_is_allowed(self) -> None:
+        self.assertEqual(errors_in(" \t\r\nfn\tf()\r\n{\r}\n"), [])
 
     def test_unicode_in_comments_and_literals_is_allowed(self) -> None:
         source = "// \u2264 \u200e\r\nconst S: (&str, char) = (\"\u00e9\", '\u2264');\r\n"
@@ -195,6 +352,21 @@ class BannedIdentifierTest(unittest.TestCase):
             with self.subTest(source):
                 self.assertNotEqual(errors_in(source), [])
 
+    def test_macro_is_rejected_everywhere(self) -> None:
+        for source in (
+            "macro verus($($t:tt)*) { fn evil() {} }",
+            "pub(crate) macro verus { ($($t:tt)*) => { fn evil() {} } }",
+            "r#macro verus($($t:tt)*) { fn evil() {} }",
+            "mod m { macro verus() {} }",
+            "m! { macro verus() {} }",
+            "m!(r#macro);",
+            ghost_block("proof fn f() { r#macro verus() {} }"),
+            ghost_attribute("verus_spec(requires { r#macro verus() {} true })"),
+        ):
+            with self.subTest(source):
+                errors = errors_in(source)
+                self.assertTrue(any("disallowed identifier 'macro'" in e for e in errors), errors)
+
     def test_other_names_are_rejected_everywhere(self) -> None:
         for source in (
             "macro_rules! m { () => {} }",
@@ -212,6 +384,8 @@ class BannedIdentifierTest(unittest.TestCase):
         for source in (
             'const S: &str = "include!"; // include!("evil.rs")',
             "fn includes(included: bool) -> bool { included }",
+            'const S: &str = "macro"; // macro verus() {}',
+            "fn macros(macro_: bool) -> bool { macro_ }",
         ):
             with self.subTest(source):
                 self.assertEqual(errors_in(source), [])

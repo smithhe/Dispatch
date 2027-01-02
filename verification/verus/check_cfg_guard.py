@@ -6,8 +6,8 @@ nested block comments, normal/byte/C/raw strings, char/byte-char literals,
 lifetimes, raw identifiers, and delimiter nesting). Rejects sources that rustc
 could read differently, such as non-ASCII code or a shebang, and enforces:
 
-1. `include`, `macro_rules`, `verus_keep_ghost_body` and `verus_only` may not
-   appear as identifiers anywhere, raw or not. The last two are other cfgs that
+1. `include`, `macro_rules`, `macro`, `verus_keep_ghost_body` and `verus_only` may
+   not appear as identifiers anywhere, raw or not. The last two are other cfgs that
    Verus sets.
 2. Raw `r#verus_keep_ghost` may not appear anywhere.
 3. Every `verus_keep_ghost` identifier must match one of the exact allowlisted
@@ -18,7 +18,8 @@ could read differently, such as non-ASCII code or a shebang, and enforces:
      where each comma-separated item is strictly one of:
        * `verifier::loop_isolation(true)` or `verifier::loop_isolation(false)`
        * `verus_verify`
-       * `verus_spec(...)`
+       * `verus_spec(...)`, where `check_ghost_block` bans functions, other items,
+         macro calls and all attributes except triggers
        * `derive(StructuralEq)`
    - `#[cfg(verus_keep_ghost)] use vstd::<use-tree>;`
      at brace/paren/bracket depth 0
@@ -28,9 +29,10 @@ could read differently, such as non-ASCII code or a shebang, and enforces:
 4. `path` attributes may not appear anywhere. Like `include`, they could
    introduce unscanned source files.
 
-Inside `verus!`, `<name>!(...)` is always rejected as a macro call, because a macro
-can share the name of a Verus keyword. To negate an expression after one, write
-`requires (!(...))`. Only reserved Rust keywords, as in `if !(...)`, are exempt.
+Inside `verus!` and `verus_spec(...)`, `<name>!(...)` is always rejected as a macro
+call, because a macro can share the name of a Verus keyword. To negate an expression
+after one, write `requires (!(...))`. Only reserved Rust keywords, as in `if !(...)`,
+are exempt.
 """
 
 from __future__ import annotations
@@ -55,8 +57,10 @@ class Token:
     bracket_depth: int
 
 
-BANNED_IDENTIFIERS = {"include", "macro_rules", "verus_keep_ghost_body", "verus_only"}
-# Every item in a `verus!` block needs one of these, `fn`, `union <name>`,
+BANNED_IDENTIFIERS = {
+    "include", "macro_rules", "macro", "verus_keep_ghost_body", "verus_only",
+}
+# Every item in ghost code needs one of these, `fn`, `union <name>`,
 # `broadcast group` or a macro call.
 ITEM_KEYWORDS = {
     "exec", "mod", "impl", "trait", "struct", "enum", "extern", "use", "macro_rules",
@@ -195,9 +199,9 @@ def lex_rust(src: str, path: str) -> tuple[list[Token], dict[int, int]]:
         ch = src[i]
 
         # Whitespace
-        if ch.isspace():
+        if ch in " \t\n\r":
             j = i + 1
-            while j < n and src[j].isspace():
+            while j < n and src[j] in " \t\n\r":
                 j += 1
             line, col = advance_pos(src, i, j, line, col)
             i = j
@@ -394,8 +398,9 @@ def lex_rust(src: str, path: str) -> tuple[list[Token], dict[int, int]]:
             continue
 
         # Other single-character punctuation. Code outside of comments and literals must
-        # be ASCII, because Python and Rust disagree on Unicode whitespace and names.
-        if not ch.isascii():
+        # be printable ASCII. Python and Rust disagree on Unicode whitespace and names, and
+        # a control character that rustc skips would separate tokens that it reads together.
+        if not "!" <= ch <= "~":
             raise GuardError(f"{path}:{line}:{col}: unsupported character U+{ord(ch):04X}")
         emit("PUNCT", ch, line, col)
         col += 1
@@ -460,9 +465,12 @@ def is_loop_isolation(tokens: list[Token], p: int) -> bool:
 
 
 def is_allowed_cfg_attr_items(
-    tokens: list[Token], start: int, end: int, match_close: dict[int, int]
+    tokens: list[Token], start: int, end: int, match_close: dict[int, int], path: str
 ) -> bool:
-    """Validate comma-separated Verus attribute items inside cfg_attr(verus_keep_ghost, ...)."""
+    """Validate comma-separated Verus attribute items inside cfg_attr(verus_keep_ghost, ...).
+
+    Raises GuardError for a `verus_spec(...)` with disallowed contents.
+    """
     p = start
     count = 0
     while p < end:
@@ -479,6 +487,7 @@ def is_allowed_cfg_attr_items(
                 close = match_close[p + 1]
                 if close >= end:
                     return False
+                check_ghost_block(tokens, p + 1, match_close, path)
                 p = close + 1
             else:
                 return False
@@ -529,6 +538,7 @@ def check_ghost_block(
 ) -> None:
     """Raise GuardError unless a `verus!` block holds only spec and proof functions.
 
+    Also checks the arguments of `verus_spec(...)`, which cannot hold any functions.
     Each rule looks at adjacent tokens only, without parsing expressions or clauses.
     """
     for i in range(opening + 1, match_close[opening]):
@@ -548,7 +558,8 @@ def check_ghost_block(
                 )
         if tok.kind == "IDENT":
             if name == "fn":
-                # The block itself is always at depth 0.
+                # A `verus!` block is always at depth 0. `verus_spec(...)` is always inside
+                # `#[cfg_attr(...)]`, so no function in it can be at this depth.
                 top_level = (tok.brace_depth, tok.paren_depth, tok.bracket_depth) == (1, 0, 0)
                 if not top_level or prev.kind != "IDENT" or prev.text not in ("spec", "proof"):
                     error = "only top-level 'spec fn' and 'proof fn' are allowed"
@@ -559,7 +570,7 @@ def check_ghost_block(
             ):
                 error = f"disallowed item keyword '{name}'"
         if error:
-            raise GuardError(f"{path}:{tok.line}:{tok.col}: invalid ghost verus! block: {error}")
+            raise GuardError(f"{path}:{tok.line}:{tok.col}: invalid ghost code: {error}")
 
 
 def is_allowed_verus_keep_ghost(
@@ -567,7 +578,7 @@ def is_allowed_verus_keep_ghost(
 ) -> bool:
     """Return True iff tokens[i] ('verus_keep_ghost') matches an allowlisted form.
 
-    Raises GuardError for a `verus!` block with disallowed contents.
+    Raises GuardError for a `verus!` block or `verus_spec(...)` with disallowed contents.
     """
     n = len(tokens)
 
@@ -608,7 +619,7 @@ def is_allowed_verus_keep_ghost(
             match_close[i - 3] == close_paren + 1
             and i + 1 < close_paren
             and is_tok(tokens, i + 1, "PUNCT", ",")
-            and is_allowed_cfg_attr_items(tokens, i + 2, close_paren, match_close)
+            and is_allowed_cfg_attr_items(tokens, i + 2, close_paren, match_close, path)
         ):
             return True
 
