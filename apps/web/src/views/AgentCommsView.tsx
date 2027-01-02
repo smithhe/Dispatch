@@ -1366,12 +1366,11 @@ export function AgentCommsView({
   }, [roomsQuery.data]);
 
   function upsertRoomInListCache(updatedRoom: CommsRoomSummary) {
-    queryClient.setQueryData<CommsRoomListResponse>(
-      ["comms-rooms", "all-buckets"],
+    patchQueriesData<CommsRoomListResponse>(
+      queryClient,
+      { queryKey: ["comms-rooms", "all-buckets"] },
       (prev) => {
-        if (!prev) {
-          return { org_id: updatedRoom.org_id, rooms: [updatedRoom] };
-        }
+        if (!prev) return prev;
         const exists = prev.rooms.some((r) => r.id === updatedRoom.id);
         return {
           ...prev,
@@ -2014,6 +2013,14 @@ export function AgentCommsView({
         ["comms-room-detail", created.room.id],
         created,
       );
+      // Starts a list that has not loaded with the new room. One that has is only patched.
+      queryClient.setQueryData<CommsRoomListResponse>(
+        ["comms-rooms", "all-buckets"],
+        (prev) =>
+          prev
+            ? undefined
+            : { org_id: created.room.org_id, rooms: [created.room] },
+      );
       upsertRoomInListCache(created.room);
       syncUrlSearch({ room: created.room.id, status: "all" });
       void queryClient.invalidateQueries({ queryKey: ["comms-rooms"] });
@@ -2081,8 +2088,9 @@ export function AgentCommsView({
     onSuccess: (res, vars) => {
       clearRoomDraft(vars.roomId);
       upsertRoomInListCache(res.room);
-      queryClient.setQueryData<CommsRoomDetailResponse>(
-        ["comms-room-detail", vars.roomId],
+      patchQueriesData<CommsRoomDetailResponse>(
+        queryClient,
+        { queryKey: ["comms-room-detail", vars.roomId] },
         (prev) => {
           if (!prev) return prev;
           const nextMsgs = prev.messages.some((m) => m.id === res.message.id)

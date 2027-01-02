@@ -1,8 +1,11 @@
-import type {
-  Query,
-  QueryClient,
-  QueryFilters,
-  QueryKey,
+import {
+  notifyManager,
+  replaceEqualDeep,
+  type Query,
+  type QueryCache,
+  type QueryClient,
+  type QueryFilters,
+  type QueryKey,
 } from "@tanstack/react-query";
 import { isTransientError } from "../api/client";
 
@@ -21,24 +24,63 @@ export function refetchAfterTransientError(query: {
     : false;
 }
 
+/** The queries whose data `keepDataWhenCancelled` looks after until their fetch ends. */
+const keptQueries = new WeakSet<Query>();
+
 /**
- * `setQueriesData` for news that reaches the page by itself, such as a read receipt or a stream
- * event. `setQueriesData` also marks a query as loaded, which would hide that its last refresh
- * failed, and end the retries of `refetchAfterTransientError`. This leaves both to a refresh.
+ * A fetch that is cancelled, such as by leaving the page, puts back the state from before it
+ * began. That also undoes a later `setState`, so this puts the latest data back once more. A
+ * fetch that ends in any other way has the last word.
+ */
+function keepDataWhenCancelled(cache: QueryCache, query: Query): void {
+  if (query.state.fetchStatus === "idle" || keptQueries.has(query)) return;
+  keptQueries.add(query);
+  let { data } = query.state;
+  const unsubscribe = cache.subscribe((event) => {
+    if (event.query !== query) return;
+    // Observers report their results before the query reports what happened to it.
+    if (event.type !== "updated" && event.type !== "removed") return;
+    if (event.type === "updated" && query.state.fetchStatus !== "idle") {
+      ({ data } = query.state);
+      return;
+    }
+    unsubscribe();
+    keptQueries.delete(query);
+    const isRolledBack =
+      event.type === "updated" &&
+      event.action.type === "setState" &&
+      // `reset` also sets the state, to that of a query which was never fetched.
+      query.isFetched();
+    if (isRolledBack && !Object.is(query.state.data, data)) {
+      query.setState({ data });
+    }
+  });
+}
+
+/**
+ * `setQueriesData` for a change to part of the data, such as a read receipt, a stream event, or
+ * the answer to a rename. `setQueriesData` also marks a query as loaded, which would hide that
+ * its last refresh failed, end the retries of `refetchAfterTransientError`, and skip a refresh
+ * that is still due. This leaves all of that to a refresh. What is not loaded stays so.
  */
 export function patchQueriesData<Data>(
   queryClient: QueryClient,
   filters: QueryFilters,
   update: (data: Data | undefined) => Data | undefined,
 ): void {
-  for (const query of queryClient.getQueryCache().findAll(filters)) {
-    if (query.state.status !== "error") {
-      queryClient.setQueryData<Data>(query.queryKey, update);
-      continue;
+  const cache = queryClient.getQueryCache();
+  notifyManager.batch(() => {
+    for (const query of cache.findAll(filters)) {
+      const prev = query.state.data as Data | undefined;
+      if (prev === undefined) continue;
+      const next = update(prev);
+      if (next === undefined) continue;
+      const data = replaceEqualDeep(prev, next);
+      if (Object.is(data, prev)) continue;
+      keepDataWhenCancelled(cache, query);
+      query.setState({ data });
     }
-    const data = update(query.state.data as Data | undefined);
-    if (data !== undefined) query.setState({ data });
-  }
+  });
 }
 
 export interface QueryRefresher {

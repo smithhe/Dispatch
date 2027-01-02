@@ -567,7 +567,7 @@ describe("AgentChatPanel error banners", () => {
 
 describe("AgentChatPanel live turns", () => {
   /** Renders a panel whose open chat has streamed text, a tool call, and an approval. */
-  async function renderLiveTurn(props: Partial<AgentChatPanelProps> = {}) {
+  async function renderLiveTurn(props: Parameters<typeof renderPanel>[0] = {}) {
     const panel = renderPanel(props);
     await screen.findByText("Live");
     panel.emit(event(2, 5, "turn_started", {}, "turn_1"));
@@ -740,6 +740,52 @@ describe("AgentChatPanel live turns", () => {
     });
     await user.click(within(alert).getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+
+  it("keeps saying what could not be refreshed while the owner goes on", async () => {
+    const { user, client, emit } = await renderLiveTurn({
+      questions: [makeQuestion()],
+    });
+    const card = await questionCard();
+    const offline = new ApiError(503, "unavailable", "The store is offline.");
+    client.listChatSessions.mockRejectedValue(offline);
+    client.getChatSession.mockRejectedValue(offline);
+    emit(event(6, 5, "checkpoint_created", {}, "turn_1"));
+    const expectAlerts = () =>
+      expect(
+        screen.getAllByRole("alert").map((alert) => alert.textContent),
+      ).toEqual([
+        expect.stringContaining("Unable to refresh chats: "),
+        expect.stringContaining("Unable to refresh this chat: "),
+      ]);
+    await waitFor(expectAlerts);
+
+    // No refetch may bring back an alert that an update took away.
+    client.listChatSessions.mockReturnValue(new Promise(() => {}));
+    client.getChatSession.mockReturnValue(new Promise(() => {}));
+    client.updateChatSession.mockResolvedValue({
+      ...session,
+      title: "Release day",
+    });
+    await user.click(screen.getByRole("button", { name: "Rename" }));
+    await user.type(
+      screen.getByLabelText("Rename chat session"),
+      " day{Enter}",
+    );
+    expect(
+      await screen.findByRole("heading", { name: "Release day" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /^Release day/ }),
+    ).toBeInTheDocument();
+    expectAlerts();
+
+    await user.click(within(card).getByRole("radio", { name: "Canary first" }));
+    await user.click(within(card).getByRole("button", { name: "Submit answer" }));
+    expect(
+      await within(card).findByRole("list", { name: "Selected answers" }),
+    ).toBeInTheDocument();
+    expectAlerts();
   });
 
   it("gives the error the whole pane when there is nothing to keep", async () => {

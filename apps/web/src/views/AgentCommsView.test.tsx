@@ -5730,6 +5730,56 @@ describe("Agent Rooms when a refresh fails", () => {
     await waitFor(() => expect(within(pane).queryByRole("alert")).toBeNull());
   });
 
+  it("goes on saying so while the owner writes", async () => {
+    const { client, user, list, pane, emit } = await openDuringOutage();
+    emit("turn_queued", { turn_id: "cturn_2" });
+    const alerts = [
+      await within(list).findByRole("alert"),
+      await within(pane).findByRole("alert"),
+    ];
+
+    // No refetch may bring back an alert that the answer took away.
+    client.listCommsRooms.mockReturnValue(new Promise(() => {}));
+    client.getCommsRoomDetail.mockReturnValue(new Promise(() => {}));
+    client.postCommsRoomMessage.mockResolvedValue({
+      room: { ...room, title: "Release sync, day 2" },
+      message: { ...ownerMessage, id: "cmsg_2", seq: 2, content: "Hold on." },
+      enqueued_turns: [],
+      auto_paused: false,
+    });
+    await user.type(within(pane).getByLabelText("Room message"), "Hold on.");
+    await user.click(within(pane).getByRole("button", { name: "Send" }));
+    expect(
+      await within(pane).findByText("Hold on.", { selector: "p" }),
+    ).toBeVisible();
+    expect(within(list).getByText("Release sync, day 2")).toBeVisible();
+    for (const alert of alerts) expect(alert).toBeInTheDocument();
+  });
+
+  it("starts a list that never loaded with a new room", async () => {
+    const { client } = createFakeWorkspace(
+      {},
+      {
+        createCommsRoom: async () => detail,
+        getCommsRoomDetail: async () => detail,
+      },
+    );
+    client.listCommsRooms.mockRejectedValue(offline);
+    const { user } = renderApp("/comms", client);
+    const list = await screen.findByLabelText("Agent rooms list");
+    await within(list).findByText("The store is offline.");
+
+    client.listCommsRooms.mockReturnValue(new Promise(() => {}));
+    await user.click(screen.getByRole("button", { name: "New Room" }));
+    const dialog = screen.getByRole("dialog", { name: "New Agent Room" });
+    await user.type(within(dialog).getByLabelText("Room Title"), room.title);
+    await user.click(within(dialog).getByText("Ada Builder"));
+    await user.click(
+      within(dialog).getByRole("button", { name: "Create Room" }),
+    );
+    expect(await within(list).findByText("Release sync")).toBeVisible();
+  });
+
   it("does not bring back a turn that the room already shows as ended", async () => {
     const { client, pane, emit } = await openDuringOutage();
     const failed: CommsRoomDetailResponse = {

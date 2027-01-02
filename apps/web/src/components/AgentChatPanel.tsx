@@ -2475,8 +2475,15 @@ export function AgentChatPanel({
         lastReadSeq: updated.last_read_seq ?? 0,
         updatedAt: updated.updated_at,
       });
-      queryClient.setQueryData<AgentChatSessionDetailResponse>(
-        ["chat-session-detail", updated.id, variables.requestOrgId],
+      patchQueriesData<AgentChatSessionDetailResponse>(
+        queryClient,
+        {
+          queryKey: [
+            "chat-session-detail",
+            updated.id,
+            variables.requestOrgId,
+          ],
+        },
         (prev) =>
           prev
             ? {
@@ -2485,7 +2492,8 @@ export function AgentChatPanel({
               }
             : prev,
       );
-      queryClient.setQueriesData<ChatSessionListResponse>(
+      patchQueriesData<ChatSessionListResponse>(
+        queryClient,
         { queryKey: ["chat-sessions"] },
         (prev) =>
           prev
@@ -2645,8 +2653,11 @@ export function AgentChatPanel({
         { orgId: payload.requestOrgId ?? undefined },
       ),
     onSuccess: (res, variables) => {
-      queryClient.setQueryData<ChatTurnListResponse>(
-        ["chat-turns", variables.sessionId, variables.requestOrgId],
+      patchQueriesData<ChatTurnListResponse>(
+        queryClient,
+        {
+          queryKey: ["chat-turns", variables.sessionId, variables.requestOrgId],
+        },
         (prev) =>
           prev
             ? {
@@ -2695,8 +2706,15 @@ export function AgentChatPanel({
         { orgId: payload.requestOrgId ?? undefined },
       ),
     onSuccess: (res, variables) => {
-      queryClient.setQueryData<AgentChatSessionDetailResponse>(
-        ["chat-session-detail", variables.sessionId, variables.requestOrgId],
+      patchQueriesData<AgentChatSessionDetailResponse>(
+        queryClient,
+        {
+          queryKey: [
+            "chat-session-detail",
+            variables.sessionId,
+            variables.requestOrgId,
+          ],
+        },
         (prev) => {
           if (!prev) return prev;
           const byId = new Map(prev.messages.map((m) => [m.id, m]));
@@ -2741,8 +2759,15 @@ export function AgentChatPanel({
         orgId: payload.requestOrgId ?? undefined,
       }),
     onSuccess: (res, variables) => {
-      queryClient.setQueryData<AgentChatSessionDetailResponse>(
-        ["chat-session-detail", variables.sessionId, variables.requestOrgId],
+      patchQueriesData<AgentChatSessionDetailResponse>(
+        queryClient,
+        {
+          queryKey: [
+            "chat-session-detail",
+            variables.sessionId,
+            variables.requestOrgId,
+          ],
+        },
         (prev) =>
           prev
             ? {
@@ -2752,7 +2777,8 @@ export function AgentChatPanel({
               }
             : prev,
       );
-      queryClient.setQueriesData<ChatSessionListResponse>(
+      patchQueriesData<ChatSessionListResponse>(
+        queryClient,
         { queryKey: ["chat-sessions"] },
         (prev) =>
           prev

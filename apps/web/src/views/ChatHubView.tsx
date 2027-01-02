@@ -761,7 +761,8 @@ export function ChatHubView({
         lastReadSeq: updated.last_read_seq ?? 0,
         updatedAt: updated.updated_at,
       });
-      queryClient.setQueriesData<ChatSessionListResponse>(
+      patchQueriesData<ChatSessionListResponse>(
+        queryClient,
         { queryKey: ["chat-sessions"] },
         (prev) =>
           prev
@@ -773,8 +774,9 @@ export function ChatHubView({
               }
             : prev,
       );
-      queryClient.setQueryData<AgentChatSessionDetailResponse>(
-        ["chat-session-detail", updated.id, null],
+      patchQueriesData<AgentChatSessionDetailResponse>(
+        queryClient,
+        { queryKey: ["chat-session-detail", updated.id, null] },
         (prev) =>
           prev
             ? {

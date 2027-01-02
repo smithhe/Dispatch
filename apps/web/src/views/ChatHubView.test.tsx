@@ -2921,6 +2921,40 @@ describe("Chat Hub when a refresh fails", () => {
     expect(within(hub).queryByRole("alert")).toBeNull();
   });
 
+  it("stays visible when a thread is renamed afterwards", async () => {
+    const thread = makeChatSession();
+    const { client, chatStream } = createFakeWorkspace(
+      { chatSessions: [thread] },
+      { updateChatSession: async () => ({ ...thread, title: "Ship it" }) },
+    );
+    const { user } = renderApp("/chat", client);
+    const hub = await screen.findByRole("complementary", {
+      name: "Chat threads hub",
+    });
+    const actions = await within(hub).findByRole("button", {
+      name: /^Thread actions for /,
+    });
+    await waitFor(() => expect(chatStream.openCount()).toBe(1));
+    client.listChatSessions.mockRejectedValue(
+      apiError(503, "The store is offline."),
+    );
+    chatStream.emit(makeChatEvent({ kind: "session_updated" }));
+    const alert = await within(hub).findByRole("alert");
+
+    // No refetch may bring back an alert that the new title took away.
+    client.listChatSessions.mockReturnValue(new Promise(() => {}));
+    await user.click(actions);
+    await user.click(await screen.findByRole("menuitem", { name: "Rename" }));
+    await user.type(
+      within(hub).getByLabelText(`Rename thread ${thread.title}`),
+      "!{Enter}",
+    );
+    expect(
+      await within(hub).findByRole("button", { name: /^Ship it/ }),
+    ).toBeInTheDocument();
+    expect(alert).toBeInTheDocument();
+  });
+
   it.each(["opening the thread", "its Mark Read action"])(
     "stays visible when a read receipt from %s arrives afterwards",
     async (source) => {
