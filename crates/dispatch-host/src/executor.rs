@@ -74,11 +74,49 @@ struct CachedAgentAcpProvider {
 #[derive(Default)]
 struct CachedProviderState {
     entries: HashMap<AgentId, CachedAgentAcpProvider>,
+    teardown_tasks: JoinSet<()>,
     agent_epochs: HashMap<AgentId, u64>,
     acp_mode_epochs: HashMap<AgentId, u64>,
     codex_mode_epochs: HashMap<AgentId, u64>,
     shutdown_epoch: u64,
     shutting_down: bool,
+}
+
+impl CachedProviderState {
+    // Transfer ownership under the cache lock so shutdown cannot miss a removed runtime.
+    // A cancelled resolution drops only its waiter. The task still owns both resources.
+    fn track_teardown(
+        &mut self,
+        provider: Option<CachedAgentAcpProvider>,
+        supervisor: Option<Arc<ManagedCodexSupervisor>>,
+    ) -> Option<impl Future<Output = Result<(), ResolveProviderError>> + use<>> {
+        if provider.is_none() && supervisor.is_none() {
+            return None;
+        }
+        while let Some(result) = self.teardown_tasks.try_join_next() {
+            if let Err(err) = result {
+                tracing::warn!(error = %err, "provider teardown task failed");
+            }
+        }
+        let (finished, done) = oneshot::channel();
+        self.teardown_tasks.spawn(async move {
+            if let Some(entry) = provider {
+                entry.provider.evict_all_sessions().await;
+            }
+            if let Some(sup) = supervisor {
+                sup.shutdown().await;
+            }
+            let _ = finished.send(());
+        });
+        Some(async move {
+            done.await.map_err(|_| {
+                ResolveProviderError::retryable(
+                    HostRpcErrorCode::Unavailable,
+                    "provider teardown failed",
+                )
+            })
+        })
+    }
 }
 
 type CachedProviderMap = Arc<StdMutex<CachedProviderState>>;
@@ -450,6 +488,7 @@ impl HostRuntimeExecutor {
             })
             .await;
         }
+        let deadline = now + INTERRUPT_DELIVERY_TIMEOUT;
         let deliveries = self
             .interrupt_tasks
             .lock()
@@ -463,13 +502,17 @@ impl HostRuntimeExecutor {
                     }
                 }
             };
-            if tokio::time::timeout_at(now + INTERRUPT_DELIVERY_TIMEOUT, drain)
-                .await
-                .is_err()
-            {
+            if tokio::time::timeout_at(deadline, drain).await.is_err() {
                 tracing::warn!("timed out draining provider interrupts");
                 deliveries.shutdown().await;
             }
+        }
+        // RPCs that could not hand off their delivery still hold an active turn guard.
+        if tokio::time::timeout_at(deadline, self.wait_for_turns(false))
+            .await
+            .is_err()
+        {
+            tracing::warn!("timed out draining active turns");
         }
         self.active_turns
             .lock()
@@ -478,10 +521,7 @@ impl HostRuntimeExecutor {
         // Atomically drain cached ACP providers and managed Codex supervisors under the strict
         // `cached_providers` -> `managed_codex_agents` lock order, then await async teardown
         // outside the locks.
-        let (providers, supervisors): (
-            Vec<Arc<dyn HarnessProvider>>,
-            Vec<Arc<ManagedCodexSupervisor>>,
-        ) = {
+        let (providers, supervisors, mut teardowns) = {
             let mut cache = self
                 .cached_providers
                 .lock()
@@ -490,16 +530,25 @@ impl HostRuntimeExecutor {
                 .entries
                 .drain()
                 .map(|(_, entry)| entry.provider)
-                .collect();
+                .collect::<Vec<_>>();
             let supervisors = self
                 .managed_codex_agents
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .drain()
                 .map(|(_, s)| s)
-                .collect();
-            (providers, supervisors)
+                .collect::<Vec<_>>();
+            (
+                providers,
+                supervisors,
+                std::mem::take(&mut cache.teardown_tasks),
+            )
         };
+        while let Some(result) = teardowns.join_next().await {
+            if let Err(err) = result {
+                tracing::warn!(error = %err, "provider teardown task failed");
+            }
+        }
         for provider in providers {
             provider.evict_all_sessions().await;
         }
@@ -947,7 +996,7 @@ impl HostRuntimeExecutor {
         expected_codex_mode_epoch: Option<u64>,
         evict_managed_codex: bool,
     ) -> Result<(), ResolveProviderError> {
-        let (removed, removed_codex) = {
+        let teardown = {
             let mut cache = self
                 .cached_providers
                 .lock()
@@ -978,13 +1027,10 @@ impl HostRuntimeExecutor {
             } else {
                 None
             };
-            (removed, removed_codex)
+            cache.track_teardown(removed, removed_codex)
         };
-        if let Some(entry) = removed {
-            entry.provider.evict_all_sessions().await;
-        }
-        if let Some(sup) = removed_codex {
-            sup.shutdown().await;
+        if let Some(teardown) = teardown {
+            teardown.await?;
         }
         Ok(())
     }
@@ -1048,7 +1094,7 @@ impl HostRuntimeExecutor {
         expected_acp_mode_epoch: u64,
         fingerprint: &AgentAcpProviderFingerprint,
     ) -> Result<Option<Arc<dyn HarnessProvider>>, ResolveProviderError> {
-        let (matched, stale_codex) = {
+        let (matched, teardown) = {
             let mut cache = self
                 .cached_providers
                 .lock()
@@ -1077,10 +1123,10 @@ impl HostRuntimeExecutor {
                 .get(agent_id)
                 .filter(|entry| &entry.fingerprint == fingerprint)
                 .map(|entry| Arc::clone(&entry.provider));
-            (matched, stale_codex)
+            (matched, cache.track_teardown(None, stale_codex))
         };
-        if let Some(sup) = stale_codex {
-            sup.shutdown().await;
+        if let Some(teardown) = teardown {
+            teardown.await?;
             let cache = self
                 .cached_providers
                 .lock()
@@ -1110,7 +1156,7 @@ impl HostRuntimeExecutor {
         fingerprint: AgentAcpProviderFingerprint,
         candidate: Arc<dyn HarnessProvider>,
     ) -> Result<Arc<dyn HarnessProvider>, ResolveProviderError> {
-        let (resolved, displaced, displaced_codex) = {
+        let (resolved, teardown) = {
             let mut cache = self
                 .cached_providers
                 .lock()
@@ -1134,10 +1180,10 @@ impl HostRuntimeExecutor {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(agent_id);
-            if let Some(existing) = cache.entries.get(agent_id)
+            let (resolved, displaced) = if let Some(existing) = cache.entries.get(agent_id)
                 && existing.fingerprint == fingerprint
             {
-                (Arc::clone(&existing.provider), None, displaced_codex)
+                (Arc::clone(&existing.provider), None)
             } else {
                 let prev = cache.entries.insert(
                     agent_id.clone(),
@@ -1146,16 +1192,12 @@ impl HostRuntimeExecutor {
                         provider: Arc::clone(&candidate),
                     },
                 );
-                (candidate, prev.map(|entry| entry.provider), displaced_codex)
-            }
+                (candidate, prev)
+            };
+            (resolved, cache.track_teardown(displaced, displaced_codex))
         };
-        if displaced.is_some() || displaced_codex.is_some() {
-            if let Some(old_provider) = displaced {
-                old_provider.evict_all_sessions().await;
-            }
-            if let Some(old_codex) = displaced_codex {
-                old_codex.shutdown().await;
-            }
+        if let Some(teardown) = teardown {
+            teardown.await?;
             let cache = self
                 .cached_providers
                 .lock()
@@ -1330,8 +1372,8 @@ impl HostRuntimeExecutor {
                     false,
                 )
                 .await?;
-                let (supervisor, prev) = {
-                    let cache = self
+                let (supervisor, teardown) = {
+                    let mut cache = self
                         .cached_providers
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
@@ -1369,11 +1411,11 @@ impl HostRuntimeExecutor {
                             .with_tracked_ports(Arc::clone(&self.active_managed_ports)),
                         );
                         let old = map.insert(req.agent_id.clone(), Arc::clone(&fresh));
-                        (fresh, old)
+                        (fresh, cache.track_teardown(None, old))
                     }
                 };
-                if let Some(old) = prev {
-                    old.shutdown().await;
+                if let Some(teardown) = teardown {
+                    teardown.await?;
                     self.ensure_provider_epochs_current(
                         &req.agent_id,
                         snap_shutdown_epoch,
@@ -1625,16 +1667,24 @@ impl HostRuntimeExecutor {
         };
         let disconnected = self.wait_for_disconnect(conn_id, &outbound_tx, conn_closed_rx.clone());
         tokio::pin!(disconnected);
-        let interrupted = || {
-            map_chat_err_to_rpc(ChatProviderError::Interrupted {
-                partial_text: None,
-                reason: "Turn interrupted before starting".into(),
-            })
+        let interrupted = |reason: &str| ChatProviderError::Interrupted {
+            partial_text: None,
+            reason: if reason.trim().is_empty() {
+                "Turn interrupted before starting".into()
+            } else {
+                reason.to_owned()
+            },
         };
         let provider = tokio::select! {
             biased;
             () = &mut disconnected => return disconnected_result(),
-            _ = guard.interrupt_rx.wait_for(Option::is_some) => return interrupted(),
+            reason = guard.interrupt_rx.wait_for(Option::is_some) => match reason {
+                Ok(reason) => {
+                    let reason = reason.as_deref().expect("interrupt reason present");
+                    return map_chat_err_to_rpc(interrupted(reason));
+                }
+                Err(_) => return disconnected_result(),
+            },
             result = self.resolve_provider_for_turn(&req) => match result {
                 Ok(provider) => provider,
                 Err(err) => return err.into_rpc_result(),
@@ -1759,8 +1809,8 @@ impl HostRuntimeExecutor {
             else {
                 return disconnected_result();
             };
-            if guard.interrupt_rx.borrow().is_some() {
-                return interrupted();
+            if let Some(reason) = guard.interrupt_rx.borrow().as_deref() {
+                return map_chat_err_to_rpc(interrupted(reason));
             }
             entry.state = TurnState::Running {
                 provider: Arc::clone(&provider),
@@ -1787,6 +1837,11 @@ impl HostRuntimeExecutor {
             result = async {
                 if stale() {
                     return None;
+                }
+                // An interrupt may have been acknowledged after publishing Running
+                // but before the provider registered its controls.
+                if let Some(reason) = guard.interrupt_rx.borrow().as_deref() {
+                    return Some(Err(interrupted(reason)));
                 }
                 started = true;
                 // Registration in the provider can lag behind Running. Keep polling
@@ -1852,9 +1907,12 @@ impl HostRuntimeExecutor {
                 .interrupt_tasks
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let Some(tasks) = tasks.as_mut() else { return };
-            while tasks.try_join_next().is_some() {}
-            if tasks.len() < MAX_INTERRUPT_TASKS {
+            if let Some(tasks) = tasks.as_mut() {
+                while tasks.try_join_next().is_some() {}
+            }
+            if let Some(tasks) = tasks.as_mut()
+                && tasks.len() < MAX_INTERRUPT_TASKS
+            {
                 let mut turns = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(turn) = turns
                     .get_mut(&turn_id)
@@ -1874,7 +1932,7 @@ impl HostRuntimeExecutor {
             }
         };
         if let Some(delivery) = overflow {
-            // At capacity, retain delivery in the already admitted RPC.
+            // At capacity or after shutdown took the set, the admitted RPC owns delivery.
             delivery.await;
         } else {
             let _ = tokio::time::timeout_at(grace, done).await;
@@ -1945,7 +2003,7 @@ impl HostRuntimeExecutor {
             let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
             let Some(TurnState::Running { provider, .. }) = map
                 .get(turn_id)
-                .filter(|t| t.conn_id == conn_id)
+                .filter(|t| t.conn_id == conn_id && &t.session_id == session_id)
                 .map(|t| &t.state)
             else {
                 return map_chat_err_to_rpc(ChatProviderError::TurnNotRunning);
@@ -2797,11 +2855,42 @@ mod tests {
             executor.handle_rpc(start_rpc(), tx).await,
             HostRpcResult::Err {
                 code: HostRpcErrorCode::Interrupted,
+                message,
                 ..
-            }
+            } if message == "early stop"
         ));
         assert!(mock.calls().is_empty());
         assert!(executor.active_turns.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reserved_start_distinguishes_interrupt_from_dropped_sender() {
+        use HostRpcErrorCode::{Interrupted, Unavailable};
+
+        for (reason, expected_code, expected_message) in [
+            (Some("stop"), Interrupted, "stop"),
+            (Some(""), Interrupted, "Turn interrupted before starting"),
+            (None, Unavailable, DISCONNECTED),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let executor = HostRuntimeExecutor::new(tmp.path().into());
+            let req = turn_request();
+            let (tx, _rx) = mpsc::channel(1);
+            let (_closed, closed_rx) = watch::channel(false);
+            let rpc = executor.clone().prepare_rpc(start_rpc(), tx, closed_rx);
+            if let Some(reason) = reason {
+                executor
+                    .handle_turn_interrupt(0, &req.session_id, &req.turn_id, reason)
+                    .await;
+            } else {
+                executor.active_turns.lock().unwrap().remove(&req.turn_id);
+            }
+            let HostRpcResult::Err { code, message, .. } = rpc.await else {
+                panic!("turn should not start");
+            };
+            assert_eq!(code, expected_code);
+            assert_eq!(message, expected_message);
+        }
     }
 
     #[tokio::test]
@@ -3026,6 +3115,64 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn shutdown_waits_for_interrupts_in_admitted_rpcs() {
+        use futures_util::FutureExt;
+
+        for full in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let executor = HostRuntimeExecutor::new(tmp.path().into());
+            let spy = Arc::new(UnresponsiveProvider::default());
+            let req = turn_request();
+            let guard = executor.reserve_turn(&req, 0).unwrap();
+            let (finish, run) = oneshot::channel();
+            let mut rpc = std::pin::pin!(executor.interrupt_disconnected_turn(
+                spy.clone(),
+                req.session_id,
+                guard,
+                run
+            ));
+            if full {
+                // On the current-thread runtime these slots stay occupied until we yield.
+                let mut tasks = executor.interrupt_tasks.lock().unwrap();
+                for _ in 0..MAX_INTERRUPT_TASKS {
+                    tasks.as_mut().unwrap().spawn(async {});
+                }
+                drop(tasks);
+                assert!(rpc.as_mut().now_or_never().is_none());
+            }
+            let start = Instant::now();
+            let mut shutdown = std::pin::pin!(executor.shutdown());
+            assert!(
+                tokio::time::timeout(
+                    SHUTDOWN_TURN_GRACE_WINDOW + Duration::from_secs(1),
+                    shutdown.as_mut()
+                )
+                .await
+                .is_err()
+            );
+            assert!(executor.interrupt_tasks.lock().unwrap().is_none());
+            if !full {
+                // The admitted RPC only observes disconnect after shutdown took the set.
+                assert!(rpc.as_mut().now_or_never().is_none());
+            }
+            assert_eq!(spy.interrupts.load(Ordering::SeqCst), 1);
+            assert_eq!(executor.active_turn_count.load(Ordering::SeqCst), 1);
+            if full {
+                finish.send(()).unwrap();
+                rpc.await;
+                shutdown.await;
+                assert!(start.elapsed() < INTERRUPT_DELIVERY_TIMEOUT);
+            } else {
+                shutdown.await;
+                assert_eq!(start.elapsed(), INTERRUPT_DELIVERY_TIMEOUT);
+                finish.send(()).unwrap();
+                rpc.await;
+            }
+            assert_eq!(executor.active_turn_count.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn shutdown_bounds_unacknowledged_interrupt_and_releases_turn() {
         assert_shutdown_interrupt_deadline(false).await;
         assert_shutdown_interrupt_deadline(true).await;
@@ -3080,6 +3227,14 @@ mod tests {
         for result in [
             executor
                 .handle_turn_steer(old_id, &req.session_id, &req.turn_id, "stale")
+                .await,
+            executor
+                .handle_turn_steer(
+                    executor.disconnect_epoch.load(Ordering::SeqCst),
+                    &ChatSessionId::new("cses_other").unwrap(),
+                    &req.turn_id,
+                    "wrong session",
+                )
                 .await,
             executor
                 .handle_turn_interrupt(old_id, &req.session_id, &req.turn_id, "stale")
@@ -3497,6 +3652,7 @@ mod tests {
 
     struct SpyCachedProvider {
         evict_all_calls: Arc<AtomicUsize>,
+        eviction_gate: Option<Arc<Notify>>,
         on_evict_all: Option<Arc<dyn Fn() + Send + Sync>>,
     }
 
@@ -3504,6 +3660,7 @@ mod tests {
         fn new(evict_all_calls: Arc<AtomicUsize>) -> Self {
             Self {
                 evict_all_calls,
+                eviction_gate: None,
                 on_evict_all: None,
             }
         }
@@ -3553,10 +3710,116 @@ mod tests {
         }
 
         async fn evict_all_sessions(&self) {
+            if let Some(gate) = &self.eviction_gate {
+                gate.notified().await;
+            }
             self.evict_all_calls.fetch_add(1, Ordering::SeqCst);
             if let Some(ref hook) = self.on_evict_all {
                 hook();
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_resolution_leaves_displaced_runtimes_for_shutdown_to_drain() {
+        use dispatch_server::runtime::ManagedCodexProcess;
+        use futures_util::FutureExt;
+
+        struct TestCodex;
+        impl ManagedCodexProcess for TestCodex {
+            fn ws_url(&self) -> &str {
+                "ws://127.0.0.1:43210"
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            fn terminate(&self) {}
+        }
+        #[async_trait]
+        impl ManagedCodexTransport for TestCodex {
+            async fn spawn(
+                &self,
+                _: &ManagedCodexConfig,
+            ) -> Result<Box<dyn ManagedCodexProcess>, ChatProviderError> {
+                Ok(Box::new(TestCodex))
+            }
+        }
+
+        for compact in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut req = turn_request();
+            let executor = HostRuntimeExecutor::new(tmp.path().into())
+                .with_codex_transport(Arc::new(TestCodex));
+            executor.resolve_provider_for_turn(&req).await.unwrap();
+            let supervisor = executor.managed_codex_agents.lock().unwrap()[&req.agent_id].clone();
+            supervisor.ensure_provider().await.unwrap();
+            assert_eq!(supervisor.current_port(), Some(43210));
+
+            // Displace both entries. Block the first eviction so cancellation happens
+            // before the managed process can be stopped or its port released.
+            let gate = Arc::new(Notify::new());
+            let evictions = Arc::new(AtomicUsize::new(0));
+            executor.cached_providers.lock().unwrap().entries.insert(
+                req.agent_id.clone(),
+                CachedAgentAcpProvider {
+                    fingerprint: AgentAcpProviderFingerprint {
+                        runtime_kind: RuntimeKind::Antigravity,
+                        mode: MODE_LOCAL_ACP.into(),
+                        binary: "agy".into(),
+                    },
+                    provider: Arc::new(SpyCachedProvider {
+                        eviction_gate: Some(gate.clone()),
+                        ..SpyCachedProvider::new(evictions.clone())
+                    }),
+                },
+            );
+            let mock = Arc::new(MockHarnessProvider::new(
+                RuntimeKind::Codex,
+                Default::default(),
+            ));
+            let executor =
+                executor.with_custom_harness_factory(Arc::new(move |_| Some(mock.clone())));
+            req.mode = MODE_EXTERNAL_WS.into();
+            let request = if compact {
+                HostRpcRequest::SessionNativeCompact {
+                    org_id: req.org_id,
+                    session_id: req.session_id,
+                    agent_id: req.agent_id,
+                    runtime_kind: req.runtime_kind,
+                    mode: req.mode,
+                    binary_path: None,
+                    ws_url: None,
+                    api_base_url: None,
+                    api_secret: None,
+                    existing_handle: serde_json::json!({}),
+                    timeout_ms: req.timeout_ms,
+                }
+            } else {
+                HostRpcRequest::TurnStart { req: Box::new(req) }
+            };
+            let (tx, _rx) = mpsc::channel(1);
+            let (closed, closed_rx) = watch::channel(false);
+            let mut rpc = std::pin::pin!(executor.clone().prepare_rpc(request, tx, closed_rx));
+            assert!(rpc.as_mut().now_or_never().is_none());
+            assert!(executor.managed_codex_agents.lock().unwrap().is_empty());
+            closed.send_replace(true);
+            assert!(matches!(
+                rpc.now_or_never(),
+                Some(HostRpcResult::Err {
+                    code: HostRpcErrorCode::Unavailable,
+                    ..
+                })
+            ));
+
+            let mut shutdown = std::pin::pin!(executor.shutdown());
+            assert!(shutdown.as_mut().now_or_never().is_none());
+            gate.notify_one();
+            tokio::time::timeout(Duration::from_secs(2), shutdown)
+                .await
+                .unwrap();
+            assert_eq!(evictions.load(Ordering::SeqCst), 1);
+            assert!(supervisor.current_port().is_none());
+            assert!(executor.active_managed_ports.lock().unwrap().is_empty());
         }
     }
 
@@ -3758,6 +4021,7 @@ mod tests {
         let aid_for_race = agent_id.clone();
         let displaced_provider: Arc<dyn HarnessProvider> = Arc::new(SpyCachedProvider {
             evict_all_calls: Arc::clone(&displaced_evictions),
+            eviction_gate: None,
             on_evict_all: Some(Arc::new(move || {
                 let mut cache = cache_for_race.lock().unwrap();
                 let entry = cache.agent_epochs.entry(aid_for_race.clone()).or_insert(0);

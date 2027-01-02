@@ -201,6 +201,18 @@ impl AppState {
                 let _ = shutdown.wait_for(|stop| *stop).await;
             })
             .into_future();
+        let result = self.drain_server(server, signal, cancel_http).await;
+        self.hosts.shutdown_all().await;
+        self.providers.shutdown_all().await;
+        result.context("dispatch-server terminated with error")
+    }
+
+    async fn drain_server(
+        &self,
+        server: impl Future<Output = std::io::Result<()>>,
+        signal: impl Future<Output = ()>,
+        cancel_http: watch::Sender<bool>,
+    ) -> std::io::Result<()> {
         tokio::pin!(server);
         let result = tokio::select! {
             result = &mut server => {
@@ -220,18 +232,19 @@ impl AppState {
                     Ok(result) => result,
                     Err(_) => {
                         tracing::warn!("server drain deadline exceeded, cancelling HTTP handlers");
-                        cancel_http.send_replace(true);
-                        // Only handler futures hold receivers, never response bodies or sockets.
-                        // Give cancellation a bounded chance to drop them before teardown.
-                        let _ = tokio::time::timeout(Duration::from_secs(1), cancel_http.closed()).await;
                         Ok(())
                     }
                 }
             }
         };
-        self.hosts.shutdown_all().await;
-        self.providers.shutdown_all().await;
-        result.context("dispatch-server terminated with error")
+        // Even an early serve error can leave handlers and upgraded sockets alive.
+        // Give both groups a shared cancellation deadline before service teardown.
+        cancel_http.send_replace(true);
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(self.shutdown_tx.closed(), cancel_http.closed());
+        })
+        .await;
+        result
     }
 
     fn spawn_sse(&self, producer: impl Future<Output = ()> + Send + 'static) {
@@ -1102,7 +1115,7 @@ mod tests {
 
     use super::*;
 
-    fn test_router() -> Router {
+    fn test_state() -> AppState {
         let mut env = HashMap::new();
         env.insert("OBJECT_STORE_BACKEND".into(), "s3".into());
         env.insert(
@@ -1124,7 +1137,37 @@ mod tests {
         env.insert("OIDC_ALLOWED_SUBJECT".into(), "owner-sub-test".into());
 
         let config = ServerConfig::from_map(&env).expect("valid test config");
-        build_router(AppState::new(config)).expect("valid router")
+        AppState::new(config)
+    }
+
+    fn test_router() -> Router {
+        build_router(test_state()).expect("valid router")
+    }
+
+    #[tokio::test]
+    async fn early_server_exit_cancels_handlers_and_drains_both_shutdown_channels() {
+        use futures_util::FutureExt;
+
+        for handler_first in [true, false] {
+            let state = test_state();
+            let socket = state.shutdown_tx.subscribe();
+            let (cancel_http, handler) = watch::channel(false);
+            let server = std::future::ready(Err(std::io::Error::other("serve failed")));
+            let mut drain =
+                std::pin::pin!(state.drain_server(server, std::future::pending(), cancel_http));
+            assert!(drain.as_mut().now_or_never().is_none());
+            assert!(*handler.borrow());
+            assert!(*socket.borrow());
+            let (first, last) = if handler_first {
+                (handler, socket)
+            } else {
+                (socket, handler)
+            };
+            drop(first);
+            assert!(drain.as_mut().now_or_never().is_none());
+            drop(last);
+            assert_eq!(drain.await.unwrap_err().to_string(), "serve failed");
+        }
     }
 
     #[tokio::test]
