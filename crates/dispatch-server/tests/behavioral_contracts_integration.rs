@@ -997,9 +997,9 @@ impl TestDb {
     async fn drain_worker_tokens_before_cleanup(
         &self,
         tokens_created_since: Option<chrono::DateTime<Utc>>,
-    ) {
+    ) -> Result<(), String> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while tokio::time::Instant::now() < deadline {
+        loop {
             let unrevoked: i64 = match tokens_created_since {
                 Some(since) => sqlx::query_scalar(
                     "SELECT COUNT(*) FROM worker_tokens WHERE revoked_at IS NULL AND created_at >= $1",
@@ -1007,42 +1007,91 @@ impl TestDb {
                 .bind(since)
                 .fetch_one(&self.pool)
                 .await
-                .unwrap_or(0),
+                .map_err(|err| {
+                    format!(
+                        "failed querying unrevoked worker_tokens (schema={}): {err}",
+                        self.schema
+                    )
+                })?,
                 None => sqlx::query_scalar(
                     "SELECT COUNT(*) FROM worker_tokens WHERE revoked_at IS NULL",
                 )
                 .fetch_one(&self.pool)
                 .await
-                .unwrap_or(0),
+                .map_err(|err| {
+                    format!(
+                        "failed querying unrevoked worker_tokens (schema={}): {err}",
+                        self.schema
+                    )
+                })?,
             };
             let active_chat: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM agent_chat_turns WHERE status IN ('queued', 'running')",
             )
             .fetch_one(&self.pool)
             .await
-            .unwrap_or(0);
+            .map_err(|err| {
+                format!(
+                    "failed querying active agent_chat_turns (schema={}): {err}",
+                    self.schema
+                )
+            })?;
             let active_comms: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM agent_comms_turns WHERE status IN ('queued', 'running')",
             )
             .fetch_one(&self.pool)
             .await
-            .unwrap_or(0);
+            .map_err(|err| {
+                format!(
+                    "failed querying active agent_comms_turns (schema={}): {err}",
+                    self.schema
+                )
+            })?;
             if unrevoked == 0 && active_chat == 0 && active_comms == 0 {
                 break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "timed out draining Postgres worker state before cleanup (schema={}): \
+                     unrevoked_worker_tokens={unrevoked}, active_chat_turns={active_chat}, \
+                     active_comms_turns={active_comms}",
+                    self.schema
+                ));
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         // Brief yield so any final post-commit drop/slot release settles before pool close.
         tokio::time::sleep(Duration::from_millis(25)).await;
+        Ok(())
     }
 
     async fn cleanup(self) {
-        self.cleanup_since(None).await;
+        self.cleanup_since(None, None).await;
     }
 
-    async fn cleanup_since(self, tokens_created_since: Option<chrono::DateTime<Utc>>) {
-        self.drain_worker_tokens_before_cleanup(tokens_created_since)
+    async fn cleanup_since(
+        self,
+        tokens_created_since: Option<chrono::DateTime<Utc>>,
+        worker_pool: Option<PgPool>,
+    ) {
+        assert!(
+            !self.pool.is_closed(),
+            "test schema pool must remain open until worker drain completes (schema={})",
+            self.schema
+        );
+        if let Some(ref pool) = worker_pool {
+            assert!(
+                !pool.is_closed(),
+                "worker pool must remain open until worker drain completes (schema={})",
+                self.schema
+            );
+        }
+        let drain_result = self
+            .drain_worker_tokens_before_cleanup(tokens_created_since)
             .await;
+        if let Some(pool) = worker_pool {
+            pool.close().await;
+        }
         self.pool.close().await;
         let _ = sqlx::query(&format!(
             r#"DROP SCHEMA IF EXISTS "{}" CASCADE"#,
@@ -1051,6 +1100,9 @@ impl TestDb {
         .execute(&self.admin_pool)
         .await;
         self.admin_pool.close().await;
+        if let Err(err) = drain_result {
+            panic!("{err}");
+        }
     }
 }
 
@@ -1403,10 +1455,26 @@ async fn wait_worker_token_revoked(
     }
 }
 
+fn is_worker_busy_conflict(status: StatusCode, body: &Value) -> bool {
+    status == StatusCode::CONFLICT
+        && [body["message"].as_str(), body["error"].as_str()]
+            .into_iter()
+            .flatten()
+            .any(|msg| msg.contains("session worker is active"))
+}
+
 /// Calls `POST /compact` once the session's drain worker releases its `SessionWorkerGuard` slot.
 /// Only retries the transient post-turn worker-slot-release `409`; all other statuses (`200`,
 /// `503`, or non-worker `409`) are returned immediately.
 async fn compact_when_idle(ctx: &TestContext, session_id: &str) -> (StatusCode, Value) {
+    compact_when_idle_with_busy_hook(ctx, session_id, None).await
+}
+
+async fn compact_when_idle_with_busy_hook(
+    ctx: &TestContext,
+    session_id: &str,
+    mut on_worker_busy: Option<tokio::sync::oneshot::Sender<()>>,
+) -> (StatusCode, Value) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
         let resp = ctx
@@ -1421,10 +1489,10 @@ async fn compact_when_idle(ctx: &TestContext, session_id: &str) -> (StatusCode, 
             .expect("POST /compact");
         let status = resp.status();
         let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-        let worker_busy = status == StatusCode::CONFLICT
-            && body["error"]
-                .as_str()
-                .is_some_and(|msg| msg.contains("session worker is active"));
+        let worker_busy = is_worker_busy_conflict(status, &body);
+        if worker_busy && let Some(tx) = on_worker_busy.take() {
+            let _ = tx.send(());
+        }
         if !worker_busy || tokio::time::Instant::now() >= deadline {
             return (status, body);
         }
@@ -2399,10 +2467,29 @@ async fn scenario_mcp_turn_scoped_credential_lifecycle(ctx: &TestContext) {
     let q_body: Value = q_resp.json().await.unwrap();
     assert_eq!(q_body["source_kind"], "chat");
     assert_eq!(q_body["chat_session_id"], live_sid);
-    assert!(
-        q_body["question_id"]
-            .as_str()
-            .is_some_and(|id| id.starts_with("aq_") && id.len() > 6)
+    let q_id = q_body["question_id"].as_str().expect("question_id string");
+    assert!(q_id.starts_with("aq_") && q_id.len() > 6);
+
+    // Verify the persisted question in session detail binds strictly to the executing chat_turn_id.
+    let detail_resp = ctx
+        .http
+        .get(format!("{}/api/v1/chat/sessions/{live_sid}", ctx.base_url))
+        .bearer_auth(&ctx.owner_bearer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(detail_resp.status(), StatusCode::OK);
+    let detail_body: Value = detail_resp.json().await.unwrap();
+    let saved_question = detail_body["questions"]
+        .as_array()
+        .expect("session detail questions array")
+        .iter()
+        .find(|q| q["id"].as_str() == Some(q_id))
+        .expect("persisted worker question must be present in session detail");
+    assert_eq!(
+        saved_question["turn_id"].as_str(),
+        Some(t1_id.as_str()),
+        "persisted question turn_id must match executing chat_turn_id"
     );
 
     // Complete turn 1 -> token MUST be revoked within a bounded deadline (401).
@@ -2801,16 +2888,34 @@ async fn scenario_compaction_lineage_contract(ctx: &TestContext) {
         .send()
         .await
         .unwrap();
-    assert_eq!(compact_409.status(), StatusCode::CONFLICT);
-    ctx.harness.release("cmp_active_g1");
+    let compact_409_status = compact_409.status();
+    let compact_409_body: Value = compact_409.json().await.unwrap();
+    assert_eq!(compact_409_status, StatusCode::CONFLICT);
+    assert!(
+        is_worker_busy_conflict(compact_409_status, &compact_409_body),
+        "expected worker-busy 409 conflict message; got: {compact_409_body}"
+    );
+
+    // 2. Native compaction (`ok`) retries cleanly across the live 409 worker-busy response until
+    //    the active turn releases its worker slot, then preserves handle & updates usage.
+    ctx.harness.set_compact_mode(CompactMode::Ok);
+    let (busy_tx, busy_rx) = tokio::sync::oneshot::channel::<()>();
+    let ((compact_ok_status, ok_body), saw_worker_busy) = tokio::join!(
+        compact_when_idle_with_busy_hook(ctx, &sid, Some(busy_tx)),
+        async {
+            let observed = busy_rx.await.is_ok();
+            ctx.harness.release("cmp_active_g1");
+            observed
+        }
+    );
+    assert!(
+        saw_worker_busy,
+        "compact_when_idle must observe and retry a 409 worker-busy response while the turn is active"
+    );
     assert_eq!(
         ctx.wait_turn_terminal(&sid, &active_tid).await["status"],
         "completed"
     );
-
-    // 2. Native compaction (`ok`) after worker-slot release preserves handle & updates usage.
-    ctx.harness.set_compact_mode(CompactMode::Ok);
-    let (compact_ok_status, ok_body) = compact_when_idle(ctx, &sid).await;
     assert_eq!(compact_ok_status, StatusCode::OK, "body={ok_body}");
     assert_eq!(ok_body["context_usage"]["used_tokens"], 1_200);
 
@@ -3926,7 +4031,7 @@ async fn durable_restart_recovery_postgres() {
         "second comms recover_stale_turns pass must be idempotent (0 recovered)"
     );
 
-    // Clean shutdown of Instance 2, drain worker tokens, close pool2, and drop isolated schema.
+    // Clean shutdown of Instance 2, drain worker tokens before closing pool2, then drop schema.
     harness2.release_all_gates();
     let _ = shutdown_tx2.send(true);
     state2.comms_runtime.shutdown();
@@ -3934,6 +4039,5 @@ async fn durable_restart_recovery_postgres() {
     state2.hosts.shutdown_all().await;
     state2.providers.shutdown_all().await;
     let _ = tokio::time::timeout(Duration::from_secs(3), server2).await;
-    pool2.close().await;
-    db.cleanup_since(Some(inst2_boot)).await;
+    db.cleanup_since(Some(inst2_boot), Some(pool2)).await;
 }

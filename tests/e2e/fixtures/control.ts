@@ -17,7 +17,7 @@ export interface HarnessCall {
   reused: boolean;
   steers: string[];
   interrupted: boolean;
-  compact_outcome?: CompactMode;
+  compact_outcome?: CompactMode | "unsupported";
   had_mcp_bridge: boolean;
 }
 

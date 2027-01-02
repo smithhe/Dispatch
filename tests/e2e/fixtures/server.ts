@@ -83,23 +83,61 @@ async function freePort(): Promise<number> {
 /** The port picked for the web app was taken before `vite preview` could listen on it. */
 class PortTakenError extends Error {}
 
+const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
+function validateReadinessUrl(
+  raw: unknown,
+  field: keyof Readiness,
+  line: string,
+): string {
+  if (typeof raw !== "string" || raw.length === 0 || raw.trim() !== raw) {
+    throw new Error(
+      `dispatch-e2e-server announced missing or empty ${field}: ${line}`,
+    );
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error(
+      `dispatch-e2e-server announced malformed ${field}: ${line}`,
+    );
+  }
+  const port = Number(parsed.port);
+  if (
+    parsed.protocol !== "http:" ||
+    !LOOPBACK_HOSTNAMES.has(parsed.hostname) ||
+    parsed.port === "" ||
+    !Number.isInteger(port) ||
+    port < 1 ||
+    port > 65535 ||
+    parsed.username !== "" ||
+    parsed.password !== ""
+  ) {
+    throw new Error(
+      `dispatch-e2e-server announced invalid ${field} (expected loopback http:// URL with explicit port): ${line}`,
+    );
+  }
+  return raw;
+}
+
 /** Reads the server's one-line announcement, or says what was wrong with it. */
 function parseReadiness(line: string): Readiness {
-  let parsed: Partial<Record<keyof Readiness, unknown>> | null;
+  let parsed: unknown;
   try {
-    parsed = JSON.parse(line) as typeof parsed;
+    parsed = JSON.parse(line);
   } catch {
     throw new Error(`dispatch-e2e-server announced invalid JSON: ${line}`);
   }
-  const { app_url, idp_url, control_url } = parsed ?? {};
-  if (
-    typeof app_url !== "string" ||
-    typeof idp_url !== "string" ||
-    typeof control_url !== "string"
-  ) {
-    throw new Error(`dispatch-e2e-server announced incomplete URLs: ${line}`);
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`dispatch-e2e-server announced non-object JSON: ${line}`);
   }
-  return { app_url, idp_url, control_url };
+  const record = parsed as Partial<Record<keyof Readiness, unknown>>;
+  return {
+    app_url: validateReadinessUrl(record.app_url, "app_url", line),
+    idp_url: validateReadinessUrl(record.idp_url, "idp_url", line),
+    control_url: validateReadinessUrl(record.control_url, "control_url", line),
+  };
 }
 
 /** The port in a `Local: http://localhost:4173/` line. Vite may print the address instead. */

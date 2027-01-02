@@ -135,19 +135,32 @@ impl MockAcpStep {
     }
 }
 
-struct MockAcpPeerReport {
+struct MockAcpPeerState {
     errors: Mutex<Vec<String>>,
     remaining_steps: AtomicUsize,
 }
 
+struct MockAcpPeerReport {
+    state: Arc<MockAcpPeerState>,
+    peer_task: tokio::task::JoinHandle<()>,
+}
+
 impl MockAcpPeerReport {
-    fn assert_clean_and_exhausted(&self, label: &str) {
-        let errs = self.errors.lock().unwrap().clone();
+    async fn assert_clean_and_exhausted(self, label: &str) {
+        tokio::time::timeout(Duration::from_secs(5), self.peer_task)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{label}: timed out waiting for MockAcpConn peer task to finish draining outbound frames"
+                )
+            })
+            .unwrap_or_else(|err| panic!("{label}: MockAcpConn peer task panicked: {err}"));
+        let errs = self.state.errors.lock().unwrap().clone();
         assert!(
             errs.is_empty(),
             "{label}: MockAcpConn peer recorded protocol validation errors: {errs:#?}"
         );
-        let remaining = self.remaining_steps.load(Ordering::SeqCst);
+        let remaining = self.state.remaining_steps.load(Ordering::SeqCst);
         assert_eq!(
             remaining, 0,
             "{label}: MockAcpConn script was not completely exhausted ({remaining} step(s) left)"
@@ -164,35 +177,31 @@ struct MockAcpConn {
 }
 
 impl MockAcpConn {
-    fn new(
-        sent: Arc<Mutex<Vec<Value>>>,
-        steps: Vec<MockAcpStep>,
-    ) -> (Self, Arc<MockAcpPeerReport>) {
+    fn new(sent: Arc<Mutex<Vec<Value>>>, steps: Vec<MockAcpStep>) -> (Self, MockAcpPeerReport) {
         let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Value>();
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<Result<Value, String>>();
         let alive = Arc::new(AtomicBool::new(true));
         let terminated = Arc::new(AtomicBool::new(false));
-        let report = Arc::new(MockAcpPeerReport {
+        let state = Arc::new(MockAcpPeerState {
             errors: Mutex::new(Vec::new()),
             remaining_steps: AtomicUsize::new(steps.len()),
         });
-        let peer_alive = Arc::clone(&alive);
-        let peer_report = Arc::clone(&report);
+        let peer_state = Arc::clone(&state);
 
-        tokio::spawn(async move {
+        // Drain every frame pushed to `outbound_tx` until the sender is dropped so an extra
+        // trailing `session/prompt` right before termination can never slip past exhaustion checks.
+        let peer_task = tokio::spawn(async move {
             let mut remaining = VecDeque::from(steps);
             let mut step_index: usize = 0;
             while let Some(frame) = outbound_rx.recv().await {
-                if !peer_alive.load(Ordering::SeqCst) {
-                    break;
-                }
                 let Some(step) = remaining.pop_front() else {
                     let msg = format!(
                         "step #{step_index}: unexpected extra client frame after script exhaustion: {frame}"
                     );
-                    peer_report.errors.lock().unwrap().push(msg.clone());
+                    peer_state.errors.lock().unwrap().push(msg.clone());
                     let _ = inbound_tx.send(Err(msg));
-                    return;
+                    step_index += 1;
+                    continue;
                 };
 
                 let jsonrpc_ok = frame.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
@@ -207,7 +216,7 @@ impl MockAcpConn {
                         "step #{step_index}: protocol sequence mismatch: expected jsonrpc=2.0 id={} method={:?}, got id={:?} method={:?}; frame={frame}",
                         step.wait_for_id, step.wait_for_method, actual_id, actual_method
                     );
-                    peer_report.errors.lock().unwrap().push(msg.clone());
+                    peer_state.errors.lock().unwrap().push(msg.clone());
                     let _ = inbound_tx.send(Err(msg));
                     return;
                 }
@@ -217,19 +226,19 @@ impl MockAcpConn {
                         "step #{step_index} (id={} method={:?}): payload validation failed: {err}; frame={frame}",
                         step.wait_for_id, step.wait_for_method
                     );
-                    peer_report.errors.lock().unwrap().push(msg.clone());
+                    peer_state.errors.lock().unwrap().push(msg.clone());
                     let _ = inbound_tx.send(Err(msg));
                     return;
                 }
 
                 step_index += 1;
-                peer_report
+                peer_state
                     .remaining_steps
                     .store(remaining.len(), Ordering::SeqCst);
 
                 for reply in step.responses {
                     if inbound_tx.send(Ok(reply)).is_err() {
-                        return;
+                        break;
                     }
                 }
             }
@@ -243,7 +252,7 @@ impl MockAcpConn {
                 alive,
                 terminated,
             },
-            report,
+            MockAcpPeerReport { state, peer_task },
         )
     }
 }
@@ -390,10 +399,28 @@ fn validate_mcp_server_with_token_file(params: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn expected_cursor_prompt_blocks(expected_cwd: &str, owner_message: &str) -> Vec<Value> {
+    let expected_text = format!(
+        "Agent: Cursor Builder (agt_cursor) | Role: engineer | Effective Autonomy: approval_required\n\
+         Repository: acme/dispatch\n\
+         Working Directory: {expected_cwd}\n\
+         \n\
+         Workspace Context:\n\
+         repo: acme/dispatch\n\
+         \n\
+         Owner Message:\n\
+         {owner_message}"
+    );
+    vec![json!({
+        "type": "text",
+        "text": expected_text,
+    })]
+}
+
 fn validate_prompt_frame(
     frame: &Value,
     expected_session_id: &str,
-    expected_substrings: &[&str],
+    expected_blocks: &[Value],
 ) -> Result<(), String> {
     let params = &frame["params"];
     assert_eq_str_field(
@@ -405,22 +432,17 @@ fn validate_prompt_frame(
         .get("prompt")
         .and_then(Value::as_array)
         .ok_or_else(|| "missing params.prompt array".to_string())?;
-    let first = prompt_arr
-        .first()
-        .ok_or_else(|| "params.prompt must not be empty".to_string())?;
-    assert_eq_str_field(
-        first.get("type").and_then(Value::as_str),
-        "text",
-        "params.prompt[0].type",
-    )?;
-    let text = first
-        .get("text")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "missing params.prompt[0].text".to_string())?;
-    for needle in expected_substrings {
-        if !text.contains(needle) {
+    if prompt_arr.len() != expected_blocks.len() {
+        return Err(format!(
+            "expected params.prompt to contain exactly {} block(s), got {}: {prompt_arr:?}",
+            expected_blocks.len(),
+            prompt_arr.len()
+        ));
+    }
+    for (idx, (actual, expected)) in prompt_arr.iter().zip(expected_blocks.iter()).enumerate() {
+        if actual != expected {
             return Err(format!(
-                "expected params.prompt[0].text to contain {needle:?}, got: {text:?}"
+                "params.prompt[{idx}] mismatch: expected {expected:?}, got {actual:?}"
             ));
         }
     }
@@ -497,11 +519,11 @@ async fn acp_chat_provider_cursor_local_supports_streaming_resume_worktree_mcp_a
             MockAcpStep::new(
                 4,
                 Some("session/prompt"),
-                |frame| {
+                move |frame| {
                     validate_prompt_frame(
                         frame,
                         "cur_sess_42",
-                        &["Run tests in the worktree", "repo: acme/dispatch"],
+                        &expected_cursor_prompt_blocks(expected_cwd, "Run tests in the worktree"),
                     )
                 },
                 vec![json!({
@@ -565,7 +587,13 @@ async fn acp_chat_provider_cursor_local_supports_streaming_resume_worktree_mcp_a
             MockAcpStep::new(
                 5,
                 Some("session/prompt"),
-                |frame| validate_prompt_frame(frame, "cur_sess_42", &["Warm follow-up turn 2"]),
+                move |frame| {
+                    validate_prompt_frame(
+                        frame,
+                        "cur_sess_42",
+                        &expected_cursor_prompt_blocks(expected_cwd, "Warm follow-up turn 2"),
+                    )
+                },
                 vec![
                     json!({
                         "jsonrpc": "2.0",
@@ -652,8 +680,15 @@ async fn acp_chat_provider_cursor_local_supports_streaming_resume_worktree_mcp_a
             MockAcpStep::new(
                 4,
                 Some("session/prompt"),
-                |frame| {
-                    validate_prompt_frame(frame, "cur_sess_42", &["Cold resumed follow-up turn 3"])
+                move |frame| {
+                    validate_prompt_frame(
+                        frame,
+                        "cur_sess_42",
+                        &expected_cursor_prompt_blocks(
+                            expected_cwd,
+                            "Cold resumed follow-up turn 3",
+                        ),
+                    )
                 },
                 vec![
                     json!({
@@ -897,8 +932,12 @@ async fn acp_chat_provider_cursor_local_supports_streaming_resume_worktree_mcp_a
             Some(PathBuf::from(expected_cwd)),
         ]
     );
-    report1.assert_clean_and_exhausted("conn1 (initial + warm pooled turn 2)");
-    report2.assert_clean_and_exhausted("conn2 (cold session/load resume turn 3)");
+    report1
+        .assert_clean_and_exhausted("conn1 (initial + warm pooled turn 2)")
+        .await;
+    report2
+        .assert_clean_and_exhausted("conn2 (cold session/load resume turn 3)")
+        .await;
 }
 
 // ---------------------------------------------------------------------------

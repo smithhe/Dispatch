@@ -12,11 +12,11 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read as _;
+use std::io::Read;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{Duration as ChronoDuration, Utc};
 use dispatch_core::{OrgId, Organization, ServerConfig, Team, TeamId};
@@ -44,12 +44,77 @@ impl ProcessOutput {
     }
 }
 
+struct PipeReader {
+    partial: Arc<Mutex<Vec<u8>>>,
+    done_rx: Option<mpsc::Receiver<String>>,
+}
+
+impl PipeReader {
+    fn spawn<R: Read + Send + 'static>(mut reader: R) -> Self {
+        let partial = Arc::new(Mutex::new(Vec::new()));
+        let partial_clone = Arc::clone(&partial);
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        partial_clone
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .extend_from_slice(&chunk[..n]);
+                    }
+                }
+            }
+            let collected =
+                String::from_utf8_lossy(&partial_clone.lock().unwrap_or_else(|e| e.into_inner()))
+                    .into_owned();
+            let _ = done_tx.send(collected);
+        });
+        Self {
+            partial,
+            done_rx: Some(done_rx),
+        }
+    }
+
+    fn snapshot(&self) -> String {
+        String::from_utf8_lossy(&self.partial.lock().unwrap_or_else(|e| e.into_inner()))
+            .into_owned()
+    }
+
+    async fn collect_until(&mut self, deadline: tokio::time::Instant) -> String {
+        let Some(rx) = self.done_rx.take() else {
+            return self.snapshot();
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return rx.try_recv().unwrap_or_else(|_| self.snapshot());
+        }
+        let partial = Arc::clone(&self.partial);
+        match tokio::task::spawn_blocking(move || rx.recv_timeout(remaining)).await {
+            Ok(Ok(output)) => output,
+            _ => String::from_utf8_lossy(&partial.lock().unwrap_or_else(|e| e.into_inner()))
+                .into_owned(),
+        }
+    }
+
+    fn drain_bounded_sync(&mut self, timeout: Duration) {
+        let Some(rx) = self.done_rx.take() else {
+            return;
+        };
+        if timeout.is_zero() {
+            let _ = rx.try_recv();
+        } else {
+            let _ = rx.recv_timeout(timeout);
+        }
+    }
+}
+
 struct ChildGuard {
     child: Option<Child>,
-    stdout_buf: Arc<Mutex<String>>,
-    stderr_buf: Arc<Mutex<String>>,
-    stdout_thread: Option<thread::JoinHandle<()>>,
-    stderr_thread: Option<thread::JoinHandle<()>>,
+    stdout_reader: PipeReader,
+    stderr_reader: PipeReader,
 }
 
 impl ChildGuard {
@@ -65,53 +130,16 @@ impl ChildGuard {
         let stdout = child.stdout.take().expect("child stdout pipe");
         let stderr = child.stderr.take().expect("child stderr pipe");
 
-        let stdout_buf = Arc::new(Mutex::new(String::new()));
-        let stderr_buf = Arc::new(Mutex::new(String::new()));
-
-        let out_clone = Arc::clone(&stdout_buf);
-        let stdout_thread = thread::spawn(move || {
-            let mut reader = stdout;
-            let mut bytes = Vec::new();
-            let _ = reader.read_to_end(&mut bytes);
-            *out_clone.lock().unwrap_or_else(|e| e.into_inner()) =
-                String::from_utf8_lossy(&bytes).into_owned();
-        });
-
-        let err_clone = Arc::clone(&stderr_buf);
-        let stderr_thread = thread::spawn(move || {
-            let mut reader = stderr;
-            let mut bytes = Vec::new();
-            let _ = reader.read_to_end(&mut bytes);
-            *err_clone.lock().unwrap_or_else(|e| e.into_inner()) =
-                String::from_utf8_lossy(&bytes).into_owned();
-        });
-
         Self {
             child: Some(child),
-            stdout_buf,
-            stderr_buf,
-            stdout_thread: Some(stdout_thread),
-            stderr_thread: Some(stderr_thread),
+            stdout_reader: PipeReader::spawn(stdout),
+            stderr_reader: PipeReader::spawn(stderr),
         }
     }
 
     #[cfg(unix)]
     fn id(&self) -> u32 {
         self.child.as_ref().expect("active child").id()
-    }
-
-    fn snapshot_output(&self) -> (String, String) {
-        let out = self
-            .stdout_buf
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let err = self
-            .stderr_buf
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        (out, err)
     }
 
     async fn wait_with_timeout(&mut self, timeout: Duration, label: &str) -> ProcessOutput {
@@ -123,13 +151,14 @@ impl ChildGuard {
             };
             if let Some(status) = status_opt {
                 self.child.take();
-                if let Some(t) = self.stdout_thread.take() {
-                    let _ = t.join();
-                }
-                if let Some(t) = self.stderr_thread.take() {
-                    let _ = t.join();
-                }
-                let (stdout, stderr) = self.snapshot_output();
+                // Bound pipe draining strictly within the remaining command deadline so a
+                // descendant still holding stdout/stderr FDs open can never hang the test.
+                let drain_deadline =
+                    deadline.min(tokio::time::Instant::now() + Duration::from_secs(2));
+                let (stdout, stderr) = tokio::join!(
+                    self.stdout_reader.collect_until(drain_deadline),
+                    self.stderr_reader.collect_until(drain_deadline),
+                );
                 return ProcessOutput {
                     status,
                     stdout,
@@ -141,13 +170,11 @@ impl ChildGuard {
                     let _ = child.kill();
                     let _ = child.wait();
                 }
-                if let Some(t) = self.stdout_thread.take() {
-                    let _ = t.join();
-                }
-                if let Some(t) = self.stderr_thread.take() {
-                    let _ = t.join();
-                }
-                let (stdout, stderr) = self.snapshot_output();
+                let flush_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+                let (stdout, stderr) = tokio::join!(
+                    self.stdout_reader.collect_until(flush_deadline),
+                    self.stderr_reader.collect_until(flush_deadline),
+                );
                 panic!(
                     "timed out after {timeout:?} waiting for {label} to exit\nstdout:\n{stdout}\nstderr:\n{stderr}"
                 );
@@ -163,12 +190,12 @@ impl Drop for ChildGuard {
             let _ = child.kill();
             let _ = child.wait();
         }
-        if let Some(t) = self.stdout_thread.take() {
-            let _ = t.join();
-        }
-        if let Some(t) = self.stderr_thread.take() {
-            let _ = t.join();
-        }
+        // Bounded drain so Drop can never hang if a descendant keeps stdio pipes open.
+        let drop_deadline = Instant::now() + Duration::from_millis(250);
+        let rem_out = drop_deadline.saturating_duration_since(Instant::now());
+        self.stdout_reader.drain_bounded_sync(rem_out);
+        let rem_err = drop_deadline.saturating_duration_since(Instant::now());
+        self.stderr_reader.drain_bounded_sync(rem_err);
     }
 }
 
@@ -389,8 +416,8 @@ async fn dispatch_host_binary_link_run_sigterm_reconnect_and_revoke() {
     );
     let replay_combined = replay_out.combined_output();
     assert!(
-        replay_combined.contains("401"),
-        "replaying single-use pairing token must report HTTP 401 rejection; got:\n{replay_combined}"
+        replay_combined.contains("host pairing failed (HTTP 401 Unauthorized)"),
+        "replaying single-use pairing token must report HTTP 401 Unauthorized rejection; got:\n{replay_combined}"
     );
     assert!(
         !replay_dir.join("host.json").exists(),
@@ -483,8 +510,8 @@ async fn dispatch_host_binary_link_run_sigterm_reconnect_and_revoke() {
     );
     let exit2_combined = exit2.combined_output();
     assert!(
-        exit2_combined.contains("401"),
-        "revoked dispatch-host run must report HTTP 401 rejection; got:\n{exit2_combined}"
+        exit2_combined.contains("rejected host credentials (HTTP 401)"),
+        "revoked dispatch-host run must report HTTP 401 credential rejection; got:\n{exit2_combined}"
     );
 
     // Subsequent `dispatch-host run` (#5) using the revoked host.json MUST fail cleanly (exit 1 + 401).
@@ -507,8 +534,8 @@ async fn dispatch_host_binary_link_run_sigterm_reconnect_and_revoke() {
     );
     let revoked_combined = revoked_run.combined_output();
     assert!(
-        revoked_combined.contains("401"),
-        "revoked host reconnect must report HTTP 401 rejection; got:\n{revoked_combined}"
+        revoked_combined.contains("rejected host credentials (HTTP 401)"),
+        "revoked host reconnect must report HTTP 401 credential rejection; got:\n{revoked_combined}"
     );
 
     // Bounded clean server shutdown.
