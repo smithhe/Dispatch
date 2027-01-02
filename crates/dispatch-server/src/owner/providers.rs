@@ -375,13 +375,14 @@ fn resolve_abs_dir(path: PathBuf) -> PathBuf {
     }
 }
 
-/// Snapshot of concurrency-sensitive fields captured before unlocked probes or auth callbacks so
-/// writeback never resurrects credentials after a concurrent `DELETE /credentials` or `PUT`.
+/// Snapshot of concurrency-sensitive fields captured before unlocked probes, deletes, or auth
+/// callbacks so writeback never resurrects or clobbers concurrent configuration mutations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProviderRecordVersion {
     updated_at: DateTime<Utc>,
     mode: String,
     enabled: bool,
+    config_json: Value,
     encrypted_secret_blob: Option<Vec<u8>>,
     secret_nonce: Option<Vec<u8>>,
 }
@@ -392,6 +393,7 @@ impl ProviderRecordVersion {
             updated_at: rec.updated_at,
             mode: rec.mode.clone(),
             enabled: rec.enabled,
+            config_json: rec.config_json.clone(),
             encrypted_secret_blob: rec.encrypted_secret_blob.clone(),
             secret_nonce: rec.secret_nonce.clone(),
         }
@@ -438,6 +440,8 @@ pub struct ProviderSetupService {
     managed_codex: Arc<StdMutex<HashMap<OrgId, Arc<ManagedCodexSupervisor>>>>,
     active_managed_ports: Arc<StdMutex<HashMap<u16, usize>>>,
     op_locks: ProviderOpLockMap,
+    #[cfg(test)]
+    forced_hot_reload_error: Arc<StdMutex<Option<String>>>,
 }
 
 impl fmt::Debug for ProviderSetupService {
@@ -521,6 +525,8 @@ impl ProviderSetupService {
             managed_codex: Arc::new(StdMutex::new(HashMap::new())),
             active_managed_ports: Arc::new(StdMutex::new(HashMap::new())),
             op_locks: Arc::new(StdMutex::new(HashMap::new())),
+            #[cfg(test)]
+            forced_hot_reload_error: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -1576,6 +1582,9 @@ impl ProviderSetupService {
             .backend()
             .get_runtime_provider_config(&org_id, runtime_kind)
             .await?;
+        let pre_version = existing_snapshot
+            .as_ref()
+            .map(ProviderRecordVersion::from_record);
         let mode_snapshot = existing_snapshot
             .as_ref()
             .map(|r| r.mode.clone())
@@ -1664,10 +1673,6 @@ impl ProviderSetupService {
             }
         }
 
-        if runtime_kind == RuntimeKind::Codex {
-            self.shutdown_managed_codex(&org_id).await;
-        }
-
         let lock = self.lock_for(&org_id, runtime_kind);
         let _guard = lock.lock().await;
 
@@ -1675,6 +1680,22 @@ impl ProviderSetupService {
             .backend()
             .get_runtime_provider_config(&org_id, runtime_kind)
             .await?;
+        let current_version = existing.as_ref().map(ProviderRecordVersion::from_record);
+        if current_version != pre_version {
+            tracing::debug!(
+                org_id = %org_id,
+                runtime_kind = ?runtime_kind,
+                "aborting stale provider credential deletion because config changed concurrently"
+            );
+            return Err(OwnerError::Conflict(
+                "provider configuration changed concurrently during credential deletion; please retry",
+            ));
+        }
+
+        if runtime_kind == RuntimeKind::Codex {
+            self.shutdown_managed_codex(&org_id).await;
+        }
+
         let mode = existing
             .as_ref()
             .map(|r| r.mode.clone())
@@ -1703,7 +1724,7 @@ impl ProviderSetupService {
 
         let now = Utc::now();
         let config_json = serde_json::to_value(&cfg).map_err(|_| OwnerError::Internal)?;
-        let record = RuntimeProviderConfigRecord {
+        let mut record = RuntimeProviderConfigRecord {
             org_id: org_id.clone(),
             runtime_kind,
             mode,
@@ -1717,11 +1738,28 @@ impl ProviderSetupService {
             created_at: existing.as_ref().map(|r| r.created_at).unwrap_or(now),
             updated_at: now,
         };
-        let saved = owner
+        let mut saved = owner
             .backend()
             .upsert_runtime_provider_config(&record)
             .await?;
-        let _ = self.hot_reload_from_record(&saved, chat_runtime).await;
+        if let Err(err_msg) = self.hot_reload_from_record(&saved, chat_runtime).await {
+            tracing::warn!(
+                org_id = %org_id,
+                runtime_kind = ?runtime_kind,
+                error = %err_msg,
+                "runtime provider hot-reload failed after credential deletion"
+            );
+            record.last_status = Some(RuntimeProviderStatus::Error.as_str().to_string());
+            record.last_error = Some(match record.last_error.take() {
+                Some(existing_err) => format!("{existing_err}; hot-reload failed: {err_msg}"),
+                None => err_msg,
+            });
+            record.updated_at = Utc::now();
+            saved = owner
+                .backend()
+                .upsert_runtime_provider_config(&record)
+                .await?;
+        }
 
         Ok(self.build_provider_item(&org_id, runtime_kind, Some(&saved), chat_runtime))
     }
@@ -1843,6 +1881,15 @@ impl ProviderSetupService {
         record: &RuntimeProviderConfigRecord,
         chat_runtime: &ChatRuntimeEngine,
     ) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(forced) = self
+            .forced_hot_reload_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            return Err(forced);
+        }
         let cfg = serde_json::from_value::<StoredProviderConfigJson>(record.config_json.clone())
             .unwrap_or_default();
         let decrypted = match self.decrypt_record_secret(
@@ -3458,6 +3505,172 @@ mod tests {
         assert!(
             !capabilities_for_mode(RuntimeKind::CursorCloud, MODE_CLOUD_API)
                 .supports_native_compact
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_credentials_rejects_stale_concurrent_update_and_surfaces_hot_reload_errors() {
+        use async_trait::async_trait;
+        use tokio::sync::Notify;
+
+        use crate::runtime::{CliCommandOutput, CliCommandSpec, CliLoginSpec, ProviderAuthProcess};
+
+        struct GatedLogoutCliTransport {
+            logout_entered: Arc<Notify>,
+            logout_release: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl ProviderCliTransport for GatedLogoutCliTransport {
+            fn binary_exists(&self, _binary: &str) -> bool {
+                true
+            }
+
+            async fn run_command(
+                &self,
+                spec: CliCommandSpec,
+            ) -> Result<CliCommandOutput, ProviderAuthError> {
+                if spec.args.first().map(String::as_str) == Some("logout") {
+                    self.logout_entered.notify_one();
+                    self.logout_release.notified().await;
+                }
+                Ok(CliCommandOutput {
+                    exit_code: Some(0),
+                    stdout: "Logged out".to_string(),
+                    stderr: String::new(),
+                })
+            }
+
+            async fn spawn_login(
+                &self,
+                _spec: CliLoginSpec,
+            ) -> Result<Box<dyn ProviderAuthProcess>, ProviderAuthError> {
+                Err(ProviderAuthError::CommandFailed("unused".to_string()))
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("temp data dir");
+        let backend = Arc::new(crate::InMemoryOwnerBackend::new());
+        let org_id = OrgId::new("org_r14_test").unwrap();
+        backend
+            .seed_organization(
+                dispatch_core::Organization::new(org_id.clone(), "R14 Org", "r14").unwrap(),
+            )
+            .await
+            .expect("seed org");
+        let server_cfg = Arc::new(dispatch_core::ServerConfig::from_map(&HashMap::new()).unwrap());
+        let owner = OwnerService::new(backend, server_cfg);
+        let chat_runtime = ChatRuntimeEngine::from_env_map(&HashMap::new());
+
+        let logout_entered = Arc::new(Notify::new());
+        let logout_release = Arc::new(Notify::new());
+        let cli_transport = Arc::new(GatedLogoutCliTransport {
+            logout_entered: Arc::clone(&logout_entered),
+            logout_release: Arc::clone(&logout_release),
+        });
+        let svc = ProviderSetupService::in_memory_default()
+            .with_data_dir(tmp.path().to_path_buf())
+            .with_allow_insecure_local_urls(true)
+            .with_allow_local_external_ws(true)
+            .with_auth_manager(Arc::new(ProviderAuthManager::with_transport(
+                cli_transport,
+                Duration::from_secs(30),
+            )));
+
+        // Seed initial Codex `managed_local` row so `delete_credentials` enters unlocked CLI logout.
+        let _ = svc
+            .update_provider(
+                &owner,
+                &chat_runtime,
+                Some(org_id.as_str()),
+                RuntimeKind::Codex,
+                UpdateRuntimeProviderRequest {
+                    mode: Some(MODE_MANAGED_LOCAL.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("seed managed_local codex");
+
+        // Start `delete_credentials` and pause it mid-logout.
+        let svc_del = svc.clone();
+        let owner_del = owner.clone();
+        let runtime_del = chat_runtime.clone();
+        let org_del = org_id.as_str().to_string();
+        let del_task = tokio::spawn(async move {
+            svc_del
+                .delete_credentials(&owner_del, &runtime_del, Some(&org_del), RuntimeKind::Codex)
+                .await
+        });
+        logout_entered.notified().await;
+
+        // Concurrently update Codex to `external_ws` with a fresh secret while delete is in flight.
+        let updated = svc
+            .update_provider(
+                &owner,
+                &chat_runtime,
+                Some(org_id.as_str()),
+                RuntimeKind::Codex,
+                UpdateRuntimeProviderRequest {
+                    mode: Some(MODE_EXTERNAL_WS.to_string()),
+                    ws_url: Some("ws://127.0.0.1:4555".to_string()),
+                    secret: Some("fresh_secret_token".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("concurrent update succeeds");
+        assert!(updated.has_saved_secret);
+
+        // Resume stale delete: MUST return Conflict and preserve the concurrent update's secret!
+        logout_release.notify_one();
+        let del_err = del_task
+            .await
+            .unwrap()
+            .expect_err("stale delete_credentials must abort with Conflict");
+        assert!(
+            matches!(del_err, OwnerError::Conflict(_)),
+            "expected OwnerError::Conflict on version mismatch, got: {del_err:?}"
+        );
+        let stored_after = owner
+            .backend()
+            .get_runtime_provider_config(&org_id, RuntimeKind::Codex)
+            .await
+            .unwrap()
+            .expect("config row preserved");
+        assert_eq!(stored_after.mode, MODE_EXTERNAL_WS);
+        assert!(
+            stored_after.encrypted_secret_blob.is_some(),
+            "concurrently saved secret must not be wiped by stale delete"
+        );
+
+        // Now verify `delete_credentials` surfaces hot-reload failures instead of discarding them.
+        *svc.forced_hot_reload_error.lock().unwrap() =
+            Some("simulated hot-reload failure".to_string());
+        let item = svc
+            .delete_credentials(
+                &owner,
+                &chat_runtime,
+                Some(org_id.as_str()),
+                RuntimeKind::Codex,
+            )
+            .await
+            .expect("delete_credentials returns provider item with surfaced hot-reload error");
+        assert_eq!(item.status, RuntimeProviderStatus::Error);
+        assert_eq!(
+            item.last_error.as_deref(),
+            Some("simulated hot-reload failure")
+        );
+        let persisted = owner
+            .backend()
+            .get_runtime_provider_config(&org_id, RuntimeKind::Codex)
+            .await
+            .unwrap()
+            .expect("persisted row present");
+        assert_eq!(persisted.last_status.as_deref(), Some("error"));
+        assert_eq!(
+            persisted.last_error.as_deref(),
+            Some("simulated hot-reload failure")
         );
     }
 }

@@ -22,13 +22,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use dispatch_core::{AgentId, ExecutionId, HostId, RuntimeKind, TerminalOutcome};
+use dispatch_core::{AgentId, ExecutionId, HostId, RuntimeKind, TerminalOutcome, TicketId};
 use futures_util::{SinkExt, StreamExt};
 use http::header::{AUTHORIZATION, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tokio::time::{Instant, timeout};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -374,12 +374,275 @@ impl SessionSecretCache {
     }
 }
 
+#[derive(Debug, Clone)]
+enum CodexLaunchErrorSnapshot {
+    InvalidConfig {
+        field: &'static str,
+        reason: String,
+    },
+    InvalidRequest {
+        reason: String,
+    },
+    RuntimeMismatch {
+        expected: RuntimeKind,
+        actual: RuntimeKind,
+    },
+    AdapterNotRegistered(RuntimeKind),
+    AgentOccupied {
+        agent_id: AgentId,
+        held_by: ExecutionId,
+    },
+    SessionNotFound {
+        session_id: String,
+    },
+    Transport {
+        runtime: RuntimeKind,
+        message: String,
+    },
+    AmbiguousLaunch {
+        runtime: RuntimeKind,
+        message: String,
+    },
+    Protocol {
+        runtime: RuntimeKind,
+        message: String,
+    },
+    HttpStatus {
+        runtime: RuntimeKind,
+        status: u16,
+        message: String,
+    },
+    ResponseTooLarge {
+        runtime: RuntimeKind,
+        max_bytes: usize,
+    },
+    Timeout {
+        runtime: RuntimeKind,
+        operation: &'static str,
+    },
+}
+
+impl CodexLaunchErrorSnapshot {
+    fn from_error(err: &RuntimeError) -> Self {
+        match err {
+            RuntimeError::InvalidConfig { field, reason } => Self::InvalidConfig {
+                field,
+                reason: reason.clone(),
+            },
+            RuntimeError::InvalidRequest { reason } => Self::InvalidRequest {
+                reason: reason.clone(),
+            },
+            RuntimeError::RuntimeMismatch { expected, actual } => Self::RuntimeMismatch {
+                expected: *expected,
+                actual: *actual,
+            },
+            RuntimeError::AdapterNotRegistered(kind) => Self::AdapterNotRegistered(*kind),
+            RuntimeError::AgentOccupied { agent_id, held_by } => Self::AgentOccupied {
+                agent_id: agent_id.clone(),
+                held_by: held_by.clone(),
+            },
+            RuntimeError::SessionNotFound { session_id } => Self::SessionNotFound {
+                session_id: session_id.clone(),
+            },
+            RuntimeError::Transport { runtime, message } => Self::Transport {
+                runtime: *runtime,
+                message: message.clone(),
+            },
+            RuntimeError::AmbiguousLaunch { runtime, message } => Self::AmbiguousLaunch {
+                runtime: *runtime,
+                message: message.clone(),
+            },
+            RuntimeError::Protocol { runtime, message } => Self::Protocol {
+                runtime: *runtime,
+                message: message.clone(),
+            },
+            RuntimeError::HttpStatus {
+                runtime,
+                status,
+                message,
+            } => Self::HttpStatus {
+                runtime: *runtime,
+                status: *status,
+                message: message.clone(),
+            },
+            RuntimeError::ResponseTooLarge { runtime, max_bytes } => Self::ResponseTooLarge {
+                runtime: *runtime,
+                max_bytes: *max_bytes,
+            },
+            RuntimeError::Timeout { runtime, operation } => Self::Timeout {
+                runtime: *runtime,
+                operation,
+            },
+        }
+    }
+
+    fn into_error(self) -> RuntimeError {
+        match self {
+            Self::InvalidConfig { field, reason } => RuntimeError::InvalidConfig { field, reason },
+            Self::InvalidRequest { reason } => RuntimeError::InvalidRequest { reason },
+            Self::RuntimeMismatch { expected, actual } => {
+                RuntimeError::RuntimeMismatch { expected, actual }
+            }
+            Self::AdapterNotRegistered(kind) => RuntimeError::AdapterNotRegistered(kind),
+            Self::AgentOccupied { agent_id, held_by } => {
+                RuntimeError::AgentOccupied { agent_id, held_by }
+            }
+            Self::SessionNotFound { session_id } => RuntimeError::SessionNotFound { session_id },
+            Self::Transport { runtime, message } => RuntimeError::Transport { runtime, message },
+            Self::AmbiguousLaunch { runtime, message } => {
+                RuntimeError::AmbiguousLaunch { runtime, message }
+            }
+            Self::Protocol { runtime, message } => RuntimeError::Protocol { runtime, message },
+            Self::HttpStatus {
+                runtime,
+                status,
+                message,
+            } => RuntimeError::HttpStatus {
+                runtime,
+                status,
+                message,
+            },
+            Self::ResponseTooLarge { runtime, max_bytes } => {
+                RuntimeError::ResponseTooLarge { runtime, max_bytes }
+            }
+            Self::Timeout { runtime, operation } => RuntimeError::Timeout { runtime, operation },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum InFlightCodexOutcome {
+    Succeeded {
+        handle: RuntimeSessionHandle,
+        initial_status: RuntimeSessionStatus,
+    },
+    Failed(CodexLaunchErrorSnapshot),
+    Cancelled,
+}
+
+struct InFlightCodexLaunch {
+    token: u64,
+    execution_id: ExecutionId,
+    ticket_id: TicketId,
+    agent_id: AgentId,
+    rx: watch::Receiver<Option<InFlightCodexOutcome>>,
+}
+
+/// RAII cleanup guard for an in-flight `CodexAdapter::launch` idempotency reservation so error,
+/// panic, or future cancellation never leaves concurrent callers wedged or leaks the reservation.
+struct CodexLaunchGuard {
+    cache: Arc<StdMutex<CodexCacheState>>,
+    idempotency_key: String,
+    token: u64,
+    outcome_tx: Option<watch::Sender<Option<InFlightCodexOutcome>>>,
+    armed: bool,
+}
+
+impl CodexLaunchGuard {
+    fn finish_error(&mut self, err: &RuntimeError) {
+        self.armed = false;
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache
+                .in_flight_launches
+                .get(&self.idempotency_key)
+                .is_some_and(|entry| entry.token == self.token)
+            {
+                cache.in_flight_launches.remove(&self.idempotency_key);
+            }
+        }
+        if let Some(tx) = self.outcome_tx.take() {
+            let _ = tx.send(Some(InFlightCodexOutcome::Failed(
+                CodexLaunchErrorSnapshot::from_error(err),
+            )));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_success(
+        &mut self,
+        execution_id: ExecutionId,
+        thread_id: String,
+        turn_id: String,
+        latest_turn_items: usize,
+        owned_session_secrets: Vec<Zeroizing<String>>,
+        handle: RuntimeSessionHandle,
+        initial_status: RuntimeSessionStatus,
+    ) {
+        self.armed = false;
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache
+                .in_flight_launches
+                .get(&self.idempotency_key)
+                .is_some_and(|entry| entry.token == self.token)
+            {
+                cache.in_flight_launches.remove(&self.idempotency_key);
+            }
+            if !owned_session_secrets.is_empty() {
+                cache.session_secrets.insert(
+                    execution_id,
+                    thread_id.clone(),
+                    owned_session_secrets,
+                    initial_status.is_terminal(),
+                );
+            }
+            if !initial_status.is_terminal() {
+                cache
+                    .active_turns
+                    .insert(thread_id.clone(), turn_id.clone());
+                cache.progress_watermarks.insert(
+                    thread_id,
+                    CodexProgressWatermark {
+                        turn_count: 1,
+                        latest_turn_id: Some(turn_id),
+                        latest_turn_items,
+                    },
+                );
+                cache
+                    .idempotency
+                    .insert(self.idempotency_key.clone(), handle.clone());
+            }
+        }
+        if let Some(tx) = self.outcome_tx.take() {
+            let _ = tx.send(Some(InFlightCodexOutcome::Succeeded {
+                handle,
+                initial_status,
+            }));
+        }
+    }
+}
+
+impl Drop for CodexLaunchGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache
+                .in_flight_launches
+                .get(&self.idempotency_key)
+                .is_some_and(|entry| entry.token == self.token)
+            {
+                cache.in_flight_launches.remove(&self.idempotency_key);
+            }
+        }
+        if let Some(tx) = self.outcome_tx.take() {
+            let _ = tx.send(Some(InFlightCodexOutcome::Cancelled));
+        }
+    }
+}
+
 /// Consolidated non-I/O in-memory cache state for [`CodexAdapter`], guarded by a single mutex so
 /// reference-count checks and cache updates across `launch`, `on_session_rehydrated`,
 /// `clear_thread_caches`, and `release_reconciled_slot` are strictly atomic.
 #[derive(Default)]
 struct CodexCacheState {
     idempotency: HashMap<String, RuntimeSessionHandle>,
+    in_flight_launches: HashMap<String, InFlightCodexLaunch>,
+    next_launch_token: u64,
     active_turns: HashMap<String, String>,
     progress_watermarks: HashMap<String, CodexProgressWatermark>,
     notified_threads: HashSet<String>,
@@ -440,7 +703,7 @@ impl CodexCacheState {
 pub struct CodexAdapter {
     config: CodexAdapterConfig,
     connection: Mutex<Option<CodexWsStream>>,
-    cache: Mutex<CodexCacheState>,
+    cache: Arc<StdMutex<CodexCacheState>>,
     next_rpc_id: AtomicU64,
 }
 
@@ -473,13 +736,17 @@ impl CodexAdapter {
         Ok(Self {
             config,
             connection: Mutex::new(None),
-            cache: Mutex::new(CodexCacheState::default()),
+            cache: Arc::new(StdMutex::new(CodexCacheState::default())),
             next_rpc_id: AtomicU64::new(1),
         })
     }
 
-    async fn session_extra_secrets(&self, session_id: &str) -> Vec<Zeroizing<String>> {
-        self.cache.lock().await.session_secrets.get(session_id)
+    fn session_extra_secrets(&self, session_id: &str) -> Vec<Zeroizing<String>> {
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .session_secrets
+            .get(session_id)
     }
 
     fn collect_secrets<'a>(&'a self, extra: &'a [&'a str]) -> Vec<&'a str> {
@@ -510,7 +777,7 @@ impl CodexAdapter {
         else {
             return;
         };
-        let mut cache = self.cache.lock().await;
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let is_tracked = cache.active_turns.contains_key(tid)
             || cache.progress_watermarks.contains_key(tid)
             || cache.is_session_actively_tracked(tid);
@@ -790,11 +1057,14 @@ impl CodexAdapter {
         parse_thread_envelope(val, &secrets)
     }
 
-    async fn clear_thread_caches(&self, handle: &RuntimeSessionHandle) {
-        self.cache.lock().await.clear_thread_caches(handle);
+    fn clear_thread_caches(&self, handle: &RuntimeSessionHandle) {
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_thread_caches(handle);
     }
 
-    async fn update_turn_cache_and_map_status(
+    fn update_turn_cache_and_map_status(
         &self,
         handle: &RuntimeSessionHandle,
         thread: &CodexThreadWire,
@@ -803,7 +1073,7 @@ impl CodexAdapter {
     ) -> RuntimeSessionStatus {
         let secrets = self.collect_secrets(extra_secrets);
         let mut status = map_codex_thread_status(thread, &secrets);
-        let mut cache = self.cache.lock().await;
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(in_progress) = latest_in_progress_turn_id(&thread.turns) {
             cache
                 .active_turns
@@ -859,27 +1129,88 @@ impl RuntimeAdapter for CodexAdapter {
         ensure_runtime_kind(RuntimeKind::Codex, req.runtime_kind)?;
         req.validate()?;
 
-        {
-            let cache = self.cache.lock().await;
-            if let Some(existing) = cache.idempotency.get(&req.idempotency_key).cloned() {
-                if existing.execution_id != req.execution_id
-                    || existing.ticket_id != req.ticket_id
-                    || existing.agent_id != req.agent_id
-                {
-                    return Err(RuntimeError::InvalidRequest {
-                        reason:
-                            "idempotency_key already bound to a different execution/ticket/agent"
-                                .to_string(),
+        // Atomic check-and-reserve under `self.cache`: concurrent identical launches wait on the
+        // in-flight leader and receive a deduplicated receipt instead of starting duplicate threads.
+        let mut launch_guard = loop {
+            let waiter_rx = {
+                let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = cache.idempotency.get(&req.idempotency_key).cloned() {
+                    if existing.execution_id != req.execution_id
+                        || existing.ticket_id != req.ticket_id
+                        || existing.agent_id != req.agent_id
+                    {
+                        return Err(RuntimeError::InvalidRequest {
+                            reason:
+                                "idempotency_key already bound to a different execution/ticket/agent"
+                                    .to_string(),
+                        });
+                    }
+                    return Ok(RuntimeLaunchReceipt {
+                        handle: existing,
+                        deduplicated: true,
+                        launched_at: Utc::now(),
+                        initial_status: RuntimeSessionStatus::Running,
                     });
                 }
-                return Ok(RuntimeLaunchReceipt {
-                    handle: existing,
-                    deduplicated: true,
-                    launched_at: Utc::now(),
-                    initial_status: RuntimeSessionStatus::Running,
-                });
+                if let Some(in_flight) = cache.in_flight_launches.get(&req.idempotency_key) {
+                    if in_flight.execution_id != req.execution_id
+                        || in_flight.ticket_id != req.ticket_id
+                        || in_flight.agent_id != req.agent_id
+                    {
+                        return Err(RuntimeError::InvalidRequest {
+                            reason:
+                                "idempotency_key already bound to a different execution/ticket/agent"
+                                    .to_string(),
+                        });
+                    }
+                    Some(in_flight.rx.clone())
+                } else {
+                    let token = cache.next_launch_token;
+                    cache.next_launch_token = cache.next_launch_token.wrapping_add(1);
+                    let (tx, rx) = watch::channel(None);
+                    cache.in_flight_launches.insert(
+                        req.idempotency_key.clone(),
+                        InFlightCodexLaunch {
+                            token,
+                            execution_id: req.execution_id.clone(),
+                            ticket_id: req.ticket_id.clone(),
+                            agent_id: req.agent_id.clone(),
+                            rx,
+                        },
+                    );
+                    break CodexLaunchGuard {
+                        cache: Arc::clone(&self.cache),
+                        idempotency_key: req.idempotency_key.clone(),
+                        token,
+                        outcome_tx: Some(tx),
+                        armed: true,
+                    };
+                }
+            };
+
+            let mut rx = waiter_rx.expect("waiter_rx present when loop did not break");
+            let outcome = match rx.wait_for(|val| val.is_some()).await {
+                Ok(val) => val.clone().expect("wait_for guarantees Some"),
+                Err(_) => InFlightCodexOutcome::Cancelled,
+            };
+            match outcome {
+                InFlightCodexOutcome::Succeeded {
+                    handle,
+                    initial_status,
+                } => {
+                    return Ok(RuntimeLaunchReceipt {
+                        handle,
+                        deduplicated: true,
+                        launched_at: Utc::now(),
+                        initial_status,
+                    });
+                }
+                InFlightCodexOutcome::Failed(err_snapshot) => {
+                    return Err(err_snapshot.into_error());
+                }
+                InFlightCodexOutcome::Cancelled => continue,
             }
-        }
+        };
 
         let extra_secrets = req.secret_slices();
 
@@ -952,37 +1283,53 @@ impl RuntimeAdapter for CodexAdapter {
         {
             Ok(val) => val,
             Err(RpcCallError::PostSendAmbiguous(err)) => {
-                return Err(RuntimeError::AmbiguousLaunch {
+                let err = RuntimeError::AmbiguousLaunch {
                     runtime: RuntimeKind::Codex,
                     message: err.to_string(),
-                });
+                };
+                launch_guard.finish_error(&err);
+                return Err(err);
             }
-            Err(err) => return Err(err.into_runtime_error()),
+            Err(err) => {
+                let err = err.into_runtime_error();
+                launch_guard.finish_error(&err);
+                return Err(err);
+            }
         };
 
         let secrets = self.collect_secrets(&extra_secrets);
-        let parsed_thread: CodexThreadEnvelope =
-            serde_json::from_value(thread_result).map_err(|err| RuntimeError::AmbiguousLaunch {
-                runtime: RuntimeKind::Codex,
-                message: redact_secrets(
-                    &format!("invalid thread/start response after acceptance: {err}"),
-                    &secrets,
-                ),
-            })?;
+        let parsed_thread: CodexThreadEnvelope = match serde_json::from_value(thread_result) {
+            Ok(v) => v,
+            Err(err) => {
+                let err = RuntimeError::AmbiguousLaunch {
+                    runtime: RuntimeKind::Codex,
+                    message: redact_secrets(
+                        &format!("invalid thread/start response after acceptance: {err}"),
+                        &secrets,
+                    ),
+                };
+                launch_guard.finish_error(&err);
+                return Err(err);
+            }
+        };
 
         let thread_id = parsed_thread.thread.id.trim().to_string();
         if thread_id.is_empty() {
-            return Err(RuntimeError::AmbiguousLaunch {
+            let err = RuntimeError::AmbiguousLaunch {
                 runtime: RuntimeKind::Codex,
                 message: "thread/start response missing thread.id after acceptance".to_string(),
-            });
+            };
+            launch_guard.finish_error(&err);
+            return Err(err);
         }
-        validate_session_id(RuntimeKind::Codex, &thread_id).map_err(|err| {
-            RuntimeError::AmbiguousLaunch {
+        if let Err(err) = validate_session_id(RuntimeKind::Codex, &thread_id) {
+            let err = RuntimeError::AmbiguousLaunch {
                 runtime: RuntimeKind::Codex,
                 message: format!("thread/start returned invalid thread.id: {err}"),
-            }
-        })?;
+            };
+            launch_guard.finish_error(&err);
+            return Err(err);
+        }
 
         // 2. Start the execution turn on the newly created thread (`TurnStartParams`).
         let turn_params = json!({
@@ -1000,30 +1347,44 @@ impl RuntimeAdapter for CodexAdapter {
         {
             Ok(val) => val,
             Err(RpcCallError::PostSendAmbiguous(err)) => {
-                return Err(RuntimeError::AmbiguousLaunch {
+                let err = RuntimeError::AmbiguousLaunch {
                     runtime: RuntimeKind::Codex,
                     message: format!(
                         "turn/start ambiguous after thread/start ({thread_id}): {err}"
                     ),
-                });
+                };
+                launch_guard.finish_error(&err);
+                return Err(err);
             }
-            Err(err) => return Err(err.into_runtime_error()),
+            Err(err) => {
+                let err = err.into_runtime_error();
+                launch_guard.finish_error(&err);
+                return Err(err);
+            }
         };
 
-        let parsed_turn: CodexTurnEnvelope =
-            serde_json::from_value(turn_result).map_err(|err| RuntimeError::AmbiguousLaunch {
-                runtime: RuntimeKind::Codex,
-                message: redact_secrets(
-                    &format!("invalid turn/start response after acceptance: {err}"),
-                    &secrets,
-                ),
-            })?;
+        let parsed_turn: CodexTurnEnvelope = match serde_json::from_value(turn_result) {
+            Ok(v) => v,
+            Err(err) => {
+                let err = RuntimeError::AmbiguousLaunch {
+                    runtime: RuntimeKind::Codex,
+                    message: redact_secrets(
+                        &format!("invalid turn/start response after acceptance: {err}"),
+                        &secrets,
+                    ),
+                };
+                launch_guard.finish_error(&err);
+                return Err(err);
+            }
+        };
         let turn_id = parsed_turn.turn.id.trim().to_string();
         if turn_id.is_empty() {
-            return Err(RuntimeError::AmbiguousLaunch {
+            let err = RuntimeError::AmbiguousLaunch {
                 runtime: RuntimeKind::Codex,
                 message: "turn/start response missing turn.id after acceptance".to_string(),
-            });
+            };
+            launch_guard.finish_error(&err);
+            return Err(err);
         }
 
         let owned_session_secrets: Vec<Zeroizing<String>> = extra_secrets
@@ -1040,38 +1401,19 @@ impl RuntimeAdapter for CodexAdapter {
             agent_id: req.agent_id,
             host_id: req.host_id,
             runtime_kind: RuntimeKind::Codex,
-            idempotency_key: req.idempotency_key.clone(),
+            idempotency_key: req.idempotency_key,
             profile: req.profile,
         };
 
-        {
-            let mut cache = self.cache.lock().await;
-            if !owned_session_secrets.is_empty() {
-                cache.session_secrets.insert(
-                    req.execution_id,
-                    thread_id.clone(),
-                    owned_session_secrets,
-                    initial_status.is_terminal(),
-                );
-            }
-
-            if !initial_status.is_terminal() {
-                cache
-                    .active_turns
-                    .insert(thread_id.clone(), turn_id.clone());
-                cache.progress_watermarks.insert(
-                    thread_id,
-                    CodexProgressWatermark {
-                        turn_count: 1,
-                        latest_turn_id: Some(turn_id),
-                        latest_turn_items: parsed_turn.turn.items.len(),
-                    },
-                );
-                cache
-                    .idempotency
-                    .insert(req.idempotency_key, handle.clone());
-            }
-        }
+        launch_guard.finish_success(
+            req.execution_id,
+            thread_id,
+            turn_id,
+            parsed_turn.turn.items.len(),
+            owned_session_secrets,
+            handle.clone(),
+            initial_status.clone(),
+        );
 
         Ok(RuntimeLaunchReceipt {
             handle,
@@ -1087,13 +1429,13 @@ impl RuntimeAdapter for CodexAdapter {
     ) -> Result<RuntimeSessionStatus, RuntimeError> {
         ensure_runtime_kind(RuntimeKind::Codex, handle.runtime_kind)?;
         validate_session_id(RuntimeKind::Codex, &handle.session_id)?;
-        let owned_extra = self.session_extra_secrets(&handle.session_id).await;
+        let owned_extra = self.session_extra_secrets(&handle.session_id);
         let extra_refs: Vec<&str> = owned_extra.iter().map(|s| s.as_str()).collect();
 
         match self.read_thread_wire(&handle.session_id, &extra_refs).await {
-            Ok(thread) => Ok(self
-                .update_turn_cache_and_map_status(handle, &thread, true, &extra_refs)
-                .await),
+            Ok(thread) => {
+                Ok(self.update_turn_cache_and_map_status(handle, &thread, true, &extra_refs))
+            }
             Err(RuntimeError::Transport { message, .. }) => {
                 Ok(RuntimeSessionStatus::Disconnected { reason: message })
             }
@@ -1126,7 +1468,7 @@ impl RuntimeAdapter for CodexAdapter {
     ) -> Result<RuntimeStopVerification, RuntimeError> {
         ensure_runtime_kind(RuntimeKind::Codex, handle.runtime_kind)?;
         validate_session_id(RuntimeKind::Codex, &handle.session_id)?;
-        let owned_extra = self.session_extra_secrets(&handle.session_id).await;
+        let owned_extra = self.session_extra_secrets(&handle.session_id);
         let extra_refs: Vec<&str> = owned_extra.iter().map(|s| s.as_str()).collect();
         let secrets = self.collect_secrets(&extra_refs);
 
@@ -1135,7 +1477,7 @@ impl RuntimeAdapter for CodexAdapter {
         let cached_turn_id = self
             .cache
             .lock()
-            .await
+            .unwrap_or_else(|e| e.into_inner())
             .active_turns
             .get(&handle.session_id)
             .cloned();
@@ -1152,7 +1494,7 @@ impl RuntimeAdapter for CodexAdapter {
                     }
                 };
                 if let Some(terminal_ver) = verify_thread_already_stopped(&thread, &secrets) {
-                    self.clear_thread_caches(handle).await;
+                    self.clear_thread_caches(handle);
                     return Ok(terminal_ver);
                 }
                 match latest_in_progress_turn_id(&thread.turns)
@@ -1189,7 +1531,7 @@ impl RuntimeAdapter for CodexAdapter {
             Err(RpcCallError::ServerRejected(err)) => {
                 if let Ok(thread) = self.read_thread_wire(&handle.session_id, &extra_refs).await {
                     if let Some(ver) = verify_thread_already_stopped(&thread, &secrets) {
-                        self.clear_thread_caches(handle).await;
+                        self.clear_thread_caches(handle);
                         return Ok(ver);
                     }
                     if let Some(newer_turn_id) = latest_in_progress_turn_id(&thread.turns)
@@ -1197,7 +1539,7 @@ impl RuntimeAdapter for CodexAdapter {
                     {
                         self.cache
                             .lock()
-                            .await
+                            .unwrap_or_else(|e| e.into_inner())
                             .active_turns
                             .insert(handle.session_id.clone(), newer_turn_id.clone());
                         match self
@@ -1219,7 +1561,7 @@ impl RuntimeAdapter for CodexAdapter {
                                     && let Some(ver) =
                                         verify_thread_already_stopped(&rechecked, &secrets)
                                 {
-                                    self.clear_thread_caches(handle).await;
+                                    self.clear_thread_caches(handle);
                                     return Ok(ver);
                                 }
                                 return Ok(RuntimeStopVerification::Unknown {
@@ -1266,14 +1608,14 @@ impl RuntimeAdapter for CodexAdapter {
             };
 
             if let Some(ver) = verify_thread_already_stopped(&verified_thread, &secrets) {
-                self.clear_thread_caches(handle).await;
+                self.clear_thread_caches(handle);
                 return Ok(ver);
             }
 
             if let Some(in_prog) = latest_in_progress_turn_id(&verified_thread.turns) {
                 self.cache
                     .lock()
-                    .await
+                    .unwrap_or_else(|e| e.into_inner())
                     .active_turns
                     .insert(handle.session_id.clone(), in_prog);
             }
@@ -1295,7 +1637,7 @@ impl RuntimeAdapter for CodexAdapter {
     ) -> Result<RuntimeSessionStatus, RuntimeError> {
         ensure_runtime_kind(RuntimeKind::Codex, handle.runtime_kind)?;
         validate_session_id(RuntimeKind::Codex, &handle.session_id)?;
-        let owned_extra = self.session_extra_secrets(&handle.session_id).await;
+        let owned_extra = self.session_extra_secrets(&handle.session_id);
         let extra_refs: Vec<&str> = owned_extra.iter().map(|s| s.as_str()).collect();
         let secrets = self.collect_secrets(&extra_refs);
 
@@ -1331,9 +1673,7 @@ impl RuntimeAdapter for CodexAdapter {
                         Err(err) => return Err(err),
                     }
                 }
-                Ok(self
-                    .update_turn_cache_and_map_status(handle, &thread, false, &extra_refs)
-                    .await)
+                Ok(self.update_turn_cache_and_map_status(handle, &thread, false, &extra_refs))
             }
             Err(RuntimeError::Transport { message, .. }) => {
                 Ok(RuntimeSessionStatus::Disconnected { reason: message })
@@ -1355,14 +1695,14 @@ impl RuntimeAdapter for CodexAdapter {
     ) {
         self.cache
             .lock()
-            .await
+            .unwrap_or_else(|e| e.into_inner())
             .release_reconciled_slot(execution_id);
     }
 
     async fn on_session_rehydrated(&self, handle: &RuntimeSessionHandle) {
         self.cache
             .lock()
-            .await
+            .unwrap_or_else(|e| e.into_inner())
             .idempotency
             .insert(handle.idempotency_key.clone(), handle.clone());
     }
@@ -1864,5 +2204,184 @@ mod tests {
             RuntimeSessionStatus::Unknown { .. }
         ));
         assert!(verify_thread_already_stopped(&unknown_status_thread, &[]).is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_codex_launches_deduplicate_atomically_and_cleanup_on_cancel() {
+        use std::sync::atomic::AtomicUsize;
+
+        use dispatch_core::{OrgId, ProjectId};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+        use tokio_tungstenite::accept_async;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let thread_start_calls = Arc::new(AtomicUsize::new(0));
+        let entered_thread_start = Arc::new(Notify::new());
+        let release_thread_start = Arc::new(Notify::new());
+
+        let calls_srv = Arc::clone(&thread_start_calls);
+        let entered_srv = Arc::clone(&entered_thread_start);
+        let release_srv = Arc::clone(&release_thread_start);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = Arc::clone(&calls_srv);
+                let entered = Arc::clone(&entered_srv);
+                let release = Arc::clone(&release_srv);
+                tokio::spawn(async move {
+                    let Ok(mut ws) = accept_async(tcp).await else {
+                        return;
+                    };
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let Ok(val) = serde_json::from_str::<Value>(text.as_str()) else {
+                            continue;
+                        };
+                        let Some(method) = val.get("method").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let Some(id) = val.get("id").and_then(Value::as_u64) else {
+                            continue;
+                        };
+                        let reply = match method {
+                            "initialize" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                            "thread/start" => {
+                                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                                entered.notify_one();
+                                release.notified().await;
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "thread": {
+                                            "id": format!("codex-thread-{n}"),
+                                            "status": { "type": "idle" },
+                                            "turns": []
+                                        }
+                                    }
+                                })
+                            }
+                            "turn/start" => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "turn": {
+                                        "id": "turn-1",
+                                        "status": "inProgress",
+                                        "items": []
+                                    }
+                                }
+                            }),
+                            _ => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32601, "message": "unsupported" }
+                            }),
+                        };
+                        if ws
+                            .send(Message::Text(reply.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let adapter =
+            Arc::new(CodexAdapter::new(CodexAdapterConfig::new(format!("ws://{addr}"))).unwrap());
+        let mut req_a = RuntimeLaunchRequest::new(
+            ExecutionId::new("exec-codex-dedup").unwrap(),
+            OrgId::new("org_codex").unwrap(),
+            ProjectId::new("proj_codex").unwrap(),
+            TicketId::new("ticket-codex-dedup").unwrap(),
+            AgentId::new("agent-codex-dedup").unwrap(),
+            None,
+            RuntimeKind::Codex,
+            "dedup prompt",
+        );
+        req_a.idempotency_key = "idem-codex-shared".to_string();
+        let req_b = req_a.clone();
+        let mut req_conflict = RuntimeLaunchRequest::new(
+            ExecutionId::new("exec-codex-other").unwrap(),
+            OrgId::new("org_codex").unwrap(),
+            ProjectId::new("proj_codex").unwrap(),
+            TicketId::new("ticket-codex-other").unwrap(),
+            AgentId::new("agent-codex-other").unwrap(),
+            None,
+            RuntimeKind::Codex,
+            "conflict prompt",
+        );
+        req_conflict.idempotency_key = "idem-codex-shared".to_string();
+
+        // 1) Concurrent identical launch deduplicates onto a single `thread/start`, while a
+        //    conflicting launch using the same `idempotency_key` fails with `InvalidRequest`.
+        let ad_a = Arc::clone(&adapter);
+        let task_a = tokio::spawn(async move { ad_a.launch(req_a).await });
+        entered_thread_start.notified().await;
+
+        let conflict = adapter
+            .launch(req_conflict)
+            .await
+            .expect_err("conflicting idempotency_key must be rejected");
+        assert!(matches!(conflict, RuntimeError::InvalidRequest { .. }));
+
+        let ad_b = Arc::clone(&adapter);
+        let task_b = tokio::spawn(async move { ad_b.launch(req_b).await });
+        tokio::task::yield_now().await;
+
+        release_thread_start.notify_one();
+        let receipt_a = task_a.await.unwrap().expect("leader launch succeeds");
+        let receipt_b = task_b.await.unwrap().expect("waiter launch deduplicates");
+        assert_eq!(thread_start_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(receipt_a.handle.session_id, "codex-thread-1");
+        assert_eq!(receipt_b.handle.session_id, "codex-thread-1");
+        assert!(!receipt_a.deduplicated);
+        assert!(receipt_b.deduplicated);
+
+        // 2) Cancelling a leader mid-launch cleans up the in-flight reservation via Drop so a
+        //    concurrent waiter cleanly takes over and launches once.
+        let mut req_cancel = RuntimeLaunchRequest::new(
+            ExecutionId::new("exec-codex-cancel").unwrap(),
+            OrgId::new("org_codex").unwrap(),
+            ProjectId::new("proj_codex").unwrap(),
+            TicketId::new("ticket-codex-cancel").unwrap(),
+            AgentId::new("agent-codex-cancel").unwrap(),
+            None,
+            RuntimeKind::Codex,
+            "cancel prompt",
+        );
+        req_cancel.idempotency_key = "idem-codex-cancel".to_string();
+        let req_takeover = req_cancel.clone();
+
+        let ad_cancel = Arc::clone(&adapter);
+        let cancelled_leader = tokio::spawn(async move { ad_cancel.launch(req_cancel).await });
+        entered_thread_start.notified().await;
+
+        let ad_takeover = Arc::clone(&adapter);
+        let takeover_waiter = tokio::spawn(async move { ad_takeover.launch(req_takeover).await });
+        tokio::task::yield_now().await;
+
+        cancelled_leader.abort();
+        let _ = cancelled_leader.await;
+        // Release both the aborted leader's server-side RPC and the takeover launch's RPC.
+        release_thread_start.notify_one();
+        entered_thread_start.notified().await;
+        release_thread_start.notify_one();
+
+        let takeover_receipt = tokio::time::timeout(Duration::from_secs(3), takeover_waiter)
+            .await
+            .expect("waiter must not hang after cancelled leader")
+            .unwrap()
+            .expect("waiter takeover succeeds");
+        assert!(!takeover_receipt.deduplicated);
+        assert!(!takeover_receipt.handle.session_id.is_empty());
+
+        server_task.abort();
     }
 }

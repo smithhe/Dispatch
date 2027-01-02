@@ -320,6 +320,132 @@ fn run_git(
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+const MAX_GIT_STDERR_CAPTURE_BYTES: usize = 4096;
+
+fn drain_bounded<R: Read>(mut reader: R, max_capture_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let mut captured = Vec::with_capacity(max_capture_bytes.min(4096));
+    let mut scratch = [0u8; 4096];
+    loop {
+        match reader.read(&mut scratch) {
+            Ok(0) => break,
+            Ok(n) => {
+                if captured.len() < max_capture_bytes {
+                    let take = n.min(max_capture_bytes - captured.len());
+                    captured.extend_from_slice(&scratch[..take]);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(captured)
+}
+
+/// Runs `cmd` while draining stdout (capped at `max_stdout_bytes`) and stderr (bounded capture,
+/// drained to EOF) concurrently so full OS pipe buffers can never deadlock `wait()`.
+fn run_command_bounded(
+    mut cmd: Command,
+    cmd_label: &str,
+    max_stdout_bytes: usize,
+) -> Result<(String, bool), WorktreeError> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| WorktreeError::GitCommandFailed(format!("failed to spawn git: {err}")))?;
+    let stdout = match child.stdout.take() {
+        Some(pipe) => pipe,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(WorktreeError::GitCommandFailed(
+                "failed to capture git stdout".into(),
+            ));
+        }
+    };
+    let stderr = match child.stderr.take() {
+        Some(pipe) => pipe,
+        None => {
+            drop(stdout);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(WorktreeError::GitCommandFailed(
+                "failed to capture git stderr".into(),
+            ));
+        }
+    };
+
+    let stderr_handle = match std::thread::Builder::new()
+        .name("dispatch-git-stderr".to_string())
+        .spawn(move || drain_bounded(stderr, MAX_GIT_STDERR_CAPTURE_BYTES))
+    {
+        Ok(handle) => handle,
+        Err(err) => {
+            drop(stdout);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(WorktreeError::GitCommandFailed(format!(
+                "failed to spawn git stderr reader thread: {err}"
+            )));
+        }
+    };
+
+    let cap = max_stdout_bytes.saturating_add(1);
+    let mut buf = Vec::with_capacity(cap.min(64 * 1024));
+    let mut limited = stdout.take(cap as u64);
+    if let Err(err) = limited.read_to_end(&mut buf) {
+        drop(limited);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stderr_handle.join();
+        return Err(WorktreeError::GitCommandFailed(format!(
+            "failed reading git stdout: {err}"
+        )));
+    }
+    drop(limited);
+
+    let exceeded = buf.len() > max_stdout_bytes;
+    if exceeded {
+        buf.truncate(max_stdout_bytes);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stderr_handle.join();
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        return Ok((text, true));
+    }
+
+    let stderr_buf = match stderr_handle.join() {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(WorktreeError::GitCommandFailed(format!(
+                "failed reading git stderr: {err}"
+            )));
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(WorktreeError::GitCommandFailed(
+                "git stderr reader thread panicked".into(),
+            ));
+        }
+    };
+
+    let status = child
+        .wait()
+        .map_err(|err| WorktreeError::GitCommandFailed(format!("failed waiting on git: {err}")))?;
+    if !status.success() {
+        let err_str = String::from_utf8_lossy(&stderr_buf);
+        let snippet: String = err_str.trim().chars().take(256).collect();
+        return Err(WorktreeError::GitCommandFailed(format!(
+            "git {cmd_label} exited with {status}: {snippet}",
+        )));
+    }
+    Ok((String::from_utf8_lossy(&buf).into_owned(), false))
+}
+
 /// Runs `git` while streaming stdout up to `max_stdout_bytes`, terminating the child early if the
 /// output exceeds the cap so large diffs never buffer unboundedly in memory.
 fn run_git_bounded(
@@ -331,53 +457,8 @@ fn run_git_bounded(
     cmd.arg("-C")
         .arg(repo_dir)
         .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| WorktreeError::GitCommandFailed(format!("failed to spawn git: {err}")))?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| WorktreeError::GitCommandFailed("failed to capture git stdout".into()))?;
-    let mut stderr = child.stderr.take();
-
-    let cap = max_stdout_bytes.saturating_add(1);
-    let mut buf = Vec::with_capacity(cap.min(64 * 1024));
-    let mut limited = stdout.by_ref().take(cap as u64);
-    limited.read_to_end(&mut buf).map_err(|err| {
-        let _ = child.kill();
-        let _ = child.wait();
-        WorktreeError::GitCommandFailed(format!("failed reading git stdout: {err}"))
-    })?;
-
-    let exceeded = buf.len() > max_stdout_bytes;
-    if exceeded {
-        buf.truncate(max_stdout_bytes);
-        let _ = child.kill();
-        let _ = child.wait();
-        let text = String::from_utf8_lossy(&buf).into_owned();
-        return Ok((text, true));
-    }
-
-    let mut stderr_buf = Vec::new();
-    if let Some(ref mut err_pipe) = stderr {
-        let _ = err_pipe.take(4096).read_to_end(&mut stderr_buf);
-    }
-    let status = child
-        .wait()
-        .map_err(|err| WorktreeError::GitCommandFailed(format!("failed waiting on git: {err}")))?;
-    if !status.success() {
-        let err_str = String::from_utf8_lossy(&stderr_buf);
-        let snippet: String = err_str.trim().chars().take(256).collect();
-        return Err(WorktreeError::GitCommandFailed(format!(
-            "git {} exited with {status}: {snippet}",
-            args.first().copied().unwrap_or("")
-        )));
-    }
-    Ok((String::from_utf8_lossy(&buf).into_owned(), false))
+        .env("GIT_TERMINAL_PROMPT", "0");
+    run_command_bounded(cmd, args.first().copied().unwrap_or(""), max_stdout_bytes)
 }
 
 /// Truncates `input` cleanly on a UTF-8 character boundary to at most `max_bytes`.
@@ -747,5 +828,82 @@ mod tests {
         );
         assert!(wt.join("notes.txt").exists());
         assert!(!wt.join("extra.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_bounded_drains_large_stdout_and_stderr_concurrently_without_deadlock() {
+        // 1) Child writes >128 KiB to stderr AND >128 KiB to stdout simultaneously within cap.
+        let (out, truncated) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(|| {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args([
+                    "-c",
+                    "(dd if=/dev/zero bs=1024 count=192 2>/dev/null | tr '\\0' 'E' >&2) & \
+                     dd if=/dev/zero bs=1024 count=192 2>/dev/null | tr '\\0' 'O'; \
+                     wait",
+                ]);
+                run_command_bounded(cmd, "diff", 256 * 1024)
+            }),
+        )
+        .await
+        .expect("bounded subprocess with >128 KiB stderr+stdout must not deadlock")
+        .expect("blocking task panicked")
+        .expect("command should succeed");
+
+        assert!(!truncated);
+        assert_eq!(out.len(), 192 * 1024);
+        assert!(out.bytes().all(|b| b == b'O'));
+
+        // 2) Same concurrent >128 KiB stderr+stdout flood when stdout exceeds cap: terminates
+        //    cleanly with truncated output and no pipe deadlock.
+        let (trunc_out, was_truncated) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(|| {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args([
+                    "-c",
+                    "(dd if=/dev/zero bs=1024 count=192 2>/dev/null | tr '\\0' 'E' >&2) & \
+                     dd if=/dev/zero bs=1024 count=192 2>/dev/null | tr '\\0' 'O'; \
+                     wait",
+                ]);
+                run_command_bounded(cmd, "diff", 4096)
+            }),
+        )
+        .await
+        .expect("truncated subprocess with >128 KiB stderr+stdout must not deadlock")
+        .expect("blocking task panicked")
+        .expect("truncated command should return bounded output");
+
+        assert!(was_truncated);
+        assert_eq!(trunc_out.len(), 4096);
+        assert!(trunc_out.bytes().all(|b| b == b'O'));
+
+        // 3) Failing subprocess writing >128 KiB to stderr after closing stdout must still drain
+        //    stderr to EOF without blocking `wait()` and surface a bounded error snippet.
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(|| {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args([
+                    "-c",
+                    "printf 'boom-prefix: ' >&2; \
+                     dd if=/dev/zero bs=1024 count=192 2>/dev/null | tr '\\0' 'X' >&2; \
+                     exit 2",
+                ]);
+                run_command_bounded(cmd, "diff", 64 * 1024)
+            }),
+        )
+        .await
+        .expect("failing subprocess with >128 KiB stderr must not deadlock")
+        .expect("blocking task panicked")
+        .expect_err("non-zero exit must return error");
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("boom-prefix:"),
+            "error should retain bounded stderr prefix, got: {msg}"
+        );
     }
 }

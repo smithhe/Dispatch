@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -56,6 +56,9 @@ const ACP_TURN_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 const ACP_CANCEL_NOTIFY_GRACE: Duration = Duration::from_millis(300);
 const ACP_CANCEL_NOTIFY_POLL: Duration = Duration::from_millis(15);
 const ACP_HANDSHAKE_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// Bounded wait to join/drain the background `stdout` reader thread after a child process exits
+/// so OS exit visibility cannot race ahead of reading a final ACP `session/prompt` response.
+const STDOUT_DRAIN_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 const ACP_INIT_RPC_ID: u64 = 1;
 const ACP_SESSION_NEW_RPC_ID: u64 = 2;
 const ACP_SESSION_PROMPT_RPC_ID: u64 = 3;
@@ -304,6 +307,71 @@ struct PersistedProcessRecord {
 /// `force_kill` if PID 1 reaps `leader_pid` before a descendant exits.
 const DEFAULT_VERIFIED_CANCEL_TTL: Duration = Duration::from_secs(60);
 
+/// Coordinates joining the background `stdout` reader thread with a bounded timeout after a
+/// managed process exits so OS exit visibility cannot race ahead of reading a final ACP
+/// `session/prompt` response frame.
+struct StdoutDrainState {
+    finished: StdMutex<bool>,
+    cvar: Condvar,
+    handle: StdMutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl StdoutDrainState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            finished: StdMutex::new(false),
+            cvar: Condvar::new(),
+            handle: StdMutex::new(None),
+        })
+    }
+
+    fn set_handle(&self, join_handle: std::thread::JoinHandle<()>) {
+        *self.handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(join_handle);
+    }
+
+    fn mark_finished(&self) {
+        let mut done = self.finished.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        self.cvar.notify_all();
+    }
+
+    /// Waits up to `timeout` for the `stdout` reader thread to reach EOF and finish updating
+    /// `prompt_outcome`, joining its handle once complete. Returns `true` iff the reader finished
+    /// within `timeout`.
+    fn wait_finished(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut done = self.finished.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (next_done, wait_res) = self
+                .cvar
+                .wait_timeout(done, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            done = next_done;
+            if wait_res.timed_out() && !*done {
+                return false;
+            }
+        }
+        drop(done);
+        if let Some(handle) = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+        true
+    }
+}
+
+struct StdoutDrainFinishGuard(Arc<StdoutDrainState>);
+
+impl Drop for StdoutDrainFinishGuard {
+    fn drop(&mut self) {
+        self.0.mark_finished();
+    }
+}
+
 /// Per-child handle separating non-blocking `stdin` dispatch from the `Child` reap lock so a
 /// wedged worker with a full `stdin` pipe can NEVER block `probe_status`, `SIGTERM`, or
 /// `force_kill`.
@@ -311,6 +379,7 @@ struct ManagedEntry {
     pgid: u32,
     child: StdMutex<Child>,
     stdin_tx: SharedStdinTx,
+    stdout_drain: Arc<StdoutDrainState>,
     last_heartbeat: SharedHeartbeat,
     prompt_outcome: SharedPromptOutcome,
     acp_session_id: StdMutex<Option<String>>,
@@ -366,6 +435,8 @@ pub struct StdAcpProcessTransport {
     /// resurrected.
     state_file_lock: Arc<StdMutex<()>>,
     clock: Arc<dyn RuntimeClock>,
+    #[cfg(test)]
+    post_handshake_stdout_delay: Option<Duration>,
 }
 
 impl Default for StdAcpProcessTransport {
@@ -380,6 +451,8 @@ impl Default for StdAcpProcessTransport {
             state_dir: None,
             state_file_lock: Arc::new(StdMutex::new(())),
             clock: Arc::new(TokioClock::new()),
+            #[cfg(test)]
+            post_handshake_stdout_delay: None,
         }
     }
 }
@@ -407,16 +480,15 @@ impl StdAcpProcessTransport {
     /// terminated across coordinator restarts.
     pub fn with_state_dir(state_dir: impl Into<PathBuf>) -> Self {
         Self {
-            children: Arc::new(StdMutex::new(HashMap::new())),
-            verified_cancelling_pgids: Arc::new(StdMutex::new(HashMap::new())),
-            verified_cancel_ttl: DEFAULT_VERIFIED_CANCEL_TTL,
-            handshake_timeout: DEFAULT_ACP_HANDSHAKE_TIMEOUT,
-            permission_policy: AcpPermissionPolicy::default(),
-            mcp_bin: "dispatch-mcp".to_string(),
             state_dir: Some(state_dir.into()),
-            state_file_lock: Arc::new(StdMutex::new(())),
-            clock: Arc::new(TokioClock::new()),
+            ..Self::default()
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_post_handshake_stdout_delay(mut self, delay: Duration) -> Self {
+        self.post_handshake_stdout_delay = Some(delay);
+        self
     }
 
     /// Overrides the timeout for the ACP `initialize` + `session/new` stdio handshake.
@@ -503,7 +575,10 @@ fn save_process_state_file(
     }
     let tmp = state_dir.join(format!(".{process_id}.{nonce_hex}.tmp"));
     std::fs::write(&tmp, data)?;
-    std::fs::rename(tmp, path)?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -521,26 +596,34 @@ fn remove_process_state_file(state_dir: &Path, process_id: &str) {
 
 /// Atomically persists a terminal exit tombstone in `state_dir` under `state_file_lock`,
 /// preserving any already-recorded `exited_outcome` and `exited_at` so later cancel/kill retries
-/// never clobber a natural `"exited_success"` or `"exited_failure"` outcome, and returning early
-/// if the state file was already deleted by `cleanup_reconciled_state` (never resurrecting an
-/// orphaned file).
+/// never clobber a natural `"exited_success"` or `"exited_failure"` outcome, and returning `Ok(())`
+/// early if the state file was already deleted by `cleanup_reconciled_state` (never resurrecting an
+/// orphaned file). Propagates I/O and deserialization errors so callers preserve live state instead
+/// of silently discarding terminal outcomes.
 fn mark_process_state_exited(
     state_file_lock: &StdMutex<()>,
     state_dir: &Path,
     process_id: &str,
     exited_outcome: &str,
     exited_at: DateTime<Utc>,
-) {
+) -> std::io::Result<()> {
     let _guard = state_file_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mut record) = load_process_state_file(state_dir, process_id) else {
-        return;
+    let Some(path) = process_state_file_path(state_dir, process_id) else {
+        return Ok(());
     };
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let mut record: PersistedProcessRecord = serde_json::from_slice(&bytes)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
     if record.exited_outcome.is_some() {
-        return;
+        return Ok(());
     }
     record.exited_outcome = Some(exited_outcome.to_string());
     record.exited_at = Some(exited_at);
-    let _ = save_process_state_file(state_dir, process_id, &record);
+    save_process_state_file(state_dir, process_id, &record)
 }
 
 fn tombstone_to_terminal_outcome(outcome: &str) -> (TerminalOutcome, String) {
@@ -808,14 +891,24 @@ fn force_kill_managed_entry(
         if leader_reaped && !group_alive {
             // Persist the exit tombstone while still holding `entry.child` (preserving the strict
             // `entry.child -> state_file_lock` lock order across all live-child exit paths).
-            if let Some(ctx) = tombstone_ctx {
-                mark_process_state_exited(
+            if let Some(ctx) = tombstone_ctx
+                && let Err(err) = mark_process_state_exited(
                     ctx.state_file_lock,
                     ctx.state_dir,
                     pid,
                     tombstone_label,
                     ctx.clock.now_utc(),
+                )
+            {
+                tracing::warn!(
+                    process_id = %pid,
+                    tombstone_label,
+                    error = %err,
+                    "failed to persist force-kill exit tombstone; preserving live entry"
                 );
+                return ForceKillResult::Unknown {
+                    reason: format!("failed to persist exit tombstone for `{pid}`: {err}"),
+                };
             }
             return ForceKillResult::ConfirmedKilled {
                 detail: Some(leader_detail),
@@ -837,15 +930,27 @@ fn force_kill_managed_entry(
     }
 }
 
+fn record_prompt_failure_if_unset(prompt_outcome: &SharedPromptOutcome, reason: String) {
+    let mut guard = prompt_outcome.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Some(PromptTurnOutcome::Failed { reason });
+    }
+}
+
 /// Continuously drains `stdout` using bounded `fill_buf()` / `consume()` reads so heap memory is
 /// strictly capped at `MAX_DRAIN_LINE_BYTES` even on gigabytes of newline-free worker output.
 ///
 /// Routes ACP handshake responses (`id == 1 | 2`), asynchronous `session/prompt` turn completion
 /// (`id == 3`), agent-initiated JSON-RPC requests (`session/request_permission` / `-32601`), and
 /// `session/update` / heartbeat notifications cleanly in a single reader loop.
+///
+/// Processes any remaining unterminated bytes in `line_buf` on EOF and explicitly records a
+/// terminal failure (first-writer-wins) if a frame exceeds `MAX_DRAIN_LINE_BYTES` or a stdout
+/// read error occurs so oversized/broken frames never silently degrade into false success.
 #[allow(clippy::too_many_arguments)]
 fn spawn_stdout_drain_thread(
     stdout: std::process::ChildStdout,
+    stdout_drain: Arc<StdoutDrainState>,
     handshake_tx: Sender<Value>,
     stdin_reply_tx: SharedStdinTx,
     permission_policy: AcpPermissionPolicy,
@@ -853,36 +958,73 @@ fn spawn_stdout_drain_thread(
     prompt_outcome: SharedPromptOutcome,
     clock: Arc<dyn RuntimeClock>,
     secret_values: Vec<Zeroizing<String>>,
-) {
-    let _ = std::thread::Builder::new()
+    #[cfg(test)] mut post_handshake_stdout_delay: Option<Duration>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
         .name("dispatch-agy-stdout".to_string())
         .spawn(move || {
+            let _finish_guard = StdoutDrainFinishGuard(stdout_drain);
             let mut reader = BufReader::with_capacity(4096, stdout);
             let mut line_buf = Vec::with_capacity(1024);
             let mut discarding_oversized = false;
 
             loop {
                 let available = match reader.fill_buf() {
-                    Ok([]) | Err(_) => break,
+                    Ok([]) => {
+                        if !discarding_oversized && !line_buf.is_empty() {
+                            process_acp_stdout_line(
+                                &line_buf,
+                                &handshake_tx,
+                                &stdin_reply_tx,
+                                permission_policy,
+                                &last_heartbeat,
+                                &prompt_outcome,
+                                &clock,
+                                &secret_values,
+                            );
+                        }
+                        break;
+                    }
                     Ok(chunk) => chunk,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        let secret_refs: Vec<&str> =
+                            secret_values.iter().map(|s| s.as_str()).collect();
+                        record_prompt_failure_if_unset(
+                            &prompt_outcome,
+                            format!(
+                                "acp stdout read error: {}",
+                                redact_secrets(&err.to_string(), &secret_refs)
+                            ),
+                        );
+                        break;
+                    }
                 };
 
+                let mut saw_session_new_resp = false;
                 let consumed = if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
                     let segment = &available[..nl_pos];
-                    if !discarding_oversized
-                        && line_buf.len().saturating_add(segment.len()) <= MAX_DRAIN_LINE_BYTES
-                    {
-                        line_buf.extend_from_slice(segment);
-                        process_acp_stdout_line(
-                            &line_buf,
-                            &handshake_tx,
-                            &stdin_reply_tx,
-                            permission_policy,
-                            &last_heartbeat,
-                            &prompt_outcome,
-                            &clock,
-                            &secret_values,
-                        );
+                    if !discarding_oversized {
+                        if line_buf.len().saturating_add(segment.len()) <= MAX_DRAIN_LINE_BYTES {
+                            line_buf.extend_from_slice(segment);
+                            saw_session_new_resp = process_acp_stdout_line(
+                                &line_buf,
+                                &handshake_tx,
+                                &stdin_reply_tx,
+                                permission_policy,
+                                &last_heartbeat,
+                                &prompt_outcome,
+                                &clock,
+                                &secret_values,
+                            );
+                        } else {
+                            record_prompt_failure_if_unset(
+                                &prompt_outcome,
+                                format!(
+                                    "acp stdout frame exceeded maximum size ({MAX_DRAIN_LINE_BYTES} bytes)"
+                                ),
+                            );
+                        }
                     }
                     line_buf.clear();
                     discarding_oversized = false;
@@ -894,14 +1036,29 @@ fn spawn_stdout_drain_thread(
                         } else {
                             line_buf.clear();
                             discarding_oversized = true;
+                            record_prompt_failure_if_unset(
+                                &prompt_outcome,
+                                format!(
+                                    "acp stdout frame exceeded maximum size ({MAX_DRAIN_LINE_BYTES} bytes)"
+                                ),
+                            );
                         }
                     }
                     available.len()
                 };
 
                 reader.consume(consumed);
+
+                #[cfg(test)]
+                if saw_session_new_resp
+                    && let Some(delay) = post_handshake_stdout_delay.take()
+                {
+                    std::thread::sleep(delay);
+                }
+                #[cfg(not(test))]
+                let _ = saw_session_new_resp;
             }
-        });
+        })
 }
 
 fn build_acp_permission_response(id: &Value, params: &Value, policy: AcpPermissionPolicy) -> Value {
@@ -940,6 +1097,8 @@ fn build_acp_permission_response(id: &Value, params: &Value, policy: AcpPermissi
     })
 }
 
+/// Returns `true` when the processed line dispatched the `ACP_SESSION_NEW_RPC_ID` handshake
+/// response.
 #[allow(clippy::too_many_arguments)]
 fn process_acp_stdout_line(
     raw_line: &[u8],
@@ -950,12 +1109,12 @@ fn process_acp_stdout_line(
     prompt_outcome: &SharedPromptOutcome,
     clock: &Arc<dyn RuntimeClock>,
     secret_values: &[Zeroizing<String>],
-) {
+) -> bool {
     let Ok(line) = std::str::from_utf8(raw_line) else {
-        return;
+        return false;
     };
     let Ok(parsed) = serde_json::from_str::<Value>(line.trim()) else {
-        return;
+        return false;
     };
 
     let secret_refs: Vec<&str> = secret_values.iter().map(|s| s.as_str()).collect();
@@ -967,7 +1126,7 @@ fn process_acp_stdout_line(
         match id {
             ACP_INIT_RPC_ID | ACP_SESSION_NEW_RPC_ID => {
                 let _ = handshake_tx.send(parsed);
-                return;
+                return id == ACP_SESSION_NEW_RPC_ID;
             }
             ACP_SESSION_PROMPT_RPC_ID => {
                 let outcome = parse_acp_prompt_response(&parsed, &secret_refs);
@@ -975,7 +1134,7 @@ fn process_acp_stdout_line(
                 if guard.is_none() {
                     *guard = Some(outcome);
                 }
-                return;
+                return false;
             }
             _ => {}
         }
@@ -1027,7 +1186,7 @@ fn process_acp_stdout_line(
                 });
             }
         }
-        return;
+        return false;
     }
 
     // 3. Notifications / liveness heartbeats.
@@ -1047,6 +1206,7 @@ fn process_acp_stdout_line(
             .map(|s| redact_secrets(s, &secret_refs).chars().take(256).collect());
         *last_heartbeat.lock().unwrap_or_else(|e| e.into_inner()) = Some((clock.now_utc(), detail));
     }
+    false
 }
 
 fn parse_acp_prompt_response(parsed: &Value, secret_refs: &[&str]) -> PromptTurnOutcome {
@@ -1207,6 +1367,17 @@ fn wait_for_acp_response(
                 });
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(PromptTurnOutcome::Failed { reason }) = entry
+                    .prompt_outcome
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                {
+                    return Err(RuntimeError::Protocol {
+                        runtime: RuntimeKind::Antigravity,
+                        message: reason,
+                    });
+                }
                 let mut child = entry.child.lock().unwrap_or_else(|e| e.into_inner());
                 if let Ok(Some(status)) = child.try_wait() {
                     return Err(RuntimeError::Transport {
@@ -1218,6 +1389,17 @@ fn wait_for_acp_response(
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some(PromptTurnOutcome::Failed { reason }) = entry
+                    .prompt_outcome
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                {
+                    return Err(RuntimeError::Protocol {
+                        runtime: RuntimeKind::Antigravity,
+                        message: reason,
+                    });
+                }
                 let exit_detail = {
                     let mut child = entry.child.lock().unwrap_or_else(|e| e.into_inner());
                     match child.try_wait() {
@@ -1236,6 +1418,12 @@ fn wait_for_acp_response(
     }
 }
 
+enum FinishedAcpShutdown {
+    Confirmed,
+    StillRunning,
+    Failed(String),
+}
+
 /// Terminates a live ACP child cleanly after its `session/prompt` turn returned a terminal
 /// response so persistent stdio ACP servers (`agy acp --stdio`) never linger as orphans once
 /// locks are released.
@@ -1244,7 +1432,7 @@ fn shutdown_finished_acp_entry(
     pid: &str,
     outcome: &PromptTurnOutcome,
     tombstone_ctx: Option<ForceKillTombstoneCtx<'_>>,
-) -> bool {
+) -> FinishedAcpShutdown {
     entry.close_stdin();
     let pgid = entry.pgid;
     let _ = signal_process_group(pgid, "TERM");
@@ -1255,16 +1443,26 @@ fn shutdown_finished_acp_entry(
         let leader_reaped = matches!(child.try_wait(), Ok(Some(_)));
         let group_alive = signal_process_group(pgid, "0");
         if leader_reaped && group_alive == Some(false) {
-            if let Some(ctx) = tombstone_ctx {
-                mark_process_state_exited(
+            if let Some(ctx) = tombstone_ctx
+                && let Err(err) = mark_process_state_exited(
                     ctx.state_file_lock,
                     ctx.state_dir,
                     pid,
                     outcome.tombstone_label(),
                     ctx.clock.now_utc(),
+                )
+            {
+                tracing::warn!(
+                    process_id = %pid,
+                    tombstone_label = outcome.tombstone_label(),
+                    error = %err,
+                    "failed to persist finished ACP exit tombstone; preserving live entry"
                 );
+                return FinishedAcpShutdown::Failed(format!(
+                    "failed to persist exit tombstone for `{pid}`: {err}"
+                ));
             }
-            return true;
+            return FinishedAcpShutdown::Confirmed;
         }
         drop(child);
         if Instant::now() >= grace_deadline {
@@ -1276,26 +1474,36 @@ fn shutdown_finished_acp_entry(
     // Escalate to force-kill WITHOUT setting `cancel_requested` so the natural ACP
     // `PromptTurnOutcome` is never clobbered to `Cancelled`, and persist the natural tombstone
     // atomically while holding `entry.child` (`entry.child -> state_file_lock` invariant).
-    let res = force_kill_managed_entry(entry, pid, tombstone_ctx, false, outcome.tombstone_label());
-    matches!(res, ForceKillResult::ConfirmedKilled { .. })
+    match force_kill_managed_entry(entry, pid, tombstone_ctx, false, outcome.tombstone_label()) {
+        ForceKillResult::ConfirmedKilled { .. } => FinishedAcpShutdown::Confirmed,
+        ForceKillResult::StillAlive { .. } => FinishedAcpShutdown::StillRunning,
+        ForceKillResult::Unknown { reason } => FinishedAcpShutdown::Failed(reason),
+    }
 }
 
-fn spawn_stderr_drain_thread(mut stderr: std::process::ChildStderr) {
-    let _ = std::thread::Builder::new()
+fn spawn_stderr_drain_thread(
+    mut stderr: std::process::ChildStderr,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
         .name("dispatch-agy-stderr".to_string())
         .spawn(move || {
             let mut scratch = [0u8; 4096];
-            while let Ok(n) = stderr.read(&mut scratch) {
-                if n == 0 {
-                    break;
+            loop {
+                match stderr.read(&mut scratch) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
             }
-        });
+        })
 }
 
-fn spawn_stdin_writer_thread(mut stdin: std::process::ChildStdin) -> SyncSender<String> {
+fn spawn_stdin_writer_thread(
+    mut stdin: std::process::ChildStdin,
+) -> std::io::Result<SyncSender<String>> {
     let (tx, rx) = std::sync::mpsc::sync_channel::<String>(STDIN_QUEUE_CAPACITY);
-    let _ = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("dispatch-agy-stdin".to_string())
         .spawn(move || {
             while let Ok(line) = rx.recv() {
@@ -1303,8 +1511,8 @@ fn spawn_stdin_writer_thread(mut stdin: std::process::ChildStdin) -> SyncSender<
                     break;
                 }
             }
-        });
-    tx
+        })?;
+    Ok(tx)
 }
 
 /// Classifies the exit status and `LC_ALL=C` stderr of `kill -<sig> -<pgid>` with strict
@@ -1360,6 +1568,8 @@ impl AcpProcessTransport for StdAcpProcessTransport {
         let handshake_timeout = self.handshake_timeout;
         let permission_policy = self.permission_policy;
         let mcp_bin = self.mcp_bin.clone();
+        #[cfg(test)]
+        let post_handshake_stdout_delay = self.post_handshake_stdout_delay;
         let process_id = generate_unique_process_id(&spec.execution_id);
         let pid_key = process_id.clone();
 
@@ -1419,45 +1629,34 @@ impl AcpProcessTransport for StdAcpProcessTransport {
             let (handshake_tx, handshake_rx) = mpsc::channel::<Value>();
             let last_heartbeat = Arc::new(StdMutex::new(None));
             let prompt_outcome = Arc::new(StdMutex::new(None));
-            let stdin_tx: SharedStdinTx = Arc::new(StdMutex::new(
-                child.stdin.take().map(spawn_stdin_writer_thread),
-            ));
-            if let Some(stdout) = child.stdout.take() {
-                spawn_stdout_drain_thread(
-                    stdout,
-                    handshake_tx,
-                    Arc::clone(&stdin_tx),
-                    permission_policy,
-                    Arc::clone(&last_heartbeat),
-                    Arc::clone(&prompt_outcome),
-                    Arc::clone(&clock),
-                    secret_values.clone(),
-                );
-            }
-            if let Some(stderr) = child.stderr.take() {
-                spawn_stderr_drain_thread(stderr);
-            }
+            let stdin_tx: SharedStdinTx = Arc::new(StdMutex::new(None));
+            let stdout_drain = StdoutDrainState::new();
+            let child_stdin = child.stdin.take();
+            let child_stdout = child.stdout.take();
+            let child_stderr = child.stderr.take();
 
             let entry = Arc::new(ManagedEntry {
                 pgid,
                 child: StdMutex::new(child),
-                stdin_tx,
-                last_heartbeat,
-                prompt_outcome,
+                stdin_tx: Arc::clone(&stdin_tx),
+                stdout_drain: Arc::clone(&stdout_drain),
+                last_heartbeat: Arc::clone(&last_heartbeat),
+                prompt_outcome: Arc::clone(&prompt_outcome),
                 acp_session_id: StdMutex::new(None),
                 cancel_requested: AtomicBool::new(false),
             });
 
-            // Track the child BEFORE the ACP handshake so if termination cannot be confirmed on
-            // abort (`AmbiguousLaunch`), the live OS process group stays tracked rather than
-            // dropped untracked.
+            // Track the child BEFORE spawning I/O threads and running the ACP handshake so if
+            // termination cannot be confirmed on abort (`AmbiguousLaunch`), the live OS process
+            // group stays tracked rather than dropped untracked.
             children
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(pid_key.clone(), Arc::clone(&entry));
 
-            // Helper to terminate the spawned child cleanly on handshake/prompt failure, removing
-            // tracking (and any state_dir file) ONLY when termination is positively confirmed.
+            // Helper to terminate the spawned child cleanly on setup/handshake/prompt failure,
+            // removing tracking (and any state_dir file) ONLY when termination is positively
+            // confirmed.
             let abort_spawn = |err: RuntimeError, remove_state_file: bool| -> RuntimeError {
                 match force_kill_managed_entry(&entry, &pid_key, None, true, "exited_cancelled") {
                     ForceKillResult::ConfirmedKilled { .. } => {
@@ -1489,6 +1688,80 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                     },
                 }
             };
+
+            let Some(stdin_pipe) = child_stdin else {
+                stdout_drain.mark_finished();
+                return Err(abort_spawn(
+                    RuntimeError::Transport {
+                        runtime: RuntimeKind::Antigravity,
+                        message: "failed to capture acp child stdin".to_string(),
+                    },
+                    false,
+                ));
+            };
+            match spawn_stdin_writer_thread(stdin_pipe) {
+                Ok(tx) => {
+                    *stdin_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+                }
+                Err(err) => {
+                    stdout_drain.mark_finished();
+                    return Err(abort_spawn(
+                        RuntimeError::Transport {
+                            runtime: RuntimeKind::Antigravity,
+                            message: format!("failed to spawn acp stdin writer thread: {err}"),
+                        },
+                        false,
+                    ));
+                }
+            }
+
+            let Some(stdout_pipe) = child_stdout else {
+                stdout_drain.mark_finished();
+                return Err(abort_spawn(
+                    RuntimeError::Transport {
+                        runtime: RuntimeKind::Antigravity,
+                        message: "failed to capture acp child stdout".to_string(),
+                    },
+                    false,
+                ));
+            };
+            match spawn_stdout_drain_thread(
+                stdout_pipe,
+                Arc::clone(&stdout_drain),
+                handshake_tx,
+                Arc::clone(&stdin_tx),
+                permission_policy,
+                last_heartbeat,
+                prompt_outcome,
+                Arc::clone(&clock),
+                secret_values.clone(),
+                #[cfg(test)]
+                post_handshake_stdout_delay,
+            ) {
+                Ok(handle) => stdout_drain.set_handle(handle),
+                Err(err) => {
+                    stdout_drain.mark_finished();
+                    return Err(abort_spawn(
+                        RuntimeError::Transport {
+                            runtime: RuntimeKind::Antigravity,
+                            message: format!("failed to spawn acp stdout reader thread: {err}"),
+                        },
+                        false,
+                    ));
+                }
+            }
+
+            if let Some(stderr_pipe) = child_stderr
+                && let Err(err) = spawn_stderr_drain_thread(stderr_pipe)
+            {
+                return Err(abort_spawn(
+                    RuntimeError::Transport {
+                        runtime: RuntimeKind::Antigravity,
+                        message: format!("failed to spawn acp stderr reader thread: {err}"),
+                    },
+                    false,
+                ));
+            }
 
             let handshake_deadline = Instant::now() + handshake_timeout;
 
@@ -1729,14 +2002,19 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                     state_dir: dir,
                                     clock: &clock,
                                 });
-                            if shutdown_finished_acp_entry(&entry, &pid, &outcome, tombstone_ctx) {
-                                transport_map
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .remove(&pid);
-                                Ok(outcome.into_probe_state())
-                            } else {
-                                Ok(ProcessProbeState::Running)
+                            match shutdown_finished_acp_entry(&entry, &pid, &outcome, tombstone_ctx)
+                            {
+                                FinishedAcpShutdown::Confirmed => {
+                                    transport_map
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&pid);
+                                    Ok(outcome.into_probe_state())
+                                }
+                                FinishedAcpShutdown::StillRunning => Ok(ProcessProbeState::Running),
+                                FinishedAcpShutdown::Failed(reason) => {
+                                    Ok(ProcessProbeState::Unknown { reason })
+                                }
                             }
                         } else {
                             let hb = entry
@@ -1761,12 +2039,24 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                 ),
                             }),
                             Some(false) => {
+                                // Synchronize/join the stdout reader (bounded timeout) BEFORE
+                                // inspecting `prompt_outcome` so OS exit visibility cannot race
+                                // ahead of a final prompt error frame and report false success.
+                                let stdout_drained =
+                                    entry.stdout_drain.wait_finished(STDOUT_DRAIN_JOIN_TIMEOUT);
                                 let cancelled = entry.cancel_requested.load(Ordering::SeqCst);
                                 let prompt_outcome = entry
                                     .prompt_outcome
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .clone();
+                                if !stdout_drained && prompt_outcome.is_none() && !cancelled {
+                                    return Ok(ProcessProbeState::Unknown {
+                                        reason: format!(
+                                            "process `{pid}` exited ({status}) before stdout reader finished draining"
+                                        ),
+                                    });
+                                }
                                 let (tombstone_label, probe_state) = if cancelled {
                                     if let Some(outcome) = prompt_outcome {
                                         let effective = outcome.normalize_after_cancel(format!(
@@ -1803,15 +2093,27 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                 // Persist exit tombstone while still holding `entry.child` (strict
                                 // lock order `entry.child -> state_file_lock`) and BEFORE removing
                                 // from `children`, so a racing `force_kill` cannot overwrite the
-                                // natural outcome.
-                                if let Some(ref dir) = state_dir {
-                                    mark_process_state_exited(
+                                // natural outcome and a persistence error preserves live state.
+                                if let Some(ref dir) = state_dir
+                                    && let Err(err) = mark_process_state_exited(
                                         &state_file_lock,
                                         dir,
                                         &pid,
                                         tombstone_label,
                                         clock.now_utc(),
+                                    )
+                                {
+                                    tracing::warn!(
+                                        process_id = %pid,
+                                        tombstone_label,
+                                        error = %err,
+                                        "failed to persist process exit tombstone; preserving live entry"
                                     );
+                                    return Ok(ProcessProbeState::Unknown {
+                                        reason: format!(
+                                            "failed to persist exit tombstone for `{pid}`: {err}"
+                                        ),
+                                    });
                                 }
                                 drop(child);
                                 entry.close_stdin();
@@ -1839,13 +2141,24 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                 return match probe_persisted_process(&record) {
                     RestartProbe::Running => Ok(ProcessProbeState::Running),
                     RestartProbe::Exited => {
-                        mark_process_state_exited(
+                        if let Err(err) = mark_process_state_exited(
                             &state_file_lock,
                             dir,
                             &pid,
                             "exited_cancelled",
                             clock.now_utc(),
-                        );
+                        ) {
+                            tracing::warn!(
+                                process_id = %pid,
+                                error = %err,
+                                "failed to persist restart-recovery exit tombstone"
+                            );
+                            return Ok(ProcessProbeState::Unknown {
+                                reason: format!(
+                                    "failed to persist exit tombstone for `{pid}`: {err}"
+                                ),
+                            });
+                        }
                         verified_cancelling
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -1945,6 +2258,9 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                             leader_exited = true;
                             match signal_process_group(pgid, "0") {
                                 Some(false) => {
+                                    let stdout_drained = entry
+                                        .stdout_drain
+                                        .wait_finished(STDOUT_DRAIN_JOIN_TIMEOUT);
                                     let already_cancelled =
                                         entry.cancel_requested.load(Ordering::SeqCst);
                                     let prompt_outcome = entry
@@ -1952,6 +2268,16 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
                                         .clone();
+                                    if !stdout_drained
+                                        && prompt_outcome.is_none()
+                                        && !already_cancelled
+                                    {
+                                        return Ok(GracefulCancelResult::ProbeFailed {
+                                            reason: format!(
+                                                "process `{pid}` exited ({status}) before stdout reader finished draining"
+                                            ),
+                                        });
+                                    }
                                     let (tombstone_label, outcome, detail) = if already_cancelled {
                                         if let Some(po) = prompt_outcome {
                                             let effective = po.normalize_after_cancel(format!(
@@ -1984,14 +2310,26 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                             Some(format!("exited with {status}")),
                                         )
                                     };
-                                    if let Some(ref dir) = state_dir {
-                                        mark_process_state_exited(
+                                    if let Some(ref dir) = state_dir
+                                        && let Err(err) = mark_process_state_exited(
                                             &state_file_lock,
                                             dir,
                                             &pid,
                                             tombstone_label,
                                             clock.now_utc(),
+                                        )
+                                    {
+                                        tracing::warn!(
+                                            process_id = %pid,
+                                            tombstone_label,
+                                            error = %err,
+                                            "failed to persist exit tombstone during graceful cancel; preserving live entry"
                                         );
+                                        return Ok(GracefulCancelResult::ProbeFailed {
+                                            reason: format!(
+                                                "failed to persist exit tombstone for `{pid}`: {err}"
+                                            ),
+                                        });
                                     }
                                     drop(child);
                                     entry.close_stdin();
@@ -2039,21 +2377,29 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                         state_dir: dir,
                                         clock: &clock,
                                     });
-                                if shutdown_finished_acp_entry(&entry, &pid, &po, tombstone_ctx) {
-                                    transport_map
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .remove(&pid);
-                                    return Ok(GracefulCancelResult::AlreadyExited {
-                                        outcome: Some(po.terminal_outcome()),
-                                        detail: po.detail(),
-                                    });
+                                match shutdown_finished_acp_entry(&entry, &pid, &po, tombstone_ctx)
+                                {
+                                    FinishedAcpShutdown::Confirmed => {
+                                        transport_map
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .remove(&pid);
+                                        return Ok(GracefulCancelResult::AlreadyExited {
+                                            outcome: Some(po.terminal_outcome()),
+                                            detail: po.detail(),
+                                        });
+                                    }
+                                    FinishedAcpShutdown::StillRunning => {
+                                        return Ok(GracefulCancelResult::ProbeFailed {
+                                            reason: format!(
+                                                "acp turn finished before cancel but process `{pid}` did not confirm exit"
+                                            ),
+                                        });
+                                    }
+                                    FinishedAcpShutdown::Failed(reason) => {
+                                        return Ok(GracefulCancelResult::ProbeFailed { reason });
+                                    }
                                 }
-                                return Ok(GracefulCancelResult::ProbeFailed {
-                                    reason: format!(
-                                        "acp turn finished before cancel but process `{pid}` did not confirm exit"
-                                    ),
-                                });
                             }
                         }
                         Err(err) => {
@@ -2108,22 +2454,27 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                         state_dir: dir,
                                         clock: &clock,
                                     });
-                                if shutdown_finished_acp_entry(
+                                match shutdown_finished_acp_entry(
                                     &entry,
                                     &pid,
                                     &effective,
                                     tombstone_ctx,
                                 ) {
-                                    transport_map
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .remove(&pid);
-                                    return Ok(GracefulCancelResult::AlreadyExited {
-                                        outcome: Some(effective.terminal_outcome()),
-                                        detail: effective.detail(),
-                                    });
+                                    FinishedAcpShutdown::Confirmed => {
+                                        transport_map
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .remove(&pid);
+                                        return Ok(GracefulCancelResult::AlreadyExited {
+                                            outcome: Some(effective.terminal_outcome()),
+                                            detail: effective.detail(),
+                                        });
+                                    }
+                                    FinishedAcpShutdown::StillRunning => break,
+                                    FinishedAcpShutdown::Failed(reason) => {
+                                        return Ok(GracefulCancelResult::ProbeFailed { reason });
+                                    }
                                 }
-                                break;
                             }
 
                             {
@@ -2131,6 +2482,9 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                 if let Ok(Some(status)) = c.try_wait()
                                     && signal_process_group(pgid, "0") == Some(false)
                                 {
+                                    let _ = entry
+                                        .stdout_drain
+                                        .wait_finished(STDOUT_DRAIN_JOIN_TIMEOUT);
                                     let maybe_outcome = entry
                                         .prompt_outcome
                                         .lock()
@@ -2155,14 +2509,26 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                                 )),
                                             )
                                         };
-                                    if let Some(ref dir) = state_dir {
-                                        mark_process_state_exited(
+                                    if let Some(ref dir) = state_dir
+                                        && let Err(err) = mark_process_state_exited(
                                             &state_file_lock,
                                             dir,
                                             &pid,
                                             tombstone_label,
                                             clock.now_utc(),
+                                        )
+                                    {
+                                        tracing::warn!(
+                                            process_id = %pid,
+                                            tombstone_label,
+                                            error = %err,
+                                            "failed to persist exit tombstone after session/cancel; preserving live entry"
                                         );
+                                        return Ok(GracefulCancelResult::ProbeFailed {
+                                            reason: format!(
+                                                "failed to persist exit tombstone for `{pid}`: {err}"
+                                            ),
+                                        });
                                     }
                                     drop(c);
                                     entry.close_stdin();
@@ -2207,20 +2573,26 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                         state_dir: dir,
                                         clock: &clock,
                                     });
-                                if shutdown_finished_acp_entry(
+                                match shutdown_finished_acp_entry(
                                     &entry,
                                     &pid,
                                     &effective,
                                     tombstone_ctx,
                                 ) {
-                                    transport_map
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .remove(&pid);
-                                    return Ok(GracefulCancelResult::AlreadyExited {
-                                        outcome: Some(effective.terminal_outcome()),
-                                        detail: effective.detail(),
-                                    });
+                                    FinishedAcpShutdown::Confirmed => {
+                                        transport_map
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .remove(&pid);
+                                        return Ok(GracefulCancelResult::AlreadyExited {
+                                            outcome: Some(effective.terminal_outcome()),
+                                            detail: effective.detail(),
+                                        });
+                                    }
+                                    FinishedAcpShutdown::StillRunning => {}
+                                    FinishedAcpShutdown::Failed(reason) => {
+                                        return Ok(GracefulCancelResult::ProbeFailed { reason });
+                                    }
                                 }
                             }
                         }
@@ -2229,6 +2601,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                         if let Ok(Some(status)) = c.try_wait()
                             && signal_process_group(pgid, "0") == Some(false)
                         {
+                            let _ = entry.stdout_drain.wait_finished(STDOUT_DRAIN_JOIN_TIMEOUT);
                             let maybe_outcome = entry
                                 .prompt_outcome
                                 .lock()
@@ -2251,14 +2624,26 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                         Some(format!("exited after session/cancel ({status})")),
                                     )
                                 };
-                            if let Some(ref dir) = state_dir {
-                                mark_process_state_exited(
+                            if let Some(ref dir) = state_dir
+                                && let Err(err) = mark_process_state_exited(
                                     &state_file_lock,
                                     dir,
                                     &pid,
                                     tombstone_label,
                                     clock.now_utc(),
+                                )
+                            {
+                                tracing::warn!(
+                                    process_id = %pid,
+                                    tombstone_label,
+                                    error = %err,
+                                    "failed to persist exit tombstone after cancel grace; preserving live entry"
                                 );
+                                return Ok(GracefulCancelResult::ProbeFailed {
+                                    reason: format!(
+                                        "failed to persist exit tombstone for `{pid}`: {err}"
+                                    ),
+                                });
                             }
                             drop(c);
                             entry.close_stdin();
@@ -2299,6 +2684,9 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                             match child.try_wait() {
                                 Ok(Some(status)) => match signal_process_group(pgid, "0") {
                                     Some(false) => {
+                                        let stdout_drained = entry
+                                            .stdout_drain
+                                            .wait_finished(STDOUT_DRAIN_JOIN_TIMEOUT);
                                         let already_cancelled =
                                             entry.cancel_requested.load(Ordering::SeqCst);
                                         let prompt_outcome = entry
@@ -2306,6 +2694,17 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                             .lock()
                                             .unwrap_or_else(|e| e.into_inner())
                                             .clone();
+                                        if !stdout_drained
+                                            && prompt_outcome.is_none()
+                                            && !already_cancelled
+                                        {
+                                            drop(child);
+                                            return Ok(GracefulCancelResult::ProbeFailed {
+                                                reason: format!(
+                                                    "process `{pid}` exited ({status}) before stdout reader finished draining"
+                                                ),
+                                            });
+                                        }
                                         let (tombstone_label, outcome, detail) =
                                             if already_cancelled {
                                                 if let Some(po) = prompt_outcome {
@@ -2343,14 +2742,27 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                                     Some(format!("exited with {status}")),
                                                 )
                                             };
-                                        if let Some(ref dir) = state_dir {
-                                            mark_process_state_exited(
+                                        if let Some(ref dir) = state_dir
+                                            && let Err(err) = mark_process_state_exited(
                                                 &state_file_lock,
                                                 dir,
                                                 &pid,
                                                 tombstone_label,
                                                 clock.now_utc(),
+                                            )
+                                        {
+                                            tracing::warn!(
+                                                process_id = %pid,
+                                                tombstone_label,
+                                                error = %err,
+                                                "failed to persist exit tombstone on SIGTERM ESRCH; preserving live entry"
                                             );
+                                            drop(child);
+                                            return Ok(GracefulCancelResult::ProbeFailed {
+                                                reason: format!(
+                                                    "failed to persist exit tombstone for `{pid}`: {err}"
+                                                ),
+                                            });
                                         }
                                         drop(child);
                                         entry.close_stdin();
@@ -2420,13 +2832,24 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                 }
                 return match probe_persisted_process(&record) {
                     RestartProbe::Exited => {
-                        mark_process_state_exited(
+                        if let Err(err) = mark_process_state_exited(
                             &state_file_lock,
                             dir,
                             &pid,
                             "exited_cancelled",
                             clock.now_utc(),
-                        );
+                        ) {
+                            tracing::warn!(
+                                process_id = %pid,
+                                error = %err,
+                                "failed to persist restart-recovery graceful-cancel tombstone"
+                            );
+                            return Ok(GracefulCancelResult::ProbeFailed {
+                                reason: format!(
+                                    "failed to persist exit tombstone for `{pid}`: {err}"
+                                ),
+                            });
+                        }
                         verified_cancelling
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -2537,13 +2960,24 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                 }
                 match probe_persisted_process(&record) {
                     RestartProbe::Exited => {
-                        mark_process_state_exited(
+                        if let Err(err) = mark_process_state_exited(
                             &state_file_lock,
                             dir,
                             &pid,
                             "exited_cancelled",
                             clock.now_utc(),
-                        );
+                        ) {
+                            tracing::warn!(
+                                process_id = %pid,
+                                error = %err,
+                                "failed to persist restart-recovery force-kill tombstone"
+                            );
+                            return Ok(ForceKillResult::Unknown {
+                                reason: format!(
+                                    "failed to persist exit tombstone for `{pid}`: {err}"
+                                ),
+                            });
+                        }
                         verified_cancelling
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -2596,13 +3030,24 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                         if let Some(ticks) = record.start_ticks {
                             match probe_live_group_members(record.pgid, ticks) {
                                 RestartProbe::Exited => {
-                                    mark_process_state_exited(
+                                    if let Err(err) = mark_process_state_exited(
                                         &state_file_lock,
                                         dir,
                                         &pid,
                                         "exited_cancelled",
                                         clock.now_utc(),
-                                    );
+                                    ) {
+                                        tracing::warn!(
+                                            process_id = %pid,
+                                            error = %err,
+                                            "failed to persist restart-recovery group exit tombstone"
+                                        );
+                                        return Ok(ForceKillResult::Unknown {
+                                            reason: format!(
+                                                "failed to persist exit tombstone for `{pid}`: {err}"
+                                            ),
+                                        });
+                                    }
                                     verified_cancelling
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
@@ -2643,13 +3088,24 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                     let _ = signal_process_group(record.pgid, "KILL");
                     match probe_verified_cancelling_group(&record) {
                         RestartProbe::Exited => {
-                            mark_process_state_exited(
+                            if let Err(err) = mark_process_state_exited(
                                 &state_file_lock,
                                 dir,
                                 &pid,
                                 "exited_cancelled",
                                 clock.now_utc(),
-                            );
+                            ) {
+                                tracing::warn!(
+                                    process_id = %pid,
+                                    error = %err,
+                                    "failed to persist verified force-kill tombstone"
+                                );
+                                return Ok(ForceKillResult::Unknown {
+                                    reason: format!(
+                                        "failed to persist exit tombstone for `{pid}`: {err}"
+                                    ),
+                                });
+                            }
                             verified_cancelling
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -3160,5 +3616,210 @@ mod tests {
             }
             other => panic!("expected redacted Failed for unknown stopReason, got {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    fn test_acp_launch_spec(exec_id: &str, post_prompt_shell: &str) -> ProcessLaunchSpec {
+        let script = format!(
+            "IFS= read -r _init; \
+             printf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":1}}}}\\n'; \
+             IFS= read -r _new; \
+             printf '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"sessionId\":\"acp-sess-1\"}}}}\\n'; \
+             IFS= read -r _prompt; \
+             {post_prompt_shell}"
+        );
+        ProcessLaunchSpec {
+            binary: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), script],
+            working_directory: None,
+            env: Vec::new(),
+            execution_id: ExecutionId::new(exec_id).unwrap(),
+            ticket_id: TicketId::new("ticket-acp-unit").unwrap(),
+            agent_id: AgentId::new("agent-acp-unit").unwrap(),
+            idempotency_key: format!("idem-{exec_id}"),
+            prompt: "run unit test".to_string(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn std_transport_waits_for_stdout_reader_on_delayed_final_error_frame() {
+        // Delay the stdout drain thread right after `session/new` so the child process emits a
+        // final JSON-RPC error frame and exits 0 BEFORE the reader processes the pipe buffer.
+        let transport = StdAcpProcessTransport::new()
+            .with_post_handshake_stdout_delay(Duration::from_millis(200));
+        let spec = test_acp_launch_spec(
+            "exec-delayed-err",
+            "printf '{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32000,\"message\":\"delayed prompt failure\"}}\\n'; exit 0",
+        );
+
+        let receipt = transport.spawn(spec).await.expect("spawn succeeds");
+        // Wait long enough for the child process to write its error and exit 0, while the stdout
+        // reader thread is still paused inside its 200ms post-handshake sleep.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let state = transport
+            .probe_status(&receipt.process_id)
+            .await
+            .expect("probe_status succeeds");
+        match state {
+            ProcessProbeState::ExitedFailure { reason } => {
+                assert!(
+                    reason.contains("delayed prompt failure"),
+                    "expected delayed prompt error, got: {reason}"
+                );
+            }
+            other => {
+                panic!("expected ExitedFailure after joining delayed stdout reader, got {other:?}")
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn std_transport_processes_unterminated_final_eof_error_frame() {
+        let transport = StdAcpProcessTransport::new();
+        // Emit the final JSON-RPC error response WITHOUT a trailing newline and exit 0.
+        let spec = test_acp_launch_spec(
+            "exec-unterminated-eof",
+            "printf '%s' '{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32001,\"message\":\"unterminated eof failure\"}}'; exit 0",
+        );
+
+        let receipt = transport.spawn(spec).await.expect("spawn succeeds");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let terminal = loop {
+            let state = transport
+                .probe_status(&receipt.process_id)
+                .await
+                .expect("probe_status succeeds");
+            if !matches!(state, ProcessProbeState::Running) {
+                break state;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for child exit"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        match terminal {
+            ProcessProbeState::ExitedFailure { reason } => {
+                assert!(
+                    reason.contains("unterminated eof failure"),
+                    "expected unterminated EOF error, got: {reason}"
+                );
+            }
+            other => panic!("expected ExitedFailure for unterminated EOF frame, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn std_transport_records_failure_on_oversized_stdout_frame_instead_of_false_success() {
+        let transport = StdAcpProcessTransport::new();
+        // Emit > MAX_DRAIN_LINE_BYTES (2 MiB + 4 KiB) without a newline, then exit 0.
+        let oversize_kb = (MAX_DRAIN_LINE_BYTES / 1024) + 4;
+        let post_prompt = format!(
+            "dd if=/dev/zero bs=1024 count={oversize_kb} 2>/dev/null | tr '\\0' 'A'; exit 0"
+        );
+        let spec = test_acp_launch_spec("exec-oversized-frame", &post_prompt);
+
+        let receipt = transport.spawn(spec).await.expect("spawn succeeds");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let terminal = loop {
+            let state = transport
+                .probe_status(&receipt.process_id)
+                .await
+                .expect("probe_status succeeds");
+            if !matches!(state, ProcessProbeState::Running) {
+                break state;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for oversized-frame child exit"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        match terminal {
+            ProcessProbeState::ExitedFailure { reason } => {
+                assert!(
+                    reason.contains("exceeded maximum size"),
+                    "expected oversized frame failure, got: {reason}"
+                );
+            }
+            other => panic!("expected ExitedFailure on oversized frame, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn std_transport_preserves_live_entry_when_tombstone_persistence_fails() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let state_dir = tempfile::tempdir().expect("temp state dir");
+        let transport = StdAcpProcessTransport::with_state_dir(state_dir.path());
+        let spec = test_acp_launch_spec(
+            "exec-tombstone-err",
+            "printf '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}\\n'; exit 0",
+        );
+
+        let receipt = transport.spawn(spec).await.expect("spawn succeeds");
+        let state_file = state_dir
+            .path()
+            .join(format!("{}.json", receipt.process_id));
+        assert!(state_file.exists(), "spawn must persist initial state file");
+
+        // Wait until the child has actually exited cleanly so `probe_status` tries to write the
+        // `"exited_success"` tombstone.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // Corrupt the state file temporarily (triggers InvalidData even if running as root) and
+        // also remove write permission on `state_dir` to verify tombstone write failures fail
+        // closed without evicting the live entry.
+        let original_bytes = std::fs::read(&state_file).expect("read original state file");
+        std::fs::write(&state_file, b"{corrupt").expect("corrupt state file");
+        let _ = std::fs::set_permissions(state_dir.path(), std::fs::Permissions::from_mode(0o500));
+
+        let failed_probe = transport
+            .probe_status(&receipt.process_id)
+            .await
+            .expect("probe returns Unknown on tombstone persistence failure");
+        assert!(
+            matches!(failed_probe, ProcessProbeState::Unknown { ref reason } if reason.contains("failed to persist exit tombstone")),
+            "expected Unknown reporting tombstone failure, got: {failed_probe:?}"
+        );
+        assert!(
+            transport.get_child(&receipt.process_id).is_some(),
+            "live entry must be preserved when tombstone persistence fails"
+        );
+
+        // Restore storage and valid pre-exit state record; the next probe must succeed, persist
+        // `"exited_success"`, evict the live entry, and survive a simulated restart without
+        // rewriting `Completed` into `Cancelled`.
+        std::fs::set_permissions(state_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("restore state_dir permissions");
+        std::fs::write(&state_file, &original_bytes).expect("restore state file");
+
+        let recovered_probe = transport
+            .probe_status(&receipt.process_id)
+            .await
+            .expect("recovered probe succeeds");
+        assert!(
+            matches!(recovered_probe, ProcessProbeState::ExitedSuccess { .. }),
+            "expected ExitedSuccess after storage recovers, got: {recovered_probe:?}"
+        );
+        assert!(
+            transport.get_child(&receipt.process_id).is_none(),
+            "live entry should be evicted once tombstone persistence succeeds"
+        );
+
+        // Simulate coordinator restart with a brand-new transport reading the persisted tombstone.
+        let restarted = StdAcpProcessTransport::with_state_dir(state_dir.path());
+        let cached = restarted
+            .cached_terminal_outcome(&receipt.process_id)
+            .await
+            .expect("persisted tombstone must be readable after restart");
+        assert_eq!(cached.0, TerminalOutcome::Completed);
     }
 }
