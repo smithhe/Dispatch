@@ -100,12 +100,17 @@ impl CachedProviderState {
         }
         let (finished, done) = oneshot::channel();
         self.teardown_tasks.spawn(async move {
-            if let Some(entry) = provider {
-                entry.provider.evict_all_sessions().await;
-            }
-            if let Some(sup) = supervisor {
-                sup.shutdown().await;
-            }
+            let acp_teardown = async move {
+                if let Some(entry) = provider {
+                    entry.provider.evict_all_sessions().await;
+                }
+            };
+            let codex_teardown = async move {
+                if let Some(sup) = supervisor {
+                    sup.shutdown().await;
+                }
+            };
+            tokio::join!(acp_teardown, codex_teardown);
             let _ = finished.send(());
         });
         Some(async move {
@@ -965,7 +970,7 @@ impl HostRuntimeExecutor {
     /// any managed Codex supervisor under the strict `cached_providers` -> `managed_codex_agents`
     /// lock order, then awaits async teardown outside both locks.
     async fn evict_agent_runtime_caches(&self, agent_id: &AgentId) {
-        let (old_acp, old_codex) = {
+        let teardown = {
             let mut cache = self
                 .cached_providers
                 .lock()
@@ -978,13 +983,10 @@ impl HostRuntimeExecutor {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(agent_id);
-            (old_acp, old_codex)
+            cache.track_teardown(old_acp, old_codex)
         };
-        if let Some(entry) = old_acp {
-            entry.provider.evict_all_sessions().await;
-        }
-        if let Some(sup) = old_codex {
-            sup.shutdown().await;
+        if let Some(teardown) = teardown {
+            let _ = teardown.await;
         }
     }
 
@@ -3720,6 +3722,56 @@ mod tests {
         }
     }
 
+    fn cache_gated_acp_provider(
+        executor: &HostRuntimeExecutor,
+        agent_id: &AgentId,
+    ) -> (Arc<Notify>, Arc<AtomicUsize>) {
+        let gate = Arc::new(Notify::new());
+        let evictions = Arc::new(AtomicUsize::new(0));
+        executor.cached_providers.lock().unwrap().entries.insert(
+            agent_id.clone(),
+            CachedAgentAcpProvider {
+                fingerprint: AgentAcpProviderFingerprint {
+                    runtime_kind: RuntimeKind::Antigravity,
+                    mode: MODE_LOCAL_ACP.into(),
+                    binary: "agy".into(),
+                },
+                provider: Arc::new(SpyCachedProvider {
+                    eviction_gate: Some(gate.clone()),
+                    ..SpyCachedProvider::new(evictions.clone())
+                }),
+            },
+        );
+        (gate, evictions)
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_agent_runtime_cache_eviction() {
+        use futures_util::FutureExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let executor = HostRuntimeExecutor::new(tmp.path().into());
+        let agent_id = turn_request().agent_id;
+        let (gate, evictions) = cache_gated_acp_provider(&executor, &agent_id);
+
+        let mut eviction = std::pin::pin!(executor.evict_agent_runtime_caches(&agent_id));
+        assert!(eviction.as_mut().now_or_never().is_none());
+        {
+            let cache = executor.cached_providers.lock().unwrap();
+            assert!(cache.entries.is_empty());
+            assert_eq!(cache.teardown_tasks.len(), 1);
+        }
+
+        let mut shutdown = std::pin::pin!(executor.shutdown());
+        assert!(shutdown.as_mut().now_or_never().is_none());
+        gate.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), shutdown)
+            .await
+            .unwrap();
+        assert_eq!(evictions.load(Ordering::SeqCst), 1);
+        assert!(eviction.now_or_never().is_some());
+    }
+
     #[tokio::test]
     async fn cancelled_resolution_leaves_displaced_runtimes_for_shutdown_to_drain() {
         use dispatch_server::runtime::ManagedCodexProcess;
@@ -3755,24 +3807,8 @@ mod tests {
             supervisor.ensure_provider().await.unwrap();
             assert_eq!(supervisor.current_port(), Some(43210));
 
-            // Displace both entries. Block the first eviction so cancellation happens
-            // before the managed process can be stopped or its port released.
-            let gate = Arc::new(Notify::new());
-            let evictions = Arc::new(AtomicUsize::new(0));
-            executor.cached_providers.lock().unwrap().entries.insert(
-                req.agent_id.clone(),
-                CachedAgentAcpProvider {
-                    fingerprint: AgentAcpProviderFingerprint {
-                        runtime_kind: RuntimeKind::Antigravity,
-                        mode: MODE_LOCAL_ACP.into(),
-                        binary: "agy".into(),
-                    },
-                    provider: Arc::new(SpyCachedProvider {
-                        eviction_gate: Some(gate.clone()),
-                        ..SpyCachedProvider::new(evictions.clone())
-                    }),
-                },
-            );
+            // Displace both entries and hold ACP eviction open across cancellation.
+            let (gate, evictions) = cache_gated_acp_provider(&executor, &req.agent_id);
             let mock = Arc::new(MockHarnessProvider::new(
                 RuntimeKind::Codex,
                 Default::default(),
@@ -3813,6 +3849,13 @@ mod tests {
 
             let mut shutdown = std::pin::pin!(executor.shutdown());
             assert!(shutdown.as_mut().now_or_never().is_none());
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !executor.active_managed_ports.lock().unwrap().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("managed port must be released while ACP eviction is blocked");
             gate.notify_one();
             tokio::time::timeout(Duration::from_secs(2), shutdown)
                 .await
