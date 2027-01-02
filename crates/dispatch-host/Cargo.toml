@@ -15,6 +15,7 @@ anyhow.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 dispatch-core.workspace = true
+dispatch-kernels.workspace = true
 dispatch-server.workspace = true
 futures-util.workspace = true
 http.workspace = true

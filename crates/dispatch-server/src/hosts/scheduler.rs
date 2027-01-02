@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use dispatch_core::{HostId, OrgId};
+use dispatch_kernels::runtime::{epoch_fence::next_id, host_scheduler::HostSlots};
 use tokio::sync::{Notify, oneshot};
 
 /// Maximum configurable per-host concurrency limit (valid explicit range: `1..=64`; `None` = unlimited).
@@ -43,45 +44,73 @@ impl fmt::Debug for HostSlotAcquireOutcome {
 }
 
 struct HostSlotWaiter {
-    id: u64,
-    tx: oneshot::Sender<()>,
+    token: u64,
+    tx: oneshot::Sender<usize>,
 }
 
 #[derive(Default)]
 struct HostSlotState {
-    /// `None` = not yet hydrated from DB; `Some(None)` = unlimited; `Some(Some(n))` = cap `n`.
-    limit: Option<Option<usize>>,
-    active_count: usize,
+    slots: HostSlots,
+    // Reuse vacant indices, never the permit tokens occupying them.
+    owners: Vec<Option<u64>>,
+    free: Vec<usize>,
     waiters: VecDeque<HostSlotWaiter>,
 }
 
-fn can_grant(active_count: usize, limit: Option<usize>) -> bool {
-    match limit {
-        None => true,
-        Some(max) => active_count < max,
-    }
-}
-
-fn pump_waiters(state: &mut HostSlotState) {
-    let effective_limit = state.limit.flatten();
-    while can_grant(state.active_count, effective_limit) {
-        let Some(waiter) = state.waiters.pop_front() else {
-            break;
-        };
-        if waiter.tx.send(()).is_ok() {
-            state.active_count += 1;
+impl HostSlotState {
+    fn reserve(&mut self, token: u64, queued_ahead: bool) -> Option<usize> {
+        if let Some(&index) = self.free.last() {
+            if !self
+                .slots
+                .reserve(&mut self.owners[index], token, queued_ahead)
+            {
+                return None;
+            }
+            self.free.pop();
+            Some(index)
+        } else {
+            let mut owner = None;
+            if !self.slots.reserve(&mut owner, token, queued_ahead) {
+                return None;
+            }
+            let index = self.owners.len();
+            self.owners.push(owner);
+            Some(index)
         }
-        // If `send` fails, the waiter was already cancelled/dropped; skip it and keep pumping.
+    }
+
+    fn release(&mut self, index: usize, token: u64) -> bool {
+        if let Some(owner) = self.owners.get_mut(index)
+            && self.slots.release(owner, token)
+        {
+            self.free.push(index);
+            return true;
+        }
+        false
+    }
+
+    fn pump_waiters(&mut self) {
+        while let Some(waiter) = self.waiters.front() {
+            let token = waiter.token;
+            let Some(index) = self.reserve(token, false) else {
+                break;
+            };
+            let waiter = self.waiters.pop_front().expect("queued waiter");
+            if waiter.tx.send(index).is_err() {
+                self.release(index, token);
+            }
+        }
     }
 }
 
 /// RAII permit representing one active execution slot on `(OrgId, HostId)`.
 ///
-/// Dropping the permit decrements `active_count` and immediately pumps FIFO waiters.
+/// Dropping the permit releases its slot in [`HostSlots`] and immediately pumps FIFO waiters.
 pub struct HostSlotPermit {
     inner: Arc<StdMutex<HashMap<(OrgId, HostId), HostSlotState>>>,
     key: (OrgId, HostId),
-    released: bool,
+    index: usize,
+    token: Option<u64>,
 }
 
 impl fmt::Debug for HostSlotPermit {
@@ -89,7 +118,7 @@ impl fmt::Debug for HostSlotPermit {
         f.debug_struct("HostSlotPermit")
             .field("org_id", &self.key.0)
             .field("host_id", &self.key.1)
-            .field("released", &self.released)
+            .field("released", &self.token.is_none())
             .finish()
     }
 }
@@ -102,14 +131,14 @@ impl HostSlotPermit {
 
     /// Releases the permit early (idempotent).
     pub fn release(&mut self) {
-        if self.released {
+        let Some(token) = self.token.take() else {
             return;
-        }
-        self.released = true;
+        };
         let mut hosts = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(state) = hosts.get_mut(&self.key) {
-            state.active_count = state.active_count.saturating_sub(1);
-            pump_waiters(state);
+        if let Some(state) = hosts.get_mut(&self.key)
+            && state.release(self.index, token)
+        {
+            state.pump_waiters();
         }
     }
 }
@@ -123,8 +152,8 @@ impl Drop for HostSlotPermit {
 struct PendingHostWaiterGuard {
     inner: Arc<StdMutex<HashMap<(OrgId, HostId), HostSlotState>>>,
     key: (OrgId, HostId),
-    waiter_id: u64,
-    rx: oneshot::Receiver<()>,
+    token: u64,
+    rx: oneshot::Receiver<usize>,
     disarmed: bool,
 }
 
@@ -134,16 +163,16 @@ impl Drop for PendingHostWaiterGuard {
             return;
         }
         // Close `rx` BEFORE locking so a concurrent `pump_waiters` sees a closed channel and does
-        // not increment `active_count`; if `pump_waiters` already sent `()`, `try_recv()` sees
-        // `Ok(())` and we immediately return that granted slot and pump the next waiter.
+        // not retain the slot. If the send already succeeded, return that exact grant.
         self.rx.close();
         let mut hosts = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(state) = hosts.get_mut(&self.key) {
-            if let Some(pos) = state.waiters.iter().position(|w| w.id == self.waiter_id) {
+            if let Some(pos) = state.waiters.iter().position(|w| w.token == self.token) {
                 state.waiters.remove(pos);
-            } else if self.rx.try_recv().is_ok() {
-                state.active_count = state.active_count.saturating_sub(1);
-                pump_waiters(state);
+            } else if let Ok(index) = self.rx.try_recv()
+                && state.release(index, self.token)
+            {
+                state.pump_waiters();
             }
         }
     }
@@ -153,7 +182,7 @@ impl Drop for PendingHostWaiterGuard {
 #[derive(Clone, Default)]
 pub struct HostConcurrencyScheduler {
     hosts: Arc<StdMutex<HashMap<(OrgId, HostId), HostSlotState>>>,
-    next_waiter_id: Arc<AtomicU64>,
+    next_token: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for HostConcurrencyScheduler {
@@ -183,32 +212,30 @@ impl HostConcurrencyScheduler {
         cancel_notify: Arc<Notify>,
     ) -> HostSlotAcquireOutcome {
         let key = (org_id, host_id);
-        let hydrated_limit = db_limit.map(|n| (n as usize).max(1));
 
         let wait_guard = {
             let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
             let state = hosts.entry(key.clone()).or_default();
-            if state.limit.is_none() {
-                state.limit = Some(hydrated_limit);
-            }
-            let effective_limit = state.limit.flatten();
-            if state.waiters.is_empty() && can_grant(state.active_count, effective_limit) {
-                state.active_count += 1;
+            state.slots.hydrate(db_limit);
+            let token = self.next_token.load(Ordering::Relaxed);
+            let Some(next) = next_id(token) else {
+                return HostSlotAcquireOutcome::Interrupted;
+            };
+            self.next_token.store(next, Ordering::Relaxed);
+            if let Some(index) = state.reserve(token, !state.waiters.is_empty()) {
                 return HostSlotAcquireOutcome::Acquired(HostSlotPermit {
                     inner: Arc::clone(&self.hosts),
                     key,
-                    released: false,
+                    index,
+                    token: Some(token),
                 });
             }
-            let waiter_id = self.next_waiter_id.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = oneshot::channel();
-            state
-                .waiters
-                .push_back(HostSlotWaiter { id: waiter_id, tx });
+            state.waiters.push_back(HostSlotWaiter { token, tx });
             PendingHostWaiterGuard {
                 inner: Arc::clone(&self.hosts),
                 key: key.clone(),
-                waiter_id,
+                token,
                 rx,
                 disarmed: false,
             }
@@ -220,16 +247,17 @@ impl HostConcurrencyScheduler {
 
         let acquired = tokio::select! {
             biased;
-            _ = cancel_notified => false,
-            res = &mut wait_guard.rx => res.is_ok(),
+            _ = cancel_notified => None,
+            res = &mut wait_guard.rx => res.ok(),
         };
 
-        if acquired {
+        if let Some(index) = acquired {
             wait_guard.disarmed = true;
             HostSlotAcquireOutcome::Acquired(HostSlotPermit {
                 inner: Arc::clone(&self.hosts),
                 key,
-                released: false,
+                index,
+                token: Some(wait_guard.token),
             })
         } else {
             drop(wait_guard);
@@ -241,11 +269,10 @@ impl HostConcurrencyScheduler {
     /// waiters if capacity increased.
     pub fn update_limit(&self, org_id: &OrgId, host_id: &HostId, new_limit: Option<u32>) {
         let key = (org_id.clone(), host_id.clone());
-        let normalized = new_limit.map(|n| (n as usize).max(1));
         let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
         let state = hosts.entry(key).or_default();
-        state.limit = Some(normalized);
-        pump_waiters(state);
+        state.slots.update_limit(new_limit);
+        state.pump_waiters();
     }
 
     /// Removes idle scheduler state when a host is unlinked/revoked.
@@ -253,9 +280,9 @@ impl HostConcurrencyScheduler {
         let key = (org_id.clone(), host_id.clone());
         let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(state) = hosts.get_mut(&key) {
-            state.limit = Some(None);
-            pump_waiters(state);
-            if state.active_count == 0 && state.waiters.is_empty() {
+            state.slots.update_limit(None);
+            state.pump_waiters();
+            if state.slots.active() == 0 && state.waiters.is_empty() {
                 hosts.remove(&key);
             }
         }
@@ -270,7 +297,7 @@ impl HostConcurrencyScheduler {
         };
         let queued = state.waiters.iter().filter(|w| !w.tx.is_closed()).count();
         HostConcurrencySnapshot {
-            active_runs: u32::try_from(state.active_count).unwrap_or(u32::MAX),
+            active_runs: u32::try_from(state.slots.active()).unwrap_or(u32::MAX),
             queued_runs: u32::try_from(queued).unwrap_or(u32::MAX),
         }
     }
@@ -288,6 +315,63 @@ mod tests {
 
     fn host(id: &str) -> HostId {
         HostId::new(id).unwrap()
+    }
+
+    #[tokio::test]
+    async fn late_release_cannot_free_reused_slot_even_after_clear() {
+        let sched = HostConcurrencyScheduler::new();
+        let o = org("org_reuse");
+        let h = host("host_reuse");
+        for clear in [false, true] {
+            let acquire = || sched.acquire(o.clone(), h.clone(), Some(1), Arc::new(Notify::new()));
+            let HostSlotAcquireOutcome::Acquired(mut first) = acquire().await else {
+                panic!()
+            };
+            let mut stale = HostSlotPermit {
+                inner: first.inner.clone(),
+                key: first.key.clone(),
+                index: first.index,
+                token: first.token,
+            };
+            first.release();
+            if clear {
+                sched.clear_host(&o, &h);
+            }
+            let HostSlotAcquireOutcome::Acquired(second) = acquire().await else {
+                panic!()
+            };
+            assert_eq!(stale.index, second.index);
+            stale.release();
+            first.release();
+            assert_eq!(sched.snapshot(&o, &h).active_runs, 1);
+            drop(second);
+            assert_eq!(sched.snapshot(&o, &h).active_runs, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_after_grant_returns_only_the_granted_slot() {
+        use futures_util::FutureExt;
+        let sched = HostConcurrencyScheduler::new();
+        let o = org("org_grant");
+        let h = host("host_grant");
+        let acquire = || sched.acquire(o.clone(), h.clone(), Some(1), Arc::new(Notify::new()));
+        let HostSlotAcquireOutcome::Acquired(first) = acquire().await else {
+            panic!()
+        };
+        let mut abandoned = Box::pin(acquire());
+        let mut next = Box::pin(acquire());
+        assert!(abandoned.as_mut().now_or_never().is_none());
+        assert!(next.as_mut().now_or_never().is_none());
+        drop(first);
+        assert_eq!(sched.snapshot(&o, &h).queued_runs, 1);
+        drop(abandoned);
+        let HostSlotAcquireOutcome::Acquired(last) = next.now_or_never().unwrap() else {
+            panic!()
+        };
+        assert_eq!(sched.snapshot(&o, &h).active_runs, 1);
+        drop(last);
+        assert_eq!(sched.snapshot(&o, &h), HostConcurrencySnapshot::default());
     }
 
     #[tokio::test]

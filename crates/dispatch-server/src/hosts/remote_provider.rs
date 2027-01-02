@@ -1,7 +1,7 @@
 //! Remote [`HarnessProvider`] forwarding live chat turns, streaming events, bidirectional tool
 //! approvals, steer, interrupt, and session compaction over a linked `dispatch-host` tunnel.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use dispatch_core::{
     AgentId, ChatSessionId, ChatTurnId, DecisionCardId, HostId, OrgId, RuntimeKind,
 };
+use dispatch_kernels::runtime::epoch_fence::{ApprovalAdmission, admit_approval, current};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinSet;
 
@@ -26,9 +27,7 @@ use super::protocol::{
     HostRpcErrorCode, HostRpcRequest, HostRpcResponse, RemoteCancelApprovalOutcome,
     RemoteMcpBridgePayload, RemoteTurnStartPayload, TunnelFrame,
 };
-use super::registry::{
-    HostNativeCompactSupport, HostRegistry, HostRegistryError, InboundTurnApprovalMessage,
-};
+use super::registry::{HostRegistry, HostRegistryError, InboundTurnApprovalMessage};
 
 const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_TURN_RPC_TIMEOUT_GRACE: Duration = Duration::from_secs(15);
@@ -341,6 +340,9 @@ impl HarnessProvider for RemoteHostHarnessProvider {
 
         let approval_task = tokio::spawn(async move {
             let mut join_set: JoinSet<()> = JoinSet::new();
+            // A request owns its ID from receipt through resolution, including
+            // the gap before the async bridge returns a decision card.
+            let mut claimed_ids = HashSet::new();
             loop {
                 tokio::select! {
                     _ = &mut stop_approvals_rx => {
@@ -357,13 +359,24 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                                 summary,
                                 repository,
                             } => {
-                                let (is_shutting_down, pre_cancelled) = {
+                                let Some(actual) = registry_for_approvals.connection_id(&host_id_for_approvals) else {
+                                    break;
+                                };
+                                let (admission, pre_cancelled) = {
                                     let mut st = coordinator_for_task
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner());
-                                    (st.shutting_down, st.cancelled_ids.remove(&approval_id))
+                                    let admission = admit_approval(
+                                        actual, conn_id, claimed_ids.contains(&approval_id),
+                                        st.shutting_down, st.cancelled_ids.contains_key(&approval_id),
+                                    );
+                                    if admission == ApprovalAdmission::Ignore {
+                                        continue;
+                                    }
+                                    claimed_ids.insert(approval_id.clone());
+                                    (admission, st.cancelled_ids.remove(&approval_id))
                                 };
-                                if is_shutting_down || pre_cancelled.is_some() {
+                                if admission == ApprovalAdmission::Reject {
                                     let _ = registry_for_approvals
                                         .send_frame_on_connection(
                                             &host_id_for_approvals,
@@ -426,7 +439,8 @@ impl HarnessProvider for RemoteHostHarnessProvider {
 
                                 join_set.spawn(async move {
                                     let _in_flight_guard = in_flight_guard;
-                                    if coord.lock().unwrap_or_else(|e| e.into_inner()).shutting_down {
+                                    let connected = || registry.connection_id(&host_id).is_some_and(|actual| current(actual, conn_id));
+                                    if !connected() || coord.lock().unwrap_or_else(|e| e.into_inner()).shutting_down {
                                         return;
                                     }
                                     let pending = bridge
@@ -474,7 +488,7 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                                     let early_abort = {
                                         let mut st = coord.lock().unwrap_or_else(|e| e.into_inner());
                                         let early_cancel = st.cancelled_ids.remove(&approval_id);
-                                        if st.shutting_down || early_cancel.is_some() {
+                                        if !connected() || st.shutting_down || early_cancel.is_some() {
                                             Some(early_cancel)
                                         } else {
                                             st.active_waiters
@@ -1004,17 +1018,17 @@ impl HarnessProvider for RemoteHostHarnessProvider {
         if !self.capabilities().supports_native_compact {
             return Err(ChatProviderError::UnsupportedCapability("compact_session"));
         }
-        match self
+        let connection_id = match self
             .registry
-            .host_supports_native_compact_rpc(&self.config.host_id)
+            .native_compact_connection(&self.config.host_id)
         {
-            HostNativeCompactSupport::Supported => {}
-            HostNativeCompactSupport::Unsupported => {
+            Some((id, Some(true))) => id,
+            Some((_, Some(false))) => {
                 return Err(ChatProviderError::UnsupportedCapability(
                     "session_native_compact_rpc",
                 ));
             }
-            HostNativeCompactSupport::Handshaking => {
+            Some((_, None)) => {
                 return Err(ChatProviderError::Unavailable {
                     reason: format!(
                         "Assigned host `{}` is still completing its tunnel handshake; retry context compaction momentarily.",
@@ -1023,7 +1037,7 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                     retryable: true,
                 });
             }
-            HostNativeCompactSupport::Offline => {
+            None => {
                 return Err(ChatProviderError::Unavailable {
                     reason: format!(
                         "Assigned host `{}` is currently offline. Check Settings → Hosts to reconnect it.",
@@ -1032,15 +1046,16 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                     retryable: true,
                 });
             }
-        }
+        };
         let rpc_timeout = req
             .timeout
             .saturating_add(self.rpc_timeout_grace)
             .max(CONTROL_RPC_TIMEOUT);
         let res = self
             .registry
-            .call_rpc(
+            .call_rpc_on_connection(
                 &self.config.host_id,
+                connection_id,
                 HostRpcRequest::SessionNativeCompact {
                     org_id: req.org_id,
                     session_id: req.session_id,
@@ -1159,7 +1174,7 @@ mod tests {
     use crate::hosts::protocol::{
         HostRpcResult, InstalledRuntimesSummary, RemoteTurnOutput, TunnelFrame,
     };
-    use crate::hosts::registry::LiveHostMetadata;
+    use crate::hosts::registry::{HostNativeCompactSupport, LiveHostMetadata};
     use chrono::Utc;
     use dispatch_core::{ActionType, AgentId, ChatAutonomyMode, ChatSessionId, ChatTurnId, HostId};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1279,20 +1294,23 @@ mod tests {
                 other => panic!("expected RpcRequest, got {other:?}"),
             };
 
-        // Remote host sends approval request with synthetic ID `happr_orig`.
-        registry
-            .handle_inbound_frame(
-                &host_id,
-                conn_id,
-                TunnelFrame::TurnApprovalRequest {
-                    turn_id: turn_id.clone(),
-                    approval_id: "happr_orig".to_string(),
-                    action: ActionType::RunTests,
-                    summary: "Run command".to_string(),
-                    repository: None,
-                },
-            )
-            .await;
+        // Duplicate deliveries before registration must share the original
+        // waiter. A second registration would displace it and break cancel.
+        for _ in 0..2 {
+            registry
+                .handle_inbound_frame(
+                    &host_id,
+                    conn_id,
+                    TunnelFrame::TurnApprovalRequest {
+                        turn_id: turn_id.clone(),
+                        approval_id: "happr_orig".to_string(),
+                        action: ActionType::RunTests,
+                        summary: "Run command".to_string(),
+                        repository: None,
+                    },
+                )
+                .await;
+        }
 
         // Server registers DecisionCard and sends TurnApprovalRegistered.
         match tokio::time::timeout(Duration::from_secs(3), registered.outbound_rx.recv())
@@ -1370,6 +1388,8 @@ mod tests {
 
         let out = run_handle.await.unwrap().expect("turn should complete");
         assert_eq!(out.final_text.as_deref(), Some("done"));
+        assert_eq!(bridge.cancel_calls.load(Ordering::SeqCst), 1);
+        assert!(registered.outbound_rx.try_recv().is_err());
     }
 
     #[tokio::test]

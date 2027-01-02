@@ -7,6 +7,8 @@
 
 mod acp_policy;
 mod codex_compact;
+mod epoch_fence;
+mod host_scheduler;
 mod org_delegation;
 mod outcome_hold;
 mod project_scope;

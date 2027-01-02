@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use dispatch_core::{ActionType, ChatTurnId, DecisionCardId, HostId, OrgId};
+use dispatch_kernels::runtime::epoch_fence::{Registration, current, next_id};
 use thiserror::Error;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::timeout;
@@ -94,9 +95,14 @@ pub enum HostRegistryError {
 }
 
 struct TurnStreamChannels {
-    registration_id: u64,
+    registration: Registration,
     event_tx: mpsc::Sender<ChatTurnEvent>,
     approval_tx: mpsc::Sender<InboundTurnApprovalMessage>,
+}
+
+struct PendingRpc {
+    registration: Registration,
+    tx: oneshot::Sender<Result<HostRpcResponse, HostRegistryError>>,
 }
 
 struct ActiveHostConnection {
@@ -104,7 +110,7 @@ struct ActiveHostConnection {
     metadata: LiveHostMetadata,
     outbound_tx: mpsc::Sender<TunnelFrame>,
     shutdown_tx: Option<oneshot::Sender<()>>,
-    pending_rpcs: HashMap<String, oneshot::Sender<Result<HostRpcResponse, HostRegistryError>>>,
+    pending_rpcs: HashMap<String, PendingRpc>,
     active_turns: HashMap<ChatTurnId, TurnStreamChannels>,
 }
 
@@ -119,8 +125,7 @@ pub struct RegisteredHostConnection {
 pub struct TurnChannelGuard {
     registry: HostRegistry,
     host_id: HostId,
-    connection_id: u64,
-    registration_id: u64,
+    registration: Registration,
     turn_id: ChatTurnId,
 }
 
@@ -132,11 +137,10 @@ impl Drop for TurnChannelGuard {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(conn) = map.get_mut(&self.host_id)
-            && conn.connection_id == self.connection_id
             && conn
                 .active_turns
                 .get(&self.turn_id)
-                .is_some_and(|turn| turn.registration_id == self.registration_id)
+                .is_some_and(|turn| self.registration.owns(turn.registration))
         {
             conn.active_turns.remove(&self.turn_id);
         }
@@ -183,12 +187,24 @@ impl HostRegistry {
         host_id: HostId,
         metadata: LiveHostMetadata,
     ) -> RegisteredHostConnection {
-        let connection_id = self.next_conn_id.fetch_add(1, Ordering::SeqCst) + 1;
         let (outbound_tx, outbound_rx) = mpsc::channel(HOST_OUTBOUND_CHANNEL_CAPACITY);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
 
+        let connection_id;
         let previous = {
             let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            // Allocate in installation order. On exhaustion return a closed tunnel
+            // without disturbing the last valid connection.
+            let Some(id) = next_id(self.next_conn_id.load(Ordering::Relaxed)) else {
+                let _ = shutdown_tx.send(());
+                return RegisteredHostConnection {
+                    connection_id: u64::MAX,
+                    outbound_rx,
+                    shutdown_rx,
+                };
+            };
+            self.next_conn_id.store(id, Ordering::Relaxed);
+            connection_id = id;
             map.insert(
                 host_id,
                 ActiveHostConnection {
@@ -219,7 +235,7 @@ impl HostRegistry {
             let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let should_remove = map
                 .get(host_id)
-                .is_some_and(|conn| conn.connection_id == connection_id);
+                .is_some_and(|conn| current(conn.connection_id, connection_id));
             if should_remove {
                 map.remove(host_id)
             } else {
@@ -277,18 +293,54 @@ impl HostRegistry {
     /// `Offline` if disconnected, `Handshaking` if connected before `Hello`, or
     /// `Supported`/`Unsupported` once `Hello` has been processed.
     pub fn host_supports_native_compact_rpc(&self, host_id: &HostId) -> HostNativeCompactSupport {
-        match self
-            .inner
+        match self.native_compact_connection(host_id) {
+            None => HostNativeCompactSupport::Offline,
+            Some((_, None)) => HostNativeCompactSupport::Handshaking,
+            Some((_, Some(true))) => HostNativeCompactSupport::Supported,
+            Some((_, Some(false))) => HostNativeCompactSupport::Unsupported,
+        }
+    }
+
+    pub(super) fn native_compact_connection(
+        &self,
+        host_id: &HostId,
+    ) -> Option<(u64, Option<bool>)> {
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(host_id)
+            .map(|c| (c.connection_id, c.metadata.supports_native_compact_rpc))
+    }
+
+    pub(super) fn connection_id(&self, host_id: &HostId) -> Option<u64> {
+        self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(host_id)
-            .map(|c| c.metadata.supports_native_compact_rpc)
-        {
-            None => HostNativeCompactSupport::Offline,
-            Some(None) => HostNativeCompactSupport::Handshaking,
-            Some(Some(true)) => HostNativeCompactSupport::Supported,
-            Some(Some(false)) => HostNativeCompactSupport::Unsupported,
-        }
+            .map(|c| c.connection_id)
+    }
+
+    // Caller holds the registry lock across allocation and insertion.
+    fn register_route(
+        &self,
+        actual: u64,
+        expected: u64,
+        occupied: bool,
+    ) -> Result<Registration, HostRegistryError> {
+        let registration = Registration::reserve(
+            actual,
+            expected,
+            occupied,
+            self.next_registration_id.load(Ordering::Relaxed),
+        )
+        .ok_or_else(|| {
+            if !current(actual, expected) {
+                HostRegistryError::HostOffline
+            } else {
+                HostRegistryError::Transport("route is already registered or IDs exhausted".into())
+            }
+        })?;
+        self.next_registration_id
+            .store(registration.id, Ordering::Relaxed);
+        Ok(registration)
     }
 
     /// Updates live metadata & heartbeat timestamp upon receiving a `Hello` or `Ping`/`Pong`.
@@ -300,7 +352,7 @@ impl HostRegistry {
     ) {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(conn) = map.get_mut(host_id)
-            && conn.connection_id == connection_id
+            && current(conn.connection_id, connection_id)
         {
             if presence.hostname.is_some() {
                 conn.metadata.hostname = presence.hostname;
@@ -324,7 +376,7 @@ impl HostRegistry {
     pub fn touch_heartbeat(&self, host_id: &HostId, connection_id: u64) {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(conn) = map.get_mut(host_id)
-            && conn.connection_id == connection_id
+            && current(conn.connection_id, connection_id)
         {
             conn.metadata.last_seen_at = Utc::now();
         }
@@ -343,16 +395,15 @@ impl HostRegistry {
             return Err(HostRegistryError::HostOffline);
         };
         let connection_id = conn.connection_id;
-        if conn.active_turns.contains_key(&turn_id) {
-            return Err(HostRegistryError::Transport(
-                "turn is already registered".into(),
-            ));
-        }
-        let registration_id = self.next_registration_id.fetch_add(1, Ordering::Relaxed);
+        let registration = self.register_route(
+            connection_id,
+            connection_id,
+            conn.active_turns.contains_key(&turn_id),
+        )?;
         conn.active_turns.insert(
             turn_id.clone(),
             TurnStreamChannels {
-                registration_id,
+                registration,
                 event_tx,
                 approval_tx,
             },
@@ -362,8 +413,7 @@ impl HostRegistry {
             TurnChannelGuard {
                 registry: self.clone(),
                 host_id: host_id.clone(),
-                connection_id,
-                registration_id,
+                registration,
                 turn_id,
             },
         ))
@@ -375,15 +425,11 @@ impl HostRegistry {
         host_id: &HostId,
         frame: TunnelFrame,
     ) -> Result<(), HostRegistryError> {
-        let tx = {
-            let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            map.get(host_id).map(|c| c.outbound_tx.clone())
-        }
-        .ok_or(HostRegistryError::HostOffline)?;
-
-        tx.send(frame)
+        let connection_id = self
+            .connection_id(host_id)
+            .ok_or(HostRegistryError::HostOffline)?;
+        self.send_frame_on_connection(host_id, connection_id, frame)
             .await
-            .map_err(|_| HostRegistryError::HostOffline)
     }
 
     /// Sends a one-way frame scoped strictly to `expected_connection_id`.
@@ -396,14 +442,26 @@ impl HostRegistry {
         let tx = {
             let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             map.get(host_id)
-                .filter(|c| c.connection_id == expected_connection_id)
+                .filter(|c| current(c.connection_id, expected_connection_id))
                 .map(|c| c.outbound_tx.clone())
         }
         .ok_or(HostRegistryError::HostOffline)?;
 
-        tx.send(frame)
+        // Waiting for capacity may span a reconnect. Commit the enqueue under
+        // the same lock used for connection replacement.
+        let permit = tx
+            .reserve()
             .await
-            .map_err(|_| HostRegistryError::HostOffline)
+            .map_err(|_| HostRegistryError::HostOffline)?;
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !map
+            .get(host_id)
+            .is_some_and(|c| current(c.connection_id, expected_connection_id))
+        {
+            return Err(HostRegistryError::HostOffline);
+        }
+        permit.send(frame);
+        Ok(())
     }
 
     /// Non-blocking enqueue of a one-way frame scoped to `expected_connection_id` (safe to call
@@ -414,14 +472,12 @@ impl HostRegistry {
         expected_connection_id: u64,
         frame: TunnelFrame,
     ) -> Result<(), HostRegistryError> {
-        let tx = {
-            let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            map.get(host_id)
-                .filter(|c| c.connection_id == expected_connection_id)
-                .map(|c| c.outbound_tx.clone())
-        }
-        .ok_or(HostRegistryError::HostOffline)?;
-
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = &map
+            .get(host_id)
+            .filter(|c| current(c.connection_id, expected_connection_id))
+            .ok_or(HostRegistryError::HostOffline)?
+            .outbound_tx;
         tx.try_send(frame).map_err(|err| match err {
             mpsc::error::TrySendError::Full(_) => {
                 HostRegistryError::Transport("host outbound tunnel queue full".to_string())
@@ -505,30 +561,38 @@ impl HostRegistry {
         }
 
         let (resp_tx, mut resp_rx) = oneshot::channel();
-        let (connection_id, outbound_tx) = {
+        let registration = {
             let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(conn) = map.get_mut(host_id) else {
                 return Err(HostRegistryError::HostOffline);
             };
-            if let Some(expected) = expected_connection_id
-                && conn.connection_id != expected
-            {
-                return Err(HostRegistryError::HostOffline);
-            }
-            conn.pending_rpcs.insert(request_id.clone(), resp_tx);
-            (conn.connection_id, conn.outbound_tx.clone())
+            let registration = self.register_route(
+                conn.connection_id,
+                expected_connection_id.unwrap_or(conn.connection_id),
+                conn.pending_rpcs.contains_key(&request_id),
+            )?;
+            conn.pending_rpcs.insert(
+                request_id.clone(),
+                PendingRpc {
+                    registration,
+                    tx: resp_tx,
+                },
+            );
+            registration
         };
 
         // RAII guard ensures cancelled `call_rpc` futures never leak `pending_rpcs` entries.
         let _rpc_guard = PendingRpcGuard {
             registry: self.clone(),
             host_id: host_id.clone(),
-            connection_id,
-            request_id: request_id.clone(),
+            registration,
+            request_id,
         };
 
-        if outbound_tx.send(frame).await.is_err() {
-            return Err(HostRegistryError::HostOffline);
+        tokio::select! {
+            biased;
+            res = &mut resp_rx => return res.unwrap_or(Err(HostRegistryError::HostOffline)),
+            sent = self.send_frame_on_connection(host_id, registration.connection, frame) => sent?,
         }
 
         let Some((paused_count, pause_notify)) = pause_state else {
@@ -592,10 +656,13 @@ impl HostRegistry {
         }
     }
 
-    fn remove_pending_rpc(&self, host_id: &HostId, connection_id: u64, request_id: &str) {
+    fn remove_pending_rpc(&self, host_id: &HostId, registration: Registration, request_id: &str) {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(conn) = map.get_mut(host_id)
-            && conn.connection_id == connection_id
+            && conn
+                .pending_rpcs
+                .get(request_id)
+                .is_some_and(|rpc| registration.owns(rpc.registration))
         {
             conn.pending_rpcs.remove(request_id);
         }
@@ -616,10 +683,10 @@ impl HostRegistry {
                 let waiter = {
                     let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     map.get_mut(host_id)
-                        .filter(|c| c.connection_id == connection_id)
+                        .filter(|c| current(c.connection_id, connection_id))
                         .and_then(|c| c.pending_rpcs.remove(&request_id))
                 };
-                if let Some(tx) = waiter {
+                if let Some(rpc) = waiter {
                     let mapped = match result {
                         HostRpcResult::Ok { payload } => Ok(payload),
                         HostRpcResult::Err {
@@ -634,14 +701,14 @@ impl HostRegistry {
                             retryable,
                         }),
                     };
-                    let _ = tx.send(mapped);
+                    let _ = rpc.tx.send(mapped);
                 }
             }
             TunnelFrame::TurnEvent { turn_id, event } => {
                 let tx = {
                     let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     map.get(host_id)
-                        .filter(|c| c.connection_id == connection_id)
+                        .filter(|c| current(c.connection_id, connection_id))
                         .and_then(|c| c.active_turns.get(&turn_id))
                         .map(|ch| ch.event_tx.clone())
                 };
@@ -674,7 +741,7 @@ impl HostRegistry {
                 let tx = {
                     let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     map.get(host_id)
-                        .filter(|c| c.connection_id == connection_id)
+                        .filter(|c| current(c.connection_id, connection_id))
                         .and_then(|c| c.active_turns.get(&turn_id))
                         .map(|ch| ch.approval_tx.clone())
                 };
@@ -701,7 +768,7 @@ impl HostRegistry {
                 let senders: Vec<mpsc::Sender<InboundTurnApprovalMessage>> = {
                     let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     map.get(host_id)
-                        .filter(|c| c.connection_id == connection_id)
+                        .filter(|c| current(c.connection_id, connection_id))
                         .map(|c| {
                             c.active_turns
                                 .values()
@@ -747,14 +814,14 @@ impl HostRegistry {
 struct PendingRpcGuard {
     registry: HostRegistry,
     host_id: HostId,
-    connection_id: u64,
+    registration: Registration,
     request_id: String,
 }
 
 impl Drop for PendingRpcGuard {
     fn drop(&mut self) {
         self.registry
-            .remove_pending_rpc(&self.host_id, self.connection_id, &self.request_id);
+            .remove_pending_rpc(&self.host_id, self.registration, &self.request_id);
     }
 }
 
@@ -762,8 +829,8 @@ fn fail_connection(mut conn: ActiveHostConnection) {
     if let Some(shutdown_tx) = conn.shutdown_tx.take() {
         let _ = shutdown_tx.send(());
     }
-    for (_, tx) in conn.pending_rpcs.drain() {
-        let _ = tx.send(Err(HostRegistryError::HostOffline));
+    for (_, rpc) in conn.pending_rpcs.drain() {
+        let _ = rpc.tx.send(Err(HostRegistryError::HostOffline));
     }
     conn.active_turns.clear();
 }
@@ -772,25 +839,109 @@ fn fail_connection(mut conn: ActiveHostConnection) {
 mod tests {
     use super::*;
 
+    fn metadata() -> LiveHostMetadata {
+        LiveHostMetadata {
+            org_id: OrgId::new("org_test").unwrap(),
+            hostname: None,
+            os: None,
+            arch: None,
+            daemon_version: None,
+            installed_runtimes: Default::default(),
+            supports_native_compact_rpc: None,
+            connected_at: Utc::now(),
+            last_seen_at: Utc::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn reconnect_fences_backpressured_frames_and_pending_rpcs() {
+        use futures_util::FutureExt;
+        let registry = HostRegistry::new();
+        let host = HostId::new("host_backpressure").unwrap();
+        let mut old = registry.register_connection(host.clone(), metadata());
+        let id = old.connection_id;
+        for _ in 0..HOST_OUTBOUND_CHANNEL_CAPACITY {
+            registry
+                .try_send_frame_on_connection(&host, id, TunnelFrame::Ping { ts_ms: 1 })
+                .unwrap();
+        }
+        let mut send = std::pin::pin!(registry.send_frame_on_connection(
+            &host,
+            id,
+            TunnelFrame::Ping { ts_ms: 2 }
+        ));
+        let mut call = std::pin::pin!(registry.call_rpc_on_connection(
+            &host,
+            id,
+            HostRpcRequest::SkillsList {
+                agent_id: dispatch_core::AgentId::new("agent_test").unwrap(),
+            },
+            Duration::from_secs(10)
+        ));
+        assert!(send.as_mut().now_or_never().is_none());
+        assert!(call.as_mut().now_or_never().is_none());
+        let mut new = registry.register_connection(host.clone(), metadata());
+        assert!(new.connection_id > id);
+        registry.unregister_connection(&host, id);
+        assert_eq!(registry.connection_id(&host), Some(new.connection_id));
+        assert!(matches!(
+            call.now_or_never(),
+            Some(Err(HostRegistryError::HostOffline))
+        ));
+        old.outbound_rx.recv().await.unwrap();
+        assert!(matches!(send.await, Err(HostRegistryError::HostOffline)));
+        assert_eq!(old.outbound_rx.len(), HOST_OUTBOUND_CHANNEL_CAPACITY - 1);
+        assert!(new.outbound_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn exhausted_connection_ids_never_replace_the_last_live_tunnel() {
+        let registry = HostRegistry::new();
+        let host = HostId::new("host_exhaustion").unwrap();
+        registry.next_conn_id.store(u64::MAX - 2, Ordering::Relaxed);
+        let live = registry.register_connection(host.clone(), metadata());
+        let mut refused = registry.register_connection(host.clone(), metadata());
+        assert!(refused.shutdown_rx.try_recv().is_ok());
+        assert!(refused.outbound_rx.is_closed());
+        registry.unregister_connection(&host, refused.connection_id);
+        assert_eq!(registry.connection_id(&host), Some(live.connection_id));
+    }
+
+    #[test]
+    fn retired_rpc_guard_cannot_remove_reused_request_id() {
+        let registry = HostRegistry::new();
+        let host = HostId::new("host_rpc").unwrap();
+        let id = registry
+            .register_connection(host.clone(), metadata())
+            .connection_id;
+        let stale = {
+            let mut map = registry.inner.lock().unwrap();
+            let conn = map.get_mut(&host).unwrap();
+            let stale = registry.register_route(id, id, false).unwrap();
+            let registration = registry.register_route(id, id, false).unwrap();
+            conn.pending_rpcs.insert(
+                "request".into(),
+                PendingRpc {
+                    registration,
+                    tx: oneshot::channel().0,
+                },
+            );
+            stale
+        };
+        registry.remove_pending_rpc(&host, stale, "request");
+        assert!(
+            registry.inner.lock().unwrap()[&host]
+                .pending_rpcs
+                .contains_key("request")
+        );
+    }
+
     #[test]
     fn stale_turn_guard_preserves_replacement_on_same_connection() {
         let registry = HostRegistry::new();
         let host_id = HostId::new("host_test").unwrap();
         let turn_id = ChatTurnId::new("cturn_test").unwrap();
-        let _connection = registry.register_connection(
-            host_id.clone(),
-            LiveHostMetadata {
-                org_id: OrgId::new("org_test").unwrap(),
-                hostname: None,
-                os: None,
-                arch: None,
-                daemon_version: None,
-                installed_runtimes: Default::default(),
-                supports_native_compact_rpc: None,
-                connected_at: Utc::now(),
-                last_seen_at: Utc::now(),
-            },
-        );
+        let _connection = registry.register_connection(host_id.clone(), metadata());
         let register = || {
             registry.register_turn_channels(
                 &host_id,
@@ -811,7 +962,7 @@ mod tests {
             .active_turns
             .remove(&turn_id);
         let (_, new) = register().unwrap();
-        assert!(new.registration_id > old.registration_id);
+        assert!(new.registration.id > old.registration.id);
         drop(old);
         assert!(register().is_err());
         drop(new);
