@@ -1,7 +1,7 @@
 import { createMemoryHistory } from "@tanstack/react-router";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   ChatSessionStreamOptions,
   DispatchApiClient,
@@ -9,7 +9,15 @@ import type {
 } from "../api/client";
 import { App } from "../App";
 import { formatLocalDatetimeInputValue } from "../lib/chatRuntime";
-import { createFakeWorkspace, makeChatSession, NOW } from "../test/fakeClient";
+import {
+  apiError,
+  createDeferred,
+  createFakeWorkspace,
+  createStreamController,
+  makeChatEvent,
+  makeChatSession,
+  NOW,
+} from "../test/fakeClient";
 import { renderApp } from "../test/renderWithClient";
 import type {
   AgentChatEventItem,
@@ -2643,4 +2651,286 @@ describe("accessible names", () => {
     // A landmark inside the dialog would be one more stop on the way to the threads.
     expect(within(dialog).queryByRole("region")).toBeNull();
   });
+});
+
+describe("Chat Hub when the threads could not be loaded", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** Opens the hub with its list, and the one behind the badge, refused. */
+  async function openRefused(status: number) {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const workspace = createFakeWorkspace({
+      chatSessions: [makeChatSession({ title: "Plan the rollout" })],
+    });
+    const { client, chatStream } = workspace;
+    const listSessions = client.listChatSessions.getMockImplementation()!;
+    client.listChatSessions.mockRejectedValue(
+      apiError(status, "The store is offline."),
+    );
+    renderApp("/chat", client);
+    const hub = await screen.findByRole("complementary", {
+      name: "Chat threads hub",
+    });
+    expect(await within(hub).findByRole("alert")).toHaveTextContent(
+      "The store is offline.",
+    );
+    await waitFor(() => expect(chatStream.openCount()).toBe(1));
+    return {
+      ...workspace,
+      repair: () => client.listChatSessions.mockImplementation(listSessions),
+      expectThreads: () => {
+        expect(
+          within(hub).getByRole("button", { name: /^Plan the rollout/ }),
+        ).toBeInTheDocument();
+        expect(within(hub).queryByRole("alert")).toBeNull();
+      },
+    };
+  }
+
+  it.each([
+    ["opens", ["open"], 401],
+    ["opens", ["open"], 503],
+    ["reconnects", ["reconnecting", "open"], 503],
+  ] as const)(
+    "loads them once the live stream %s (%#)",
+    async (_event, states, status) => {
+      const { chatStream, repair, expectThreads } = await openRefused(status);
+      repair();
+      chatStream.setState(...states);
+      await act(() => vi.advanceTimersByTimeAsync(1_000));
+      expectThreads();
+    },
+  );
+
+  it("loads them by itself once the server has recovered", async () => {
+    const { client, chatStream, repair, expectThreads } =
+      await openRefused(503);
+    // The stream is back before the store is.
+    chatStream.setState("open");
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    repair();
+    await act(() => vi.advanceTimersByTimeAsync(20_000));
+    expectThreads();
+
+    client.listChatSessions.mockClear();
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(client.listChatSessions).not.toHaveBeenCalled();
+  });
+});
+
+describe("Chat Hub when a refresh fails", () => {
+  it("keeps the threads, and Retry brings them up to date", async () => {
+    const { client, state, chatStream } = createFakeWorkspace({
+      chatSessions: [makeChatSession({ title: "Plan the rollout" })],
+    });
+    const { user } = renderApp("/chat", client);
+    const hub = await screen.findByRole("complementary", {
+      name: "Chat threads hub",
+    });
+    const row = (name: RegExp) => within(hub).queryByRole("button", { name });
+    await waitFor(() => expect(row(/^Plan the rollout/)).toBeInTheDocument());
+    await waitFor(() => expect(chatStream.openCount()).toBe(1));
+
+    client.listChatSessions.mockRejectedValue(
+      apiError(503, "The store is offline."),
+    );
+    chatStream.emit(makeChatEvent({ kind: "session_updated" }));
+    const alert = await within(hub).findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "Unable to refresh threads: The store is offline.",
+    );
+    expect(row(/^Plan the rollout/)).toBeInTheDocument();
+    expect(chatStream.openCount()).toBe(1);
+
+    state.chatSessions = [makeChatSession({ title: "Ship the rollout" })];
+    client.listChatSessions.mockImplementation(async () => ({
+      sessions: state.chatSessions,
+    }));
+    await user.click(within(alert).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(row(/^Ship the rollout/)).toBeInTheDocument());
+    expect(within(hub).queryByRole("alert")).toBeNull();
+  });
+
+  it("stays visible when a thread is renamed afterwards", async () => {
+    const thread = makeChatSession();
+    const { client, chatStream } = createFakeWorkspace(
+      { chatSessions: [thread] },
+      { updateChatSession: async () => ({ ...thread, title: "Ship it" }) },
+    );
+    const { user } = renderApp("/chat", client);
+    const hub = await screen.findByRole("complementary", {
+      name: "Chat threads hub",
+    });
+    const actions = await within(hub).findByRole("button", {
+      name: /^Thread actions for /,
+    });
+    await waitFor(() => expect(chatStream.openCount()).toBe(1));
+    client.listChatSessions.mockRejectedValue(
+      apiError(503, "The store is offline."),
+    );
+    chatStream.emit(makeChatEvent({ kind: "session_updated" }));
+    const alert = await within(hub).findByRole("alert");
+
+    // No refetch may bring back an alert that the new title took away.
+    client.listChatSessions.mockReturnValue(new Promise(() => {}));
+    await user.click(actions);
+    await user.click(await screen.findByRole("menuitem", { name: "Rename" }));
+    await user.type(
+      within(hub).getByLabelText(`Rename thread ${thread.title}`),
+      "!{Enter}",
+    );
+    expect(
+      await within(hub).findByRole("button", { name: /^Ship it/ }),
+    ).toBeInTheDocument();
+    expect(alert).toBeInTheDocument();
+  });
+
+  it("stays visible when a thread is started afterwards, until a refresh succeeds", async () => {
+    const thread = makeChatSession();
+    const created = makeChatSession({ id: "chat_new", title: "Release notes" });
+    const { client, chatStream } = createFakeWorkspace(
+      { chatSessions: [thread] },
+      {
+        createChatSession: async () => ({ session: created, messages: [] }),
+        getChatSession: async (id) => ({
+          session: id === created.id ? created : thread,
+          messages: [],
+        }),
+      },
+    );
+    const { user } = renderApp("/chat", client);
+    const hub = await screen.findByRole("complementary", {
+      name: "Chat threads hub",
+    });
+    const row = (name: RegExp) => within(hub).findByRole("button", { name });
+    await row(/^Plan the rollout/);
+    await waitFor(() => expect(chatStream.openCount()).toBe(1));
+    client.listChatSessions.mockRejectedValue(
+      apiError(503, "The store is offline."),
+    );
+    chatStream.emit(makeChatEvent({ kind: "session_updated" }));
+    const alert = await within(hub).findByRole("alert");
+    const error = "Unable to refresh threads: The store is offline.";
+    expect(alert).toHaveTextContent(error);
+
+    // No refetch may bring back an alert that the new thread took away.
+    const refresh =
+      createDeferred<
+        Awaited<ReturnType<DispatchApiClient["listChatSessions"]>>
+      >();
+    client.listChatSessions.mockReturnValue(refresh.promise);
+    await user.click(within(hub).getByRole("button", { name: "New Chat" }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "New Agent Chat Thread",
+    });
+    await user.click(
+      within(dialog).getByRole("button", { name: "Start Chat" }),
+    );
+    expect(await row(/^Release notes/)).toBeInTheDocument();
+    expect(await row(/^Plan the rollout/)).toBeInTheDocument();
+    expect(within(hub).getByRole("alert")).toBe(alert);
+    expect(alert).toHaveTextContent(error);
+
+    refresh.resolve({ org_id: thread.org_id, sessions: [created, thread] });
+    await waitFor(() => expect(within(hub).queryByRole("alert")).toBeNull());
+    expect(await row(/^Release notes/)).toBeInTheDocument();
+  });
+
+  it.each(["opening the thread", "its Mark Read action"])(
+    "stays visible when a read receipt from %s arrives afterwards",
+    async (source) => {
+      const unread = makeChatSession({
+        last_read_seq: 1,
+        latest_event_seq: 3,
+        unread_count: 2,
+      });
+      const read = { ...unread, last_read_seq: 3, unread_count: 0 };
+      const receipt =
+        createDeferred<
+          Awaited<ReturnType<DispatchApiClient["markChatSessionRead"]>>
+        >();
+      const sessionStream = createStreamController<
+        AgentChatEventItem,
+        ChatSessionStreamOptions
+      >();
+      const { client, state } = createFakeWorkspace(
+        { chatSessions: [unread] },
+        {
+          markChatSessionRead: () => receipt.promise,
+          openChatSessionStream: (_id, options) => sessionStream.open(options),
+        },
+      );
+      const { user } = renderApp("/chat", client);
+      const hub = await screen.findByRole("complementary", {
+        name: "Chat threads hub",
+      });
+      const row = await within(hub).findByRole("button", {
+        name: /^Plan the rollout/,
+      });
+      expect(within(hub).getByText("Unread")).toBeInTheDocument();
+      // The first thread is open from the start, but only a click also marks it read.
+      if (source === "opening the thread") {
+        await user.click(row);
+      } else {
+        await user.click(
+          within(hub).getByRole("button", { name: /^Thread actions for / }),
+        );
+        await user.click(
+          await screen.findByRole("menuitem", { name: "Mark Read" }),
+        );
+      }
+      await waitFor(() =>
+        expect(client.markChatSessionRead).toHaveBeenCalledOnce(),
+      );
+      await waitFor(() => expect(sessionStream.openCount()).toBe(1));
+
+      const loadSessions = client.listChatSessions.getMockImplementation()!;
+      const loadSession = client.getChatSession.getMockImplementation()!;
+      const offline = apiError(503, "The store is offline.");
+      client.listChatSessions.mockRejectedValue(offline);
+      client.getChatSession.mockRejectedValue(offline);
+      sessionStream.emit({
+        org_id: unread.org_id,
+        session_id: unread.id,
+        seq: 3,
+        event_type: "checkpoint_created",
+        payload: {},
+        created_at: NOW,
+      });
+      const threadsError = "Unable to refresh threads: The store is offline.";
+      const chatError = "Unable to refresh this chat: The store is offline.";
+      const banner = (text: string) =>
+        screen
+          .queryAllByRole("alert")
+          .find((alert) => alert.textContent?.includes(text));
+      await waitFor(() => {
+        expect(banner(threadsError)).toBeDefined();
+        expect(banner(chatError)).toBeDefined();
+      });
+
+      // No refetch may bring back a banner that the receipt took away.
+      client.listChatSessions.mockReturnValue(new Promise(() => {}));
+      client.getChatSession.mockReturnValue(new Promise(() => {}));
+      receipt.resolve({ session: read });
+      await waitFor(() =>
+        expect(within(hub).queryByText("Unread")).toBeNull(),
+      );
+      expect(banner(threadsError)).toBeDefined();
+      expect(banner(chatError)).toBeDefined();
+
+      if (source !== "opening the thread") return;
+      state.chatSessions = [read];
+      client.listChatSessions.mockImplementation(loadSessions);
+      client.getChatSession.mockImplementation(loadSession);
+      for (const text of [chatError, threadsError]) {
+        await user.click(
+          within(banner(text)!).getByRole("button", { name: "Retry" }),
+        );
+        await waitFor(() => expect(banner(text)).toBeUndefined());
+      }
+      expect(within(hub).queryByText("Unread")).toBeNull();
+    },
+  );
 });

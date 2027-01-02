@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Outlet, useRouterState } from "@tanstack/react-router";
+import type { ChatStreamState } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import {
   isSessionAttentionOrUnread,
@@ -30,14 +31,19 @@ import {
 } from "../lib/chatWorkspace";
 import { roomNeedsAttention } from "../lib/commsRooms";
 import { initialAiDrawerOpen } from "../lib/layout";
+import { liveUpdatesHealth } from "../lib/liveUpdates";
 import { isServerMeta } from "../lib/meta";
-import { createQueryRefresher } from "../lib/queryRefresher";
+import {
+  createQueryRefresher,
+  refetchAfterTransientError,
+} from "../lib/queryRefresher";
 import { createStreamGreeting } from "../lib/streamGreeting";
 import type { NavSection, OrgChatStreamEvent } from "../types";
 import { AiDrawer } from "./AiDrawer";
 import { BrandMark } from "./BrandMark";
 import { ChatWorkspaceHeader } from "./ChatWorkspace";
 import { GlobalSearch } from "./GlobalSearch";
+import { LiveUpdatesNotice } from "./LiveUpdatesNotice";
 import { QuickAddModal } from "./QuickAddModal";
 
 const NAV_ITEMS: readonly {
@@ -149,6 +155,29 @@ export function ShellLayout() {
     retry: false,
   });
 
+  // One failed read must not say "API offline" for good: any other answer from the server
+  // shows that it is back, so ask again. This watches the cache itself, since an answer can
+  // arrive before the failure is rendered, or while the server is being asked.
+  const { refetch: refetchMeta } = metaQuery;
+  useEffect(() => {
+    let hasAnsweredSince = false;
+    return queryClient.getQueryCache().subscribe((event) => {
+      if (event.type !== "updated") return;
+      const { action, query } = event;
+      if (query.queryKey[0] === "server-meta") {
+        if (action.type === "fetch") hasAnsweredSince = false;
+      } else if (action.type === "success" && !action.manual) {
+        hasAnsweredSince = true;
+      }
+      if (!hasAnsweredSince) return;
+      const meta = queryClient.getQueryState(["server-meta"]);
+      // Asking resets the flag, so answers that arrive together ask only once.
+      if (meta?.status === "error" && meta.fetchStatus === "idle") {
+        void refetchMeta();
+      }
+    });
+  }, [queryClient, refetchMeta]);
+
   const dashboardQuery = useQuery({
     queryKey: ["dashboard"],
     queryFn: ({ signal }) => api.getDashboard(undefined, signal),
@@ -167,6 +196,7 @@ export function ShellLayout() {
     queryFn: ({ signal }) =>
       api.listChatSessions({ include_archived: true }, signal),
     staleTime: 15_000,
+    refetchInterval: refetchAfterTransientError,
     retry: false,
   });
 
@@ -199,8 +229,11 @@ export function ShellLayout() {
 
   const commsAttentionCount = commsRoomsBadgeQuery.data?.attentionCount ?? 0;
 
+  // Whichever answers, so that one failed and one hanging request do not hold up live updates.
   const resolvedOrgId =
-    dashboard?.org_id ?? chatSessionsBadgeQuery.data?.org_id;
+    dashboard?.org_id ??
+    chatSessionsBadgeQuery.data?.org_id ??
+    commsRoomsBadgeQuery.data?.org_id;
 
   const knownSessionIdsRef = useRef<Set<string>>(new Set());
   const latestRunningSeqRef = useRef<Record<string, number>>({});
@@ -293,7 +326,15 @@ export function ShellLayout() {
     }
   }, [api, cancelScheduledRefreshes, resolvedOrgId]);
 
-  const isGlobalStreamReady = chatSessionsBadgeQuery.isSuccess;
+  const [chatStreamState, setChatStreamState] =
+    useState<ChatStreamState>("connecting");
+  // Waits for the org so the stream is not opened twice at boot, unless neither the dashboard
+  // nor the chats can tell. The rooms may, but are not waited for, since they may hang.
+  // `isFetched` stays true once a query settled, so a failed one, at boot or later, neither
+  // prevents live updates nor ends them.
+  const isGlobalStreamReady =
+    resolvedOrgId !== undefined ||
+    (dashboardQuery.isFetched && chatSessionsBadgeQuery.isFetched);
 
   // Single org-wide `/api/v1/chat/stream` connection shared by ShellLayout and ChatHubView.
   useEffect(() => {
@@ -303,17 +344,33 @@ export function ShellLayout() {
     let invalidateTimer: number | null = null;
     let sawDisconnect = false;
     const greeting = createStreamGreeting();
-    const scheduleSessionsRefresh = () => {
+    let isSessionsRefreshDue = false;
+    const unknownSessionIds = new Set<string>();
+    const startSessionsRefreshTimer = () => {
       if (invalidateTimer !== null) return;
       invalidateTimer = window.setTimeout(() => {
         invalidateTimer = null;
-        void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+        // The stream may open before the chats are loaded. By now they may be known.
+        const isDue =
+          isSessionsRefreshDue ||
+          [...unknownSessionIds].some(
+            (id) => !knownSessionIdsRef.current.has(id),
+          );
+        isSessionsRefreshDue = false;
+        unknownSessionIds.clear();
+        if (isDue) queryRefresher.refresh(["chat-sessions"]);
       }, 400);
     };
+    const scheduleSessionsRefresh = () => {
+      isSessionsRefreshDue = true;
+      startSessionsRefreshTimer();
+    };
 
+    setChatStreamState("connecting");
     const subscription = api.openGlobalChatStream({
       orgId: resolvedOrgId,
       onStateChange: (state) => {
+        setChatStreamState(state);
         if (state === "reconnecting" || state === "error") {
           sawDisconnect = true;
           greeting.reset();
@@ -325,6 +382,13 @@ export function ShellLayout() {
           scheduleSessionsRefresh();
           void queryClient.invalidateQueries({ queryKey: ["chat-turns"] });
           schedulePresenceRefresh();
+        } else if (state === "open") {
+          // The server is there, so a list that failed to load need not wait for an event.
+          const failedLists = queryClient.getQueryCache().findAll({
+            queryKey: ["chat-sessions"],
+            predicate: (query) => query.state.status === "error",
+          });
+          if (failedLists.length > 0) scheduleSessionsRefresh();
         }
       },
       onEvent: (event) => {
@@ -414,8 +478,11 @@ export function ShellLayout() {
             queryKey: ["chat-turns", event.session_id],
           });
         }
+        if (!knownSessionIdsRef.current.has(event.session_id)) {
+          unknownSessionIds.add(event.session_id);
+          startSessionsRefreshTimer();
+        }
         if (
-          !knownSessionIdsRef.current.has(event.session_id) ||
           event.kind === "session_updated" ||
           event.kind === "turn_completed" ||
           event.kind === "turn_failed" ||
@@ -471,6 +538,7 @@ export function ShellLayout() {
     api,
     isGlobalStreamReady,
     queryClient,
+    queryRefresher,
     refreshInboxCounts,
     resolvedOrgId,
     scheduleCommsRoomsRefresh,
@@ -481,10 +549,9 @@ export function ShellLayout() {
   const [commsStreamState, setCommsStreamState] = useState(commsHub.getState);
   // Bumped to reopen a stream that gave up retrying.
   const [commsStreamAttempt, setCommsStreamAttempt] = useState(0);
-  const commsOrgId = resolvedOrgId ?? commsRoomsBadgeQuery.data?.org_id;
   // Waits for the org so the stream is not opened twice at boot, unless no query can tell.
   const isCommsStreamReady =
-    commsOrgId !== undefined ||
+    resolvedOrgId !== undefined ||
     (dashboardQuery.isFetched &&
       chatSessionsBadgeQuery.isFetched &&
       commsRoomsBadgeQuery.isFetched);
@@ -517,7 +584,7 @@ export function ShellLayout() {
     };
 
     const subscription = api.openCommsEventsStream({
-      orgId: commsOrgId,
+      orgId: resolvedOrgId,
       onStateChange: (state) => {
         if (disposed) return;
         setCommsStreamState(state);
@@ -612,11 +679,11 @@ export function ShellLayout() {
   }, [
     api,
     commsHub,
-    commsOrgId,
     commsStreamAttempt,
     isCommsStreamReady,
     queryClient,
     refreshInboxCounts,
+    resolvedOrgId,
     scheduleCommsRoomsRefresh,
     schedulePresenceRefresh,
   ]);
@@ -749,6 +816,8 @@ export function ShellLayout() {
   const conversationAttentionCount = chatAttentionCount + commsAttentionCount;
   const orgName = dashboard?.org_name;
 
+  const liveUpdates = liveUpdatesHealth(chatStreamState, commsStreamState);
+
   const shellWorkspaceValue = useMemo(
     () => ({
       chatAttentionCount,
@@ -756,12 +825,14 @@ export function ShellLayout() {
       inboxAttentionCount: attentionCount,
       orgName,
       backTarget,
+      liveUpdates,
     }),
     [
       attentionCount,
       backTarget,
       chatAttentionCount,
       commsAttentionCount,
+      liveUpdates,
       orgName,
     ],
   );
@@ -860,6 +931,8 @@ export function ShellLayout() {
                 );
               })}
             </nav>
+
+            <LiveUpdatesNotice health={liveUpdates} />
 
             <div className="sidebar-status">
               <div className="status-row">

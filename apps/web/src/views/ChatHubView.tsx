@@ -20,6 +20,7 @@ import {
   GroupChatsPane,
   usePaneFocus,
 } from "../components/ChatWorkspace";
+import { StaleDataBanner } from "../components/ErrorBanner";
 import { ModalLayer } from "../components/ModalLayer";
 import {
   agentAuthStatusPillClass,
@@ -48,6 +49,10 @@ import {
 } from "../lib/chatRuntime";
 import { formatRuntimeLabel } from "../lib/format";
 import { useGlobalChatStream } from "../lib/globalChatStream";
+import {
+  patchQueriesData,
+  refetchAfterTransientError,
+} from "../lib/queryRefresher";
 import type {
   AgentChatSessionDetailResponse,
   AgentChatSessionSummary,
@@ -466,6 +471,7 @@ export function ChatHubView({
     queryFn: ({ signal }) =>
       api.listChatSessions({ include_archived: true }, signal),
     staleTime: 10_000,
+    refetchInterval: refetchAfterTransientError,
     retry: false,
   });
 
@@ -755,7 +761,8 @@ export function ChatHubView({
         lastReadSeq: updated.last_read_seq ?? 0,
         updatedAt: updated.updated_at,
       });
-      queryClient.setQueriesData<ChatSessionListResponse>(
+      patchQueriesData<ChatSessionListResponse>(
+        queryClient,
         { queryKey: ["chat-sessions"] },
         (prev) =>
           prev
@@ -767,8 +774,9 @@ export function ChatHubView({
               }
             : prev,
       );
-      queryClient.setQueryData<AgentChatSessionDetailResponse>(
-        ["chat-session-detail", updated.id, null],
+      patchQueriesData<AgentChatSessionDetailResponse>(
+        queryClient,
+        { queryKey: ["chat-session-detail", updated.id, null] },
         (prev) =>
           prev
             ? {
@@ -805,7 +813,8 @@ export function ChatHubView({
       });
       closeRowMenu(false);
       setHubActionError(null);
-      queryClient.setQueriesData<ChatSessionListResponse>(
+      patchQueriesData<ChatSessionListResponse>(
+        queryClient,
         { queryKey: ["chat-sessions"] },
         (prev) =>
           prev
@@ -819,8 +828,9 @@ export function ChatHubView({
               }
             : prev,
       );
-      queryClient.setQueryData<AgentChatSessionDetailResponse>(
-        ["chat-session-detail", res.session.id, null],
+      patchQueriesData<AgentChatSessionDetailResponse>(
+        queryClient,
+        { queryKey: ["chat-session-detail", res.session.id, null] },
         (prev) =>
           prev
             ? {
@@ -846,16 +856,28 @@ export function ChatHubView({
         ["chat-session-detail", created.session.id, null],
         created,
       );
+      // Starts a list that has not loaded with the new chat. One that has is only patched.
       queryClient.setQueryData<ChatSessionListResponse>(
         sessionsQueryKey,
-        (prev) => {
-          const existing = prev?.sessions ?? [];
-          const deduped = existing.filter((s) => s.id !== created.session.id);
-          return {
-            org_id: prev?.org_id ?? created.session.org_id,
-            sessions: [created.session, ...deduped],
-          };
-        },
+        (prev) =>
+          prev
+            ? undefined
+            : { org_id: created.session.org_id, sessions: [created.session] },
+      );
+      patchQueriesData<ChatSessionListResponse>(
+        queryClient,
+        { queryKey: sessionsQueryKey, exact: true },
+        (prev) =>
+          prev
+            ? {
+                ...prev,
+                org_id: prev.org_id ?? created.session.org_id,
+                sessions: [
+                  created.session,
+                  ...prev.sessions.filter((s) => s.id !== created.session.id),
+                ],
+              }
+            : prev,
       );
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       setNewChatOpen(false);
@@ -1477,9 +1499,13 @@ export function ChatHubView({
 
             {/* Thread List */}
             <div className="chat-hub-list" aria-label="Filtered chat threads">
+              <StaleDataBanner
+                query={sessionsQuery}
+                message="Unable to refresh threads"
+              />
               {sessionsQuery.isLoading ? (
                 <div className="agent-chat-rail-empty">Loading threads...</div>
-              ) : sessionsQuery.isError ? (
+              ) : sessionsQuery.isError && !sessionsQuery.data ? (
                 <div className="agent-chat-rail-empty" role="alert">
                   {sessionsQuery.error instanceof ApiError
                     ? sessionsQuery.error.message
