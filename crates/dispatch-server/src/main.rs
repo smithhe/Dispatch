@@ -134,10 +134,13 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!(%bind_addr, "dispatch-server listening");
 
-    let serve_result = axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("dispatch-server terminated with error");
+    let serve_result = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .context("dispatch-server terminated with error");
 
     comms_runtime_for_shutdown.shutdown();
     chat_runtime_for_shutdown.shutdown();

@@ -129,7 +129,7 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
-    let mut iter = args.into_iter().map(Into::into);
+    let mut iter = args.into_iter().map(|s| Zeroizing::new(s.into()));
     let Some(sub) = iter.next() else {
         return Ok(CliCommand::Help);
     };
@@ -158,7 +158,7 @@ where
                     }
                     "--token" => {
                         cli_token_sources += 1;
-                        cli_token = Some(Zeroizing::new(next_value(&mut iter, "--token")?));
+                        cli_token = Some(next_secret_value(&mut iter, "--token")?);
                     }
                     "--token-file" => {
                         cli_token_sources += 1;
@@ -191,7 +191,7 @@ where
                             server = Some(non_empty("--server=", v)?);
                         } else if let Some(v) = other.strip_prefix("--token=") {
                             cli_token_sources += 1;
-                            cli_token = Some(Zeroizing::new(non_empty("--token=", v)?));
+                            cli_token = Some(non_empty_secret("--token=", v)?);
                         } else if let Some(v) = other.strip_prefix("--token-file=") {
                             cli_token_sources += 1;
                             token_file = Some(PathBuf::from(non_empty("--token-file=", v)?));
@@ -202,7 +202,8 @@ where
                         } else if let Some(v) = other.strip_prefix("--ca-cert=") {
                             ca_cert = Some(PathBuf::from(non_empty("--ca-cert=", v)?));
                         } else {
-                            bail!("unexpected argument for `link`: {other}\n\n{}", usage());
+                            let label = describe_unexpected_arg(other);
+                            bail!("unexpected argument for `link`: {label}\n\n{}", usage());
                         }
                     }
                 }
@@ -281,7 +282,8 @@ where
                         } else if let Some(v) = other.strip_prefix("--ca-cert=") {
                             ca_cert = Some(PathBuf::from(non_empty("--ca-cert=", v)?));
                         } else {
-                            bail!("unexpected argument for `run`: {other}\n\n{}", usage());
+                            let label = describe_unexpected_arg(other);
+                            bail!("unexpected argument for `run`: {label}\n\n{}", usage());
                         }
                     }
                 }
@@ -294,8 +296,45 @@ where
                 allow_custom_binaries,
             })
         }
-        other => bail!("unknown subcommand `{other}`\n\n{}", usage()),
+        other => {
+            let label = describe_unexpected_arg(other);
+            bail!("unknown subcommand `{label}`\n\n{}", usage());
+        }
     }
+}
+
+fn contains_secret_token_prefix(raw: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "dpair_",
+        "dhost_",
+        "dsp_wrk_",
+        "dsp_sess_",
+        "dsp_own_",
+        "dsp_csrf_",
+        "dsp_tx_",
+        "dsp_fv_",
+    ];
+    PREFIXES.iter().any(|p| raw.contains(p))
+}
+
+/// Formats an unexpected CLI argument for error output without ever echoing raw token values or
+/// `--flag=<value>` payloads.
+fn describe_unexpected_arg(arg: &str) -> String {
+    if contains_secret_token_prefix(arg) {
+        return "[REDACTED]".to_string();
+    }
+    if arg.starts_with('-') {
+        if let Some((flag, _value)) = arg.split_once('=') {
+            return format!("{flag}=[REDACTED]");
+        }
+        return arg.to_string();
+    }
+    "[REDACTED]".to_string()
+}
+
+#[cfg(unix)]
+fn is_token_file_mode_permissive(mode: u32) -> bool {
+    mode & 0o077 != 0
 }
 
 fn should_warn_cli_token_exposure(source: &PairingTokenSource, no_run: bool) -> bool {
@@ -324,19 +363,15 @@ fn validate_loaded_pairing_token(
 }
 
 fn read_pairing_token_file(path: &Path) -> anyhow::Result<Zeroizing<String>> {
+    // Deliberately omit the raw path from error messages so accidentally passing a pairing token
+    // directly to `--token-file` never echoes secret material in logs or stderr.
     let meta = std::fs::symlink_metadata(path)
-        .with_context(|| format!("failed inspecting pairing token file `{}`", path.display()))?;
+        .context("failed inspecting pairing token file passed via --token-file")?;
     if meta.file_type().is_symlink() {
-        bail!(
-            "pairing token file `{}` must not be a symlink",
-            path.display()
-        );
+        bail!("pairing token file passed via --token-file must not be a symlink");
     }
     if !meta.file_type().is_file() {
-        bail!(
-            "pairing token file `{}` must be a regular file",
-            path.display()
-        );
+        bail!("pairing token file passed via --token-file must be a regular file");
     }
 
     let mut opts = std::fs::OpenOptions::new();
@@ -348,32 +383,42 @@ fn read_pairing_token_file(path: &Path) -> anyhow::Result<Zeroizing<String>> {
     }
     let file = opts
         .open(path)
-        .with_context(|| format!("failed opening pairing token file `{}`", path.display()))?;
+        .context("failed opening pairing token file passed via --token-file")?;
     let opened_meta = file
         .metadata()
-        .with_context(|| format!("failed inspecting pairing token file `{}`", path.display()))?;
+        .context("failed inspecting pairing token file passed via --token-file")?;
     if !opened_meta.file_type().is_file() {
-        bail!(
-            "pairing token file `{}` must be a regular file",
-            path.display()
-        );
+        bail!("pairing token file passed via --token-file must be a regular file");
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = opened_meta.permissions().mode() & 0o777;
+        if is_token_file_mode_permissive(mode) {
+            tracing::warn!(
+                mode = format_args!("{mode:04o}"),
+                "pairing token file passed via --token-file has group/other permissions; restrict it with `chmod 0600`"
+            );
+        }
     }
 
     let mut buf = Zeroizing::new(Vec::new());
     file.take((MAX_PAIRING_TOKEN_FILE_BYTES as u64) + 1)
         .read_to_end(&mut buf)
-        .with_context(|| format!("failed reading pairing token file `{}`", path.display()))?;
+        .context("failed reading pairing token file passed via --token-file")?;
     if buf.len() > MAX_PAIRING_TOKEN_FILE_BYTES {
         bail!(
-            "pairing token file `{}` exceeds maximum allowed size ({MAX_PAIRING_TOKEN_FILE_BYTES} bytes)",
-            path.display()
+            "pairing token file passed via --token-file exceeds maximum allowed size ({MAX_PAIRING_TOKEN_FILE_BYTES} bytes)"
         );
     }
-    let raw = Zeroizing::new(
-        String::from_utf8(std::mem::take(&mut *buf)).with_context(|| {
-            format!("pairing token file `{}` is not valid UTF-8", path.display())
-        })?,
-    );
+    let raw = match String::from_utf8(std::mem::take(&mut *buf)) {
+        Ok(s) => Zeroizing::new(s),
+        Err(err) => {
+            let _zeroized = Zeroizing::new(err.into_bytes());
+            bail!("pairing token file passed via --token-file is not valid UTF-8");
+        }
+    };
     validate_loaded_pairing_token(raw, "pairing token file")
 }
 
@@ -390,10 +435,13 @@ fn read_pairing_token_from_reader<R: std::io::Read>(
             "pairing token from stdin exceeds maximum allowed size ({MAX_PAIRING_TOKEN_FILE_BYTES} bytes)"
         );
     }
-    let raw = Zeroizing::new(
-        String::from_utf8(std::mem::take(&mut *buf))
-            .context("pairing token from stdin is not valid UTF-8")?,
-    );
+    let raw = match String::from_utf8(std::mem::take(&mut *buf)) {
+        Ok(s) => Zeroizing::new(s),
+        Err(err) => {
+            let _zeroized = Zeroizing::new(err.into_bytes());
+            bail!("pairing token from stdin is not valid UTF-8");
+        }
+    };
     validate_loaded_pairing_token(raw, "stdin")
 }
 
@@ -406,11 +454,24 @@ fn load_pairing_token(source: PairingTokenSource) -> anyhow::Result<Zeroizing<St
     }
 }
 
-fn next_value(iter: &mut impl Iterator<Item = String>, flag: &str) -> anyhow::Result<String> {
+fn next_value(
+    iter: &mut impl Iterator<Item = Zeroizing<String>>,
+    flag: &str,
+) -> anyhow::Result<String> {
     let Some(val) = iter.next() else {
         bail!("{flag} requires a value");
     };
-    non_empty(flag, &val)
+    non_empty(flag, val.as_str())
+}
+
+fn next_secret_value(
+    iter: &mut impl Iterator<Item = Zeroizing<String>>,
+    flag: &str,
+) -> anyhow::Result<Zeroizing<String>> {
+    let Some(val) = iter.next() else {
+        bail!("{flag} requires a value");
+    };
+    non_empty_secret(flag, val.as_str())
 }
 
 fn non_empty(flag: &str, raw: &str) -> anyhow::Result<String> {
@@ -419,6 +480,14 @@ fn non_empty(flag: &str, raw: &str) -> anyhow::Result<String> {
         bail!("{flag} requires a non-empty value");
     }
     Ok(trimmed.to_string())
+}
+
+fn non_empty_secret(flag: &str, raw: &str) -> anyhow::Result<Zeroizing<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("{flag} requires a non-empty value");
+    }
+    Ok(Zeroizing::new(trimmed.to_string()))
 }
 
 #[tokio::main]
@@ -776,7 +845,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_required_link_args() {
+    fn rejects_missing_required_link_args_and_never_echoes_tokens_in_errors() {
         assert!(parse_cli_with_env(["link", "--server", "https://example.com"], None).is_err());
         assert!(
             parse_cli_with_env(
@@ -787,5 +856,50 @@ mod tests {
         );
         assert!(parse_cli_with_env(["link", "--token", "dpair_123"], None).is_err());
         assert!(parse_cli_with_env(["unknown"], None).is_err());
+
+        // Unexpected CLI arguments, mistyped flags with `=`, and missing `--token-file` paths
+        // must never echo raw token values back into error output.
+        let secret = "dpair_never_echo_this_secret_value_0123456789";
+        for bad_args in [
+            vec!["link", "--server", "https://example.com", secret],
+            vec![
+                "link",
+                "--server",
+                "https://example.com",
+                "--toke=dpair_never_echo_this_secret_value_0123456789",
+            ],
+            vec![
+                "run",
+                "--token=dpair_never_echo_this_secret_value_0123456789",
+            ],
+            vec![secret],
+        ] {
+            let err = parse_cli_with_env(bad_args, None).unwrap_err();
+            let rendered = format!("{err:#}");
+            let first_line = rendered.lines().next().unwrap_or("");
+            assert!(
+                !rendered.contains(secret)
+                    && !rendered.contains("never_echo_this_secret")
+                    && !first_line.contains("dpair_"),
+                "CLI parse error echoed raw token: {rendered}"
+            );
+        }
+
+        let file_err = read_pairing_token_file(Path::new(secret)).unwrap_err();
+        let file_rendered = format!("{file_err:#}");
+        assert!(
+            !file_rendered.contains(secret) && !file_rendered.contains("dpair_"),
+            "--token-file error echoed raw token: {file_rendered}"
+        );
+
+        #[cfg(unix)]
+        {
+            assert!(!is_token_file_mode_permissive(0o600));
+            assert!(!is_token_file_mode_permissive(0o400));
+            assert!(is_token_file_mode_permissive(0o644));
+            assert!(is_token_file_mode_permissive(0o640));
+            assert!(is_token_file_mode_permissive(0o604));
+            assert!(is_token_file_mode_permissive(0o660));
+        }
     }
 }

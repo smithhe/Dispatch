@@ -920,7 +920,7 @@ pub fn build_router(state: AppState) -> Result<Router, ConfigError> {
         });
     }
 
-    let require_https = matches!(state.auth.cookie_security(), CookieSecurityPolicy::Secure);
+    let cookie_security = state.auth.cookie_security();
     let mut allowed_origins = Vec::with_capacity(state.config.web_origins.len());
     for origin in &state.config.web_origins {
         let canonical =
@@ -928,16 +928,24 @@ pub fn build_router(state: AppState) -> Result<Router, ConfigError> {
                 key: "DISPATCH_WEB_ORIGIN",
                 value: origin.clone(),
             })?;
-        // Mirror `AuthService::allowed_csrf_origins()`: never allow plaintext `http://` CORS
-        // origins when the deployment enforces `CookieSecurityPolicy::Secure`.
-        if require_https && canonical.starts_with("http://") {
-            continue;
-        }
         let header = HeaderValue::from_str(&canonical).map_err(|_| ConfigError::InvalidValue {
             key: "DISPATCH_WEB_ORIGIN",
             value: origin.clone(),
         })?;
-        if !allowed_origins.contains(&header) {
+        let permitted = match cookie_security {
+            // Mirror `AuthService::allowed_csrf_origins()`: fail closed to an empty CORS
+            // allowlist on non-loopback plaintext HTTP deployments.
+            CookieSecurityPolicy::InsecureNonLoopbackHttp => false,
+            // Strip ordinary plaintext `http://` web origins under `Secure` deployments, while
+            // preserving Tauri's desktop custom-protocol origin `http://tauri.localhost` (used by
+            // packaged Windows/Android Tauri v2 builds with Bearer auth) alongside `https://` and
+            // `tauri://` origins.
+            CookieSecurityPolicy::Secure => {
+                !canonical.starts_with("http://") || canonical == "http://tauri.localhost"
+            }
+            CookieSecurityPolicy::LocalDevHttp => true,
+        };
+        if permitted && !allowed_origins.contains(&header) {
             allowed_origins.push(header);
         }
     }
@@ -1225,7 +1233,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cors_strips_plaintext_http_origins_under_secure_cookie_policy() {
+    async fn cors_strips_plaintext_http_origins_while_preserving_tauri_under_secure_policy() {
         let mut env = HashMap::new();
         env.insert("OBJECT_STORE_BACKEND".into(), "memory".into());
         env.insert(
@@ -1238,7 +1246,7 @@ mod tests {
         );
         env.insert(
             "DISPATCH_WEB_ORIGIN".into(),
-            "http://localhost:5173,https://app.example.org,tauri://localhost".into(),
+            "http://localhost:5173,http://tauri.localhost:8080,http://tauri.localhost,https://app.example.org,tauri://localhost".into(),
         );
 
         let config = ServerConfig::from_map(&env).expect("valid secure config");
@@ -1246,28 +1254,34 @@ mod tests {
         assert_eq!(state.auth.cookie_security(), CookieSecurityPolicy::Secure);
         let app = build_router(state).expect("valid router");
 
-        // Plaintext http:// origin must be stripped from CorsLayer under Secure cookie policy.
-        let http_res = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/meta")
-                    .header(header::ORIGIN, "http://localhost:5173")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            http_res
-                .headers()
-                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-                .is_none(),
-            "plaintext http:// origin must not receive CORS allow-origin under Secure policy"
-        );
+        // Ordinary plaintext http:// web origins must be stripped under Secure cookie policy.
+        for stripped in ["http://localhost:5173", "http://tauri.localhost:8080"] {
+            let http_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/meta")
+                        .header(header::ORIGIN, stripped)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                http_res
+                    .headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .is_none(),
+                "plaintext http:// origin `{stripped}` must not receive CORS allow-origin under Secure policy"
+            );
+        }
 
-        // HTTPS and tauri:// origins remain permitted.
-        for allowed in ["https://app.example.org", "tauri://localhost"] {
+        // HTTPS, tauri://, and packaged Tauri v2 `http://tauri.localhost` origins remain permitted.
+        for allowed in [
+            "http://tauri.localhost",
+            "https://app.example.org",
+            "tauri://localhost",
+        ] {
             let res = app
                 .clone()
                 .oneshot(
@@ -1284,6 +1298,57 @@ mod tests {
                     .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
                     .and_then(|v| v.to_str().ok()),
                 Some(allowed)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cors_fails_closed_under_insecure_non_loopback_http_policy() {
+        let mut env = HashMap::new();
+        env.insert("OBJECT_STORE_BACKEND".into(), "memory".into());
+        env.insert(
+            "DISPATCH_PUBLIC_URL".into(),
+            "http://dispatch.internal:8080".into(),
+        );
+        env.insert(
+            "OIDC_REDIRECT_URI".into(),
+            "https://dispatch.example.org/api/v1/auth/callback".into(),
+        );
+        env.insert(
+            "DISPATCH_WEB_ORIGIN".into(),
+            "http://dispatch.internal:8080,http://tauri.localhost,https://app.example.org,tauri://localhost".into(),
+        );
+
+        let config = ServerConfig::from_map(&env).expect("valid config");
+        let state = AppState::new(config);
+        assert_eq!(
+            state.auth.cookie_security(),
+            CookieSecurityPolicy::InsecureNonLoopbackHttp
+        );
+        let app = build_router(state).expect("valid router");
+
+        for origin in [
+            "http://dispatch.internal:8080",
+            "http://tauri.localhost",
+            "https://app.example.org",
+            "tauri://localhost",
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/meta")
+                        .header(header::ORIGIN, origin)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                res.headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .is_none(),
+                "origin `{origin}` must be rejected under InsecureNonLoopbackHttp policy"
             );
         }
     }

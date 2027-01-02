@@ -3471,8 +3471,19 @@ static PROVIDER_GENERIC_SK_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 fn collect_prefixed_token_spans(input: &str, spans: &mut Vec<RedactionSpan>) {
     let bytes = input.as_bytes();
+    // Dispatch token prefixes (`dsp_*_`, `dpair_`, `dhost_`) are application-specific secret
+    // markers; skip `is_valid_token_start` so tokens immediately preceded by ANSI color codes
+    // (`\x1b[32mdpair_...`), percent-encoding (`token%3Ddpair_...`), unicode escapes
+    // (`\u003ddpair_...`), or underscores (`tok_dhost_...`) are always redacted.
+    for mat in DISPATCH_TOKEN_RE.find_iter(input) {
+        spans.push(RedactionSpan {
+            start: mat.start(),
+            end: mat.end(),
+            category: RedactionCategory::DispatchToken,
+        });
+    }
+
     for (re, category) in [
-        (&*DISPATCH_TOKEN_RE, RedactionCategory::DispatchToken),
         (&*LINEAR_TOKEN_RE, RedactionCategory::LinearToken),
         (&*GITHUB_TOKEN_RE, RedactionCategory::GitHubToken),
         (&*PROVIDER_NAMED_KEY_RE, RedactionCategory::ProviderApiKey),

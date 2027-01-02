@@ -654,10 +654,15 @@ async fn dispatch_host_link_supports_token_file_stdin_env_and_rejects_symlink_to
         }
     };
 
-    // 1. `--token-file` succeeds on a regular file.
+    // 1. `--token-file` succeeds on a regular file (and warns on Unix when group/world-readable).
     let file_token = mint_token("From File").await;
     let token_file = temp_dir.path().join("pairing.token");
     fs::write(&token_file, format!("{file_token}\n")).expect("write token file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&token_file, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+    }
     let data_file_dir = temp_dir.path().join("host-file");
     let mut file_proc = ChildGuard::spawn(
         bin,
@@ -679,6 +684,12 @@ async fn dispatch_host_link_supports_token_file_stdin_env_and_rejects_symlink_to
     assert!(
         file_out.status.success(),
         "--token-file failed:\n{}",
+        file_out.combined_output()
+    );
+    #[cfg(unix)]
+    assert!(
+        file_out.combined_output().contains("chmod 0600"),
+        "expected permissive --token-file warning, got:\n{}",
         file_out.combined_output()
     );
     assert!(data_file_dir.join("host.json").exists());

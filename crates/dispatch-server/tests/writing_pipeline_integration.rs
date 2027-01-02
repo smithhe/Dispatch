@@ -31,11 +31,12 @@ use dispatch_server::worker::{
     WorkerProgressRequest, WorkerService,
 };
 use dispatch_server::writing::{
-    AcpHarnessConfig, AcpWritingHarness, AttributionContext, AudienceScope, HumanChannel,
-    MockWritingHarness, NoopWritingHarness, PipelineOutcome, StageExecutionStatus,
-    StageRefineResponse, WritingHarness, WritingHarnessError, WritingPipeline,
-    WritingPipelineConfig, WritingRequest, WritingStage,
+    AcpHarnessConfig, AcpWritingHarness, AudienceScope, HumanChannel, MockWritingHarness,
+    NoopWritingHarness, PipelineOutcome, StageExecutionStatus, StageRefineResponse,
+    WritingHarnessError, WritingPipeline, WritingPipelineConfig, WritingRequest, WritingStage,
 };
+#[cfg(unix)]
+use dispatch_server::writing::{AttributionContext, WritingHarness};
 
 fn build_three_stage_config() -> WritingPipelineConfig {
     WritingPipelineConfig {
@@ -2570,4 +2571,179 @@ done
     );
     let parsed = WritingPipelineConfig::from_map(&env).expect("from_map");
     assert_eq!(parsed.acp.isolated_home_dir, Some(isolated_home));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_writing_harness_validates_isolated_home_and_landlock_before_mutating_permissions() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script_path = dir.path().join("mock_never_spawned.sh");
+    std::fs::write(&script_path, "#!/bin/sh\nexit 99\n").expect("write script");
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let make_req = || dispatch_server::writing::StageRefineRequest {
+        stage_name: "unslop".to_string(),
+        stage_index: 0,
+        total_stages: 1,
+        instructions: "Tighten.".to_string(),
+        input_text: "Check validation ordering for ENG-710.".to_string(),
+        channel: HumanChannel::DecisionInboxCard,
+        attribution: AttributionContext::default(),
+        timeout: Duration::from_secs(3),
+        cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+
+    // 1. Filesystem root `/` as isolated_home_dir must be rejected immediately.
+    let root_home_harness = AcpWritingHarness::new(AcpHarnessConfig {
+        binary: script_path.display().to_string(),
+        args: vec![],
+        working_directory: None,
+        inherit_user_home: false,
+        isolated_home_dir: Some(std::path::PathBuf::from("/")),
+        extra_env_allowlist: vec![],
+        handshake_timeout: Duration::from_secs(3),
+        cancel_grace: Duration::from_millis(100),
+    });
+    let root_home_err = root_home_harness
+        .refine_stage(make_req())
+        .await
+        .expect_err("isolated_home_dir='/' must fail closed");
+    assert!(matches!(
+        root_home_err,
+        WritingHarnessError::Transport {
+            retryable: false,
+            ..
+        }
+    ));
+
+    // 2. Sticky-bit shared directory (0o1777) must fail closed WITHOUT altering permissions or
+    //    creating `config`/`cache` subdirectories.
+    let sticky_dir = dir.path().join("sticky-shared");
+    std::fs::create_dir(&sticky_dir).expect("mkdir sticky");
+    std::fs::set_permissions(&sticky_dir, std::fs::Permissions::from_mode(0o1777))
+        .expect("chmod 0o1777");
+    let sticky_harness = AcpWritingHarness::new(AcpHarnessConfig {
+        binary: script_path.display().to_string(),
+        args: vec![],
+        working_directory: None,
+        inherit_user_home: false,
+        isolated_home_dir: Some(sticky_dir.clone()),
+        extra_env_allowlist: vec![],
+        handshake_timeout: Duration::from_secs(3),
+        cancel_grace: Duration::from_millis(100),
+    });
+    let sticky_err = sticky_harness
+        .refine_stage(make_req())
+        .await
+        .expect_err("sticky-bit isolated_home_dir must fail closed");
+    assert!(matches!(
+        sticky_err,
+        WritingHarnessError::Transport {
+            retryable: false,
+            ..
+        }
+    ));
+    let sticky_mode_after = std::fs::metadata(&sticky_dir)
+        .expect("metadata sticky")
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(
+        sticky_mode_after, 0o1777,
+        "rejected sticky-bit isolated_home_dir must not have permissions mutated"
+    );
+    assert!(!sticky_dir.join("config").exists());
+    assert!(!sticky_dir.join("cache").exists());
+
+    // 3. Invalid `working_directory = "/"` paired with an existing 0o755 `isolated_home_dir` must
+    //    fail Landlock/config validation BEFORE calling `ensure_persistent_restricted_dir` so the
+    //    existing directory's permissions remain 0o755 and no subdirectories are created.
+    let existing_home = dir.path().join("existing-home-0755");
+    std::fs::create_dir(&existing_home).expect("mkdir existing home");
+    std::fs::set_permissions(&existing_home, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod 0o755");
+    let bad_cwd_harness = AcpWritingHarness::new(AcpHarnessConfig {
+        binary: script_path.display().to_string(),
+        args: vec![],
+        working_directory: Some(std::path::PathBuf::from("/")),
+        inherit_user_home: false,
+        isolated_home_dir: Some(existing_home.clone()),
+        extra_env_allowlist: vec![],
+        handshake_timeout: Duration::from_secs(3),
+        cancel_grace: Duration::from_millis(100),
+    });
+    let bad_cwd_err = bad_cwd_harness
+        .refine_stage(make_req())
+        .await
+        .expect_err("working_directory='/' with existing isolated_home_dir must fail closed");
+    assert!(matches!(
+        bad_cwd_err,
+        WritingHarnessError::Transport {
+            retryable: false,
+            ..
+        }
+    ));
+    let existing_mode_after = std::fs::metadata(&existing_home)
+        .expect("metadata existing home")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        existing_mode_after, 0o755,
+        "failed config/Landlock validation must not chmod existing isolated_home_dir"
+    );
+    assert!(!existing_home.join("config").exists());
+    assert!(!existing_home.join("cache").exists());
+
+    // 4. Existing 0o755 home whose `config` child is a regular file must fail BEFORE chmodding
+    //    the parent home directory.
+    let home_bad_child = dir.path().join("home-bad-child");
+    std::fs::create_dir(&home_bad_child).expect("mkdir home_bad_child");
+    std::fs::write(home_bad_child.join("config"), b"not-a-dir").expect("write config file");
+    std::fs::set_permissions(&home_bad_child, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod 0o755");
+    let bad_child_harness = AcpWritingHarness::new(AcpHarnessConfig {
+        binary: script_path.display().to_string(),
+        args: vec![],
+        working_directory: None,
+        inherit_user_home: false,
+        isolated_home_dir: Some(home_bad_child.clone()),
+        extra_env_allowlist: vec![],
+        handshake_timeout: Duration::from_secs(3),
+        cancel_grace: Duration::from_millis(100),
+    });
+    let bad_child_err = bad_child_harness
+        .refine_stage(make_req())
+        .await
+        .expect_err("non-directory `config` child must fail closed");
+    assert!(matches!(
+        bad_child_err,
+        WritingHarnessError::Transport {
+            retryable: false,
+            ..
+        }
+    ));
+    let bad_child_mode_after = std::fs::metadata(&home_bad_child)
+        .expect("metadata home_bad_child")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        bad_child_mode_after, 0o755,
+        "invalid child path must fail before chmodding isolated_home_dir"
+    );
+    assert!(!home_bad_child.join("cache").exists());
+
+    // 5. `WritingPipelineConfig::from_map()` / `validate()` also rejects `/` as `isolated_home_dir`.
+    let mut root_env = HashMap::new();
+    root_env.insert(
+        "DISPATCH_WRITING_ACP_ISOLATED_HOME_DIR".to_string(),
+        "/".to_string(),
+    );
+    assert!(
+        WritingPipelineConfig::from_map(&root_env).is_err(),
+        "WritingPipelineConfig::from_map must reject `/` as isolated_home_dir"
+    );
 }

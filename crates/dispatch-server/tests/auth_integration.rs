@@ -2697,3 +2697,162 @@ async fn per_ip_rate_limit_blocks_single_ip_flood_without_exhausting_pending_flo
         StatusCode::TOO_MANY_REQUESTS
     );
 }
+
+#[tokio::test]
+async fn real_tcp_connect_info_separates_rate_limit_buckets_by_peer_ip() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::time::Duration;
+
+    use dispatch_server::auth::AuthRateLimiter;
+    use tokio::net::TcpListener;
+    use tokio::sync::watch;
+
+    let clock = TestClock::new(Utc::now());
+    let idp = MockOidcProvider::start(clock.clone()).await;
+
+    let config = Arc::new(ServerConfig::from_map(&https_env(&idp.issuer)).expect("valid config"));
+    let burst = 3u32;
+    let auth = AuthService::new(
+        Arc::clone(&config),
+        Arc::new(InMemorySessionStore::new()),
+        Arc::new(InMemoryWorkerTokenStore::new()),
+        AuthPolicy::default(),
+        clock.as_clock(),
+    )
+    .with_rate_limiter(Arc::new(AuthRateLimiter::with_config(
+        burst,
+        Duration::from_secs(60),
+        64,
+    )));
+    let state = AppState::with_auth(config, auth);
+    let app = build_router(state).expect("valid router");
+
+    let listener_v4 = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind 127.0.0.1:0");
+    let addr_v4 = listener_v4.local_addr().expect("local_addr");
+    let url_a = format!("http://{addr_v4}/api/v1/auth/login");
+
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let app_for_v4 = app.clone();
+    let server_v4 = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener_v4,
+            app_for_v4.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            while !*shutdown_rx.borrow() {
+                if shutdown_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+    });
+
+    let client_a = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .local_address(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)))
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("build client_a");
+
+    // Prefer a second IPv4 loopback address (`127.0.0.2`) against the exact same listener; if the
+    // OS does not route `127.0.0.2` (e.g. macOS without a `lo0` alias), serve the same router on
+    // `[::1]` so client B still connects from a distinct real TCP peer IP.
+    let can_bind_127_0_0_2 = tokio::net::TcpSocket::new_v4()
+        .and_then(|sock| sock.bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 0)))
+        .is_ok();
+
+    let (client_b, url_b, server_v6) = if can_bind_127_0_0_2 {
+        let client_b = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .local_address(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("build client_b");
+        (client_b, url_a.clone(), None)
+    } else {
+        let listener_v6 = TcpListener::bind("[::1]:0").await.expect("bind [::1]:0");
+        let addr_v6 = listener_v6.local_addr().expect("v6 local_addr");
+        let mut shutdown_rx_v6 = shutdown_tx.subscribe();
+        let app_for_v6 = app.clone();
+        let server_v6 = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener_v6,
+                app_for_v6.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                while !*shutdown_rx_v6.borrow() {
+                    if shutdown_rx_v6.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+        });
+        let client_b = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("build v6 client_b");
+        (
+            client_b,
+            format!("http://{addr_v6}/api/v1/auth/login"),
+            Some(server_v6),
+        )
+    };
+
+    // Exhaust client A's bucket over real TCP.
+    for i in 0..burst {
+        let res = client_a.get(&url_a).send().await.expect("client_a request");
+        assert_eq!(
+            res.status(),
+            reqwest::StatusCode::FOUND,
+            "client_a request {i} should succeed"
+        );
+    }
+    let throttled_a = client_a
+        .get(&url_a)
+        .send()
+        .await
+        .expect("client_a throttled request");
+    assert_eq!(throttled_a.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    assert!(throttled_a.headers().get(header::RETRY_AFTER).is_some());
+
+    // Client B (distinct real TCP peer IP) must still have its full independent burst.
+    for i in 0..burst {
+        let res = client_b.get(&url_b).send().await.expect("client_b request");
+        assert_eq!(
+            res.status(),
+            reqwest::StatusCode::FOUND,
+            "client_b request {i} must not share client_a or Fallback bucket"
+        );
+    }
+    let throttled_b = client_b
+        .get(&url_b)
+        .send()
+        .await
+        .expect("client_b throttled request");
+    assert_eq!(throttled_b.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    assert!(throttled_b.headers().get(header::RETRY_AFTER).is_some());
+
+    // In-process request without ConnectInfo uses `Fallback`, proving live TCP requests used peer
+    // IPs rather than sharing `Fallback`.
+    let fallback_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/login")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fallback_res.status(), StatusCode::FOUND);
+
+    let _ = shutdown_tx.send(true);
+    let _ = server_v4.await;
+    if let Some(handle) = server_v6 {
+        let _ = handle.await;
+    }
+}

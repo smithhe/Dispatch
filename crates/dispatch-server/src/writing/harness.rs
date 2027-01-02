@@ -461,6 +461,183 @@ fn resolve_explicit_cwd(path: &Path) -> Result<PathBuf, WritingHarnessError> {
     }
 }
 
+fn is_unsuitable_isolated_home_path(path: &Path) -> bool {
+    if path.parent().is_none() {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        path.to_str(),
+        Some(
+            "/" | "/tmp"
+                | "/private/tmp"
+                | "/var"
+                | "/var/tmp"
+                | "/private/var/tmp"
+                | "/dev"
+                | "/dev/shm"
+                | "/etc"
+                | "/usr"
+                | "/home"
+                | "/Users"
+                | "/run"
+                | "/bin"
+                | "/sbin"
+                | "/lib"
+                | "/lib64"
+                | "/opt"
+                | "/proc"
+                | "/sys"
+                | "/root"
+        )
+    ) {
+        return true;
+    }
+    let env_tmp = std::env::temp_dir();
+    if path == env_tmp {
+        return true;
+    }
+    if let Ok(canon_tmp) = std::fs::canonicalize(&env_tmp)
+        && path == canon_tmp
+    {
+        return true;
+    }
+    if let Some(host_home) = std::env::var_os("HOME").map(PathBuf::from) {
+        if path == host_home {
+            return true;
+        }
+        if let Ok(canon_home) = std::fs::canonicalize(&host_home)
+            && path == canon_home
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates an explicit `isolated_home_dir` without creating or chmodding any path on disk.
+/// Returns `(abs_home, already_exists)`.
+fn validate_isolated_home_dir_before_mutation(
+    isolated_home: &Path,
+) -> Result<(PathBuf, bool), WritingHarnessError> {
+    let raw = isolated_home.to_string_lossy();
+    if raw.trim().is_empty()
+        || raw.bytes().any(|b| b.is_ascii_control())
+        || isolated_home
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(WritingHarnessError::Transport {
+            message: "ACP isolated_home_dir must be non-empty without `..` or control chars"
+                .to_string(),
+            retryable: false,
+        });
+    }
+
+    let abs_home = resolve_explicit_cwd(isolated_home)?;
+    if is_unsuitable_isolated_home_path(&abs_home) {
+        return Err(WritingHarnessError::Transport {
+            message: redact_error_message(&format!(
+                "ACP isolated_home_dir `{}` must not be a filesystem root, shared system directory, or host HOME",
+                abs_home.display()
+            )),
+            retryable: false,
+        });
+    }
+
+    let already_exists = match std::fs::symlink_metadata(&abs_home) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(WritingHarnessError::Transport {
+                    message: redact_error_message(&format!(
+                        "refusing to use symlinked ACP isolated_home_dir `{}`",
+                        abs_home.display()
+                    )),
+                    retryable: false,
+                });
+            }
+            if !meta.is_dir() {
+                return Err(WritingHarnessError::Transport {
+                    message: redact_error_message(&format!(
+                        "ACP isolated_home_dir `{}` exists and is not a directory",
+                        abs_home.display()
+                    )),
+                    retryable: false,
+                });
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                if meta.permissions().mode() & 0o1000 != 0 {
+                    return Err(WritingHarnessError::Transport {
+                        message: redact_error_message(&format!(
+                            "refusing to use sticky-bit shared directory `{}` as ACP isolated_home_dir",
+                            abs_home.display()
+                        )),
+                        retryable: false,
+                    });
+                }
+            }
+            let canon =
+                std::fs::canonicalize(&abs_home).map_err(|err| WritingHarnessError::Transport {
+                    message: redact_error_message(&format!(
+                        "failed canonicalizing ACP isolated_home_dir `{}`: {err}",
+                        abs_home.display()
+                    )),
+                    retryable: false,
+                })?;
+            if is_unsuitable_isolated_home_path(&canon) {
+                return Err(WritingHarnessError::Transport {
+                    message: redact_error_message(&format!(
+                        "ACP isolated_home_dir `{}` resolves to an unsuitable system directory",
+                        abs_home.display()
+                    )),
+                    retryable: false,
+                });
+            }
+            for child_name in ["config", "cache"] {
+                let child = abs_home.join(child_name);
+                match std::fs::symlink_metadata(&child) {
+                    Ok(child_meta) => {
+                        if child_meta.file_type().is_symlink() || !child_meta.is_dir() {
+                            return Err(WritingHarnessError::Transport {
+                                message: redact_error_message(&format!(
+                                    "ACP isolated subdirectory `{}` must be a real directory",
+                                    child.display()
+                                )),
+                                retryable: false,
+                            });
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(WritingHarnessError::Transport {
+                            message: redact_error_message(&format!(
+                                "failed inspecting ACP isolated subdirectory `{}`: {err}",
+                                child.display()
+                            )),
+                            retryable: false,
+                        });
+                    }
+                }
+            }
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(WritingHarnessError::Transport {
+                message: redact_error_message(&format!(
+                    "failed inspecting ACP isolated_home_dir `{}`: {err}",
+                    abs_home.display()
+                )),
+                retryable: false,
+            });
+        }
+    };
+
+    Ok((abs_home, already_exists))
+}
+
 enum StdoutEvent {
     Message(Value),
     Overflow,
@@ -628,6 +805,13 @@ pub(crate) fn run_acp_prompt_blocking(
         .checked_add(config.handshake_timeout)
         .map_or(total_deadline, |d| d.min(total_deadline));
 
+    if config.binary.trim().is_empty() {
+        return Err(WritingHarnessError::Transport {
+            message: "ACP binary must not be empty".to_string(),
+            retryable: false,
+        });
+    }
+
     // Always establish a fresh empty `0700` temporary sandbox directory. Never default to the
     // server's `current_dir()`.
     let sandbox = IsolatedSandboxDir::create()?;
@@ -644,101 +828,79 @@ pub(crate) fn run_acp_prompt_blocking(
                 retryable: false,
             })?;
 
+    if config.working_directory.is_some() {
+        let cwd_meta =
+            std::fs::metadata(&cwd_path).map_err(|err| WritingHarnessError::Transport {
+                message: redact_error_message(&format!(
+                    "ACP working_directory `{}` is unavailable: {err}",
+                    cwd_path.display()
+                )),
+                retryable: false,
+            })?;
+        if !cwd_meta.is_dir() {
+            return Err(WritingHarnessError::Transport {
+                message: redact_error_message(&format!(
+                    "ACP working_directory `{}` is not a directory",
+                    cwd_path.display()
+                )),
+                retryable: false,
+            });
+        }
+        if !config.inherit_user_home {
+            let canon_cwd =
+                std::fs::canonicalize(&cwd_path).map_err(|err| WritingHarnessError::Transport {
+                    message: redact_error_message(&format!(
+                        "failed canonicalizing ACP working_directory `{}`: {err}",
+                        cwd_path.display()
+                    )),
+                    retryable: false,
+                })?;
+            if cwd_path.parent().is_none() || canon_cwd.parent().is_none() {
+                return Err(WritingHarnessError::Transport {
+                    message: "refusing to grant ACP sandbox write access to filesystem root"
+                        .to_string(),
+                    retryable: false,
+                });
+            }
+        }
+    }
+
+    // Validate `isolated_home_dir` BEFORE preparing Landlock or mutating any permissions on disk.
+    let validated_isolated_home = if !config.inherit_user_home {
+        match config.isolated_home_dir.as_deref() {
+            Some(isolated_home) => Some(validate_isolated_home_dir_before_mutation(isolated_home)?),
+            None => None,
+        }
+    } else {
+        None
+    };
+
     if abort_flag.load(Ordering::SeqCst) {
         return Err(WritingHarnessError::Cancelled);
     }
 
-    let mut cmd = Command::new(&config.binary);
-    cmd.args(&config.args)
-        .env_clear()
-        .current_dir(&cwd_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    for allowed in SAFE_INHERITED_ENV_ALLOWLIST {
-        if let Some(val) = std::env::var_os(allowed) {
-            cmd.env(allowed, val);
-        }
-    }
-    let mut isolated_home_abs: Option<PathBuf> = None;
-    if config.inherit_user_home {
-        for allowed in OPT_IN_USER_HOME_ENV_ALLOWLIST {
-            if let Some(val) = std::env::var_os(allowed) {
-                cmd.env(allowed, val);
-            }
-        }
-        cmd.env("TMPDIR", &sandbox.tmp);
-    } else if let Some(ref isolated_home) = config.isolated_home_dir {
-        let raw = isolated_home.to_string_lossy();
-        if raw.trim().is_empty()
-            || raw.bytes().any(|b| b.is_ascii_control())
-            || isolated_home
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            return Err(WritingHarnessError::Transport {
-                message: "ACP isolated_home_dir must be non-empty without `..` or control chars"
-                    .to_string(),
-                retryable: false,
-            });
-        }
-        let abs_home = resolve_explicit_cwd(isolated_home)?;
-        let iso_config = abs_home.join("config");
-        let iso_cache = abs_home.join("cache");
-        for dir in [&abs_home, &iso_config, &iso_cache] {
-            crate::runtime::ensure_persistent_restricted_dir(dir).map_err(|err| {
-                WritingHarnessError::Transport {
-                    message: redact_error_message(&format!(
-                        "failed preparing ACP isolated directory `{}`: {err}",
-                        dir.display()
-                    )),
-                    retryable: false,
-                }
-            })?;
-        }
-        cmd.env("HOME", &abs_home);
-        cmd.env("XDG_CONFIG_HOME", &iso_config);
-        cmd.env("XDG_CACHE_HOME", &iso_cache);
-        cmd.env("TMPDIR", &sandbox.tmp);
-        isolated_home_abs = Some(abs_home);
-    } else {
-        cmd.env("HOME", &sandbox.home);
-        cmd.env("XDG_CONFIG_HOME", &sandbox.xdg_config);
-        cmd.env("XDG_CACHE_HOME", &sandbox.xdg_cache);
-        cmd.env("TMPDIR", &sandbox.tmp);
-    }
-    for extra_key in &config.extra_env_allowlist {
-        let trimmed = extra_key.trim();
-        if is_env_key_allowed(trimmed)
-            && let Some(val) = std::env::var_os(trimmed)
-        {
-            cmd.env(trimmed, val);
-        }
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        cmd.process_group(0);
-    }
-
-    // Apply kernel-enforced workspace-write confinement (Linux Landlock LSM) when not inheriting
-    // the host user's real `$HOME`, matching `runtime::chat_provider`.
+    // Validate Linux Landlock sandbox configuration BEFORE creating or chmodding any persistent
+    // `isolated_home_dir`, so invalid configs never mutate existing directory permissions.
     #[cfg(target_os = "linux")]
-    let prepared_landlock = if !config.inherit_user_home {
+    let mut prepared_landlock = if !config.inherit_user_home {
         let mut writable_dirs = vec![cwd_path.clone(), sandbox.tmp.clone()];
-        if let Some(ref abs_home) = isolated_home_abs {
-            writable_dirs.push(abs_home.clone());
-        } else {
-            writable_dirs.push(sandbox.home.clone());
-            writable_dirs.push(sandbox.xdg_config.clone());
-            writable_dirs.push(sandbox.xdg_cache.clone());
+        match validated_isolated_home.as_ref() {
+            Some((abs_home, true)) => {
+                writable_dirs.push(abs_home.clone());
+            }
+            Some((_, false)) => {
+                // Pre-validate `cwd_path` + `sandbox.tmp` before creating `abs_home` on disk;
+                // once `abs_home` is created below, rebuild the ruleset including `abs_home`.
+            }
+            None => {
+                writable_dirs.push(sandbox.home.clone());
+                writable_dirs.push(sandbox.xdg_config.clone());
+                writable_dirs.push(sandbox.xdg_cache.clone());
+            }
         }
         match dispatch_os_sandbox::prepare_linux_landlock_workspace_sandbox(&writable_dirs) {
             Ok(Some(prepared)) => {
                 let abi_version = prepared.abi_version();
-                prepared.apply_to_command(&mut cmd);
                 Some((prepared, abi_version))
             }
             Ok(None) => {
@@ -761,8 +923,93 @@ pub(crate) fn run_acp_prompt_blocking(
         None
     };
 
-    #[cfg(not(target_os = "linux"))]
-    let _ = &isolated_home_abs;
+    let mut cmd = Command::new(&config.binary);
+    cmd.args(&config.args)
+        .env_clear()
+        .current_dir(&cwd_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    for allowed in SAFE_INHERITED_ENV_ALLOWLIST {
+        if let Some(val) = std::env::var_os(allowed) {
+            cmd.env(allowed, val);
+        }
+    }
+    if config.inherit_user_home {
+        for allowed in OPT_IN_USER_HOME_ENV_ALLOWLIST {
+            if let Some(val) = std::env::var_os(allowed) {
+                cmd.env(allowed, val);
+            }
+        }
+        cmd.env("TMPDIR", &sandbox.tmp);
+    } else if let Some((abs_home, existed_before)) = validated_isolated_home {
+        let iso_config = abs_home.join("config");
+        let iso_cache = abs_home.join("cache");
+        for dir in [&abs_home, &iso_config, &iso_cache] {
+            crate::runtime::ensure_persistent_restricted_dir(dir).map_err(|err| {
+                WritingHarnessError::Transport {
+                    message: redact_error_message(&format!(
+                        "failed preparing ACP isolated directory `{}`: {err}",
+                        dir.display()
+                    )),
+                    retryable: false,
+                }
+            })?;
+        }
+        #[cfg(target_os = "linux")]
+        if !existed_before {
+            drop(prepared_landlock.take());
+            let writable_dirs = vec![cwd_path.clone(), sandbox.tmp.clone(), abs_home.clone()];
+            prepared_landlock =
+                match dispatch_os_sandbox::prepare_linux_landlock_workspace_sandbox(&writable_dirs)
+                {
+                    Ok(Some(prepared)) => {
+                        let abi_version = prepared.abi_version();
+                        Some((prepared, abi_version))
+                    }
+                    Ok(None) => None,
+                    Err(err) => {
+                        return Err(WritingHarnessError::Transport {
+                            message: redact_error_message(&format!(
+                                "failed preparing Linux Landlock workspace sandbox: {err}"
+                            )),
+                            retryable: false,
+                        });
+                    }
+                };
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = existed_before;
+        cmd.env("HOME", &abs_home);
+        cmd.env("XDG_CONFIG_HOME", &iso_config);
+        cmd.env("XDG_CACHE_HOME", &iso_cache);
+        cmd.env("TMPDIR", &sandbox.tmp);
+    } else {
+        cmd.env("HOME", &sandbox.home);
+        cmd.env("XDG_CONFIG_HOME", &sandbox.xdg_config);
+        cmd.env("XDG_CACHE_HOME", &sandbox.xdg_cache);
+        cmd.env("TMPDIR", &sandbox.tmp);
+    }
+    for extra_key in &config.extra_env_allowlist {
+        let trimmed = extra_key.trim();
+        if is_env_key_allowed(trimmed)
+            && let Some(val) = std::env::var_os(trimmed)
+        {
+            cmd.env(trimmed, val);
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+
+    #[cfg(target_os = "linux")]
+    if let Some((ref prepared, _)) = prepared_landlock {
+        prepared.apply_to_command(&mut cmd);
+    }
 
     let mut child = cmd.spawn().map_err(|err| {
         let retryable = !matches!(

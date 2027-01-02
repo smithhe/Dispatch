@@ -40,7 +40,6 @@ pub enum RateLimitClientKey {
 struct BucketState {
     tokens: u32,
     last_refill: Instant,
-    last_seen: Instant,
 }
 
 /// Bounded in-memory token-bucket rate limiter keyed by [`RateLimitClientKey`].
@@ -96,13 +95,15 @@ impl AuthRateLimiter {
         let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
 
         if !buckets.contains_key(&key) && buckets.len() >= self.max_tracked_clients {
-            self.prune_or_evict(&mut buckets, now);
+            self.prune_idle(&mut buckets, now);
+            if buckets.len() >= self.max_tracked_clients {
+                return Err(self.soonest_full_refill_secs(&buckets, now));
+            }
         }
 
         let entry = buckets.entry(key).or_insert(BucketState {
             tokens: self.burst,
             last_refill: now,
-            last_seen: now,
         });
 
         let elapsed = now.saturating_duration_since(entry.last_refill);
@@ -121,7 +122,6 @@ impl AuthRateLimiter {
                     .unwrap_or(now);
             }
         }
-        entry.last_seen = now;
 
         if entry.tokens > 0 {
             entry.tokens -= 1;
@@ -134,22 +134,47 @@ impl AuthRateLimiter {
         }
     }
 
-    fn prune_or_evict(&self, buckets: &mut HashMap<RateLimitClientKey, BucketState>, now: Instant) {
+    fn prune_idle(&self, buckets: &mut HashMap<RateLimitClientKey, BucketState>, now: Instant) {
         let interval_nanos = self.refill_interval.as_nanos();
         buckets.retain(|_, state| {
             let elapsed = now.saturating_duration_since(state.last_refill);
             let refilled = (elapsed.as_nanos() / interval_nanos).min(u128::from(self.burst)) as u32;
             state.tokens.saturating_add(refilled) < self.burst
         });
+    }
 
-        if buckets.len() >= self.max_tracked_clients
-            && let Some(oldest_key) = buckets
-                .iter()
-                .min_by_key(|(_, state)| state.last_seen)
-                .map(|(&k, _)| k)
-        {
-            buckets.remove(&oldest_key);
+    fn soonest_full_refill_secs(
+        &self,
+        buckets: &HashMap<RateLimitClientKey, BucketState>,
+        now: Instant,
+    ) -> u64 {
+        let interval_nanos = self.refill_interval.as_nanos();
+        let mut soonest = self.refill_interval.saturating_mul(self.burst);
+        for state in buckets.values() {
+            let elapsed = now.saturating_duration_since(state.last_refill);
+            let refilled = (elapsed.as_nanos() / interval_nanos).min(u128::from(self.burst)) as u32;
+            let current_tokens = state.tokens.saturating_add(refilled).min(self.burst);
+            let missing = self.burst.saturating_sub(current_tokens);
+            if missing == 0 {
+                return 1;
+            }
+            let advance = self.refill_interval.saturating_mul(refilled);
+            let logical_last_refill = state
+                .last_refill
+                .checked_add(advance)
+                .filter(|&next| next <= now)
+                .unwrap_or(now);
+            let since_tick = now.saturating_duration_since(logical_last_refill);
+            let wait_for_full = self
+                .refill_interval
+                .saturating_mul(missing)
+                .saturating_sub(since_tick);
+            if wait_for_full < soonest {
+                soonest = wait_for_full;
+            }
         }
+        let secs = soonest.as_secs() + u64::from(soonest.subsec_nanos() > 0);
+        secs.max(1)
     }
 
     #[cfg(test)]
@@ -249,29 +274,75 @@ mod tests {
     }
 
     #[test]
-    fn capacity_cap_prunes_refilled_and_evicts_oldest() {
+    fn capacity_cap_preserves_active_debt_buckets_and_fails_closed_for_unknown_clients() {
         let limiter = AuthRateLimiter::with_config(2, Duration::from_secs(1), 2);
         let t0 = Instant::now();
         let ip_1 = RateLimitClientKey::Ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)));
         let ip_2 = RateLimitClientKey::Ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2)));
         let ip_3 = RateLimitClientKey::Ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 3)));
+        let ip_4 = RateLimitClientKey::Ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 4)));
 
+        // Exhaust `ip_1` (0 tokens left) and incur active debt on `ip_2` (1 token left).
         assert_eq!(limiter.check_at(ip_1, t0), Ok(()));
+        assert_eq!(limiter.check_at(ip_1, t0), Ok(()));
+        assert_eq!(limiter.check_at(ip_1, t0), Err(1));
         assert_eq!(
             limiter.check_at(ip_2, t0 + Duration::from_millis(100)),
             Ok(())
         );
         assert_eq!(limiter.tracked_clients(), 2);
 
-        // Evicts oldest when full.
+        // At capacity with all tracked buckets holding active debt: unknown `ip_3` fails closed
+        // (`429`) instead of evicting `ip_1`'s active debt bucket.
         assert_eq!(
             limiter.check_at(ip_3, t0 + Duration::from_millis(200)),
-            Ok(())
+            Err(1)
         );
         assert_eq!(limiter.tracked_clients(), 2);
 
-        // Once fully refilled, stale entries are pruned cleanly.
-        assert_eq!(limiter.check_at(ip_1, t0 + Duration::from_secs(10)), Ok(()));
+        // `ip_1`'s debt bucket MUST still be enforced (not reset by `ip_3`'s pressure).
+        assert_eq!(
+            limiter.check_at(ip_1, t0 + Duration::from_millis(200)),
+            Err(1)
+        );
+        // `ip_2` is already tracked and can still consume its remaining token.
+        assert_eq!(
+            limiter.check_at(ip_2, t0 + Duration::from_millis(200)),
+            Ok(())
+        );
+        assert_eq!(
+            limiter.check_at(ip_2, t0 + Duration::from_millis(200)),
+            Err(1)
+        );
+
+        // Keep `ip_1` in debt at t0+1.1s while `ip_2` goes idle and fully refills by t0+2.2s.
+        assert_eq!(
+            limiter.check_at(ip_1, t0 + Duration::from_millis(1100)),
+            Ok(())
+        );
+        assert_eq!(
+            limiter.check_at(ip_1, t0 + Duration::from_millis(1100)),
+            Err(1)
+        );
+
+        // At t0+2.2s, `ip_2` has fully refilled (idle) while `ip_1` still has debt (1/2 tokens).
+        // `ip_3` prunes ONLY idle `ip_2` and succeeds, while `ip_1`'s debt bucket survives.
+        assert_eq!(
+            limiter.check_at(ip_3, t0 + Duration::from_millis(2200)),
+            Ok(())
+        );
+        assert_eq!(limiter.tracked_clients(), 2);
+        assert_eq!(
+            limiter.check_at(ip_1, t0 + Duration::from_millis(2200)),
+            Ok(())
+        );
+        assert_eq!(
+            limiter.check_at(ip_1, t0 + Duration::from_millis(2200)),
+            Err(1)
+        );
+
+        // Once all tracked entries refill completely, idle entries are pruned cleanly.
+        assert_eq!(limiter.check_at(ip_4, t0 + Duration::from_secs(10)), Ok(()));
         assert_eq!(limiter.tracked_clients(), 1);
     }
 

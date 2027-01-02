@@ -271,15 +271,18 @@ pub async fn start_e2e_server(cfg: E2eServerConfig) -> anyhow::Result<E2eServerH
 
     let mut app_shutdown = shutdown_rx.clone();
     let app_task = tokio::spawn(async move {
-        let _ = axum::serve(app_listener, proxy_router)
-            .with_graceful_shutdown(async move {
-                while !*app_shutdown.borrow() {
-                    if app_shutdown.changed().await.is_err() {
-                        break;
-                    }
+        let _ = axum::serve(
+            app_listener,
+            proxy_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            while !*app_shutdown.borrow() {
+                if app_shutdown.changed().await.is_err() {
+                    break;
                 }
-            })
-            .await;
+            }
+        })
+        .await;
     });
 
     // 5. Start private control plane on its own ephemeral listener.
