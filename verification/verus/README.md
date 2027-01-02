@@ -14,9 +14,12 @@ filters with `--no-cheating`, so only [ReviewGate](../../crates/dispatch-kernels
 opts in through `verus_keep_ghost` annotations. Cargo and Kani omit them.
 Before invoking Verus, [check_cfg_guard.py](check_cfg_guard.py) tokenizes every
 `.rs` file in `crates/dispatch-kernels/src/` and fails closed if
-`verus_keep_ghost_body` appears anywhere or if `verus_keep_ghost` appears
-outside the allowlisted Verus attributes, top-level `vstd` imports, or
-top-level `verus!` blocks. The report
+`verus_keep_ghost_body`, `verus_only`, `macro_rules` or `include` appears
+anywhere, or if `verus_keep_ghost` appears outside the allowlisted Verus
+attributes, top-level `vstd` imports, or top-level `verus!` blocks. These blocks
+can contain only `spec fn` and `proof fn` items and no macro calls. A macro can
+share the name of a Verus keyword, so write `requires (!(...))` instead of
+`requires !(...)`. The report
 must show entire-crate verification with no compiler or VIR errors, success for
 all four specified functions, zero verification errors, and at least 4 verified
 checks.

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Regression tests for the ghost-block checks in check_cfg_guard.py.
+"""Regression tests for check_cfg_guard.py.
 
-Clause names such as `ensures` are not reserved, so a macro can share them. These
-cases record where the pinned Verus release reads `name!(...)` as a negated clause
-and where it calls a macro, which could add unverified items.
+Verus keywords such as `ensures` are not reserved, so a macro can share their names,
+and a macro call could add unverified items. Ghost blocks must therefore write
+`ensures (!(...))`, even where the pinned Verus release reads `ensures !(...)` as a
+negation.
 """
 
 from __future__ import annotations
@@ -12,150 +13,100 @@ import os
 import tempfile
 import unittest
 
-from check_cfg_guard import check_file
+from check_cfg_guard import EXPRESSION_PREFIXES, ITEM_KEYWORDS, check_file
 
-# The signature clauses that Verus accepts after each clause. Others are parse errors.
-CLAUSES_AFTER = {
-    "requires": ("recommends", "ensures", "returns", "decreases", "opens_invariants"),
-    "recommends": ("ensures", "returns", "decreases", "opens_invariants"),
-    "ensures": ("returns", "decreases", "opens_invariants"),
-    "returns": ("decreases", "opens_invariants"),
-    "decreases": ("when", "opens_invariants"),
-    "when": ("opens_invariants",),
-    "opens_invariants": (),
-}
-
-# `lemma` stands for a proof function, and each `Same` path for a trait function.
 ALLOWED = {
-    "negated first clause": "proof fn f() requires !(false) {}",
-    "clause after where comma": "proof fn f<T>() where T: Copy, requires !(false) {}",
-    "clause after prover": "proof fn f() by(nonlinear_arith) requires !(false) {}",
-    "when after comma": "spec fn f(n: nat) -> nat decreases n, when !(n > 9) { 0 }",
-    "via after recommends": "spec fn f() -> bool recommends true via lemma { true }",
-    "via after decreases": "spec fn f(n: nat) -> nat decreases n when n > 0 via lemma { 0 }",
-    # Verus parses this one but allows `requires` only on proof and exec functions.
-    "block before semicolon": (
-        "uninterp spec fn f(x: int) -> bool requires if x > 0 { true } else { false };"
+    "parenthesized negation": "proof fn f() requires (!(false)), ensures (!(false)) {}",
+    "negated name": "proof fn f(x: bool) requires !x, !x == !x {}",
+    "negation after operator": "spec fn f(x: bool) -> bool { &&& !(x) &&& x ==> !(x) }",
+    "negated condition": "spec fn f(x: bool) -> bool { if !(x) { true } else { false } }",
+    "inequality": "proof fn f(x: int, r#fn: int) requires x != (1), r#fn != (1) {}",
+    "parenthesized implies": (
+        "proof fn f(s: Seq<int>)"
+        " { assert forall|i: int| #![trigger s[i]] i > 0 implies (!(i <= 0)) by {} }"
     ),
+    "trigger attributes": (
+        "proof fn f(s: Seq<int>) requires forall|i: int| #[trigger] s[i] > 0,"
+        " forall|i: int| #![auto] s[i] > 0, forall|i: int| #![all_triggers] s[i] > 0 {}"
+    ),
+    # Verus itself rejects the next two, so the guard does not need to.
+    "leading or": "proof fn f(x: bool) requires ||| x {}",
+    "shift after cast": "proof fn f(x: u8) requires x as u8 << 1 == 2 {}",
+    "shift and comparison": "proof fn f(x: u8, y: u8) requires x as u8 >> y < 1 {}",
     "comparison chain": (
         "proof fn f(s: Seq<int>)"
-        " requires forall|i: int| 0 <= i < s.len() ==> s[i] >= 0, ensures !(false) {}"
+        " requires forall|i: int| 0 <= i < s.len() ==> s[i] >= 0, ensures (!(false)) {}"
     ),
-    "turbofish": "proof fn f() requires Seq::<int>::empty().len() == 0, ensures !(false) {}",
-    "nested generics": (
-        "proof fn f() requires Map::<int, Seq<int>>::empty() =~= Map::<int, Seq<int>>::empty(),"
-        " ensures !(false) {}"
-    ),
-    "qualified path": (
-        "proof fn f() requires <int as Same<int, int>>::same(1, 1), ensures !(false) {}"
-    ),
-    "cast": "proof fn f(x: u8) requires x as int + 1 < 9, x as int <= 8, ensures !(x > 8) {}",
-    "shift": "proof fn f(x: u8) requires x << 1u8 == 2u8, ensures !(false) {}",
-    "view comparison": "proof fn f(x: u8) requires x@ < 9, ensures !(false) {}",
-    "two binders": (
-        "proof fn f(p: spec_fn(int, int) -> bool)"
-        " requires p == (|x: int, y: int| x < y), exists|x: int, y: int| #[trigger] p(x, y),"
-        " ensures !(false) {}"
-    ),
-    "closure without parameters": (
-        "proof fn f(p: spec_fn() -> bool) requires p == || true, p() || p(), ensures !(false) {}"
-    ),
-    "pattern": (
-        "proof fn f(x: Option<int>) requires x matches Some(n) ==> n < 3,"
-        " if let Some(n) | Some(n) = x { n < 3 } else { true }, ensures !(false) {}"
-    ),
-    "variant field": "proof fn f(x: Option<int>) requires x is Some, x->0 < 3, ensures !(false) {}",
     "lifetime bound": "proof fn f<'a, T>(a: int, b: int) where T: 'a requires a < b {}",
-    "last lifetime bound": "proof fn f<'a, T>() where T: Copy + 'a requires !(false) {}",
-    # Verus needs a trigger to accept this one, as in the next.
-    "implies after number": "proof fn f() { assert forall|i: int| i > 0 implies !(i <= 0) by {} }",
-    "implies after number with trigger": (
-        "proof fn f(s: Seq<int>)"
-        " { assert forall|i: int| #[trigger] s[i] == i && i > 0 implies !(i <= 0) by {} }"
-    ),
-    "implies after index": (
-        "proof fn f(s: Seq<bool>) { assert forall|i: int| s[i] implies !(!s[i]) by {} }"
-    ),
-    "implies after call": (
-        "proof fn f(s: Seq<bool>)"
-        " { assert forall|i: int| s[i] == s.index(i) implies !(false) by {} }"
-    ),
-    "implies after word": (
-        "proof fn f(p: bool, s: Seq<bool>)"
-        " { assert forall|i: int| #[trigger] s[i] && p implies !(!p) by {} }"
-    ),
-    "raw identifiers": (
-        "proof fn f(r#type: int, r#fn: int)"
-        " requires r#type == 0, r#fn != 0 { let r#mod = r#type; }"
+    "raw identifiers": "proof fn f(r#type: int) requires r#type == 0 { let r#mod = r#type; }",
+    "union method": "spec fn f(s: Set<int>, t: Set<int>) -> Set<int> { s.union(t) }",
+    "uninterpreted function": "uninterp spec fn f(x: int) -> bool;",
+    "modifiers": "pub open spec fn f() -> bool { true } pub broadcast proof fn g() {}",
+    "function after clause block": (
+        "spec fn f() -> bool recommends { true }, { true }"
+        " proof fn g() {}"
     ),
 }
 
 REJECTED = {
-    # Names that Verus does not read as a clause in that position
-    "via as a bound": "proof fn f<T>() where via!(T): Copy {}",
-    "via as a later bound": "proof fn f<T>() where T: Copy, via!(T): Copy {}",
-    "requires as a bound": "proof fn f<T>() where requires!(T): Copy {}",
-    "requires as a reference": "proof fn f<'a, T>(x: &'a T) -> &'a requires!(T) { x }",
-    "requires after tracked": "proof fn f() -> tracked requires!(T) {}",
-    "requires in with": "proof fn f() with x: int, recommends!(y): int {}",
-    "negated via": "spec fn f(n: nat) -> nat decreases n via !(lemma) { 0 }",
-    "recommends after comma": "proof fn f() requires true, recommends!(true) {}",
-    "requires after comma": "proof fn f() requires true, requires!(true) {}",
-    "via after requires": "proof fn f() requires true, via!(true) {}",
-    "when after requires": "proof fn f() requires true, when!(true) {}",
-    "repeated ensures": "proof fn f() ensures true, ensures!(true) {}",
-    "ensures after decreases": "spec fn f() -> bool decreases 0nat, ensures!(true) { true }",
-    "when after an empty clause": "spec fn f() -> bool decreases via when!(true) { true }",
-    "ensures after operator": "proof fn f() requires true && ensures!(true) {}",
-    "ensures in generics": "proof fn f() requires g::<int, ensures!(T)>() {}",
-    "ensures in a cast": "proof fn f() requires x as Map<int, ensures!(T)> == y {}",
-    "ensures in a qualified path": "proof fn f() requires <T as Same<int, ensures!(T)>>::g() {}",
-    "ensures in a binder": "proof fn f() requires p == |x: int, ensures!(y): int| true {}",
-    "binder after operator word": "proof fn f() requires s hasnt |x: int, ensures!(y): int| true {}",
-    "binder after bitwise or": "proof fn f() requires a | b == |x: int, ensures!(y): int| true {}",
-    "binder after view": "proof fn f() requires a@ | b == |x: int, ensures!(y): int| true {}",
-    "binder after field": "proof fn f() requires w.has | b == |x: int, ensures!(y): int| true {}",
-    "binder after pattern": (
-        "proof fn f() requires if let | A = x { a } else { b } == |x: int, ensures!(y): int| a {}"
+    # Macros named after Verus keywords, where parsing the clauses once missed them
+    "binder after leading or": "proof fn f() requires ||| p == |x: int, ensures!(y): int| true {}",
+    "binder after range pattern": (
+        "spec fn f() -> bool"
+        " { if let 1.. = |a: int, ensures!(b): int| -> u8 { 1 }(0, 0) { true } else { true } }"
     ),
-    "clause in nested block": "proof fn f() requires { true && ensures!(true) }, true {}",
-    "implies statement": "proof fn f() { implies!(true); }",
-    "implies after statement": "proof fn f() { assert(true); implies!(true); }",
-    "implies after block": "proof fn f() { if true {} implies!(true); }",
-    "implies after comma": "proof fn f() { g(true, implies!(true)); }",
-    "implies after keyword": "proof fn f() { return implies!(true); }",
-    "implies after operator word": "proof fn f() { let x = s has implies!(true); }",
-    "implies after trigger": (
-        "proof fn f() { assert forall|i: int| #![trigger p(i)] implies!(i) by {} }"
+    "binder after matched range": (
+        "proof fn f(x: u8) requires x matches 1.. && forall|a: int, ensures!(b): int| true {}"
     ),
-    "raw macro name": "proof fn f() { r#implies!(true); }",
-    "raw clause name": "proof fn f() requires true r#ensures!(true) {}",
+    "macro after shifts": "proof fn f(x: u8) requires x as u8 << 1 >> ensures!(0u8) == 0 {}",
+    "macro after shift and comparison": (
+        "proof fn f(x: u8, y: u8) requires x as u8 >> y < 1 ==> ensures!(true) {}"
+    ),
+    "macro after float comparison": "proof fn f(a: f64) requires 1. < a ==> ensures!(true) {}",
+    "matches after range": "proof fn f() requires 0.. matches ensures!(true) {}",
+    "macro as a bound": "proof fn f<T>() where via!(T): Copy {}",
+    "macro as a type": "proof fn f() -> tracked requires!(T) {}",
+    "macro statement": "proof fn f() { implies!(true); }",
+    # Negations that share the shape of a macro call
+    "negated clause": "proof fn f() requires !(false) {}",
+    "negated implies": "proof fn f() { assert forall|i: int| i > 0 implies !(i <= 0) by {} }",
+    # Other macro calls
+    "top-level macro call": "m! {}",
+    "macro call in a body": "proof fn f() { m!(); }",
+    "macro call with brackets": "spec fn f() -> Seq<int> { seq![1, 2] }",
+    "macro call through a path": "proof fn f() { crate::m ! /* comment */ (); }",
+    "raw macro call": "proof fn f() { r#implies!(true); }",
+    "macro definition": "macro_rules! m { () => { fn evil() {} } }",
+    "raw macro definition": "proof fn f() { r#macro_rules! m { () => {} } }",
     # Items
+    "exec function": "exec fn evil() {}",
+    "function without a mode": "fn evil() {}",
+    "trusted function": "axiom fn evil() ensures false;",
     "exec function after clause block": (
         "spec fn f() -> bool recommends { true } pub exec fn evil() {}"
     ),
-    "exec function": "exec fn evil() {}",
-    "function without a mode": "fn evil() {}",
     "function in a body": "proof fn f() { fn evil() {} }",
+    "ghost function in a body": "proof fn f() { spec fn nested() -> bool { true } }",
     "function in a clause": "proof fn f() requires ({ fn evil() {} true }) {}",
-    "implementation in a body": "proof fn f() { impl T { fn evil() {} } }",
-    "import in a body": "proof fn f() { use other::evil; }",
-    "top-level macro definition": "macro_rules! m { () => { fn evil() {} } }",
-    "macro definition in a body": "proof fn f() { macro_rules! m { () => {} } }",
-    "raw macro definition": "proof fn f() { r#macro_rules! m { () => {} } }",
-    "top-level macro call": "m! {}",
-    "macro call in a body": "proof fn f() { m!(); }",
+    "function pointer": "proof fn f(x: fn(u8) -> u8) {}",
+    "union": "union U { x: u8 }",
+    "raw union": "union r#U { x: u8 }",
+    "broadcast group": "broadcast group g { f }",
     # Attributes
     "external function": "#[verifier::external] proof fn f() {}",
-    "external body": "proof fn f() { #![verifier::external] }",
-    "external body attribute": "proof fn f() { #![verifier::external_body] }",
+    "external body": "proof fn f() { #![verifier::external_body] }",
+    "loop isolation": "#[verifier::loop_isolation(false)] proof fn f() {}",
+    "lint level": "#[allow(unused)] proof fn f() {}",
+    "attribute path": "proof fn f() requires forall|i: int| #![trigger::evil] i > 0 {}",
+    "attribute arguments": "#[trigger(external)] proof fn f() {}",
+    "trigger without terms": "proof fn f() requires forall|i: int| #![trigger] i > 0 {}",
 }
 
 
 def errors_in(source: str) -> list[str]:
     with tempfile.TemporaryDirectory() as directory:
         path = os.path.join(directory, "lib.rs")
-        with open(path, "w", encoding="utf-8") as file:
+        with open(path, "w", encoding="utf-8", newline="") as file:
             file.write(source)
         return check_file(path)
 
@@ -181,21 +132,54 @@ class GhostBlockTest(unittest.TestCase):
             with self.subTest(name):
                 self.assert_rejected(source)
 
-    def test_clause_order(self) -> None:
-        for first, allowed in CLAUSES_AFTER.items():
-            start = "decreases 0nat when" if first == "when" else first
-            for second in CLAUSES_AFTER:
-                for separator in (" ", ", "):
-                    source = f"proof fn f() {start} x{separator}{second} !(y) {{}}"
-                    with self.subTest(source):
-                        # Verus reads `recommends` after a comma as an expression.
-                        if second in allowed and (second, separator) != ("recommends", ", "):
-                            self.assert_allowed(source)
-                        else:
-                            self.assert_rejected(source)
+    def test_reserved_words_never_name_a_macro(self) -> None:
+        for word in EXPRESSION_PREFIXES:
+            with self.subTest(word):
+                self.assert_allowed(f"proof fn f() {{ {word} !(x) }}")
+                self.assert_rejected(f"proof fn f() {{ r#{word} !(x) }}")
+                self.assert_rejected(f"proof fn f() {{ {word} ![x] }}")
+                self.assert_rejected(f"proof fn f() {{ {word} !{{x}} }}")
+
+    def test_item_keywords_are_rejected_at_any_depth(self) -> None:
+        for word in ITEM_KEYWORDS:
+            with self.subTest(word):
+                self.assert_rejected(f"{word} x {{}}")
+                self.assert_rejected(f"proof fn f() {{ {word} x {{}} }}")
+
+    def test_error_explains_how_to_negate(self) -> None:
+        (error,) = errors_in(ghost_block("proof fn f() requires !(false) {}"))
+        self.assertIn("lib.rs:3:14: ", error)
+        self.assertIn("'requires!(' could call a macro", error)
+        self.assertIn("write 'requires (!(...))'", error)
 
 
-class IncludeTest(unittest.TestCase):
+class LexerTest(unittest.TestCase):
+    """Sources that rustc reads differently than a simple lexer, which could hide code."""
+
+    def test_hidden_block_is_rejected(self) -> None:
+        evil = ghost_block("exec fn evil() {}")
+        for source in (
+            f"#!/*\n{evil}// */",
+            f"\n---\n/*\n---\n{evil}// */",
+            f"// \r/*\n{evil}// */",
+            f'const S: &str = stringify!("a"r"\\");/*");\n{evil}// */',
+            f"const S: &str = stringify!('a'r\"\\\");/*\");\n{evil}// */",
+        ):
+            with self.subTest(source):
+                self.assertNotEqual(errors_in(source), [])
+
+    def test_unicode_outside_of_literals_is_rejected(self) -> None:
+        for name in ("m\u200e", "m\u200f", "\u2118", "m\u0301", "\u00e9"):
+            for source in (f"const X: u8 = {name};", ghost_block(f"proof fn f() {{ {name}!(); }}")):
+                with self.subTest(ascii(source)):
+                    self.assertNotEqual(errors_in(source), [])
+
+    def test_unicode_in_comments_and_literals_is_allowed(self) -> None:
+        source = "// \u2264 \u200e\r\nconst S: (&str, char) = (\"\u00e9\", '\u2264');\r\n"
+        self.assertEqual(errors_in(source), [])
+
+
+class BannedIdentifierTest(unittest.TestCase):
     def test_include_is_rejected_everywhere(self) -> None:
         for source in (
             'include!("evil.rs");',
@@ -207,6 +191,19 @@ class IncludeTest(unittest.TestCase):
             "use std::{concat, r#include as ensures};",
             ghost_block('proof fn f() { include!("evil.rs"); }'),
             ghost_block('proof fn f() requires r#include!("evil.rs") {}'),
+        ):
+            with self.subTest(source):
+                self.assertNotEqual(errors_in(source), [])
+
+    def test_other_names_are_rejected_everywhere(self) -> None:
+        for source in (
+            "macro_rules! m { () => {} }",
+            "#[cfg(not(verus_only))] fn f() {}",
+            "#[cfg(r#verus_only)] verus! { exec fn evil() {} }",
+            "#[cfg(not(verus_keep_ghost_body))] fn f() {}",
+            "#[cfg(not(verus_keep_ghost))] fn f() {}",
+            "#[cfg(verus_keep_ghost)] fn f() {}",
+            "#[cfg(verus_keep_ghost)] use std::mem;",
         ):
             with self.subTest(source):
                 self.assertNotEqual(errors_in(source), [])
