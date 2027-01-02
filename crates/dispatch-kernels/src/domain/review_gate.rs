@@ -1,6 +1,10 @@
 //! Pure, allocation-free SHA- and generation-bound pull-request review gate decision kernels.
 
+#[cfg(verus_keep_ghost)]
+use vstd::{prelude::*, std_specs::cmp::PartialEqSpec};
+
 /// Consolidated pull-request review verdicts.
+#[cfg_attr(verus_keep_ghost, verus_verify, derive(StructuralEq))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ReviewVerdict {
     Approve,
@@ -47,6 +51,7 @@ pub const fn validate_review_policy(
 }
 
 /// Outcome of advancing a PR's head SHA.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdvanceHeadOutcome {
     Unchanged { head_generation: i64 },
@@ -54,6 +59,7 @@ pub enum AdvanceHeadOutcome {
 }
 
 /// Failure modes for [`advance_head_kernel`].
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdvanceHeadError {
     HeadGenerationOverflow,
@@ -63,6 +69,17 @@ pub enum AdvanceHeadError {
 ///
 /// No-op when `new_head_sha == current_head_sha`; otherwise increments `current_generation`
 /// using checked arithmetic (failing closed on `i64::MAX` overflow).
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires S::obeys_eq_spec(),
+    ensures match result {
+        Ok(AdvanceHeadOutcome::Unchanged { head_generation }) =>
+            current_head_sha.eq_spec(new_head_sha) && head_generation == current_generation,
+        Ok(AdvanceHeadOutcome::Advanced { next_generation }) =>
+            !current_head_sha.eq_spec(new_head_sha) && next_generation == current_generation + 1,
+        Err(AdvanceHeadError::HeadGenerationOverflow) =>
+            !current_head_sha.eq_spec(new_head_sha) && current_generation == i64::MAX,
+    },
+))]
 pub fn advance_head_kernel<S: PartialEq>(
     current_head_sha: &S,
     current_generation: i64,
@@ -80,6 +97,7 @@ pub fn advance_head_kernel<S: PartialEq>(
 }
 
 /// Pure `Copy` review record view evaluated by the review gate decision kernels.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReviewEntry<R, S> {
     pub reviewer: R,
@@ -159,7 +177,19 @@ pub const fn dismiss_review_flag(dismissed: &mut bool) -> bool {
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn targeted_head<R, S: PartialEq>(history: &[S], entry: &ReviewEntry<R, S>) -> bool {
+    &&& 0 <= entry.head_generation < history.len()
+    &&& history[entry.head_generation as int].eq_spec(&entry.commit_sha)
+}
+}
+
 /// Returns `true` iff `entry` targeted the active PR head SHA recorded at `entry.head_generation`.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires S::obeys_eq_spec(),
+    ensures result == targeted_head(head_history, entry),
+))]
 pub fn targeted_active_head_kernel<R, S: PartialEq>(
     head_history: &[S],
     entry: &ReviewEntry<R, S>,
@@ -175,6 +205,7 @@ pub fn targeted_active_head_kernel<R, S: PartialEq>(
 }
 
 /// Effective decisive standing of a single reviewer for a PR review gate.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewerStanding {
     None,
@@ -183,6 +214,86 @@ pub enum ReviewerStanding {
     ChangesRequested,
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn dismissal<R: PartialEq, S>(r: &ReviewEntry<R, S>, reviewer: &R) -> bool {
+    r.reviewer.eq_spec(reviewer) && r.dismissed
+}
+
+pub open spec fn objection<R: PartialEq, S>(r: &ReviewEntry<R, S>, reviewer: &R) -> bool {
+    r.reviewer.eq_spec(reviewer) && !r.dismissed && r.verdict == ReviewVerdict::RequestChanges
+}
+
+// One approval must satisfy every objection and dismissal, including those
+// outside the prefix scanned so far. The input need not be sorted.
+pub open spec fn qualifies<R: PartialEq, S: PartialEq>(
+    r: &ReviewEntry<R, S>, reviewer: &R, reviews: &[ReviewEntry<R, S>], history: &[S],
+) -> bool {
+    &&& r.reviewer.eq_spec(reviewer) && !r.dismissed && r.verdict == ReviewVerdict::Approve
+    &&& forall|k: int| #![trigger reviews[k]]
+        0 <= k < reviews.len() && dismissal(&reviews[k], reviewer)
+            ==> r.submitted_seq > reviews[k].submitted_seq
+    &&& forall|k: int| #![trigger reviews[k]]
+        0 <= k < reviews.len() && objection(&reviews[k], reviewer)
+            ==> targeted_head(history, r) && r.head_generation >= reviews[k].head_generation
+                && r.submitted_seq > reviews[k].submitted_seq
+}
+
+pub open spec fn has_approval<R: PartialEq, S: PartialEq>(
+    head: &S, generation: i64, history: &[S], reviews: &[ReviewEntry<R, S>],
+    reviewer: &R, end: usize, active: bool,
+) -> bool {
+    exists|j: int| #![trigger reviews[j]] 0 <= j < end && {
+        let r = &reviews[j];
+        &&& qualifies(r, reviewer, reviews, history)
+        &&& active == (targeted_head(history, r) && r.head_generation == generation
+            && r.commit_sha.eq_spec(head))
+    }
+}
+
+// When no active approval qualifies, the public kernel returns the latest
+// qualifying stale approval, breaking equal-sequence ties by slice position.
+pub open spec fn latest_approval<R: PartialEq, S: PartialEq>(
+    history: &[S], reviews: &[ReviewEntry<R, S>], reviewer: &R, end: usize, idx: usize,
+) -> bool {
+    &&& idx < end
+    &&& qualifies(&reviews[idx as int], reviewer, reviews, history)
+    &&& forall|j: int| #![trigger reviews[j]]
+        0 <= j < end && qualifies(&reviews[j], reviewer, reviews, history) ==> {
+            let best = reviews[idx as int].submitted_seq;
+            reviews[j].submitted_seq < best || (reviews[j].submitted_seq == best && j <= idx)
+        }
+}
+
+pub open spec fn standing_matches<R: PartialEq, S: PartialEq>(
+    author: &R, head: &S, generation: i64, history: &[S],
+    reviews: &[ReviewEntry<R, S>], reviewer: &R, track_index: bool, result: ReviewerStanding,
+) -> bool {
+    if reviewer.eq_spec(author) {
+        result is None
+    } else if has_approval(head, generation, history, reviews, reviewer, reviews.len(), true) {
+        result is ApprovedOnHead
+    } else if has_approval(head, generation, history, reviews, reviewer, reviews.len(), false) {
+        match result {
+            ReviewerStanding::StaleApproval { latest_review_index } => track_index ==>
+                latest_approval(history, reviews, reviewer, reviews.len(), latest_review_index),
+            _ => false,
+        }
+    } else if exists|j: int| #![trigger reviews[j]]
+        0 <= j < reviews.len() && objection(&reviews[j], reviewer) {
+        result is ChangesRequested
+    } else {
+        result is None
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::loop_isolation(false))]
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires R::obeys_eq_spec(), S::obeys_eq_spec(),
+    ensures standing_matches(author, head_sha, head_generation, head_history, reviews,
+        reviewer, TRACK_INDEX, result),
+))]
 fn reviewer_standing_core<const TRACK_INDEX: bool, R: PartialEq, S: PartialEq>(
     author: &R,
     head_sha: &S,
@@ -202,6 +313,29 @@ fn reviewer_standing_core<const TRACK_INDEX: bool, R: PartialEq, S: PartialEq>(
     let mut max_rc_seq: i64 = 0;
 
     let mut i = 0;
+    // Each maximum bounds the entire prefix and is attained by an actual
+    // review. The two objection maxima can come from different reviews.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= reviews.len(),
+            forall|j: int| #![trigger reviews[j]]
+                0 <= j < i && dismissal(&reviews[j], reviewer)
+                    ==> has_dismissed && reviews[j].submitted_seq <= max_dismissed_seq,
+            has_dismissed ==> exists|j: int| #![trigger reviews[j]]
+                0 <= j < i && dismissal(&reviews[j], reviewer)
+                    && reviews[j].submitted_seq == max_dismissed_seq,
+            forall|j: int| #![trigger reviews[j]]
+                0 <= j < i && objection(&reviews[j], reviewer)
+                    ==> has_rc && reviews[j].head_generation <= max_rc_gen
+                        && reviews[j].submitted_seq <= max_rc_seq,
+            has_rc ==> exists|j: int| #![trigger reviews[j]]
+                0 <= j < i && objection(&reviews[j], reviewer)
+                    && reviews[j].head_generation == max_rc_gen,
+            has_rc ==> exists|j: int| #![trigger reviews[j]]
+                0 <= j < i && objection(&reviews[j], reviewer)
+                    && reviews[j].submitted_seq == max_rc_seq,
+        decreases reviews.len() - i,
+    ))]
     while i < reviews.len() {
         let r = &reviews[i];
         if &r.reviewer == reviewer {
@@ -233,6 +367,23 @@ fn reviewer_standing_core<const TRACK_INDEX: bool, R: PartialEq, S: PartialEq>(
     let mut best_clearing_stale_seq: i64 = 0;
 
     let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= reviews.len(),
+            (if has_rc { has_clearing_active_approve } else { has_active_approve }) ==
+                has_approval(head_sha, head_generation, head_history, reviews, reviewer, i, true),
+            (if has_rc { has_clearing_stale } else { has_any_stale }) ==
+                has_approval(head_sha, head_generation, head_history, reviews, reviewer, i, false),
+            TRACK_INDEX ==> {
+                let active = if has_rc { has_clearing_active_approve } else { has_active_approve };
+                let stale = if has_rc { has_clearing_stale } else { has_any_stale };
+                let idx = if has_rc { best_clearing_stale_idx } else { best_any_stale_idx };
+                let seq = if has_rc { best_clearing_stale_seq } else { best_any_stale_seq };
+                !active && stale ==> latest_approval(head_history, reviews, reviewer, i, idx)
+                    && reviews[idx as int].submitted_seq == seq
+            },
+        decreases reviews.len() - i,
+    ))]
     while i < reviews.len() {
         let r = &reviews[i];
         if &r.reviewer == reviewer
@@ -303,6 +454,11 @@ fn reviewer_standing_core<const TRACK_INDEX: bool, R: PartialEq, S: PartialEq>(
 ///   (This is algebraically identical to quantifying over every non-dismissed `RequestChanges`.)
 /// - Subsequent head advances demote a cleared approval to `StaleApproval` without resurrecting
 ///   already-cleared `RequestChanges` objections.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires R::obeys_eq_spec(), S::obeys_eq_spec(),
+    ensures standing_matches(author, head_sha, head_generation, head_history, reviews,
+        reviewer, true, result),
+))]
 pub fn reviewer_standing_kernel<R: PartialEq, S: PartialEq>(
     author: &R,
     head_sha: &S,

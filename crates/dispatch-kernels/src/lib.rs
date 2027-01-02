@@ -6,6 +6,7 @@
 //! `dispatch-server`.
 
 #![cfg_attr(not(any(test, kani)), no_std)]
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
 pub mod domain;
 pub mod runtime;
