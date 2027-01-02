@@ -551,11 +551,12 @@ pub async fn ws_host_tunnel(
         last_seen_at: Utc::now(),
     };
 
+    let shutdown = state.shutdown_tx.subscribe();
     Ok(ws
         .max_message_size(MAX_TUNNEL_MESSAGE_BYTES)
         .max_frame_size(MAX_TUNNEL_MESSAGE_BYTES)
         .on_upgrade(move |socket| {
-            run_host_tunnel_connection(state, org_id, host_id, initial_meta, socket)
+            run_host_tunnel_connection(state, org_id, host_id, initial_meta, socket, shutdown)
         }))
 }
 
@@ -565,6 +566,7 @@ async fn run_host_tunnel_connection(
     host_id: HostId,
     initial_meta: LiveHostMetadata,
     socket: WebSocket,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     let registered = state
         .hosts
@@ -581,10 +583,14 @@ async fn run_host_tunnel_connection(
     // Close the WS-upgrade vs host-revocation TOCTOU window: re-verify `status == 'active'`
     // immediately after registering so a concurrent `DELETE /api/v1/hosts/{id}` can never leave
     // a newly upgraded socket registered.
-    let still_active = matches!(
-        state.owner.backend().get_linked_host(&org_id, &host_id).await,
-        Ok(Some(rec)) if rec.status == "active" && rec.kind == "remote"
-    );
+    // An upgrade may have raced disconnect_all and registered after the registry drained.
+    let still_active = tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|stop| *stop) => false,
+        result = state.owner.backend().get_linked_host(&org_id, &host_id) => {
+            matches!(result, Ok(Some(rec)) if rec.status == "active" && rec.kind == "remote")
+        }
+    };
     if !still_active {
         state
             .hosts

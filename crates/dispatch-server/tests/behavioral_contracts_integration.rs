@@ -1301,18 +1301,15 @@ impl TestContext {
             }
         };
 
-        let router = build_router(state.clone()).expect("build router");
+        let server = state.clone();
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let server_task = tokio::spawn(async move {
-            let _ = axum::serve(listener, router)
-                .with_graceful_shutdown(async move {
-                    while !*shutdown_rx.borrow() {
-                        if shutdown_rx.changed().await.is_err() {
-                            break;
-                        }
-                    }
+            server
+                .serve_with_shutdown(listener, async move {
+                    let _ = shutdown_rx.wait_for(|stop| *stop).await;
                 })
-                .await;
+                .await
+                .expect("serve test app");
         });
 
         let http = reqwest::Client::builder()
@@ -1417,15 +1414,131 @@ impl TestContext {
     async fn shutdown(self) {
         self.harness.release_all_gates();
         let _ = self.shutdown_tx.send(true);
-        self.state.comms_runtime.shutdown();
-        self.state.chat_runtime.shutdown();
-        self.state.hosts.shutdown_all().await;
-        self.state.providers.shutdown_all().await;
-        let _ = tokio::time::timeout(Duration::from_secs(3), self.server_task).await;
+        tokio::time::timeout(Duration::from_secs(3), self.server_task)
+            .await
+            .expect("server should drain before the fallback deadline")
+            .expect("server task");
         if let Some(db) = self.pg_db {
             db.cleanup().await;
         }
     }
+}
+
+#[tokio::test]
+async fn graceful_shutdown_closes_live_sse_chat_and_host_sockets() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+
+    let ctx = TestContext::start(BackendKind::InMemory).await.unwrap();
+    let sid = ctx
+        .create_session(&ctx.agent_codex, "approval_required", None)
+        .await;
+    let mut streams = Vec::new();
+    for route in [
+        format!("chat/sessions/{sid}/stream"),
+        "chat/stream".into(),
+        "comms/events/stream".into(),
+    ] {
+        streams.push(
+            SseClient::connect(
+                &ctx.http,
+                &format!("{}/api/v1/{route}", ctx.base_url),
+                &ctx.owner_bearer,
+                None,
+            )
+            .await,
+        );
+    }
+
+    let pairing: Value = ctx
+        .http
+        .post(format!("{}/api/v1/hosts/pairing-tokens", ctx.base_url))
+        .bearer_auth(&ctx.owner_bearer)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let host: dispatch_server::hosts::LinkHostResponse = ctx
+        .http
+        .post(format!("{}/api/v1/hosts/link", ctx.base_url))
+        .json(&json!({"token": pairing["token"], "name": "shutdown-test"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mut sockets = Vec::new();
+    let base = ctx.base_url.replacen("http://", "ws://", 1);
+    for (route, token) in [
+        (format!("chat/sessions/{sid}/ws"), &ctx.owner_bearer),
+        ("hosts/ws".into(), &host.host_token),
+    ] {
+        let mut request = format!("{base}/api/v1/{route}")
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert(
+            http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        // Confirm that the upgrade task has started before triggering shutdown.
+        socket
+            .send(Message::Ping(Default::default()))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !matches!(socket.next().await.unwrap().unwrap(), Message::Pong(_)) {}
+        })
+        .await
+        .expect("WebSocket pong");
+        sockets.push(socket);
+    }
+
+    ctx.shutdown().await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        for mut stream in streams {
+            while stream.resp.chunk().await.unwrap().is_some() {}
+        }
+        for mut socket in sockets {
+            while !matches!(socket.next().await.unwrap().unwrap(), Message::Close(_)) {}
+        }
+    })
+    .await
+    .expect("all streams should close cleanly");
+}
+
+#[tokio::test]
+async fn graceful_shutdown_bounds_drain_for_unfinished_request_body() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let ctx = TestContext::start(BackendKind::InMemory).await.unwrap();
+    let mut client = tokio::net::TcpStream::connect(ctx.base_url.strip_prefix("http://").unwrap())
+        .await
+        .unwrap();
+    client.write_all(b"POST /api/v1/hosts/link HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 64\r\nExpect: 100-continue\r\n\r\n")
+        .await.unwrap();
+    // Hyper sends 100 Continue only once the handler is polling the request body.
+    let mut response = [0; 25];
+    tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&response, b"HTTP/1.1 100 Continue\r\n\r\n");
+    ctx.shutdown_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(8), ctx.server_task)
+        .await
+        .expect("stalled client must not block runtime shutdown")
+        .unwrap();
+    drop(client);
 }
 
 async fn wait_worker_token_revoked(

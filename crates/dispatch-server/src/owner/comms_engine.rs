@@ -291,7 +291,7 @@ type OrgCommsBusMap = HashMap<OrgId, broadcast::Sender<CommsStreamEvent>>;
 /// from `org_buses` so high-throughput streaming in one org never lags another org and idle
 /// org entries do not accumulate unboundedly.
 pub struct CommsOrgBusSubscription {
-    buses: Arc<StdMutex<OrgCommsBusMap>>,
+    buses: Weak<StdMutex<OrgCommsBusMap>>,
     org_id: OrgId,
     rx: Option<broadcast::Receiver<CommsStreamEvent>>,
 }
@@ -308,7 +308,10 @@ impl CommsOrgBusSubscription {
 impl Drop for CommsOrgBusSubscription {
     fn drop(&mut self) {
         let _ = self.rx.take();
-        let mut map = self.buses.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(buses) = self.buses.upgrade() else {
+            return;
+        };
+        let mut map = buses.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tx) = map.get(&self.org_id)
             && tx.receiver_count() == 0
         {
@@ -746,7 +749,7 @@ impl CommsRuntimeEngine {
             sender.subscribe()
         };
         CommsOrgBusSubscription {
-            buses: Arc::clone(&self.org_buses),
+            buses: Arc::downgrade(&self.org_buses),
             org_id: org_id.clone(),
             rx: Some(rx),
         }
@@ -1418,17 +1421,25 @@ impl CommsRuntimeEngine {
         let limit = limit
             .unwrap_or(DEFAULT_ROOM_LIST_LIMIT)
             .clamp(1, MAX_ROOM_LIST_LIMIT);
-        let backend = owner.backend();
-        let rooms = backend
-            .list_comms_rooms_for_org(&org_id, status, limit)
-            .await?;
-        let summaries = self
-            .build_room_summaries(backend.as_ref(), &org_id, &rooms)
-            .await?;
+        let summaries =
+            Self::room_snapshot(owner.backend().as_ref(), &org_id, status, limit).await?;
         Ok(CommsRoomListResponse {
             org_id: Some(org_id),
             rooms: summaries,
         })
+    }
+
+    /// A stream can refresh a lagged snapshot without retaining the runtime's broadcast senders.
+    pub(super) async fn room_snapshot(
+        backend: &dyn OwnerBackend,
+        org_id: &OrgId,
+        status: Option<CommsRoomStatus>,
+        limit: usize,
+    ) -> Result<Vec<CommsRoomSummary>, OwnerError> {
+        let rooms = backend
+            .list_comms_rooms_for_org(org_id, status, limit)
+            .await?;
+        Self::summarize_rooms(backend, org_id, &rooms).await
     }
 
     pub async fn get_room_detail(
@@ -6884,6 +6895,14 @@ impl CommsRuntimeEngine {
         org_id: &OrgId,
         rooms: &[CommsRoomRecord],
     ) -> Result<Vec<CommsRoomSummary>, OwnerError> {
+        Self::summarize_rooms(backend, org_id, rooms).await
+    }
+
+    async fn summarize_rooms(
+        backend: &dyn OwnerBackend,
+        org_id: &OrgId,
+        rooms: &[CommsRoomRecord],
+    ) -> Result<Vec<CommsRoomSummary>, OwnerError> {
         if rooms.is_empty() {
             return Ok(Vec::new());
         }
@@ -8984,6 +9003,16 @@ mod tests {
     use crate::owner::providers::ProviderSetupService;
     use crate::runtime::HarnessProviderRegistry;
     use dispatch_core::RuntimeKind;
+
+    #[tokio::test]
+    async fn comms_subscription_does_not_keep_broadcast_sender_alive() {
+        let org = OrgId::new("org_stream").unwrap();
+        let mut sub = CommsRuntimeEngine::new().subscribe_org(&org);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), sub.recv()).await,
+            Ok(Err(broadcast::error::RecvError::Closed))
+        ));
+    }
 
     struct WakeTestFixture {
         backend: Arc<InMemoryOwnerBackend>,

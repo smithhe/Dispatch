@@ -94,6 +94,7 @@ pub enum HostRegistryError {
 }
 
 struct TurnStreamChannels {
+    registration_id: u64,
     event_tx: mpsc::Sender<ChatTurnEvent>,
     approval_tx: mpsc::Sender<InboundTurnApprovalMessage>,
 }
@@ -119,6 +120,7 @@ pub struct TurnChannelGuard {
     registry: HostRegistry,
     host_id: HostId,
     connection_id: u64,
+    registration_id: u64,
     turn_id: ChatTurnId,
 }
 
@@ -131,6 +133,10 @@ impl Drop for TurnChannelGuard {
             .unwrap_or_else(|e| e.into_inner());
         if let Some(conn) = map.get_mut(&self.host_id)
             && conn.connection_id == self.connection_id
+            && conn
+                .active_turns
+                .get(&self.turn_id)
+                .is_some_and(|turn| turn.registration_id == self.registration_id)
         {
             conn.active_turns.remove(&self.turn_id);
         }
@@ -142,6 +148,7 @@ impl Drop for TurnChannelGuard {
 pub struct HostRegistry {
     inner: Arc<StdMutex<HashMap<HostId, ActiveHostConnection>>>,
     next_conn_id: Arc<AtomicU64>,
+    next_registration_id: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for HostRegistry {
@@ -336,9 +343,16 @@ impl HostRegistry {
             return Err(HostRegistryError::HostOffline);
         };
         let connection_id = conn.connection_id;
+        if conn.active_turns.contains_key(&turn_id) {
+            return Err(HostRegistryError::Transport(
+                "turn is already registered".into(),
+            ));
+        }
+        let registration_id = self.next_registration_id.fetch_add(1, Ordering::Relaxed);
         conn.active_turns.insert(
             turn_id.clone(),
             TurnStreamChannels {
+                registration_id,
                 event_tx,
                 approval_tx,
             },
@@ -349,6 +363,7 @@ impl HostRegistry {
                 registry: self.clone(),
                 host_id: host_id.clone(),
                 connection_id,
+                registration_id,
                 turn_id,
             },
         ))
@@ -751,4 +766,55 @@ fn fail_connection(mut conn: ActiveHostConnection) {
         let _ = tx.send(Err(HostRegistryError::HostOffline));
     }
     conn.active_turns.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_turn_guard_preserves_replacement_on_same_connection() {
+        let registry = HostRegistry::new();
+        let host_id = HostId::new("host_test").unwrap();
+        let turn_id = ChatTurnId::new("cturn_test").unwrap();
+        let _connection = registry.register_connection(
+            host_id.clone(),
+            LiveHostMetadata {
+                org_id: OrgId::new("org_test").unwrap(),
+                hostname: None,
+                os: None,
+                arch: None,
+                daemon_version: None,
+                installed_runtimes: Default::default(),
+                supports_native_compact_rpc: None,
+                connected_at: Utc::now(),
+                last_seen_at: Utc::now(),
+            },
+        );
+        let register = || {
+            registry.register_turn_channels(
+                &host_id,
+                turn_id.clone(),
+                mpsc::channel(1).0,
+                mpsc::channel(1).0,
+            )
+        };
+        let (_, old) = register().unwrap();
+        assert!(register().is_err());
+        // Retire the route before its owner drops the old guard.
+        registry
+            .inner
+            .lock()
+            .unwrap()
+            .get_mut(&host_id)
+            .unwrap()
+            .active_turns
+            .remove(&turn_id);
+        let (_, new) = register().unwrap();
+        assert!(new.registration_id > old.registration_id);
+        drop(old);
+        assert!(register().is_err());
+        drop(new);
+        assert!(register().is_ok());
+    }
 }

@@ -17,7 +17,9 @@ pub mod writing;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
+use anyhow::Context;
 use axum::extract::State;
 use axum::http::{HeaderName, HeaderValue, Method, Request, header};
 use axum::routing::{delete, get, patch, post, put};
@@ -28,6 +30,8 @@ use dispatch_core::{
     ServerConfig, TicketStage,
 };
 use serde::Serialize;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 use utoipa::ToSchema;
@@ -60,6 +64,7 @@ pub struct AppState {
     pub comms_runtime: CommsRuntimeEngine,
     pub providers: ProviderSetupService,
     pub hosts: HostService,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 /// Builds an optional shared [`WritingPipeline`] from environment key/value pairs using fail-open
@@ -150,6 +155,62 @@ fn collect_ai_extra_secrets(config: &ServerConfig) -> Vec<String> {
 }
 
 impl AppState {
+    /// Serve until signalled, allowing streams and upgraded sockets a bounded time to close
+    /// before stopping the runtimes they depend on.
+    pub async fn serve_with_shutdown(
+        self,
+        listener: TcpListener,
+        signal: impl Future<Output = ()>,
+    ) -> anyhow::Result<()> {
+        let router =
+            build_router(self.clone()).context("failed to initialize Dispatch HTTP router")?;
+        let mut shutdown = self.shutdown_tx.subscribe();
+        let server = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown.wait_for(|stop| *stop).await;
+            })
+            .into_future();
+        tokio::pin!(server);
+        let result = tokio::select! {
+            result = &mut server => result,
+            () = signal => {
+                self.shutdown_tx.send_replace(true);
+                self.hosts.registry().disconnect_all();
+                let drain = async {
+                    server.await?;
+                    // Axum detaches WebSocket upgrades. Their receivers stay alive until
+                    // the close frames have been sent, even after HTTP has drained.
+                    self.shutdown_tx.closed().await;
+                    Ok(())
+                };
+                match tokio::time::timeout(Duration::from_secs(5), drain).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        tracing::warn!("server drain deadline exceeded, proceeding with runtime shutdown");
+                        Ok(())
+                    }
+                }
+            }
+        };
+        self.comms_runtime.shutdown();
+        self.chat_runtime.shutdown();
+        self.hosts.shutdown_all().await;
+        self.providers.shutdown_all().await;
+        result.context("dispatch-server terminated with error")
+    }
+
+    fn spawn_sse(&self, producer: impl Future<Output = ()> + Send + 'static) {
+        let mut shutdown = self.shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            // Cancel the whole producer, including backlog queries and blocked channel sends.
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stop| *stop) => {}
+                () = producer => {}
+            }
+        });
+    }
+
     pub fn new(config: ServerConfig) -> Self {
         let config = Arc::new(config);
         let auth = AuthService::in_memory(Arc::clone(&config));
@@ -167,6 +228,7 @@ impl AppState {
         let chat_runtime = ChatRuntimeEngine::from_env().with_host_service(hosts.clone());
         let comms_runtime = CommsRuntimeEngine::new();
         Self {
+            shutdown_tx: watch::Sender::new(false),
             config,
             auth,
             db: None,
@@ -196,6 +258,7 @@ impl AppState {
         let chat_runtime = ChatRuntimeEngine::from_env().with_host_service(hosts.clone());
         let comms_runtime = CommsRuntimeEngine::new();
         Self {
+            shutdown_tx: watch::Sender::new(false),
             config,
             auth,
             db: None,
@@ -242,6 +305,7 @@ impl AppState {
         let chat_runtime = ChatRuntimeEngine::from_env().with_host_service(hosts.clone());
         let comms_runtime = CommsRuntimeEngine::new();
         Self {
+            shutdown_tx: watch::Sender::new(false),
             config,
             auth,
             db: Some(repos),
