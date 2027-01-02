@@ -881,6 +881,28 @@ proptest! {
             })
         );
 
+        // Environment-only widening (identical repositories and actions) must always fail closed.
+        let extra_env =
+            TargetEnvironment::new("extra-unlisted", tier_from_u8(probe_tier_a)).unwrap();
+        let mut widened_envs = prod_scope.environments().clone();
+        widened_envs.insert(extra_env.clone());
+        let env_widened = PolicyScope::new(
+            prod_scope.repositories().clone(),
+            widened_envs,
+            prod_scope.actions().clone(),
+        )
+        .unwrap();
+        prop_assert!(!oracle_scope_is_subset(&env_widened, &prod_scope));
+        prop_assert!(!env_widened.is_subset_of(&prod_scope));
+        prop_assert_eq!(
+            env_widened.validate_narrowing(&prod_scope),
+            Err(PolicyError::ScopeWidened {
+                unauthorized_repositories: BTreeSet::new(),
+                unauthorized_environments: BTreeSet::from([extra_env]),
+                unauthorized_actions: BTreeSet::new(),
+            })
+        );
+
         // Valid multi-level derivation preserves org_id, narrowing transitivity, and serde round-trip.
         let project = ProjectScope::derive(ProjectId::new("proj_1").unwrap(), &product, clamped_project).unwrap();
         let clamped_sub = project.scope().intersect(&sub_req);

@@ -18,6 +18,18 @@ use dispatch_core::{
     ActionType, AgentId, ChatAutonomyMode, ChatSessionId, ChatTurnEventKind, ChatTurnId,
     DecisionCardId, OrgId, ProductId, ProjectId, RoomId, RuntimeKind, TicketId,
 };
+use dispatch_kernels::domain::policy_scope as kernel_policy;
+use dispatch_kernels::runtime::acp_policy::{
+    self as kernel_acp, AcpAutoAllowReason, AcpAvailableSessionModes, AcpDeclineReason,
+    AcpPermissionDecision, AcpSessionMode, AcpToolKindClass, ApprovalDecision, AutonomyMode,
+    LeaseActive, OperationFacts, OsSandboxMode, PermissionGrantPolicy,
+    PermissionOptionAvailability, PermissionOptionSelection,
+};
+use dispatch_kernels::runtime::codex_compact::{
+    self as kernel_compact, CodexCompactMachine, CompactErrorId, CompactErrorKind,
+    CompactEvent as KernelCompactEvent, CompactExitResolution, CompactTokenUsage,
+    CompactTransportResolution, CompactTurnOutcome, TurnKey,
+};
 use futures_util::{SinkExt, StreamExt};
 use http::header::{AUTHORIZATION, HeaderValue};
 use rand::RngCore as _;
@@ -944,10 +956,59 @@ pub(crate) fn sanitize_provider_text(text: &str, secrets: &[&str]) -> String {
     second.replace('\0', "")
 }
 
+const fn action_type_to_kernel(action: ActionType) -> kernel_policy::ActionType {
+    match action {
+        ActionType::ReadRepo => kernel_policy::ActionType::ReadRepo,
+        ActionType::CreateBranch => kernel_policy::ActionType::CreateBranch,
+        ActionType::PushCode => kernel_policy::ActionType::PushCode,
+        ActionType::OpenPullRequest => kernel_policy::ActionType::OpenPullRequest,
+        ActionType::CommentPullRequest => kernel_policy::ActionType::CommentPullRequest,
+        ActionType::MergePullRequest => kernel_policy::ActionType::MergePullRequest,
+        ActionType::RunTests => kernel_policy::ActionType::RunTests,
+        ActionType::DeployStaging => kernel_policy::ActionType::DeployStaging,
+        ActionType::DeployProduction => kernel_policy::ActionType::DeployProduction,
+        ActionType::ModifyInfrastructure => kernel_policy::ActionType::ModifyInfrastructure,
+        ActionType::ManageTickets => kernel_policy::ActionType::ManageTickets,
+    }
+}
+
+const fn autonomy_to_kernel(mode: ChatAutonomyMode) -> AutonomyMode {
+    match mode {
+        ChatAutonomyMode::PlanReadOnly => AutonomyMode::PlanReadOnly,
+        ChatAutonomyMode::ApprovalRequired => AutonomyMode::ApprovalRequired,
+        ChatAutonomyMode::AutoEdit => AutonomyMode::AutoEdit,
+        ChatAutonomyMode::AutoApprove => AutonomyMode::AutoApprove,
+        ChatAutonomyMode::FullAccess => AutonomyMode::FullAccess,
+    }
+}
+
+const fn os_sandbox_from_kernel(mode: OsSandboxMode) -> AcpOsSandboxMode {
+    match mode {
+        OsSandboxMode::Disabled => AcpOsSandboxMode::Disabled,
+        OsSandboxMode::WorkspaceWrite => AcpOsSandboxMode::WorkspaceWrite,
+    }
+}
+
+fn classify_acp_tool_kind_class(method_or_kind: &str) -> AcpToolKindClass {
+    let lower = method_or_kind.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "read" | "search") {
+        return AcpToolKindClass::ReadOrSearch;
+    }
+    if lower.contains("filechange")
+        || matches!(
+            lower.as_str(),
+            "edit" | "write" | "patch" | "delete" | "move"
+        )
+    {
+        return AcpToolKindClass::LocalFileEdit;
+    }
+    AcpToolKindClass::CommandOrOther
+}
+
 /// Returns `true` when an [`ActionType`] is high-impact or targets a deployment/infrastructure
 /// environment and therefore MUST always require owner approval even under `AutoEdit`.
 const fn is_privileged_or_deploy_action(action: ActionType) -> bool {
-    action.is_privileged() || action.requires_environment()
+    kernel_acp::is_privileged_or_deploy_action(action_type_to_kernel(action))
 }
 
 /// Returns `true` when `word` appears in lowercase `haystack_lower` bounded on both sides by
@@ -1034,19 +1095,11 @@ fn should_auto_approve_in_auto_edit(
     action: ActionType,
     has_working_dir: bool,
 ) -> bool {
-    if is_privileged_or_deploy_action(action) {
-        return false;
-    }
-    let lower = method_or_kind.trim().to_ascii_lowercase();
-    if matches!(lower.as_str(), "read" | "search") {
-        return true;
-    }
-    let is_local_file_edit = lower.contains("filechange")
-        || matches!(
-            lower.as_str(),
-            "edit" | "write" | "patch" | "delete" | "move"
-        );
-    is_local_file_edit && has_working_dir
+    kernel_acp::should_auto_approve_tool_in_auto_edit(
+        classify_acp_tool_kind_class(method_or_kind),
+        action_type_to_kernel(action),
+        has_working_dir,
+    )
 }
 
 /// Extracts a string command representation from either a JSON string, an array of args/values,
@@ -3993,24 +4046,21 @@ fn desired_acp_mode_for_autonomy(
     active_mode: Option<&str>,
     available_modes: &[String],
 ) -> Option<&'static str> {
-    if autonomy == ChatAutonomyMode::PlanReadOnly {
-        if available_modes.iter().any(|m| m == "plan") && active_mode != Some("plan") {
-            return Some("plan");
-        }
-        return None;
-    }
-    // Keep Antigravity/Cursor in their standard interactive mode ("default" / "agent") — NEVER
-    // allow harness-level "plan", "accept-edits", or "ask" to override Dispatch's authoritative
-    // `session/request_permission` handling for ApprovalRequired, AutoEdit, and FullAccess.
-    if matches!(active_mode, Some("plan" | "accept-edits" | "ask")) {
-        if available_modes.iter().any(|m| m == "default") {
-            return Some("default");
-        }
-        if available_modes.iter().any(|m| m == "agent") {
-            return Some("agent");
-        }
-    }
-    None
+    let active = active_mode.map(|mode| match mode {
+        "plan" => AcpSessionMode::Plan,
+        "accept-edits" => AcpSessionMode::AcceptEdits,
+        "ask" => AcpSessionMode::Ask,
+        "default" => AcpSessionMode::Default,
+        "agent" => AcpSessionMode::Agent,
+        _ => AcpSessionMode::Other,
+    });
+    let available = AcpAvailableSessionModes {
+        has_plan: available_modes.iter().any(|m| m == "plan"),
+        has_default: available_modes.iter().any(|m| m == "default"),
+        has_agent: available_modes.iter().any(|m| m == "agent"),
+    };
+    kernel_acp::resolve_desired_acp_session_mode(autonomy_to_kernel(autonomy), active, available)
+        .and_then(AcpSessionMode::as_str)
 }
 
 fn extract_acp_usage_update(update: &Value) -> Option<(u64, u64)> {
@@ -4158,63 +4208,78 @@ fn build_acp_chat_mcp_servers(
     ])
 }
 
-/// Returns the first explicit single-use `allow_once` `optionId` advertised in ACP
-/// `session/request_permission` `params.options`, strictly ignoring `allow_always`.
-fn select_acp_allow_once_option(params: &Value) -> Option<String> {
-    params
-        .get("options")
-        .and_then(Value::as_array)
-        .and_then(|opts| {
-            opts.iter().find_map(|opt| {
-                let kind = opt.get("kind").and_then(Value::as_str)?;
-                if kind == "allow_once" {
-                    opt.get("optionId")
-                        .and_then(Value::as_str)
-                        .filter(|id| !id.trim().is_empty())
-                        .map(str::to_string)
-                } else {
-                    None
+struct ExtractedAcpPermissionOptions {
+    availability: PermissionOptionAvailability,
+    allow_once_id: Option<String>,
+    allow_always_id: Option<String>,
+    reject_once_id: Option<String>,
+    reject_always_id: Option<String>,
+}
+
+/// Extracts typed option availability and first valid non-empty `optionId` per ACP permission
+/// kind (`allow_once`, `allow_always`, `reject_once`, `reject_always`).
+fn extract_acp_permission_options(params: &Value) -> ExtractedAcpPermissionOptions {
+    let mut allow_once_id: Option<String> = None;
+    let mut allow_always_id: Option<String> = None;
+    let mut reject_once_id: Option<String> = None;
+    let mut reject_always_id: Option<String> = None;
+
+    if let Some(opts) = params.get("options").and_then(Value::as_array) {
+        for opt in opts {
+            let Some(kind) = opt.get("kind").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(option_id) = opt
+                .get("optionId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+            else {
+                continue;
+            };
+            match kind {
+                "allow_once" if allow_once_id.is_none() => {
+                    allow_once_id = Some(option_id.to_string());
                 }
-            })
-        })
-}
-
-fn build_acp_chat_permission_selected_response(id: &Value, option_id: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": {
-            "outcome": {
-                "outcome": "selected",
-                "optionId": option_id,
+                "allow_always" if allow_always_id.is_none() => {
+                    allow_always_id = Some(option_id.to_string());
+                }
+                "reject_once" if reject_once_id.is_none() => {
+                    reject_once_id = Some(option_id.to_string());
+                }
+                "reject_always" if reject_always_id.is_none() => {
+                    reject_always_id = Some(option_id.to_string());
+                }
+                _ => {}
             }
+        }
+    }
+
+    ExtractedAcpPermissionOptions {
+        availability: PermissionOptionAvailability {
+            has_allow_once: allow_once_id.is_some(),
+            has_allow_always: allow_always_id.is_some(),
+            has_reject_once: reject_once_id.is_some(),
+            has_reject_always: reject_always_id.is_some(),
         },
-    })
+        allow_once_id,
+        allow_always_id,
+        reject_once_id,
+        reject_always_id,
+    }
 }
 
-fn build_acp_chat_permission_response(id: &Value, params: &Value, allow: bool) -> Value {
-    let preferred_kinds: &[&str] = if allow {
-        &["allow_once", "allow_always"]
-    } else {
-        &["reject_once", "reject_always"]
+fn build_acp_chat_permission_response_for_selection(
+    id: &Value,
+    extracted: &ExtractedAcpPermissionOptions,
+    selection: PermissionOptionSelection,
+) -> Value {
+    let selected_id = match selection {
+        PermissionOptionSelection::AllowOnce => extracted.allow_once_id.as_deref(),
+        PermissionOptionSelection::AllowAlways => extracted.allow_always_id.as_deref(),
+        PermissionOptionSelection::RejectOnce => extracted.reject_once_id.as_deref(),
+        PermissionOptionSelection::RejectAlways => extracted.reject_always_id.as_deref(),
+        PermissionOptionSelection::Cancelled => None,
     };
-    let selected_id = params
-        .get("options")
-        .and_then(Value::as_array)
-        .and_then(|opts| {
-            preferred_kinds.iter().find_map(|wanted| {
-                opts.iter().find_map(|opt| {
-                    let kind = opt.get("kind").and_then(Value::as_str)?;
-                    if kind == *wanted {
-                        opt.get("optionId")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                    } else {
-                        None
-                    }
-                })
-            })
-        });
     let outcome = match selected_id {
         Some(option_id) => json!({
             "outcome": "selected",
@@ -4227,6 +4292,17 @@ fn build_acp_chat_permission_response(id: &Value, params: &Value, allow: bool) -
         "id": id,
         "result": { "outcome": outcome },
     })
+}
+
+fn build_acp_chat_permission_response(id: &Value, params: &Value, allow: bool) -> Value {
+    let extracted = extract_acp_permission_options(params);
+    let grant = if allow {
+        PermissionGrantPolicy::AllowOnceOnly
+    } else {
+        PermissionGrantPolicy::Reject
+    };
+    let selection = kernel_acp::select_permission_option(extracted.availability, grant);
+    build_acp_chat_permission_response_for_selection(id, &extracted, selection)
 }
 
 fn extract_acp_content_text(val: &Value) -> Option<String> {
@@ -15786,13 +15862,9 @@ impl HarnessProvider for AcpChatProvider {
                     (None, None)
                 };
                 let connect_wd = effective_handle_cwd.as_deref().map(Path::new);
-                let sandbox_mode = match req.effective_autonomy {
-                    ChatAutonomyMode::FullAccess => AcpOsSandboxMode::Disabled,
-                    ChatAutonomyMode::PlanReadOnly
-                    | ChatAutonomyMode::ApprovalRequired
-                    | ChatAutonomyMode::AutoEdit
-                    | ChatAutonomyMode::AutoApprove => AcpOsSandboxMode::WorkspaceWrite,
-                };
+                let sandbox_mode = os_sandbox_from_kernel(kernel_acp::resolve_acp_os_sandbox(
+                    autonomy_to_kernel(req.effective_autonomy),
+                ));
                 let (mut conn, resolved_cwd_path) = transport
                     .connect_with_sandbox(connect_wd, isolate_git_config, sandbox_mode)
                     .await?;
@@ -17164,36 +17236,139 @@ impl HarnessProvider for AcpChatProvider {
                     let mut waited_on_approval_bridge = false;
                     let mut approval_bridge_card_id: Option<DecisionCardId> = None;
                     let mut suspended_turn_budget: Option<Duration> = None;
-                    let mut forced_allow_option_id: Option<String> = None;
                     let cursor_correlation_rejected = matches!(
                         cursor_correlation,
                         CursorPermissionCorrelation::MissingOrRejected { .. }
                     );
-                    let allow = match req.effective_autonomy {
-                        _ if !cursor_correlation_rejected
-                            && is_comms_room_scoped_mcp
-                            && is_verified_comms_room_mcp_permission_request_for_runtime(
-                                classification_params,
-                                expected_comms_room_id,
-                                self.runtime_kind,
-                            )
-                            && select_acp_allow_once_option(&params).is_some() =>
-                        {
-                            forced_allow_option_id = select_acp_allow_once_option(&params);
+                    let extracted_options = extract_acp_permission_options(&params);
+                    let tool_kind_class = classify_acp_tool_kind_class(&tool_kind);
+                    let has_dispatch_chat_mcp_bridge =
+                        effective_mcp_bridge.is_some_and(|b| !b.comms_room_scoped);
+                    let verified_comms_room_mcp = !cursor_correlation_rejected
+                        && is_comms_room_scoped_mcp
+                        && is_verified_comms_room_mcp_permission_request_for_runtime(
+                            classification_params,
+                            expected_comms_room_id,
+                            self.runtime_kind,
+                        );
+                    let verified_dispatch_chat_mcp = !cursor_correlation_rejected
+                        && has_dispatch_chat_mcp_bridge
+                        && !is_comms_room_scoped_mcp
+                        && is_verified_dispatch_chat_mcp_permission_request_for_runtime(
+                            classification_params,
+                            self.runtime_kind,
+                        );
+                    let paths_confined = !cursor_correlation_rejected
+                        && !looks_like_mcp
+                        && effective_handle_cwd.is_some()
+                        && acp_permission_paths_confined(
+                            &tool_kind,
+                            classification_params,
+                            Some(live.resolved_cwd.as_str()),
+                        );
+                    let safe_read_only_inspection = !cursor_correlation_rejected
+                        && !looks_like_mcp
+                        && is_safe_read_only_acp_permission_for_correlation(
+                            &cursor_correlation,
+                            &params,
+                            &tool_kind,
+                            self.runtime_kind,
+                            live.resolved_cwd.as_str(),
+                            isolate_git_config,
+                        );
+                    let workspace_confined_command = !cursor_correlation_rejected
+                        && !looks_like_mcp
+                        && effective_handle_cwd.is_some()
+                        && is_workspace_confined_acp_command_permission_request(
+                            classification_params,
+                            &tool_kind,
+                            self.runtime_kind,
+                            Some(live.resolved_cwd.as_str()),
+                        );
+                    let op_facts = OperationFacts {
+                        action: action_type_to_kernel(action),
+                        tool_kind: tool_kind_class,
+                        has_working_dir: effective_handle_cwd.is_some(),
+                        os_sandbox_active: live.conn.os_sandbox_active(),
+                        cursor_correlation_rejected,
+                        is_comms_room_scoped_mcp,
+                        has_dispatch_chat_mcp_bridge,
+                        has_malformed_comms_bridge,
+                        looks_like_mcp,
+                        verified_comms_room_mcp,
+                        verified_dispatch_chat_mcp,
+                        paths_confined,
+                        safe_read_only_inspection,
+                        workspace_confined_command,
+                    };
+                    let kernel_autonomy = autonomy_to_kernel(req.effective_autonomy);
+                    let kernel_sandbox_mode = kernel_acp::resolve_acp_os_sandbox(kernel_autonomy);
+                    let pre_decision = kernel_acp::decide_acp_permission(
+                        kernel_autonomy,
+                        kernel_sandbox_mode,
+                        op_facts,
+                        extracted_options.availability,
+                        ApprovalDecision::Pending,
+                        LeaseActive::Active,
+                    );
+                    let (pre_wire_selection, approval_decision) = match pre_decision {
+                        AcpPermissionDecision::AutoAllow {
+                            reason,
+                            wire_option,
+                        } => {
+                            let (resolution, reason_text) = match reason {
+                                AcpAutoAllowReason::CommsRoomMcp => (
+                                    "auto_approved_comms_room_mcp",
+                                    "verified room-scoped Dispatch MCP tool permitted",
+                                ),
+                                AcpAutoAllowReason::DispatchMcp => (
+                                    "auto_approved_dispatch_mcp",
+                                    "verified Dispatch MCP tool permitted",
+                                ),
+                                AcpAutoAllowReason::ReadOnlyInspection => (
+                                    "auto_approved_read_only_inspection",
+                                    "safe read-only inspection permitted under approval_required autonomy",
+                                ),
+                                AcpAutoAllowReason::FullAccess => (
+                                    "auto_approved_full_access",
+                                    "permitted under full_access autonomy",
+                                ),
+                                AcpAutoAllowReason::AutoEditWorkspace => (
+                                    "auto_approved",
+                                    "permitted under auto_edit workspace autonomy",
+                                ),
+                                AcpAutoAllowReason::AutoEditWorkspaceCommand => (
+                                    "auto_approved_workspace_command",
+                                    if live.conn.os_sandbox_active() {
+                                        "OS-sandboxed workspace-confined command permitted under auto_edit autonomy"
+                                    } else {
+                                        "workspace-confined command permitted under auto_edit autonomy"
+                                    },
+                                ),
+                                AcpAutoAllowReason::AutoApproveSandboxedWorkspace => (
+                                    "auto_approved",
+                                    "permitted under OS-sandboxed auto_approve workspace autonomy",
+                                ),
+                                AcpAutoAllowReason::AutoApproveSandboxedWorkspaceCommand => (
+                                    "auto_approved_workspace_command",
+                                    "OS-sandboxed workspace-confined command permitted under auto_approve autonomy",
+                                ),
+                                AcpAutoAllowReason::UnboundAutoEditReadOnlyInspection => (
+                                    "auto_approved_read_only_inspection",
+                                    "safe read-only inspection permitted under unbound auto_edit autonomy",
+                                ),
+                            };
                             let _ = event_tx
                                 .send(ChatTurnEvent::ApprovalResolved {
                                     decision_card_id: None,
                                     approved: true,
-                                    resolution: "auto_approved_comms_room_mcp".to_string(),
-                                    reason: Some(
-                                        "verified room-scoped Dispatch MCP tool permitted"
-                                            .to_string(),
-                                    ),
+                                    resolution: resolution.to_string(),
+                                    reason: Some(reason_text.to_string()),
                                 })
                                 .await;
-                            true
+                            (Some(wire_option), None)
                         }
-                        ChatAutonomyMode::PlanReadOnly => {
+                        AcpPermissionDecision::Decline { wire_option, .. } => {
                             let (tool_call_keys, safe_tool_name, safe_title) =
                                 redacted_acp_permission_log_fields(
                                     classification_params,
@@ -17219,231 +17394,12 @@ impl HarnessProvider for AcpChatProvider {
                                     ),
                                 })
                                 .await;
-                            false
+                            (Some(wire_option), None)
                         }
-                        _ if !cursor_correlation_rejected
-                            && effective_mcp_bridge.is_some_and(|b| !b.comms_room_scoped)
-                            && !is_comms_room_scoped_mcp
-                            && is_verified_dispatch_chat_mcp_permission_request_for_runtime(
-                                classification_params,
-                                self.runtime_kind,
-                            )
-                            && select_acp_allow_once_option(&params).is_some() =>
-                        {
-                            forced_allow_option_id = select_acp_allow_once_option(&params);
-                            let _ = event_tx
-                                .send(ChatTurnEvent::ApprovalResolved {
-                                    decision_card_id: None,
-                                    approved: true,
-                                    resolution: "auto_approved_dispatch_mcp".to_string(),
-                                    reason: Some(
-                                        "verified Dispatch MCP tool permitted".to_string(),
-                                    ),
-                                })
-                                .await;
-                            true
+                        AcpPermissionDecision::AllowApproved { wire_option } => {
+                            (Some(wire_option), None)
                         }
-                        ChatAutonomyMode::ApprovalRequired
-                            if !cursor_correlation_rejected
-                                && !has_malformed_comms_bridge
-                                && !looks_like_mcp
-                                && !is_privileged_or_deploy_action(action)
-                                && is_safe_read_only_acp_permission_for_correlation(
-                                    &cursor_correlation,
-                                    &params,
-                                    &tool_kind,
-                                    self.runtime_kind,
-                                    live.resolved_cwd.as_str(),
-                                    isolate_git_config,
-                                )
-                                && select_acp_allow_once_option(&params).is_some() =>
-                        {
-                            forced_allow_option_id = select_acp_allow_once_option(&params);
-                            let _ = event_tx
-                                .send(ChatTurnEvent::ApprovalResolved {
-                                    decision_card_id: None,
-                                    approved: true,
-                                    resolution: "auto_approved_read_only_inspection".to_string(),
-                                    reason: Some(
-                                        "safe read-only inspection permitted under approval_required autonomy"
-                                            .to_string(),
-                                    ),
-                                })
-                                .await;
-                            true
-                        }
-                        ChatAutonomyMode::FullAccess
-                            if !cursor_correlation_rejected
-                                && !(is_comms_room_scoped_mcp && looks_like_mcp)
-                                && !is_privileged_or_deploy_action(action) =>
-                        {
-                            let _ = event_tx
-                                .send(ChatTurnEvent::ApprovalResolved {
-                                    decision_card_id: None,
-                                    approved: true,
-                                    resolution: "auto_approved_full_access".to_string(),
-                                    reason: Some(
-                                        "permitted under full_access autonomy".to_string(),
-                                    ),
-                                })
-                                .await;
-                            true
-                        }
-                        ChatAutonomyMode::AutoEdit
-                            if !cursor_correlation_rejected
-                                && !has_malformed_comms_bridge
-                                && !looks_like_mcp
-                                && should_auto_approve_in_auto_edit(
-                                    &tool_kind,
-                                    action,
-                                    effective_handle_cwd.is_some(),
-                                )
-                                && acp_permission_paths_confined(
-                                    &tool_kind,
-                                    classification_params,
-                                    effective_handle_cwd
-                                        .as_ref()
-                                        .map(|_| live.resolved_cwd.as_str()),
-                                )
-                                && select_acp_allow_once_option(&params).is_some() =>
-                        {
-                            forced_allow_option_id = select_acp_allow_once_option(&params);
-                            let _ = event_tx
-                                .send(ChatTurnEvent::ApprovalResolved {
-                                    decision_card_id: None,
-                                    approved: true,
-                                    resolution: "auto_approved".to_string(),
-                                    reason: Some(
-                                        "permitted under auto_edit workspace autonomy".to_string(),
-                                    ),
-                                })
-                                .await;
-                            true
-                        }
-                        ChatAutonomyMode::AutoEdit
-                            if !cursor_correlation_rejected
-                                && !has_malformed_comms_bridge
-                                && !looks_like_mcp
-                                && !is_privileged_or_deploy_action(action)
-                                && effective_handle_cwd.is_some()
-                                && is_workspace_confined_acp_command_permission_request(
-                                    classification_params,
-                                    &tool_kind,
-                                    self.runtime_kind,
-                                    Some(live.resolved_cwd.as_str()),
-                                )
-                                && select_acp_allow_once_option(&params).is_some() =>
-                        {
-                            forced_allow_option_id = select_acp_allow_once_option(&params);
-                            let reason = if live.conn.os_sandbox_active() {
-                                "OS-sandboxed workspace-confined command permitted under auto_edit autonomy"
-                            } else {
-                                "workspace-confined command permitted under auto_edit autonomy"
-                            };
-                            let _ = event_tx
-                                .send(ChatTurnEvent::ApprovalResolved {
-                                    decision_card_id: None,
-                                    approved: true,
-                                    resolution: "auto_approved_workspace_command".to_string(),
-                                    reason: Some(reason.to_string()),
-                                })
-                                .await;
-                            true
-                        }
-                        ChatAutonomyMode::AutoApprove
-                            if !cursor_correlation_rejected
-                                && !has_malformed_comms_bridge
-                                && !looks_like_mcp
-                                && effective_handle_cwd.is_some()
-                                && live.conn.os_sandbox_active()
-                                && should_auto_approve_in_auto_edit(
-                                    &tool_kind,
-                                    action,
-                                    effective_handle_cwd.is_some(),
-                                )
-                                && acp_permission_paths_confined(
-                                    &tool_kind,
-                                    classification_params,
-                                    effective_handle_cwd
-                                        .as_ref()
-                                        .map(|_| live.resolved_cwd.as_str()),
-                                )
-                                && select_acp_allow_once_option(&params).is_some() =>
-                        {
-                            forced_allow_option_id = select_acp_allow_once_option(&params);
-                            let _ = event_tx
-                                .send(ChatTurnEvent::ApprovalResolved {
-                                    decision_card_id: None,
-                                    approved: true,
-                                    resolution: "auto_approved".to_string(),
-                                    reason: Some(
-                                        "permitted under OS-sandboxed auto_approve workspace autonomy"
-                                            .to_string(),
-                                    ),
-                                })
-                                .await;
-                            true
-                        }
-                        ChatAutonomyMode::AutoApprove
-                            if !cursor_correlation_rejected
-                                && !has_malformed_comms_bridge
-                                && !looks_like_mcp
-                                && !is_privileged_or_deploy_action(action)
-                                && effective_handle_cwd.is_some()
-                                && live.conn.os_sandbox_active()
-                                && is_workspace_confined_acp_command_permission_request(
-                                    classification_params,
-                                    &tool_kind,
-                                    self.runtime_kind,
-                                    Some(live.resolved_cwd.as_str()),
-                                )
-                                && select_acp_allow_once_option(&params).is_some() =>
-                        {
-                            forced_allow_option_id = select_acp_allow_once_option(&params);
-                            let _ = event_tx
-                                .send(ChatTurnEvent::ApprovalResolved {
-                                    decision_card_id: None,
-                                    approved: true,
-                                    resolution: "auto_approved_workspace_command".to_string(),
-                                    reason: Some(
-                                        "OS-sandboxed workspace-confined command permitted under auto_approve autonomy"
-                                            .to_string(),
-                                    ),
-                                })
-                                .await;
-                            true
-                        }
-                        ChatAutonomyMode::AutoEdit
-                            if !cursor_correlation_rejected
-                                && !has_malformed_comms_bridge
-                                && effective_handle_cwd.is_none()
-                                && !looks_like_mcp
-                                && !is_privileged_or_deploy_action(action)
-                                && is_safe_read_only_acp_permission_for_correlation(
-                                    &cursor_correlation,
-                                    &params,
-                                    &tool_kind,
-                                    self.runtime_kind,
-                                    live.resolved_cwd.as_str(),
-                                    isolate_git_config,
-                                )
-                                && select_acp_allow_once_option(&params).is_some() =>
-                        {
-                            forced_allow_option_id = select_acp_allow_once_option(&params);
-                            let _ = event_tx
-                                .send(ChatTurnEvent::ApprovalResolved {
-                                    decision_card_id: None,
-                                    approved: true,
-                                    resolution: "auto_approved_read_only_inspection".to_string(),
-                                    reason: Some(
-                                        "safe read-only inspection permitted under unbound auto_edit autonomy"
-                                            .to_string(),
-                                    ),
-                                })
-                                .await;
-                            true
-                        }
-                        _ => {
+                        AcpPermissionDecision::NeedsApproval => {
                             if effective_mcp_bridge.is_some() && looks_like_mcp {
                                 let (tool_call_keys, safe_tool_name, safe_title) =
                                     redacted_acp_permission_log_fields(
@@ -17509,7 +17465,7 @@ impl HarnessProvider for AcpChatProvider {
                                 reason: "cannot steer while awaiting approval".to_string(),
                                 retryable: true,
                             });
-                            if let Some(ref bridge) = req.approval_bridge {
+                            let outcome = if let Some(ref bridge) = req.approval_bridge {
                                 match bridge
                                     .request_approval(ChatApprovalRequest {
                                         action,
@@ -17518,7 +17474,7 @@ impl HarnessProvider for AcpChatProvider {
                                     })
                                     .await
                                 {
-                                    None => false,
+                                    None => ApprovalDecision::Unresolved,
                                     Some(mut pending) => {
                                         let card_id = pending.decision_card_id().clone();
                                         let post_reg_cancel = cancel_rx.borrow().clone();
@@ -17715,7 +17671,11 @@ impl HarnessProvider for AcpChatProvider {
                                             AcpApprovalWaitOutcome::Decided(approved) => {
                                                 let _ = pending.take_waiter();
                                                 drop(pending);
-                                                approved
+                                                if approved {
+                                                    ApprovalDecision::Approved
+                                                } else {
+                                                    ApprovalDecision::Rejected
+                                                }
                                             }
                                             AcpApprovalWaitOutcome::Interrupted(reason) => {
                                                 steer_state.close_with_err(|| {
@@ -17908,7 +17868,11 @@ impl HarnessProvider for AcpChatProvider {
                                                 if let Some(decision) = owner_decision
                                                     && within_turn_deadline
                                                 {
-                                                    decision.is_approved()
+                                                    if decision.is_approved() {
+                                                        ApprovalDecision::Approved
+                                                    } else {
+                                                        ApprovalDecision::Rejected
+                                                    }
                                                 } else {
                                                     if removed_waiter {
                                                         let _ = event_tx
@@ -17958,7 +17922,7 @@ impl HarnessProvider for AcpChatProvider {
                                                         live.conn.terminate().await;
                                                         return Err(err);
                                                     }
-                                                    false
+                                                    ApprovalDecision::Unresolved
                                                 }
                                             }
                                         }
@@ -17973,8 +17937,9 @@ impl HarnessProvider for AcpChatProvider {
                                         repository: req.repository.clone(),
                                     })
                                     .await;
-                                false
-                            }
+                                ApprovalDecision::Unresolved
+                            };
+                            (None, Some(outcome))
                         }
                     };
                     let mut lease_lost_on_resume = false;
@@ -17984,20 +17949,29 @@ impl HarnessProvider for AcpChatProvider {
                     {
                         lease_lost_on_resume = true;
                     }
-                    let mut effective_allow = allow && !lease_lost_on_resume;
-                    if effective_allow
-                        && waited_on_approval_bridge
-                        && matches!(
-                            req.effective_autonomy,
-                            ChatAutonomyMode::ApprovalRequired
-                                | ChatAutonomyMode::AutoEdit
-                                | ChatAutonomyMode::AutoApprove
-                        )
-                    {
-                        if let Some(opt_id) = select_acp_allow_once_option(&params) {
-                            forced_allow_option_id = Some(opt_id);
+                    let wire_selection = if let Some(selection) = pre_wire_selection {
+                        selection
+                    } else {
+                        let lease_state = if lease_lost_on_resume {
+                            LeaseActive::Lost
                         } else {
-                            effective_allow = false;
+                            LeaseActive::Active
+                        };
+                        let final_decision = kernel_acp::decide_acp_permission(
+                            kernel_autonomy,
+                            kernel_sandbox_mode,
+                            op_facts,
+                            extracted_options.availability,
+                            approval_decision.unwrap_or(ApprovalDecision::Unresolved),
+                            lease_state,
+                        );
+                        if matches!(
+                            final_decision,
+                            AcpPermissionDecision::Decline {
+                                reason: AcpDeclineReason::MissingAllowOnce,
+                                ..
+                            }
+                        ) {
                             let _ = event_tx
                                 .send(ChatTurnEvent::ApprovalResolved {
                                     decision_card_id: approval_bridge_card_id,
@@ -18010,13 +17984,15 @@ impl HarnessProvider for AcpChatProvider {
                                 })
                                 .await;
                         }
-                    }
-                    let reply =
-                        if effective_allow && let Some(ref option_id) = forced_allow_option_id {
-                            build_acp_chat_permission_selected_response(req_id, option_id)
-                        } else {
-                            build_acp_chat_permission_response(req_id, &params, effective_allow)
-                        };
+                        final_decision
+                            .wire_option()
+                            .unwrap_or(PermissionOptionSelection::Cancelled)
+                    };
+                    let reply = build_acp_chat_permission_response_for_selection(
+                        req_id,
+                        &extracted_options,
+                        wire_selection,
+                    );
                     if let Err(err) = live.conn.send_frame(reply).await {
                         steer_state.close_with_err(|| err.clone());
                         live.conn.terminate().await;
@@ -21408,7 +21384,8 @@ impl HarnessProvider for CodexChatProvider {
     }
 }
 
-const MAX_PRE_ACK_COMPACT_EVENTS: usize = 256;
+const MAX_PRE_ACK_COMPACT_EVENTS: usize = kernel_compact::DEFAULT_PRE_ACK_QUEUE_CAPACITY;
+const MAX_TRACKED_COMPACT_TURNS: usize = kernel_compact::DEFAULT_TRACKED_TURNS_CAPACITY;
 
 #[derive(Debug, Clone)]
 enum CompactEvent {
@@ -21428,444 +21405,144 @@ enum CompactEvent {
     },
 }
 
-#[derive(Default)]
-struct CompactTurnCache {
-    usage: Option<(u64, Option<u64>)>,
-    outcome: Option<Result<(), ChatProviderError>>,
-    saw_marker: bool,
-}
-
-enum CompactState {
-    /// Queues notifications arriving after sending `id: 3` and before the `id: 3` ack.
-    /// Replayed in arrival order on ack, eliminating separate pre-ack vs post-ack branches.
-    AwaitingAck(Vec<CompactEvent>),
-    /// Confirmed compaction turn ID (from `id: 3` ack `turnId`, tagged `contextCompaction` item,
-    /// or an untagged `contextCompaction` item while `active_turn` was live).
-    Pinned { turn_id: String, saw_marker: bool },
-    /// `id: 3` ack returned `{}` (standard Codex v2) and no compaction turn ID is pinned yet.
-    Unpinned {
-        active_turn: Option<String>,
-        pre_ack_turn: Option<String>,
-        untagged_active: bool,
-        /// Completion marker without a pinned turn (legacy `thread/compacted` or untagged
-        /// `item/completed` with no live `active_turn`). Arms the 300ms grace window.
-        legacy_completed: bool,
-        legacy_turn_id: Option<String>,
-        /// Most recent post-ack failure while idle (no active/pinned compaction), paired with
-        /// whether it arrived untagged (`turn_id: None`); cleared when a new turn or compaction
-        /// item starts.
-        idle_post_ack_err: Option<(bool, ChatProviderError)>,
-    },
-}
-
 struct CodexCompactTracker {
-    state: CompactState,
-    turns: HashMap<String, CompactTurnCache>,
+    core: Box<CodexCompactMachine<MAX_PRE_ACK_COMPACT_EVENTS, MAX_TRACKED_COMPACT_TURNS>>,
+    turns: HashMap<String, TurnKey>,
+    next_turn_key: u32,
+    errors: HashMap<CompactErrorId, ChatProviderError>,
+    next_error_id: u32,
 }
 
 impl Default for CodexCompactTracker {
     fn default() -> Self {
         Self {
-            state: CompactState::AwaitingAck(Vec::new()),
+            core: Box::new(CodexCompactMachine::new()),
             turns: HashMap::new(),
+            next_turn_key: 1,
+            errors: HashMap::new(),
+            next_error_id: 1,
         }
     }
 }
 
 impl CodexCompactTracker {
-    fn on_event(&mut self, ev: CompactEvent) -> Option<Result<(), ChatProviderError>> {
-        if let CompactState::AwaitingAck(ref mut queue) = self.state {
-            if queue.len() < MAX_PRE_ACK_COMPACT_EVENTS {
-                queue.push(ev);
+    fn intern_turn_id(&mut self, id: String) -> TurnKey {
+        if let Some(&key) = self.turns.get(&id) {
+            return key;
+        }
+        let key = TurnKey(self.next_turn_key);
+        self.next_turn_key = self.next_turn_key.wrapping_add(1).max(1);
+        self.turns.insert(id, key);
+        key
+    }
+
+    fn store_error(&mut self, err: ChatProviderError) -> CompactErrorId {
+        let id = CompactErrorId(self.next_error_id);
+        self.next_error_id = self.next_error_id.wrapping_add(1).max(1);
+        self.errors.insert(id, err);
+        id
+    }
+
+    fn prune_dead_entries(&mut self) {
+        self.turns.retain(|_, key| self.core.is_key_live(*key));
+        self.errors.retain(|id, _| self.core.is_error_id_live(*id));
+    }
+
+    fn materialize_error(&self, kind: CompactErrorKind) -> ChatProviderError {
+        match kind {
+            CompactErrorKind::ProviderFailure(id) => {
+                self.errors
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| ChatProviderError::Unavailable {
+                        reason: "codex compaction turn failed".to_string(),
+                        retryable: true,
+                    })
             }
+            CompactErrorKind::PreAckQueueOverflow => ChatProviderError::Unavailable {
+                reason: "codex compaction pre-ack event queue overflowed".to_string(),
+                retryable: true,
+            },
+            CompactErrorKind::TurnTableOverflow => ChatProviderError::Unavailable {
+                reason: "codex compaction tracked-turn limit exceeded".to_string(),
+                retryable: true,
+            },
+        }
+    }
+
+    fn on_event(&mut self, ev: CompactEvent) -> Option<Result<(), ChatProviderError>> {
+        if self.core.terminal().is_some() {
             return None;
         }
-        self.apply_event(ev, false, false)
+        let kernel_ev = match ev {
+            CompactEvent::TurnStarted(id) => {
+                KernelCompactEvent::TurnStarted(self.intern_turn_id(id))
+            }
+            CompactEvent::CompactionItem { turn_id, completed } => {
+                KernelCompactEvent::CompactionItem {
+                    turn_id: turn_id.map(|id| self.intern_turn_id(id)),
+                    completed,
+                }
+            }
+            CompactEvent::ThreadCompacted(turn_id) => {
+                KernelCompactEvent::ThreadCompacted(turn_id.map(|id| self.intern_turn_id(id)))
+            }
+            CompactEvent::TokenUsage { turn_id, usage } => {
+                let key = match turn_id {
+                    Some(id) => {
+                        if let Some(&existing) = self.turns.get(&id) {
+                            Some(existing)
+                        } else if self
+                            .core
+                            .should_accept_telemetry_for(Some(TurnKey(self.next_turn_key)))
+                        {
+                            Some(self.intern_turn_id(id))
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                };
+                KernelCompactEvent::TokenUsage {
+                    turn_id: key,
+                    usage: CompactTokenUsage {
+                        used_tokens: usage.0,
+                        max_tokens: usage.1,
+                    },
+                }
+            }
+            CompactEvent::TurnOutcome { turn_id, outcome } => {
+                let turn_key = turn_id.map(|id| self.intern_turn_id(id));
+                let kernel_outcome = match outcome {
+                    Ok(()) => CompactTurnOutcome::Ok,
+                    Err(err) => CompactTurnOutcome::Err(self.store_error(err)),
+                };
+                KernelCompactEvent::TurnOutcome {
+                    turn_id: turn_key,
+                    outcome: kernel_outcome,
+                }
+            }
+        };
+        let res = self.core.on_event(kernel_ev);
+        self.prune_dead_entries();
+        res.map(|r| r.map_err(|kind| self.materialize_error(kind)))
     }
 
     fn on_compact_ack(
         &mut self,
         ack_turn_id: Option<String>,
     ) -> Option<Result<(), ChatProviderError>> {
-        if !matches!(self.state, CompactState::AwaitingAck(_)) {
+        if self.core.terminal().is_some() || !self.core.is_awaiting_ack() {
             return None;
         }
-        let pinned_by_ack = ack_turn_id.is_some();
-        let next = match ack_turn_id {
-            Some(turn_id) => CompactState::Pinned {
-                turn_id,
-                saw_marker: false,
-            },
-            None => CompactState::Unpinned {
-                active_turn: None,
-                pre_ack_turn: None,
-                untagged_active: false,
-                legacy_completed: false,
-                legacy_turn_id: None,
-                idle_post_ack_err: None,
-            },
-        };
-        let CompactState::AwaitingAck(queued) = std::mem::replace(&mut self.state, next) else {
-            return None;
-        };
-        let mut terminal = None;
-        for ev in queued {
-            if terminal.is_none() {
-                terminal = self.apply_event(ev, true, pinned_by_ack);
-            } else if let CompactEvent::TokenUsage { turn_id, usage } = ev {
-                self.record_token_usage(turn_id, usage);
-            }
-        }
-        terminal
-    }
-
-    fn record_token_usage(&mut self, turn_id: Option<String>, usage: (u64, Option<u64>)) {
-        if let Some(id) = turn_id {
-            let rec = self.turns.entry(id).or_default();
-            match &mut rec.usage {
-                Some((prev_u, prev_m)) => {
-                    *prev_u = usage.0;
-                    if let Some(m) = usage.1 {
-                        *prev_m = Some(m);
-                    }
-                }
-                None => rec.usage = Some(usage),
-            }
-        }
-    }
-
-    fn apply_event(
-        &mut self,
-        ev: CompactEvent,
-        replaying_pre_ack: bool,
-        ignore_untagged: bool,
-    ) -> Option<Result<(), ChatProviderError>> {
-        if ignore_untagged
-            && matches!(
-                ev,
-                CompactEvent::CompactionItem { turn_id: None, .. }
-                    | CompactEvent::ThreadCompacted(None)
-                    | CompactEvent::TurnOutcome { turn_id: None, .. }
-            )
-        {
-            return None;
-        }
-        match ev {
-            CompactEvent::TokenUsage { turn_id, usage } => {
-                self.record_token_usage(turn_id, usage);
-                None
-            }
-            CompactEvent::TurnStarted(id) => {
-                if let CompactState::Unpinned {
-                    active_turn,
-                    pre_ack_turn,
-                    untagged_active,
-                    legacy_completed,
-                    legacy_turn_id,
-                    idle_post_ack_err,
-                } = &mut self.state
-                {
-                    if replaying_pre_ack {
-                        if !*untagged_active {
-                            *pre_ack_turn = Some(id);
-                            *legacy_completed = false;
-                            *legacy_turn_id = None;
-                        }
-                    } else if active_turn.is_none() && !*untagged_active {
-                        *active_turn = Some(id);
-                        *pre_ack_turn = None;
-                        *legacy_completed = false;
-                        *legacy_turn_id = None;
-                        *idle_post_ack_err = None;
-                    }
-                }
-                None
-            }
-            CompactEvent::CompactionItem { turn_id, completed } => match turn_id {
-                Some(id) => {
-                    if completed {
-                        self.turns.entry(id.clone()).or_default().saw_marker = true;
-                    }
-                    match &mut self.state {
-                        CompactState::Pinned {
-                            turn_id: pinned,
-                            saw_marker,
-                        } => {
-                            if pinned == &id && completed {
-                                *saw_marker = true;
-                            }
-                            None
-                        }
-                        CompactState::Unpinned {
-                            active_turn,
-                            idle_post_ack_err,
-                            ..
-                        } => {
-                            if let Some(active) = active_turn.as_ref()
-                                && active != &id
-                                && self.turns.get(active).is_some_and(|c| c.saw_marker)
-                            {
-                                return None;
-                            }
-                            let pending_untagged_err = if completed {
-                                match idle_post_ack_err.take() {
-                                    Some((true, err)) => Some(err),
-                                    _ => None,
-                                }
-                            } else {
-                                None
-                            };
-                            let saw_marker =
-                                completed || self.turns.get(&id).is_some_and(|c| c.saw_marker);
-                            self.state = CompactState::Pinned {
-                                turn_id: id.clone(),
-                                saw_marker,
-                            };
-                            if let Some(res) =
-                                self.turns.get_mut(&id).and_then(|c| c.outcome.take())
-                            {
-                                return Some(res);
-                            }
-                            pending_untagged_err.map(Err)
-                        }
-                        CompactState::AwaitingAck(_) => None,
-                    }
-                }
-                None => match &mut self.state {
-                    CompactState::Pinned { saw_marker, .. } => {
-                        if completed {
-                            *saw_marker = true;
-                        }
-                        None
-                    }
-                    CompactState::Unpinned {
-                        active_turn,
-                        pre_ack_turn,
-                        untagged_active,
-                        legacy_completed,
-                        legacy_turn_id,
-                        idle_post_ack_err,
-                    } => {
-                        if let Some(tid) = active_turn.clone() {
-                            let saw_marker =
-                                completed || self.turns.get(&tid).is_some_and(|c| c.saw_marker);
-                            self.state = CompactState::Pinned {
-                                turn_id: tid.clone(),
-                                saw_marker,
-                            };
-                            self.turns.get_mut(&tid).and_then(|c| c.outcome.take())
-                        } else if let Some(tid) = pre_ack_turn.clone() {
-                            match self.turns.get(&tid).and_then(|c| c.outcome.as_ref()) {
-                                None => {
-                                    let pending_untagged_err = if completed {
-                                        match idle_post_ack_err.take() {
-                                            Some((true, err)) => Some(err),
-                                            _ => None,
-                                        }
-                                    } else {
-                                        None
-                                    };
-                                    let saw_marker = completed
-                                        || self.turns.get(&tid).is_some_and(|c| c.saw_marker);
-                                    self.state = CompactState::Pinned {
-                                        turn_id: tid,
-                                        saw_marker,
-                                    };
-                                    pending_untagged_err.map(Err)
-                                }
-                                Some(Err(_)) if completed => {
-                                    self.turns.get_mut(&tid).and_then(|c| c.outcome.take())
-                                }
-                                Some(Err(_)) => {
-                                    *pre_ack_turn = None;
-                                    *untagged_active = true;
-                                    *legacy_completed = false;
-                                    *legacy_turn_id = None;
-                                    *idle_post_ack_err = None;
-                                    None
-                                }
-                                Some(Ok(())) => {
-                                    *pre_ack_turn = None;
-                                    if !completed {
-                                        *untagged_active = true;
-                                        *legacy_completed = false;
-                                        *legacy_turn_id = None;
-                                        *idle_post_ack_err = None;
-                                    } else {
-                                        *untagged_active = false;
-                                        *legacy_completed = true;
-                                    }
-                                    None
-                                }
-                            }
-                        } else {
-                            if !completed {
-                                *untagged_active = true;
-                                *legacy_completed = false;
-                                *legacy_turn_id = None;
-                                *idle_post_ack_err = None;
-                            } else {
-                                *untagged_active = false;
-                                *legacy_completed = true;
-                            }
-                            None
-                        }
-                    }
-                    CompactState::AwaitingAck(_) => None,
-                },
-            },
-            CompactEvent::ThreadCompacted(turn_id) => {
-                if let Some(ref id) = turn_id {
-                    self.turns.entry(id.clone()).or_default().saw_marker = true;
-                }
-                match &mut self.state {
-                    CompactState::Pinned {
-                        turn_id: pinned,
-                        saw_marker,
-                    } => {
-                        if turn_id.is_none() || turn_id.as_deref() == Some(pinned.as_str()) {
-                            *saw_marker = true;
-                        }
-                    }
-                    CompactState::Unpinned {
-                        active_turn,
-                        pre_ack_turn,
-                        untagged_active,
-                        legacy_completed,
-                        legacy_turn_id,
-                        ..
-                    } => {
-                        if let Some(active) = active_turn.as_ref() {
-                            if turn_id.is_none() || turn_id.as_deref() == Some(active.as_str()) {
-                                self.turns.entry(active.clone()).or_default().saw_marker = true;
-                                if let Some(res) =
-                                    self.turns.get_mut(active).and_then(|c| c.outcome.take())
-                                {
-                                    return Some(res);
-                                }
-                            }
-                        } else if !*untagged_active {
-                            if let Some(id) = turn_id {
-                                *legacy_completed = true;
-                                *legacy_turn_id = Some(id);
-                            } else if let Some(tid) = pre_ack_turn.as_ref() {
-                                match self.turns.get(tid).and_then(|c| c.outcome.as_ref()) {
-                                    Some(Err(_)) => {
-                                        return self
-                                            .turns
-                                            .get_mut(tid)
-                                            .and_then(|c| c.outcome.take());
-                                    }
-                                    None => {
-                                        *legacy_completed = true;
-                                        *legacy_turn_id = Some(tid.clone());
-                                    }
-                                    Some(Ok(())) => {
-                                        *legacy_completed = true;
-                                    }
-                                }
-                            } else {
-                                *legacy_completed = true;
-                            }
-                        }
-                    }
-                    CompactState::AwaitingAck(_) => {}
-                }
-                None
-            }
-            CompactEvent::TurnOutcome { turn_id, outcome } => match turn_id {
-                Some(id) => match &mut self.state {
-                    CompactState::Pinned {
-                        turn_id: pinned, ..
-                    } => (pinned == &id).then_some(outcome),
-                    CompactState::Unpinned {
-                        active_turn,
-                        untagged_active,
-                        legacy_completed,
-                        legacy_turn_id,
-                        idle_post_ack_err,
-                        ..
-                    } => {
-                        if active_turn.as_deref() == Some(id.as_str()) {
-                            return match outcome {
-                                Err(err) => {
-                                    *active_turn = None;
-                                    Some(Err(err))
-                                }
-                                Ok(()) if self.turns.get(&id).is_some_and(|c| c.saw_marker) => {
-                                    Some(Ok(()))
-                                }
-                                Ok(()) => {
-                                    *active_turn = None;
-                                    self.turns.entry(id).or_default().outcome = Some(Ok(()));
-                                    None
-                                }
-                            };
-                        }
-                        if (*untagged_active || *legacy_completed) && outcome.is_err() {
-                            let matches_legacy = legacy_turn_id.is_none()
-                                || legacy_turn_id.as_deref() == Some(id.as_str());
-                            if matches_legacy || !replaying_pre_ack {
-                                return Some(outcome);
-                            }
-                        }
-                        if let Err(ref err) = outcome
-                            && !replaying_pre_ack
-                            && !matches!(idle_post_ack_err, Some((true, _)))
-                        {
-                            *idle_post_ack_err = Some((false, err.clone()));
-                        }
-                        self.turns.entry(id).or_default().outcome = Some(outcome);
-                        None
-                    }
-                    CompactState::AwaitingAck(_) => None,
-                },
-                None => {
-                    let Err(err) = outcome else {
-                        return None;
-                    };
-                    match &mut self.state {
-                        CompactState::Pinned { .. } => Some(Err(err)),
-                        CompactState::Unpinned {
-                            active_turn,
-                            untagged_active,
-                            legacy_completed,
-                            idle_post_ack_err,
-                            ..
-                        } => {
-                            if active_turn.is_some() || *untagged_active || *legacy_completed {
-                                return Some(Err(err));
-                            }
-                            if !replaying_pre_ack {
-                                *idle_post_ack_err = Some((true, err));
-                            }
-                            None
-                        }
-                        CompactState::AwaitingAck(_) => None,
-                    }
-                }
-            },
-        }
+        let key = ack_turn_id.map(|id| self.intern_turn_id(id));
+        let res = self.core.on_compact_ack(key);
+        self.prune_dead_entries();
+        res.map(|r| r.map_err(|kind| self.materialize_error(kind)))
     }
 
     fn should_arm_grace(&self) -> bool {
-        match &self.state {
-            CompactState::Unpinned {
-                active_turn: Some(tid),
-                ..
-            } => self
-                .turns
-                .get(tid)
-                .is_some_and(|c| c.saw_marker || matches!(c.outcome, Some(Err(_)))),
-            CompactState::Unpinned {
-                active_turn: None,
-                untagged_active: false,
-                legacy_completed,
-                idle_post_ack_err,
-                ..
-            } => *legacy_completed || idle_post_ack_err.is_some(),
-            _ => false,
-        }
+        self.core.should_arm_grace()
     }
 
     fn resolve_on_exit(
@@ -21873,50 +21550,10 @@ impl CodexCompactTracker {
         is_close: bool,
         fallback_err: ChatProviderError,
     ) -> Result<(), ChatProviderError> {
-        match &mut self.state {
-            CompactState::AwaitingAck(_) => Err(fallback_err),
-            CompactState::Pinned { saw_marker, .. } => {
-                if is_close && *saw_marker {
-                    Ok(())
-                } else {
-                    Err(fallback_err)
-                }
-            }
-            CompactState::Unpinned {
-                active_turn,
-                untagged_active,
-                legacy_completed,
-                legacy_turn_id,
-                idle_post_ack_err,
-                ..
-            } => {
-                if let Some(tid) = active_turn.as_ref() {
-                    if let Some(Err(err)) = self.turns.get_mut(tid).and_then(|c| c.outcome.take()) {
-                        return Err(err);
-                    }
-                    return if self.turns.get(tid).is_some_and(|c| c.saw_marker) {
-                        Ok(())
-                    } else {
-                        Err(fallback_err)
-                    };
-                }
-                if *untagged_active {
-                    return Err(fallback_err);
-                }
-                if let Some((_, err)) = idle_post_ack_err.take() {
-                    return Err(err);
-                }
-                if let Some(tid) = legacy_turn_id.as_ref()
-                    && let Some(Err(err)) = self.turns.get_mut(tid).and_then(|c| c.outcome.take())
-                {
-                    return Err(err);
-                }
-                if *legacy_completed {
-                    Ok(())
-                } else {
-                    Err(fallback_err)
-                }
-            }
+        match self.core.resolve_on_exit(is_close) {
+            CompactExitResolution::Ok => Ok(()),
+            CompactExitResolution::Failed(kind) => Err(self.materialize_error(kind)),
+            CompactExitResolution::Fallback => Err(fallback_err),
         }
     }
 
@@ -21924,47 +21561,16 @@ impl CodexCompactTracker {
         &mut self,
         transport_err: ChatProviderError,
     ) -> ChatProviderError {
-        if let CompactState::Unpinned {
-            active_turn,
-            untagged_active,
-            legacy_turn_id,
-            idle_post_ack_err,
-            ..
-        } = &mut self.state
-        {
-            if let Some(tid) = active_turn.as_ref() {
-                if let Some(Err(err)) = self.turns.get_mut(tid).and_then(|c| c.outcome.take()) {
-                    return err;
-                }
-                return transport_err;
-            }
-            if !*untagged_active {
-                if let Some((_, err)) = idle_post_ack_err.take() {
-                    return err;
-                }
-                if let Some(tid) = legacy_turn_id.as_ref()
-                    && let Some(Err(err)) = self.turns.get_mut(tid).and_then(|c| c.outcome.take())
-                {
-                    return err;
-                }
-            }
+        match self.core.resolve_on_transport_error() {
+            CompactTransportResolution::Failed(kind) => self.materialize_error(kind),
+            CompactTransportResolution::TransportFallback => transport_err,
         }
-        transport_err
     }
 
     fn resolved_usage(&self) -> Option<(u64, Option<u64>)> {
-        match &self.state {
-            CompactState::Pinned { turn_id, .. } => self.turns.get(turn_id).and_then(|c| c.usage),
-            CompactState::Unpinned {
-                active_turn: Some(tid),
-                ..
-            }
-            | CompactState::Unpinned {
-                legacy_turn_id: Some(tid),
-                ..
-            } => self.turns.get(tid).and_then(|c| c.usage),
-            _ => None,
-        }
+        self.core
+            .resolved_usage()
+            .map(|u| (u.used_tokens, u.max_tokens))
     }
 }
 
@@ -57105,5 +56711,314 @@ done
                 .resolve_on_exit(false, mk_err("timeout"))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn codex_compact_tracker_overflow_and_sticky_failure_fail_closed() {
+        let mk_err = |msg: &str| ChatProviderError::Unavailable {
+            reason: msg.to_string(),
+            retryable: true,
+        };
+
+        // 1. Pre-ack lifecycle overflow fails closed explicitly instead of silently dropping.
+        let mut pre_overflow = CodexCompactTracker::default();
+        for i in 0..MAX_PRE_ACK_COMPACT_EVENTS {
+            assert!(
+                pre_overflow
+                    .on_event(CompactEvent::TurnStarted(format!("pre_{i}")))
+                    .is_none()
+            );
+        }
+        assert!(matches!(
+            pre_overflow.on_event(CompactEvent::TurnOutcome {
+                turn_id: Some("pre_0".to_string()),
+                outcome: Ok(()),
+            }),
+            Some(Err(ChatProviderError::Unavailable { ref reason, .. }))
+                if reason.contains("pre-ack event queue overflowed")
+        ));
+        // Terminal result is emitted at most once and exit never resolves Ok.
+        assert!(pre_overflow.on_compact_ack(None).is_none());
+        assert!(
+            pre_overflow
+                .resolve_on_exit(true, mk_err("closed"))
+                .is_err()
+        );
+
+        // 2. Bounded tracked-turn table fails closed when filled with lifecycle turns.
+        let mut turn_overflow = CodexCompactTracker::default();
+        assert!(turn_overflow.on_compact_ack(None).is_none());
+        for i in 0..MAX_TRACKED_COMPACT_TURNS {
+            assert!(
+                turn_overflow
+                    .on_event(CompactEvent::TurnOutcome {
+                        turn_id: Some(format!("turn_{i}")),
+                        outcome: Ok(()),
+                    })
+                    .is_none()
+            );
+        }
+        assert!(matches!(
+            turn_overflow.on_event(CompactEvent::TurnOutcome {
+                turn_id: Some("turn_overflow".to_string()),
+                outcome: Ok(()),
+            }),
+            Some(Err(ChatProviderError::Unavailable { ref reason, .. }))
+                if reason.contains("tracked-turn limit exceeded")
+        ));
+        assert!(
+            turn_overflow
+                .resolve_on_exit(true, mk_err("closed"))
+                .is_err()
+        );
+
+        // 3. Sticky per-turn failure cannot be masked by a later Ok on the same turn.
+        let mut sticky = CodexCompactTracker::default();
+        assert!(sticky.on_compact_ack(None).is_none());
+        assert!(
+            sticky
+                .on_event(CompactEvent::TurnOutcome {
+                    turn_id: Some("t1".to_string()),
+                    outcome: Err(mk_err("sticky boom")),
+                })
+                .is_none()
+        );
+        assert!(
+            sticky
+                .on_event(CompactEvent::ThreadCompacted(Some("t1".to_string())))
+                .is_none()
+        );
+        assert!(
+            sticky
+                .on_event(CompactEvent::TurnStarted("t1".to_string()))
+                .is_none()
+        );
+        assert!(matches!(
+            sticky.on_event(CompactEvent::TurnOutcome {
+                turn_id: Some("t1".to_string()),
+                outcome: Ok(()),
+            }),
+            Some(Err(ChatProviderError::Unavailable { ref reason, .. }))
+                if reason.contains("sticky boom")
+        ));
+
+        // 4. Pending post-ack untagged failure supersedes cached Ok on tagged item completion.
+        let mut untagged_vs_ok = CodexCompactTracker::default();
+        assert!(untagged_vs_ok.on_compact_ack(None).is_none());
+        assert!(
+            untagged_vs_ok
+                .on_event(CompactEvent::TurnOutcome {
+                    turn_id: None,
+                    outcome: Err(mk_err("untagged beats ok")),
+                })
+                .is_none()
+        );
+        assert!(
+            untagged_vs_ok
+                .on_event(CompactEvent::TurnOutcome {
+                    turn_id: Some("t1".to_string()),
+                    outcome: Ok(()),
+                })
+                .is_none()
+        );
+        assert!(matches!(
+            untagged_vs_ok.on_event(CompactEvent::CompactionItem {
+                turn_id: Some("t1".to_string()),
+                completed: true,
+            }),
+            Some(Err(ChatProviderError::Unavailable { ref reason, .. }))
+                if reason.contains("untagged beats ok")
+        ));
+
+        // 5. Pre-ack untagged failure followed by pre-ack untagged completion fails closed.
+        let mut pre_untagged_err = CodexCompactTracker::default();
+        pre_untagged_err.on_event(CompactEvent::TurnOutcome {
+            turn_id: None,
+            outcome: Err(mk_err("pre-ack untagged fail")),
+        });
+        pre_untagged_err.on_event(CompactEvent::CompactionItem {
+            turn_id: None,
+            completed: true,
+        });
+        assert!(pre_untagged_err.on_compact_ack(None).is_none());
+        assert!(matches!(
+            pre_untagged_err.resolve_on_exit(false, mk_err("timeout")),
+            Err(ChatProviderError::Unavailable { ref reason, .. })
+                if reason.contains("pre-ack untagged fail")
+        ));
+    }
+
+    #[tokio::test]
+    async fn acp_full_access_malformed_comms_bridge_and_missing_allow_once_fail_closed() {
+        struct RecordingApproveBridge {
+            requests: Arc<StdMutex<Vec<ActionType>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for RecordingApproveBridge {
+            async fn request_approval(
+                &self,
+                req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.requests.lock().unwrap().push(req.action);
+                let card_id = DecisionCardId::new("card_fa_hardening").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Approved {
+                    decision_card_id: card_id.clone(),
+                    resolution: "approved".to_string(),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+        }
+
+        // Case 1: FullAccess with a malformed comms_room_scoped bridge (missing room ID) must NOT
+        // auto-approve regular shell execution; it must fail closed to the approval bridge.
+        let transport1 = Arc::new(ScriptedAcpTransport::new());
+        let reply_id1 = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let reply_id1_c = Arc::clone(&reply_id1);
+        transport1.push_connection(move |_wd, mut rx, tx, _alive| {
+            let reply_id1 = Arc::clone(&reply_id1_c);
+            async move {
+                let init = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
+                    .await
+                    .unwrap();
+                let snew = rx.recv().await.unwrap();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": snew["id"],
+                    "result": { "sessionId": "fa_malformed_sess" }
+                }))
+                .await
+                .unwrap();
+                let prompt = rx.recv().await.unwrap();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": 91,
+                    "method": "session/request_permission",
+                    "params": {
+                        "toolCall": { "title": "cargo test", "kind": "execute" },
+                        "options": [
+                            { "optionId": "allow_once_1", "kind": "allow_once" },
+                            { "optionId": "reject_once_1", "kind": "reject_once" }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+                let r = rx.recv().await.unwrap();
+                reply_id1.lock().unwrap().push(
+                    r.pointer("/result/outcome/optionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                );
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn", "text": "ok" }
+                }))
+                .await
+                .unwrap();
+            }
+        });
+        let provider1 =
+            AcpChatProvider::antigravity_with_transport(AcpHarnessConfig::default(), transport1);
+        let mut req1 = sample_turn_request("t_fa_malformed", 1, ChatAutonomyMode::FullAccess);
+        req1.mcp_bridge = Some(
+            McpBridgeConfig::new("http://127.0.0.1:8080", RuntimeSecret::new("tok_bad"))
+                .with_comms_room_scoped(true),
+        );
+        let (ev_tx1, _ev_rx1) = mpsc::channel(16);
+        provider1.run_turn(req1, ev_tx1).await.expect("turn ok");
+        assert_eq!(
+            *reply_id1.lock().unwrap(),
+            vec!["reject_once_1"],
+            "FullAccess with malformed comms bridge must fail closed when no approval bridge is attached"
+        );
+
+        // Case 2: FullAccess single-action owner approval of a privileged action (`terraform apply`)
+        // AND regular execute offering ONLY `allow_always` must both fail closed with
+        // `declined_missing_allow_once` instead of escalating to `allow_always`.
+        let transport2 = Arc::new(ScriptedAcpTransport::new());
+        let reply_ids2 = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let reply_ids2_c = Arc::clone(&reply_ids2);
+        transport2.push_connection(move |_wd, mut rx, tx, _alive| {
+            let reply_ids2 = Arc::clone(&reply_ids2_c);
+            async move {
+                let init = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
+                    .await
+                    .unwrap();
+                let snew = rx.recv().await.unwrap();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": snew["id"],
+                    "result": { "sessionId": "fa_allow_always_sess" }
+                }))
+                .await
+                .unwrap();
+                let prompt = rx.recv().await.unwrap();
+                for (rpc_id, title, tag) in [
+                    (92, "deploy to production with terraform apply", "priv"),
+                    (93, "cargo test", "reg"),
+                ] {
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "method": "session/request_permission",
+                        "params": {
+                            "toolCall": { "title": title, "kind": "execute" },
+                            "options": [
+                                { "optionId": format!("allow_always_{tag}"), "kind": "allow_always" },
+                                { "optionId": format!("reject_once_{tag}"), "kind": "reject_once" }
+                            ]
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                    let r = rx.recv().await.unwrap();
+                    reply_ids2.lock().unwrap().push(
+                        r.pointer("/result/outcome/optionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                    );
+                }
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn", "text": "ok" }
+                }))
+                .await
+                .unwrap();
+            }
+        });
+        let provider2 =
+            AcpChatProvider::antigravity_with_transport(AcpHarnessConfig::default(), transport2);
+        let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+        let mut req2 = sample_turn_request("t_fa_allow_always", 1, ChatAutonomyMode::FullAccess);
+        req2.approval_bridge = Some(Arc::new(RecordingApproveBridge {
+            requests: Arc::clone(&bridge_reqs),
+        }));
+        let (ev_tx2, mut ev_rx2) = mpsc::channel(32);
+        provider2.run_turn(req2, ev_tx2).await.expect("turn ok");
+        assert_eq!(bridge_reqs.lock().unwrap().len(), 2);
+        assert_eq!(
+            *reply_ids2.lock().unwrap(),
+            vec!["reject_once_priv", "reject_once_reg"]
+        );
+        let mut missing_allow_once_count = 0usize;
+        while let Ok(ev) = ev_rx2.try_recv() {
+            if let ChatTurnEvent::ApprovalResolved {
+                approved: false,
+                resolution,
+                ..
+            } = ev
+                && resolution == "declined_missing_allow_once"
+            {
+                missing_allow_once_count += 1;
+            }
+        }
+        assert_eq!(missing_allow_once_count, 2);
     }
 }
