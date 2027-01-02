@@ -1731,7 +1731,9 @@ impl ProviderSetupService {
                     logout_error = Some(sanitize_error(&format!("CLI logout failed: {err}"), &[]));
                 }
             }
-            logged_out_dir = Some(isolated_dir);
+            if logout_error.is_none() {
+                logged_out_dir = Some(isolated_dir);
+            }
         }
 
         let lock = self.lock_for(&org_id, runtime_kind);
@@ -1746,11 +1748,12 @@ impl ProviderSetupService {
                 ProviderRecordVersion::effective_for(runtime_kind, existing.as_ref());
             if current_version != *expected {
                 // Reconcile half-finished logout: if our unlocked CLI `logout` already wiped
-                // credentials in `logged_out_dir` AND the concurrently updated row still points
-                // browser auth at that exact same isolated directory while claiming `connected`,
-                // mark it `auth_required` (preserving all new structural fields) and hot-reload
-                // before returning `Conflict`. When the concurrent update switched modes or moved
-                // to a different isolated directory, leave its DB row and any live
+                // credentials in `logged_out_dir` (`logout_error.is_none()`) AND the concurrently
+                // updated row still points browser auth at that exact same isolated directory
+                // while claiming `connected`, mark it `auth_required` (preserving all new
+                // structural fields) and hot-reload before returning `Conflict`. When CLI logout
+                // failed, or when the concurrent update switched modes or moved to a different
+                // isolated directory, leave its DB row, `delete_epoch`, and any live
                 // `ManagedCodexSupervisor` completely untouched.
                 if let (Some(wiped_dir), Some(mut current_rec)) = (logged_out_dir, existing)
                     && mode_supports_browser_auth(runtime_kind, &current_rec.mode)
@@ -1774,16 +1777,9 @@ impl ProviderSetupService {
                             let now = Utc::now();
                             current_rec.config_json = cfg_val;
                             current_rec.last_verified_at = Some(now);
-                            current_rec.last_status = Some(
-                                if logout_error.is_some() {
-                                    RuntimeProviderStatus::Error
-                                } else {
-                                    RuntimeProviderStatus::AuthRequired
-                                }
-                                .as_str()
-                                .to_string(),
-                            );
-                            current_rec.last_error = logout_error;
+                            current_rec.last_status =
+                                Some(RuntimeProviderStatus::AuthRequired.as_str().to_string());
+                            current_rec.last_error = None;
                             current_rec.updated_at = now;
                             if let Ok(saved_rec) = owner
                                 .backend()
@@ -4034,6 +4030,305 @@ mod tests {
         assert_eq!(
             persisted.last_error.as_deref(),
             Some("simulated hot-reload failure")
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_credentials_failed_logout_conflict_preserves_connected_status_and_live_supervisor()
+     {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use async_trait::async_trait;
+        use tokio::sync::Notify;
+
+        use crate::runtime::{
+            ChatProviderError, CliCommandOutput, CliCommandSpec, CliLoginSpec, ManagedCodexProcess,
+            ProviderAuthProcess,
+        };
+
+        struct GatedFailingLogoutCliTransport {
+            gate_next_logout: Arc<AtomicBool>,
+            logout_entered: Arc<Notify>,
+            logout_release: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl ProviderCliTransport for GatedFailingLogoutCliTransport {
+            fn binary_exists(&self, _binary: &str) -> bool {
+                true
+            }
+
+            async fn run_command(
+                &self,
+                spec: CliCommandSpec,
+            ) -> Result<CliCommandOutput, ProviderAuthError> {
+                if spec.args.first().map(String::as_str) == Some("logout") {
+                    if self.gate_next_logout.swap(false, Ordering::SeqCst) {
+                        self.logout_entered.notify_one();
+                        self.logout_release.notified().await;
+                    }
+                    return Ok(CliCommandOutput {
+                        exit_code: Some(1),
+                        stdout: String::new(),
+                        stderr: "keyring unavailable; logout failed".to_string(),
+                    });
+                }
+                Ok(CliCommandOutput {
+                    exit_code: Some(0),
+                    stdout: "Logged in as dev@example.com".to_string(),
+                    stderr: String::new(),
+                })
+            }
+
+            async fn spawn_login(
+                &self,
+                _spec: CliLoginSpec,
+            ) -> Result<Box<dyn ProviderAuthProcess>, ProviderAuthError> {
+                Err(ProviderAuthError::CommandFailed("unused".to_string()))
+            }
+        }
+
+        struct MockLiveCodexProcess {
+            ws_url: String,
+            alive: Arc<AtomicBool>,
+            terminations: Arc<AtomicUsize>,
+        }
+
+        impl ManagedCodexProcess for MockLiveCodexProcess {
+            fn ws_url(&self) -> &str {
+                &self.ws_url
+            }
+
+            fn is_alive(&self) -> bool {
+                self.alive.load(Ordering::SeqCst)
+            }
+
+            fn terminate(&self) {
+                self.alive.store(false, Ordering::SeqCst);
+                self.terminations.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct MockManagedCodexTransport {
+            next_port: AtomicUsize,
+            spawned: StdMutex<Vec<(Arc<AtomicBool>, Arc<AtomicUsize>)>>,
+        }
+
+        impl MockManagedCodexTransport {
+            fn new() -> Self {
+                Self {
+                    next_port: AtomicUsize::new(46_100),
+                    spawned: StdMutex::new(Vec::new()),
+                }
+            }
+
+            fn latest_process(&self) -> (Arc<AtomicBool>, Arc<AtomicUsize>) {
+                self.spawned
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .cloned()
+                    .expect("expected at least one spawned mock codex process")
+            }
+        }
+
+        #[async_trait]
+        impl ManagedCodexTransport for MockManagedCodexTransport {
+            async fn spawn(
+                &self,
+                _config: &ManagedCodexConfig,
+            ) -> Result<Box<dyn ManagedCodexProcess>, ChatProviderError> {
+                let port = self.next_port.fetch_add(1, Ordering::SeqCst);
+                let alive = Arc::new(AtomicBool::new(true));
+                let terminations = Arc::new(AtomicUsize::new(0));
+                self.spawned
+                    .lock()
+                    .unwrap()
+                    .push((Arc::clone(&alive), Arc::clone(&terminations)));
+                Ok(Box::new(MockLiveCodexProcess {
+                    ws_url: format!("ws://127.0.0.1:{port}"),
+                    alive,
+                    terminations,
+                }))
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("temp data dir");
+        let backend = Arc::new(crate::InMemoryOwnerBackend::new());
+        let org_id = OrgId::new("org_failed_logout_conflict").unwrap();
+        backend
+            .seed_organization(
+                dispatch_core::Organization::new(
+                    org_id.clone(),
+                    "Failed Logout Conflict Org",
+                    "failed-logout-conflict",
+                )
+                .unwrap(),
+            )
+            .await
+            .expect("seed org");
+        let server_cfg = Arc::new(dispatch_core::ServerConfig::from_map(&HashMap::new()).unwrap());
+        let owner = OwnerService::new(backend, server_cfg);
+        let chat_runtime = ChatRuntimeEngine::from_env_map(&HashMap::new());
+
+        let gate_next_logout = Arc::new(AtomicBool::new(false));
+        let logout_entered = Arc::new(Notify::new());
+        let logout_release = Arc::new(Notify::new());
+        let cli_transport = Arc::new(GatedFailingLogoutCliTransport {
+            gate_next_logout: Arc::clone(&gate_next_logout),
+            logout_entered: Arc::clone(&logout_entered),
+            logout_release: Arc::clone(&logout_release),
+        });
+        let codex_transport = Arc::new(MockManagedCodexTransport::new());
+        let svc = ProviderSetupService::in_memory_default()
+            .with_data_dir(tmp.path().to_path_buf())
+            .with_allow_insecure_local_urls(true)
+            .with_codex_transport(Arc::clone(&codex_transport) as Arc<dyn ManagedCodexTransport>)
+            .with_auth_manager(Arc::new(ProviderAuthManager::with_transport(
+                cli_transport,
+                Duration::from_secs(30),
+            )));
+
+        let _ = svc
+            .update_provider(
+                &owner,
+                &chat_runtime,
+                Some(org_id.as_str()),
+                RuntimeKind::Codex,
+                UpdateRuntimeProviderRequest {
+                    mode: Some(MODE_MANAGED_LOCAL.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("seed managed_local codex");
+        let tested = svc
+            .test_provider(
+                &owner,
+                &chat_runtime,
+                Some(org_id.as_str()),
+                RuntimeKind::Codex,
+            )
+            .await
+            .expect("connect managed_local codex");
+        assert_eq!(tested.status, RuntimeProviderStatus::Connected);
+
+        // Start a delete whose CLI logout will fail (and whose follow-up status probe still shows
+        // signed-in credentials), pausing while logout is in flight.
+        gate_next_logout.store(true, Ordering::SeqCst);
+        let svc_del = svc.clone();
+        let owner_del = owner.clone();
+        let runtime_del = chat_runtime.clone();
+        let org_del = org_id.as_str().to_string();
+        let del_task = tokio::spawn(async move {
+            svc_del
+                .delete_credentials(&owner_del, &runtime_del, Some(&org_del), RuntimeKind::Codex)
+                .await
+        });
+        logout_entered.notified().await;
+
+        // Perform a concurrent structural update targeting the EXACT SAME isolated directory
+        // (changing `config_json` by explicitly setting `app_data_dir` to the default isolated
+        // dir), then reconnect and start a live `ManagedCodexSupervisor`.
+        let same_isolated_dir = svc
+            .default_isolated_dir(&org_id, RuntimeKind::Codex)
+            .expect("default isolated dir");
+        let _ = svc
+            .update_provider(
+                &owner,
+                &chat_runtime,
+                Some(org_id.as_str()),
+                RuntimeKind::Codex,
+                UpdateRuntimeProviderRequest {
+                    mode: Some(MODE_MANAGED_LOCAL.to_string()),
+                    app_data_dir: Some(same_isolated_dir.display().to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("concurrent structural update targeting same isolated dir succeeds");
+        let reconnected = svc
+            .test_provider(
+                &owner,
+                &chat_runtime,
+                Some(org_id.as_str()),
+                RuntimeKind::Codex,
+            )
+            .await
+            .expect("reconnect updated provider");
+        assert_eq!(reconnected.status, RuntimeProviderStatus::Connected);
+        assert_eq!(
+            reconnected.account_hint.as_deref(),
+            Some("Logged in as dev@example.com")
+        );
+
+        let live_sup = svc
+            .managed_codex
+            .lock()
+            .unwrap()
+            .get(&org_id)
+            .cloned()
+            .expect("live ManagedCodexSupervisor must be registered");
+        let _ = live_sup
+            .ensure_provider()
+            .await
+            .expect("start live mock codex process");
+        let (proc_alive, proc_terminations) = codex_transport.latest_process();
+        assert!(proc_alive.load(Ordering::SeqCst));
+        assert_eq!(proc_terminations.load(Ordering::SeqCst), 0);
+        let delete_epoch_before = svc.delete_epoch(&org_id, RuntimeKind::Codex);
+
+        // Release the failed logout: delete MUST return Conflict WITHOUT clobbering status,
+        // clearing `account_hint`, bumping `delete_epoch`, or shutting down the live supervisor.
+        logout_release.notify_one();
+        let err = del_task
+            .await
+            .unwrap()
+            .expect_err("stale delete_credentials must return Conflict");
+        assert!(
+            matches!(err, OwnerError::Conflict(_)),
+            "expected OwnerError::Conflict on failed logout race, got: {err:?}"
+        );
+
+        let persisted = owner
+            .backend()
+            .get_runtime_provider_config(&org_id, RuntimeKind::Codex)
+            .await
+            .unwrap()
+            .expect("provider config row preserved");
+        assert_eq!(
+            persisted.last_status.as_deref(),
+            Some(RuntimeProviderStatus::Connected.as_str()),
+            "failed logout conflict must NOT overwrite connected status"
+        );
+        assert_eq!(
+            persisted.last_error, None,
+            "failed logout conflict must NOT inject logout error onto updated row"
+        );
+        let stored_cfg: StoredProviderConfigJson =
+            serde_json::from_value(persisted.config_json).expect("decode stored config");
+        assert_eq!(
+            stored_cfg.account_hint.as_deref(),
+            Some("Logged in as dev@example.com"),
+            "failed logout conflict must NOT clear account_hint"
+        );
+        assert_eq!(
+            svc.delete_epoch(&org_id, RuntimeKind::Codex),
+            delete_epoch_before,
+            "failed logout conflict must NOT bump delete_epoch"
+        );
+        assert!(
+            svc.managed_codex.lock().unwrap().contains_key(&org_id),
+            "failed logout conflict must NOT remove live ManagedCodexSupervisor"
+        );
+        assert!(
+            proc_alive.load(Ordering::SeqCst),
+            "failed logout conflict must leave live ManagedCodexSupervisor running"
+        );
+        assert_eq!(
+            proc_terminations.load(Ordering::SeqCst),
+            0,
+            "failed logout conflict must NOT terminate live ManagedCodexSupervisor"
         );
     }
 }

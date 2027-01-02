@@ -691,11 +691,21 @@ struct ManagedEntry {
     /// Exit lifecycle state guarded under `entry.child` lock ordering so confirmed group exits
     /// never re-probe or re-signal a potentially recycled PGID on drain or tombstone retries.
     exit_state: StdMutex<EntryExitState>,
+    #[cfg(test)]
+    force_group_probe_unavailable: AtomicBool,
 }
 
 impl ManagedEntry {
     fn pgid(&self) -> u32 {
         self.pgid.load(Ordering::SeqCst)
+    }
+
+    fn probe_unreaped_group_state(&self) -> UnreapedGroupProbe {
+        #[cfg(test)]
+        if self.force_group_probe_unavailable.load(Ordering::SeqCst) {
+            return UnreapedGroupProbe::Unavailable;
+        }
+        probe_unreaped_group_state(self.pgid(), self.start_ticks)
     }
 
     fn try_send_stdin(&self, line: String) -> Result<(), &'static str> {
@@ -1069,7 +1079,7 @@ fn probe_live_group_members(pgid: u32, expected_leader_ticks: u64) -> RestartPro
 /// Because the leader is still un-reaped (either alive or a zombie), POSIX guarantees `pgid`
 /// remains pinned to our process group and cannot be recycled by the OS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(unix), allow(dead_code))]
 enum UnreapedGroupProbe {
     /// Leader itself is still alive (non-zombie).
     LeaderAlive,
@@ -1080,8 +1090,60 @@ enum UnreapedGroupProbe {
     /// Leader has exited (zombie) and no other members remain in `pgid`; safe to reap the leader
     /// now and confirm `kill -0 -pgid == ESRCH`.
     ReadyToReap,
-    /// Non-reaping inspection is unavailable (non-Linux or `/proc` unreadable).
+    /// Non-reaping inspection is unavailable (non-Unix, `/proc` unreadable, or `ps` unavailable).
     Unavailable,
+}
+
+/// Returns `true` only when an unreaped leader may safely be reaped via `try_wait()` BEFORE
+/// `SIGKILL` escalation without risking unpinning `pgid` while descendants are still alive.
+/// Under `Unavailable`, reap only once `kill -0 -pgid` positively reports `ESRCH` (`Some(false)`).
+fn can_reap_unreaped_leader_before_sigkill(pgid: u32, probe: UnreapedGroupProbe) -> bool {
+    match probe {
+        UnreapedGroupProbe::ReadyToReap => true,
+        UnreapedGroupProbe::Unavailable => signal_process_group(pgid, "0") == Some(false),
+        UnreapedGroupProbe::LeaderAlive | UnreapedGroupProbe::LeaderZombieGroupAlive => false,
+    }
+}
+
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+fn parse_ps_group_probe_output(pgid: u32, stdout: &str) -> UnreapedGroupProbe {
+    if pgid == 0 {
+        return UnreapedGroupProbe::Unavailable;
+    }
+    let mut leader_is_zombie: Option<bool> = None;
+    let mut has_other_member = false;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let (Some(pid_str), Some(row_pgid_str), Some(stat), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return UnreapedGroupProbe::Unavailable;
+        };
+        let (Ok(pid), Ok(row_pgid)) = (pid_str.parse::<u32>(), row_pgid_str.parse::<u32>()) else {
+            return UnreapedGroupProbe::Unavailable;
+        };
+        if row_pgid != pgid {
+            continue;
+        }
+        if pid == pgid {
+            if leader_is_zombie.is_some() {
+                return UnreapedGroupProbe::Unavailable;
+            }
+            leader_is_zombie = Some(stat.contains('Z'));
+        } else {
+            has_other_member = true;
+        }
+    }
+    match leader_is_zombie {
+        Some(false) => UnreapedGroupProbe::LeaderAlive,
+        Some(true) if has_other_member => UnreapedGroupProbe::LeaderZombieGroupAlive,
+        Some(true) => UnreapedGroupProbe::ReadyToReap,
+        None => UnreapedGroupProbe::Unavailable,
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1124,7 +1186,28 @@ fn probe_unreaped_group_state(pgid: u32, start_ticks: Option<u64>) -> UnreapedGr
     UnreapedGroupProbe::ReadyToReap
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
+fn probe_unreaped_group_state(pgid: u32, _start_ticks: Option<u64>) -> UnreapedGroupProbe {
+    if pgid == 0 {
+        return UnreapedGroupProbe::Unavailable;
+    }
+    let output = match Command::new("ps")
+        .args(["-o", "pid=,pgid=,stat=", "-g", &pgid.to_string()])
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    {
+        Ok(out) if out.status.success() => out,
+        _ => return UnreapedGroupProbe::Unavailable,
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_ps_group_probe_output(pgid, &stdout)
+}
+
+#[cfg(not(unix))]
 fn probe_unreaped_group_state(_pgid: u32, _start_ticks: Option<u64>) -> UnreapedGroupProbe {
     UnreapedGroupProbe::Unavailable
 }
@@ -1401,7 +1484,6 @@ fn finalize_force_kill_group_exit(
     status: std::process::ExitStatus,
     tombstone_ctx: Option<ForceKillTombstoneCtx<'_>>,
     clock: &Arc<dyn RuntimeClock>,
-    mark_cancel_requested: bool,
     tombstone_label: &'static str,
     natural_outcome: Option<&PromptTurnOutcome>,
     preserve_natural_outcome: bool,
@@ -1428,9 +1510,6 @@ fn finalize_force_kill_group_exit(
             EntryExitState::ConfirmedExit(rec.clone());
         rec
     } else {
-        if mark_cancel_requested {
-            entry.cancel_requested.store(true, Ordering::SeqCst);
-        }
         match classify_and_cache_group_exit(entry, pid, status, clock, detail_prefix, drain_timeout)
         {
             ExitClassifyResult::DrainIncomplete(reason) => {
@@ -1496,7 +1575,6 @@ fn force_kill_managed_entry(
                 status,
                 tombstone_ctx,
                 clock,
-                mark_cancel_requested,
                 tombstone_label,
                 natural_outcome,
                 preserve_natural_outcome,
@@ -1521,7 +1599,6 @@ fn force_kill_managed_entry(
                 status,
                 tombstone_ctx,
                 clock,
-                mark_cancel_requested,
                 tombstone_label,
                 natural_outcome,
                 preserve_natural_outcome,
@@ -1542,9 +1619,10 @@ fn force_kill_managed_entry(
 
     // Check without reaping whether the leader is already a zombie with NO remaining group
     // members so we can reap cleanly and preserve late completions without sending `SIGKILL`.
-    // When the leader or any descendant is still alive (or non-reaping inspection is unavailable),
-    // send `SIGKILL` to `-pgid` BEFORE calling `try_wait()` so `pgid` remains POSIX-pinned.
-    if probe_unreaped_group_state(pgid, entry.start_ticks) == UnreapedGroupProbe::ReadyToReap {
+    // When the leader or any descendant is still alive (or non-reaping inspection is unavailable
+    // while `kill -0 -pgid` does not confirm `ESRCH`), send `SIGKILL` to `-pgid` BEFORE calling
+    // `try_wait()` so `pgid` remains POSIX-pinned.
+    if can_reap_unreaped_leader_before_sigkill(pgid, entry.probe_unreaped_group_state()) {
         match child.try_wait() {
             Ok(Some(status)) => {
                 return match signal_process_group(pgid, "0") {
@@ -1554,7 +1632,6 @@ fn force_kill_managed_entry(
                         status,
                         tombstone_ctx,
                         clock,
-                        mark_cancel_requested,
                         tombstone_label,
                         natural_outcome,
                         preserve_natural_outcome,
@@ -1584,9 +1661,10 @@ fn force_kill_managed_entry(
     }
 
     // When invoked as a cancellation escalation, mark `cancel_requested` while holding
-    // `entry.child` before signalling `SIGKILL` so a concurrent `probe_status` cannot misclassify
-    // a force-killed child as a natural exit. Post-turn natural teardown passes
-    // `mark_cancel_requested = false` so natural `Completed`/`Failed` outcomes are never clobbered.
+    // `entry.child` immediately before signalling `SIGKILL` so a concurrent `probe_status` cannot
+    // misclassify a force-killed child as a natural exit, while pre-`SIGKILL` already-exited paths
+    // above preserve natural failures without poisoning `cancel_requested`. Post-turn natural
+    // teardown passes `mark_cancel_requested = false` so natural outcomes are never clobbered.
     if mark_cancel_requested {
         entry.cancel_requested.store(true, Ordering::SeqCst);
     }
@@ -1600,7 +1678,7 @@ fn force_kill_managed_entry(
 
     loop {
         if !child.is_reaped() {
-            match probe_unreaped_group_state(pgid, entry.start_ticks) {
+            match entry.probe_unreaped_group_state() {
                 UnreapedGroupProbe::LeaderAlive | UnreapedGroupProbe::LeaderZombieGroupAlive => {
                     if Instant::now() >= deadline {
                         return ForceKillResult::StillAlive {
@@ -1665,7 +1743,6 @@ fn force_kill_managed_entry(
                 status,
                 tombstone_ctx,
                 clock,
-                mark_cancel_requested,
                 tombstone_label,
                 natural_outcome,
                 preserve_natural_outcome,
@@ -2134,7 +2211,7 @@ fn wait_for_acp_response(
                         ),
                     });
                 }
-                match probe_unreaped_group_state(entry.pgid(), entry.start_ticks) {
+                match entry.probe_unreaped_group_state() {
                     UnreapedGroupProbe::LeaderAlive => {}
                     UnreapedGroupProbe::LeaderZombieGroupAlive => {
                         // Do not reap the leader while descendants linger so `abort_spawn` can
@@ -2144,7 +2221,7 @@ fn wait_for_acp_response(
                             message: format!("acp process exited before completing `{operation}`"),
                         });
                     }
-                    UnreapedGroupProbe::ReadyToReap | UnreapedGroupProbe::Unavailable => {
+                    probe if can_reap_unreaped_leader_before_sigkill(entry.pgid(), probe) => {
                         if let Ok(Some(status)) = child.try_wait() {
                             return Err(RuntimeError::Transport {
                                 runtime: RuntimeKind::Antigravity,
@@ -2154,6 +2231,7 @@ fn wait_for_acp_response(
                             });
                         }
                     }
+                    _ => {}
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -2180,17 +2258,16 @@ fn wait_for_acp_response(
                     let mut child = entry.child.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(status) = child.reaped_status() {
                         format!(" (exited with {status})")
-                    } else {
-                        match probe_unreaped_group_state(entry.pgid(), entry.start_ticks) {
-                            UnreapedGroupProbe::LeaderAlive
-                            | UnreapedGroupProbe::LeaderZombieGroupAlive => String::new(),
-                            UnreapedGroupProbe::ReadyToReap | UnreapedGroupProbe::Unavailable => {
-                                match child.try_wait() {
-                                    Ok(Some(status)) => format!(" (exited with {status})"),
-                                    _ => String::new(),
-                                }
-                            }
+                    } else if can_reap_unreaped_leader_before_sigkill(
+                        entry.pgid(),
+                        entry.probe_unreaped_group_state(),
+                    ) {
+                        match child.try_wait() {
+                            Ok(Some(status)) => format!(" (exited with {status})"),
+                            _ => String::new(),
                         }
+                    } else {
+                        String::new()
                     }
                 };
                 return Err(RuntimeError::Transport {
@@ -2302,8 +2379,9 @@ fn shutdown_finished_acp_entry(
                         }
                     }
                 }
-                match probe_unreaped_group_state(pgid, entry.start_ticks) {
-                    UnreapedGroupProbe::ReadyToReap => match child.try_wait() {
+                if can_reap_unreaped_leader_before_sigkill(pgid, entry.probe_unreaped_group_state())
+                {
+                    match child.try_wait() {
                         Ok(Some(_)) => match signal_process_group(pgid, "0") {
                             Some(false) => {
                                 let record = ConfirmedExitRecord::from_prompt_outcome(
@@ -2345,14 +2423,11 @@ fn shutdown_finished_acp_entry(
                                 "failed to probe process `{pid}` before shutdown: {err}"
                             ));
                         }
-                    },
-                    UnreapedGroupProbe::LeaderAlive
-                    | UnreapedGroupProbe::LeaderZombieGroupAlive
-                    | UnreapedGroupProbe::Unavailable => {
-                        // Leader is un-reaped (alive or zombie), so `pgid` is POSIX-pinned and
-                        // sending `SIGTERM` to `-pgid` BEFORE reaping is safe.
-                        let _ = signal_process_group(pgid, "TERM");
                     }
+                } else {
+                    // Leader is un-reaped (alive or zombie), so `pgid` is POSIX-pinned and
+                    // sending `SIGTERM` to `-pgid` BEFORE reaping is safe.
+                    let _ = signal_process_group(pgid, "TERM");
                 }
             }
         }
@@ -2401,23 +2476,19 @@ fn shutdown_finished_acp_entry(
         }
         let leader_reaped_now = if child.is_reaped() {
             true
-        } else {
-            match probe_unreaped_group_state(pgid, entry.start_ticks) {
-                UnreapedGroupProbe::LeaderAlive | UnreapedGroupProbe::LeaderZombieGroupAlive => {
-                    false
-                }
-                UnreapedGroupProbe::ReadyToReap | UnreapedGroupProbe::Unavailable => {
-                    match child.try_wait() {
-                        Ok(Some(_)) => true,
-                        Ok(None) => false,
-                        Err(err) => {
-                            return FinishedAcpShutdown::Failed(format!(
-                                "failed to probe process `{pid}` during shutdown: {err}"
-                            ));
-                        }
-                    }
+        } else if can_reap_unreaped_leader_before_sigkill(pgid, entry.probe_unreaped_group_state())
+        {
+            match child.try_wait() {
+                Ok(Some(_)) => true,
+                Ok(None) => false,
+                Err(err) => {
+                    return FinishedAcpShutdown::Failed(format!(
+                        "failed to probe process `{pid}` during shutdown: {err}"
+                    ));
                 }
             }
+        } else {
+            false
         };
         if leader_reaped_now {
             match signal_process_group(pgid, "0") {
@@ -2659,6 +2730,8 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                 acp_session_id: StdMutex::new(None),
                 cancel_requested: AtomicBool::new(false),
                 exit_state: StdMutex::new(EntryExitState::Live),
+                #[cfg(test)]
+                force_group_probe_unavailable: AtomicBool::new(false),
             });
 
             // Track the child BEFORE spawning I/O threads and running the ACP handshake so if
@@ -3066,21 +3139,20 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                 let pgid = entry.pgid();
                 let reaped_status = if let Some(status) = child.reaped_status() {
                     Some(status)
-                } else {
-                    match probe_unreaped_group_state(pgid, entry.start_ticks) {
-                        UnreapedGroupProbe::LeaderAlive
-                        | UnreapedGroupProbe::LeaderZombieGroupAlive => None,
-                        UnreapedGroupProbe::ReadyToReap | UnreapedGroupProbe::Unavailable => {
-                            match child.try_wait() {
-                                Ok(status) => status,
-                                Err(err) => {
-                                    return Ok(ProcessProbeState::Unknown {
-                                        reason: format!("failed to probe process `{pid}`: {err}"),
-                                    });
-                                }
-                            }
+                } else if can_reap_unreaped_leader_before_sigkill(
+                    pgid,
+                    entry.probe_unreaped_group_state(),
+                ) {
+                    match child.try_wait() {
+                        Ok(status) => status,
+                        Err(err) => {
+                            return Ok(ProcessProbeState::Unknown {
+                                reason: format!("failed to probe process `{pid}`: {err}"),
+                            });
                         }
                     }
+                } else {
+                    None
                 };
                 return match reaped_status {
                     None => {
@@ -3391,7 +3463,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                     let already_reaped = if let Some(status) = child.reaped_status() {
                         Some(status)
                     } else {
-                        match probe_unreaped_group_state(pgid, entry.start_ticks) {
+                        match entry.probe_unreaped_group_state() {
                             UnreapedGroupProbe::LeaderAlive => None,
                             UnreapedGroupProbe::LeaderZombieGroupAlive => {
                                 // Keep the zombie leader unreaped so `pgid` stays POSIX-pinned
@@ -3399,7 +3471,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                 leader_alive_for_stdin = false;
                                 None
                             }
-                            UnreapedGroupProbe::ReadyToReap | UnreapedGroupProbe::Unavailable => {
+                            probe if can_reap_unreaped_leader_before_sigkill(pgid, probe) => {
                                 match child.try_wait() {
                                     Ok(status) => status,
                                     Err(err) => {
@@ -3409,6 +3481,7 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                     }
                                 }
                             }
+                            _ => None,
                         }
                     };
                     if let Some(status) = already_reaped {
@@ -3632,29 +3705,20 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                                     EntryExitState::Live => {
                                         let loop_reaped = if let Some(status) = c.reaped_status() {
                                             Some(status)
-                                        } else {
-                                            match probe_unreaped_group_state(pgid, entry.start_ticks)
-                                            {
-                                                UnreapedGroupProbe::LeaderAlive
-                                                | UnreapedGroupProbe::LeaderZombieGroupAlive => {
-                                                    None
-                                                }
-                                                UnreapedGroupProbe::ReadyToReap
-                                                | UnreapedGroupProbe::Unavailable => {
-                                                    match c.try_wait() {
-                                                        Ok(status) => status,
-                                                        Err(err) => {
-                                                            return Ok(
-                                                                GracefulCancelResult::ProbeFailed {
-                                                                    reason: format!(
-                                                                        "try_wait failed: {err}"
-                                                                    ),
-                                                                },
-                                                            );
-                                                        }
-                                                    }
+                                        } else if can_reap_unreaped_leader_before_sigkill(
+                                            pgid,
+                                            entry.probe_unreaped_group_state(),
+                                        ) {
+                                            match c.try_wait() {
+                                                Ok(status) => status,
+                                                Err(err) => {
+                                                    return Ok(GracefulCancelResult::ProbeFailed {
+                                                        reason: format!("try_wait failed: {err}"),
+                                                    });
                                                 }
                                             }
+                                        } else {
+                                            None
                                         };
                                         if let Some(status) = loop_reaped {
                                             match signal_process_group(pgid, "0") {
@@ -3811,20 +3875,20 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                             EntryExitState::Live => {
                                 let post_grace_reaped = if let Some(status) = c.reaped_status() {
                                     Some(status)
-                                } else {
-                                    match probe_unreaped_group_state(pgid, entry.start_ticks) {
-                                        UnreapedGroupProbe::LeaderAlive
-                                        | UnreapedGroupProbe::LeaderZombieGroupAlive => None,
-                                        UnreapedGroupProbe::ReadyToReap
-                                        | UnreapedGroupProbe::Unavailable => match c.try_wait() {
-                                            Ok(status) => status,
-                                            Err(err) => {
-                                                return Ok(GracefulCancelResult::ProbeFailed {
-                                                    reason: format!("try_wait failed: {err}"),
-                                                });
-                                            }
-                                        },
+                                } else if can_reap_unreaped_leader_before_sigkill(
+                                    pgid,
+                                    entry.probe_unreaped_group_state(),
+                                ) {
+                                    match c.try_wait() {
+                                        Ok(status) => status,
+                                        Err(err) => {
+                                            return Ok(GracefulCancelResult::ProbeFailed {
+                                                reason: format!("try_wait failed: {err}"),
+                                            });
+                                        }
                                     }
+                                } else {
+                                    None
                                 };
                                 if let Some(status) = post_grace_reaped {
                                     match signal_process_group(pgid, "0") {
@@ -5871,6 +5935,361 @@ mod tests {
             probe_desc.status.code() == Some(1)
                 && desc_stderr.to_ascii_lowercase().contains("no such process"),
             "descendant PID {desc_pid} must be dead after force_kill: status={:?}, stderr={desc_stderr}",
+            probe_desc.status
+        );
+    }
+
+    #[test]
+    fn parse_ps_group_probe_output_classifies_leader_and_member_states() {
+        assert_eq!(
+            parse_ps_group_probe_output(100, "  100   100 S+\n  101   100 S\n"),
+            UnreapedGroupProbe::LeaderAlive
+        );
+        // BSD/macOS secondary `X` flag means traced/debugged, not zombie.
+        assert_eq!(
+            parse_ps_group_probe_output(100, "  100   100 SX+\n"),
+            UnreapedGroupProbe::LeaderAlive
+        );
+        assert_eq!(
+            parse_ps_group_probe_output(100, "  100   100 Z+\n  101   100 S\n"),
+            UnreapedGroupProbe::LeaderZombieGroupAlive
+        );
+        assert_eq!(
+            parse_ps_group_probe_output(100, "  100   100 Z\n"),
+            UnreapedGroupProbe::ReadyToReap
+        );
+        // Rows from unrelated PGIDs are ignored.
+        assert_eq!(
+            parse_ps_group_probe_output(100, "  100   100 Z+\n  200   200 S\n"),
+            UnreapedGroupProbe::ReadyToReap
+        );
+        // Missing leader, empty output, malformed rows, or duplicate leader rows fail closed.
+        assert_eq!(
+            parse_ps_group_probe_output(100, ""),
+            UnreapedGroupProbe::Unavailable
+        );
+        assert_eq!(
+            parse_ps_group_probe_output(100, "  101   100 S\n"),
+            UnreapedGroupProbe::Unavailable
+        );
+        assert_eq!(
+            parse_ps_group_probe_output(100, "  PID  PGID STAT\n  100   100 Z\n"),
+            UnreapedGroupProbe::Unavailable
+        );
+        assert_eq!(
+            parse_ps_group_probe_output(100, "  100   100 Z\n  100   100 Z\n"),
+            UnreapedGroupProbe::Unavailable
+        );
+        assert_eq!(
+            parse_ps_group_probe_output(0, "  0   0 Z\n"),
+            UnreapedGroupProbe::Unavailable
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn std_transport_force_kill_preserves_natural_failed_outcome_and_does_not_poison_cancel_requested()
+     {
+        struct ReleaseGateGuard(PostHandshakeStdoutGate);
+        impl Drop for ReleaseGateGuard {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+
+        // 1) Pre-SIGKILL `ReadyToReap` path: an already-exited natural `Failed` process hitting
+        //    `force_kill` must report `AlreadyTerminal(Failed)` and leave `cancel_requested == false`.
+        let state_dir_a = tempfile::tempdir().expect("temp state dir a");
+        let transport_a = StdAcpProcessTransport::with_state_dir(state_dir_a.path());
+        let receipt_a = transport_a
+            .spawn(test_acp_launch_spec("exec-fk-natural-fail-ready", "exit 1"))
+            .await
+            .expect("spawn succeeds");
+        let entry_a = transport_a
+            .get_child(&receipt_a.process_id)
+            .expect("live entry tracked");
+
+        let ready_deadline = Instant::now() + Duration::from_secs(2);
+        while entry_a.probe_unreaped_group_state() != UnreapedGroupProbe::ReadyToReap {
+            assert!(
+                Instant::now() < ready_deadline,
+                "timed out waiting for failed child to reach ReadyToReap"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            !entry_a.child.lock().unwrap().is_reaped(),
+            "leader must still be unreaped before force_kill runs"
+        );
+        assert!(!entry_a.cancel_requested.load(Ordering::SeqCst));
+
+        let fk_a = transport_a
+            .force_kill(&receipt_a.process_id)
+            .await
+            .expect("force_kill succeeds");
+        assert!(
+            matches!(
+                fk_a,
+                ForceKillResult::AlreadyTerminal {
+                    outcome: TerminalOutcome::Failed,
+                    ..
+                }
+            ),
+            "expected AlreadyTerminal(Failed) on pre-SIGKILL ReadyToReap natural failure, got: {fk_a:?}"
+        );
+        assert!(
+            !entry_a.cancel_requested.load(Ordering::SeqCst),
+            "pre-SIGKILL force_kill on already-exited process must NOT set cancel_requested = true"
+        );
+        let cached_a = transport_a
+            .cached_terminal_outcome(&receipt_a.process_id)
+            .await
+            .expect("persisted tombstone present");
+        assert_eq!(cached_a.0, TerminalOutcome::Failed);
+
+        // 2) `DrainIncomplete` -> `GroupExitedPendingDrain`: a drain timeout during pre-SIGKILL
+        //    `force_kill` must NOT poison `cancel_requested`, and a retry once drained must
+        //    preserve `AlreadyTerminal(Failed)`.
+        let state_dir_b = tempfile::tempdir().expect("temp state dir b");
+        let gate_b = PostHandshakeStdoutGate::new();
+        let _gate_guard_b = ReleaseGateGuard(gate_b.clone());
+        let transport_b = StdAcpProcessTransport::with_state_dir(state_dir_b.path())
+            .with_post_handshake_stdout_gate(gate_b.clone())
+            .with_stdout_drain_timeout(Duration::from_millis(50));
+
+        let receipt_b = transport_b
+            .spawn(test_acp_launch_spec(
+                "exec-fk-natural-fail-drain",
+                "printf '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"refusal\"}}\\n'; exit 1",
+            ))
+            .await
+            .expect("spawn succeeds");
+        let gate_wait_b = gate_b.clone();
+        assert!(
+            tokio::task::spawn_blocking(move || {
+                gate_wait_b.wait_until_reached(Duration::from_secs(2))
+            })
+            .await
+            .unwrap()
+        );
+        let entry_b = transport_b
+            .get_child(&receipt_b.process_id)
+            .expect("live entry tracked");
+        let ready_deadline_b = Instant::now() + Duration::from_secs(2);
+        while entry_b.probe_unreaped_group_state() != UnreapedGroupProbe::ReadyToReap {
+            assert!(Instant::now() < ready_deadline_b);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let blocked_fk_b = transport_b
+            .force_kill(&receipt_b.process_id)
+            .await
+            .expect("force_kill returns Unknown while stdout drain is blocked");
+        assert!(
+            matches!(
+                blocked_fk_b,
+                ForceKillResult::Unknown { ref reason }
+                    if reason.contains("before stdout reader finished draining")
+            ),
+            "expected DrainIncomplete Unknown, got: {blocked_fk_b:?}"
+        );
+        assert!(
+            !entry_b.cancel_requested.load(Ordering::SeqCst),
+            "DrainIncomplete during force_kill must NOT poison cancel_requested"
+        );
+        assert!(
+            matches!(
+                entry_b.exit_state_snapshot(),
+                EntryExitState::GroupExitedPendingDrain { .. }
+            ),
+            "expected GroupExitedPendingDrain after drain timeout"
+        );
+
+        gate_b.release();
+        let final_fk_b = transport_b
+            .force_kill(&receipt_b.process_id)
+            .await
+            .expect("retry force_kill succeeds after drain");
+        assert!(
+            matches!(
+                final_fk_b,
+                ForceKillResult::AlreadyTerminal {
+                    outcome: TerminalOutcome::Failed,
+                    ..
+                }
+            ),
+            "expected AlreadyTerminal(Failed) on GroupExitedPendingDrain retry, got: {final_fk_b:?}"
+        );
+        assert!(
+            !entry_b.cancel_requested.load(Ordering::SeqCst),
+            "GroupExitedPendingDrain force_kill must NOT set cancel_requested = true"
+        );
+        let cached_b = transport_b
+            .cached_terminal_outcome(&receipt_b.process_id)
+            .await
+            .expect("persisted tombstone present");
+        assert_eq!(cached_b.0, TerminalOutcome::Failed);
+
+        // 3) `DrainIncomplete` followed by `probe_status` must also observe `ExitedFailure`
+        //    (not `ExitedCancelled`) because `cancel_requested` was never poisoned.
+        let state_dir_c = tempfile::tempdir().expect("temp state dir c");
+        let gate_c = PostHandshakeStdoutGate::new();
+        let _gate_guard_c = ReleaseGateGuard(gate_c.clone());
+        let transport_c = StdAcpProcessTransport::with_state_dir(state_dir_c.path())
+            .with_post_handshake_stdout_gate(gate_c.clone())
+            .with_stdout_drain_timeout(Duration::from_millis(50));
+
+        let receipt_c = transport_c
+            .spawn(test_acp_launch_spec("exec-fk-drain-then-probe", "exit 1"))
+            .await
+            .expect("spawn succeeds");
+        let gate_wait_c = gate_c.clone();
+        assert!(
+            tokio::task::spawn_blocking(move || {
+                gate_wait_c.wait_until_reached(Duration::from_secs(2))
+            })
+            .await
+            .unwrap()
+        );
+        let entry_c = transport_c
+            .get_child(&receipt_c.process_id)
+            .expect("live entry tracked");
+        let ready_deadline_c = Instant::now() + Duration::from_secs(2);
+        while entry_c.probe_unreaped_group_state() != UnreapedGroupProbe::ReadyToReap {
+            assert!(Instant::now() < ready_deadline_c);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let blocked_fk_c = transport_c
+            .force_kill(&receipt_c.process_id)
+            .await
+            .expect("force_kill returns Unknown while drain is blocked");
+        assert!(matches!(blocked_fk_c, ForceKillResult::Unknown { .. }));
+        assert!(!entry_c.cancel_requested.load(Ordering::SeqCst));
+
+        gate_c.release();
+        let probe_c = transport_c
+            .probe_status(&receipt_c.process_id)
+            .await
+            .expect("probe_status succeeds after drain");
+        assert!(
+            matches!(probe_c, ProcessProbeState::ExitedFailure { .. }),
+            "expected ExitedFailure on subsequent probe_status after DrainIncomplete, got: {probe_c:?}"
+        );
+        assert!(!entry_c.cancel_requested.load(Ordering::SeqCst));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_finished_acp_entry_under_unavailable_probe_escalates_to_sigkill_and_kills_descendant()
+     {
+        struct KillPidGuard(u32);
+        impl Drop for KillPidGuard {
+            fn drop(&mut self) {
+                let _ = Command::new("/bin/sh")
+                    .args([
+                        "-c",
+                        "kill -KILL \"$1\" 2>/dev/null || true",
+                        "_",
+                        &self.0.to_string(),
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+
+        let pid_dir = tempfile::tempdir().expect("temp pid dir");
+        let desc_pid_file = pid_dir.path().join("descendant_unavailable.pid");
+        let transport = StdAcpProcessTransport::new();
+
+        // Emit `end_turn`, spawn a SIGTERM-ignoring background descendant in the same process
+        // group, and let the leader exit immediately so the leader becomes an unreaped zombie.
+        let post_prompt = format!(
+            "printf '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"stopReason\":\"end_turn\"}}}}\\n'; \
+             sh -c 'trap \"\" TERM; echo $$ > \"{}\"; exec sleep 30' </dev/null >/dev/null 2>&1 & \
+             exit 0",
+            desc_pid_file.display()
+        );
+        let receipt = transport
+            .spawn(test_acp_launch_spec(
+                "exec-shutdown-unavailable-escalates",
+                &post_prompt,
+            ))
+            .await
+            .expect("spawn succeeds");
+        let entry = transport
+            .get_child(&receipt.process_id)
+            .expect("live entry tracked");
+
+        let ready_deadline = Instant::now() + Duration::from_secs(3);
+        let desc_pid: u32 = loop {
+            if let Ok(raw) = std::fs::read_to_string(&desc_pid_file)
+                && let Ok(parsed) = raw.trim().parse::<u32>()
+                && entry.prompt_outcome.lock().unwrap().is_some()
+                && entry.probe_unreaped_group_state() == UnreapedGroupProbe::LeaderZombieGroupAlive
+            {
+                break parsed;
+            }
+            assert!(
+                Instant::now() < ready_deadline,
+                "timed out waiting for zombie leader with SIGTERM-ignoring descendant"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let _desc_cleanup = KillPidGuard(desc_pid);
+
+        // Simulate `/proc` / `ps` inspection being unavailable before invoking shutdown.
+        entry
+            .force_group_probe_unavailable
+            .store(true, Ordering::SeqCst);
+        assert_eq!(
+            entry.probe_unreaped_group_state(),
+            UnreapedGroupProbe::Unavailable
+        );
+        assert!(!entry.child.lock().unwrap().is_reaped());
+
+        let clock: Arc<dyn RuntimeClock> = Arc::new(TokioClock::new());
+        let outcome = PromptTurnOutcome::Completed {
+            summary: Some("acp prompt finished (end_turn)".to_string()),
+        };
+        let entry_bg = Arc::clone(&entry);
+        let pid_bg = receipt.process_id.clone();
+        let shutdown_res = tokio::task::spawn_blocking(move || {
+            shutdown_finished_acp_entry(
+                &entry_bg,
+                &pid_bg,
+                &outcome,
+                None,
+                &clock,
+                STDOUT_DRAIN_JOIN_TIMEOUT,
+            )
+        })
+        .await
+        .unwrap();
+
+        assert!(
+            matches!(
+                shutdown_res,
+                FinishedAcpShutdown::Confirmed(ref rec)
+                    if rec.terminal_outcome == TerminalOutcome::Completed
+            ),
+            "expected shutdown_finished_acp_entry under Unavailable to escalate to SIGKILL and confirm Completed, got: {shutdown_res:?}"
+        );
+
+        // Confirm the SIGTERM-ignoring descendant was actually terminated by SIGKILL.
+        let probe_desc = Command::new("/bin/sh")
+            .args(["-c", "kill -0 \"$1\"", "_", &desc_pid.to_string()])
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .output()
+            .expect("probe descendant PID");
+        let desc_stderr = String::from_utf8_lossy(&probe_desc.stderr);
+        assert!(
+            probe_desc.status.code() == Some(1)
+                && desc_stderr.to_ascii_lowercase().contains("no such process"),
+            "descendant PID {desc_pid} must be dead after SIGKILL escalation under Unavailable: status={:?}, stderr={desc_stderr}",
             probe_desc.status
         );
     }

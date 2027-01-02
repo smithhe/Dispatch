@@ -896,7 +896,10 @@ impl CodexAdapter {
         match send_res {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
-                return Err(RpcCallError::PreSend(RuntimeError::Transport {
+                // `on_send_attempt` was already recorded and `stream.send` may fail during flush
+                // after bytes were already handed to the kernel socket or received by the peer;
+                // treat send errors as post-send ambiguous (matching `CodexLaunchGuard::drop`).
+                return Err(RpcCallError::PostSendAmbiguous(RuntimeError::Transport {
                     runtime: RuntimeKind::Codex,
                     message: redact_secrets(&err.to_string(), secrets),
                 }));
@@ -2625,6 +2628,161 @@ mod tests {
                 .ambiguous_launches
                 .contains_key("idem-codex-post-cancel")
         );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn codex_launch_send_error_after_send_attempt_marks_ambiguous_and_blocks_retry() {
+        use std::sync::atomic::AtomicUsize;
+
+        use dispatch_core::{OrgId, ProjectId};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let thread_start_calls = Arc::new(AtomicUsize::new(0));
+
+        let calls_srv = Arc::clone(&thread_start_calls);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = Arc::clone(&calls_srv);
+                tokio::spawn(async move {
+                    let Ok(mut ws) = accept_async(tcp).await else {
+                        return;
+                    };
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let Ok(val) = serde_json::from_str::<Value>(text.as_str()) else {
+                            continue;
+                        };
+                        let Some(method) = val.get("method").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let Some(id) = val.get("id").and_then(Value::as_u64) else {
+                            continue;
+                        };
+                        let reply = match method {
+                            "initialize" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                            "thread/start" => {
+                                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "thread": {
+                                            "id": format!("codex-send-err-thread-{n}"),
+                                            "status": { "type": "idle" },
+                                            "turns": []
+                                        }
+                                    }
+                                })
+                            }
+                            "turn/start" => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "turn": {
+                                        "id": "turn-1",
+                                        "status": "inProgress",
+                                        "items": []
+                                    }
+                                }
+                            }),
+                            _ => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32601, "message": "unsupported" }
+                            }),
+                        };
+                        if ws
+                            .send(Message::Text(reply.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let adapter = CodexAdapter::new(CodexAdapterConfig::new(format!("ws://{addr}"))).unwrap();
+
+        // Pool a handshaken WebSocket stream that is already closed on the client side so
+        // `stream.send(Message::Text(...))` deterministically returns `Ok(Err(err))` immediately
+        // after `on_send_attempt` is flipped to `true` (before the read loop is entered).
+        let mut closed_stream = adapter.connect_fresh(&[]).await.expect("connect_fresh");
+        closed_stream.close(None).await.expect("close pooled ws");
+        *adapter.connection.lock().await = Some(closed_stream);
+
+        let mut req = RuntimeLaunchRequest::new(
+            ExecutionId::new("exec-codex-send-err").unwrap(),
+            OrgId::new("org_codex").unwrap(),
+            ProjectId::new("proj_codex").unwrap(),
+            TicketId::new("ticket-codex-send-err").unwrap(),
+            AgentId::new("agent-codex-send-err").unwrap(),
+            None,
+            RuntimeKind::Codex,
+            "send error prompt",
+        );
+        req.idempotency_key = "idem-codex-send-err".to_string();
+
+        let first_err = adapter
+            .launch(req.clone())
+            .await
+            .expect_err("send error after on_send_attempt must fail closed");
+        assert!(
+            matches!(
+                first_err,
+                RuntimeError::AmbiguousLaunch {
+                    runtime: RuntimeKind::Codex,
+                    ref message,
+                } if !message.contains("websocket stream ended")
+                    && !message.contains("peer closed websocket")
+            ),
+            "expected AmbiguousLaunch from stream.send error, got: {first_err:?}"
+        );
+        assert!(
+            adapter
+                .cache
+                .lock()
+                .unwrap()
+                .ambiguous_launches
+                .contains_key("idem-codex-send-err"),
+            "ambiguous_launches entry must be retained after stream.send error"
+        );
+        assert_eq!(thread_start_calls.load(Ordering::SeqCst), 0);
+
+        // Retrying with the same idempotency_key MUST remain blocked with AmbiguousLaunch and
+        // never send a duplicate `thread/start`.
+        let retry_err = adapter
+            .launch(req.clone())
+            .await
+            .expect_err("retry with same idempotency_key must remain blocked");
+        assert!(
+            matches!(retry_err, RuntimeError::AmbiguousLaunch { .. }),
+            "expected AmbiguousLaunch on retry, got: {retry_err:?}"
+        );
+        assert_eq!(
+            thread_start_calls.load(Ordering::SeqCst),
+            0,
+            "duplicate retry after send error must not send thread/start"
+        );
+
+        // Reconciling the execution clears the ambiguous entry and allows a fresh launch.
+        adapter
+            .release_reconciled_slot(&req.execution_id, &req.agent_id, None)
+            .await;
+        let recovered = adapter
+            .launch(req)
+            .await
+            .expect("launch succeeds once reconciled slot is released");
+        assert_eq!(recovered.handle.session_id, "codex-send-err-thread-1");
+        assert_eq!(thread_start_calls.load(Ordering::SeqCst), 1);
 
         server_task.abort();
     }
