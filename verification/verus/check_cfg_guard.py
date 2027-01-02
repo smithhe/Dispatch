@@ -13,14 +13,15 @@ lifetimes, raw identifiers, and delimiter nesting) and enforces:
      at brace/paren/bracket depth 0
    - `#[cfg_attr(verus_keep_ghost, <item>, ...)]` at paren/bracket depth 0,
      where each comma-separated item is strictly one of:
-       * `verifier::<ident>` or `verifier::<ident>(...)`
+       * `verifier::loop_isolation(true)` or `verifier::loop_isolation(false)`
        * `verus_verify`
        * `verus_spec(...)`
        * `derive(StructuralEq)`
    - `#[cfg(verus_keep_ghost)] use vstd::<use-tree>;`
      at brace/paren/bracket depth 0
    - `#[cfg(verus_keep_ghost)] verus! { ... }`
-     at brace/paren/bracket depth 0
+     at brace/paren/bracket depth 0, containing only spec and proof functions
+4. `include!` and `path` attributes cannot introduce unscanned source files.
 """
 
 from __future__ import annotations
@@ -409,6 +410,17 @@ def parse_use_tree(
     return None
 
 
+def is_loop_isolation(tokens: list[Token], p: int) -> bool:
+    return (
+        is_tok(tokens, p, "IDENT", "verifier")
+        and is_tok(tokens, p + 1, "PUNCT", "::")
+        and is_tok(tokens, p + 2, "IDENT", "loop_isolation")
+        and is_tok(tokens, p + 3, "PUNCT", "(")
+        and (is_tok(tokens, p + 4, "IDENT", "true") or is_tok(tokens, p + 4, "IDENT", "false"))
+        and is_tok(tokens, p + 5, "PUNCT", ")")
+    )
+
+
 def is_allowed_cfg_attr_items(
     tokens: list[Token], start: int, end: int, match_close: dict[int, int]
 ) -> bool:
@@ -420,20 +432,8 @@ def is_allowed_cfg_attr_items(
         if tok.kind != "IDENT":
             return False
 
-        if tok.text == "verifier":
-            if (
-                p + 2 < end
-                and is_tok(tokens, p + 1, "PUNCT", "::")
-                and tokens[p + 2].kind == "IDENT"
-            ):
-                p += 3
-                if p < end and is_tok(tokens, p, "PUNCT", "("):
-                    close = match_close[p]
-                    if close >= end:
-                        return False
-                    p = close + 1
-            else:
-                return False
+        if is_loop_isolation(tokens, p):
+            p += 6
         elif tok.text == "verus_verify":
             p += 1
         elif tok.text == "verus_spec":
@@ -472,6 +472,63 @@ def is_allowed_cfg_attr_items(
             p += 1
 
     return count > 0
+
+
+def is_allowed_ghost_block(
+    tokens: list[Token], opening: int, match_close: dict[int, int]
+) -> bool:
+    """Check outer attributes throughout the block and each top-level function prefix."""
+    end = match_close[opening]
+    for i in range(opening + 1, end):
+        if not (is_tok(tokens, i, "PUNCT", "#") and is_tok(tokens, i + 1, "PUNCT", "[")):
+            continue
+        p, close = i + 2, match_close[i + 1]
+        if not (
+            (is_loop_isolation(tokens, p) and close == p + 6)
+            or (is_tok(tokens, p, "IDENT", "trigger") and close == p + 1)
+            or (
+                is_tok(tokens, p, "IDENT", "allow")
+                and is_tok(tokens, p + 1, "PUNCT", "(")
+                and match_close[p + 1] == close - 1
+            )
+        ):
+            return False
+
+    modifiers = {"open": "spec", "closed": "spec", "uninterp": "spec", "broadcast": "proof"}
+    p = opening + 1
+    while p < end:
+        while is_tok(tokens, p, "PUNCT", "#") and is_tok(tokens, p + 1, "PUNCT", "["):
+            p = match_close[p + 1] + 1
+        if is_tok(tokens, p, "IDENT", "pub"):
+            p += 1
+            if is_tok(tokens, p, "PUNCT", "("):
+                p = match_close[p] + 1
+
+        modifier = tokens[p].text
+        if tokens[p].kind != "IDENT":
+            return False
+        if modifier in modifiers:
+            p += 1
+            if not is_tok(tokens, p, "IDENT", modifiers[modifier]):
+                return False
+        elif modifier not in ("spec", "proof"):
+            return False
+        if (
+            not is_tok(tokens, p + 1, "IDENT", "fn")
+            or tokens[p + 2].kind not in ("IDENT", "RAW_IDENT")
+            or tokens[p + 3].text not in ("(", "<")
+        ):
+            return False
+
+        # Skip parameter lists and other groups in the signature. Only an
+        # uninterpreted spec can end in a semicolon rather than a body.
+        p += 3
+        while p < end and tokens[p].text not in ("{", ";"):
+            p = match_close.get(p, p) + 1
+        if p == end or (tokens[p].text == ";") != (modifier == "uninterp"):
+            return False
+        p = match_close.get(p, p) + 1
+    return True
 
 
 def is_allowed_verus_keep_ghost(
@@ -553,8 +610,23 @@ def is_allowed_verus_keep_ghost(
             and is_tok(tokens, after + 1, "PUNCT", "!")
             and is_tok(tokens, after + 2, "PUNCT", "{")
         ):
-            return True
+            return is_allowed_ghost_block(tokens, after + 2, match_close)
 
+    return False
+
+
+def has_path_attribute(tokens: list[Token], p: int, match_close: dict[int, int]) -> bool:
+    """Inspect an attribute, including each attribute argument of nested cfg_attr."""
+    if tokens[p].text == "path":
+        return is_tok(tokens, p + 1, "PUNCT", "=")
+    if tokens[p].text != "cfg_attr" or p + 1 not in match_close:
+        return False
+    end = match_close[p + 1]
+    p += 2
+    while p < end:
+        if is_tok(tokens, p, "PUNCT", ",") and has_path_attribute(tokens, p + 1, match_close):
+            return True
+        p = match_close.get(p, p) + 1
     return False
 
 
@@ -572,7 +644,19 @@ def check_file(path: str) -> list[str]:
 
     errors: list[str] = []
     for i, tok in enumerate(tokens):
-        if tok.kind in ("IDENT", "RAW_IDENT") and tok.text == "verus_keep_ghost_body":
+        if tok.text == "#":
+            bracket = i + 2 if is_tok(tokens, i + 1, "PUNCT", "!") else i + 1
+            if is_tok(tokens, bracket, "PUNCT", "[") and has_path_attribute(
+                tokens, bracket + 1, match_close
+            ):
+                errors.append(f"{path}:{tok.line}:{tok.col}: disallowed 'path' attribute")
+        elif (
+            tok.text == "include"
+            and is_tok(tokens, i + 1, "PUNCT", "!")
+            and not is_tok(tokens, i + 2, "PUNCT", "=")  # `include != value`
+        ):
+            errors.append(f"{path}:{tok.line}:{tok.col}: disallowed 'include!' macro")
+        elif tok.kind in ("IDENT", "RAW_IDENT") and tok.text == "verus_keep_ghost_body":
             errors.append(
                 f"{path}:{tok.line}:{tok.col}: disallowed identifier 'verus_keep_ghost_body'"
             )
@@ -584,7 +668,7 @@ def check_file(path: str) -> list[str]:
             if not is_allowed_verus_keep_ghost(tokens, i, match_close):
                 errors.append(
                     f"{path}:{tok.line}:{tok.col}: disallowed 'verus_keep_ghost' usage "
-                    "(outside allowlisted Verus attributes, vstd imports, or top-level verus! blocks)"
+                    "(expected allowlisted attributes, vstd imports, or ghost-only verus! blocks)"
                 )
     return errors
 

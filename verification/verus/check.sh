@@ -52,30 +52,32 @@ if [[ -z ${VERUS_BIN:-} ]]; then
   staging=$(mktemp -d "$cache/.staging.XXXXXXXX")
   trap 'rm -rf -- "$staging"' EXIT
 
-  if [[ ! -f $archive ]]; then
-    if [[ -e $archive || -L $archive ]]; then
-      echo "Refusing non-regular cached archive path: $archive" >&2
-      exit 1
-    fi
-    url="https://github.com/verus-lang/verus/releases/download/release/$version"
-    curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
-      "$url/verus-$version-x86-linux.zip" -o "$staging/verus.zip"
-    if ! printf '%s  %s\n' "$sha256" "$staging/verus.zip" | sha256sum --check --status; then
-      echo "SHA-256 verification failed for downloaded Verus archive" >&2
-      exit 1
-    fi
-    if ! ln "$staging/verus.zip" "$archive" 2>/dev/null; then
-      [[ -f $archive ]] || mv -f "$staging/verus.zip" "$archive"
-    fi
-    rm -f -- "$staging/verus.zip"
-  fi
-
-  if ! printf '%s  %s\n' "$sha256" "$archive" | sha256sum --check --status; then
-    echo "SHA-256 verification failed for cached Verus archive: $archive" >&2
+  if [[ -L $archive || ( -e $archive && ! -f $archive ) ]]; then
+    echo "Refusing non-regular cached archive path: $archive" >&2
     exit 1
   fi
 
-  unzip -q "$archive" -d "$staging"
+  if [[ ! -f $archive ]]; then
+    url="https://github.com/verus-lang/verus/releases/download/release/$version"
+    curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+      "$url/verus-$version-x86-linux.zip" -o "$staging/verus.zip"
+  else
+    cp --no-dereference -- "$archive" "$staging/verus.zip"
+  fi
+
+  if [[ -L $staging/verus.zip || ! -f $staging/verus.zip ]] ||
+    ! printf '%s  %s\n' "$sha256" "$staging/verus.zip" | sha256sum --check --status; then
+    echo "SHA-256 verification failed for staged Verus archive" >&2
+    exit 1
+  fi
+
+  # Publish a separate copy atomically so cache writes cannot change the verified bytes.
+  if [[ ! -e $archive ]]; then
+    cp -- "$staging/verus.zip" "$staging/cache.zip"
+    mv -nT -- "$staging/cache.zip" "$archive"
+  fi
+
+  unzip -q "$staging/verus.zip" -d "$staging"
   VERUS_BIN="$staging/verus-x86-linux/verus"
 fi
 
