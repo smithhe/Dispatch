@@ -206,13 +206,14 @@ function collectActiveThemeVars(): Record<string, string> {
 
 /**
  * Removes the elements that could steer a preview from anywhere in it: `<base>` and
- * `<meta http-equiv>` (`refresh`, CSP, ...), and `<noscript>`. Scripts are off while this parses
- * and on in the preview, which would read the same `<noscript>` as text, up to the first
- * `</noscript>` even inside an attribute, and the rest as markup nobody has looked at.
+ * `<meta http-equiv>` (`refresh`, CSP, ...), `<link>`, whose `dns-prefetch` the CSP does not
+ * stop, and `<noscript>`. Scripts are off while this parses and on in the preview, which would
+ * read the same `<noscript>` as text, up to the first `</noscript>` even inside an attribute,
+ * and the rest as markup nobody has looked at.
  */
 function stripUntrustedElements(root: ParentNode): void {
   for (const el of Array.from(
-    root.querySelectorAll("meta[http-equiv], base, noscript"),
+    root.querySelectorAll("meta[http-equiv], base, link, noscript"),
   )) {
     el.remove();
   }
@@ -228,9 +229,10 @@ function stripUntrustedElements(root: ParentNode): void {
 /**
  * Builds an isolated HTML document for `<iframe sandbox="allow-scripts" srcDoc={...}>`
  * using an inert `DOMParser` (avoiding regex injection bypasses and `$` replacement
- * interpolation bugs). Strips any untrusted `<meta http-equiv>`, `<base>`, or `<noscript>`,
- * prepends strict CSP + active Dispatch theme variables as the first children of `<head>`,
- * and appends a height-reporting `ResizeObserver` script to `<body>`.
+ * interpolation bugs). Strips any untrusted `<meta http-equiv>`, `<base>`, `<link>`, or
+ * `<noscript>`, prepends strict CSP, the DNS prefetch opt-out, and active Dispatch theme
+ * variables as the first children of `<head>`, and appends a height-reporting
+ * `ResizeObserver` script to `<body>`.
  *
  * A document's own CSP cannot stop its scripts from navigating it (`location = ...`), which
  * would carry data out in the URL. `frame-src 'none'` in `index.html` does: it governs every
@@ -313,14 +315,17 @@ svg { max-width: 100%; height: auto; }`;
     cspMeta.setAttribute("http-equiv", "Content-Security-Policy");
     cspMeta.setAttribute("content", SANDBOX_CSP);
 
+    // Links in the text would otherwise have their host names looked up ahead of a click.
+    const dnsPrefetchMeta = doc.createElement("meta");
+    dnsPrefetchMeta.setAttribute("http-equiv", "x-dns-prefetch-control");
+    dnsPrefetchMeta.setAttribute("content", "off");
+
     const styleEl = doc.createElement("style");
     styleEl.setAttribute("data-dispatch-theme", "true");
     styleEl.textContent = themeCss;
 
-    // Prepend strictly in order: charset -> CSP -> theme style as first children of <head>.
-    head.insertBefore(styleEl, head.firstChild);
-    head.insertBefore(cspMeta, head.firstChild);
-    head.insertBefore(charsetMeta, head.firstChild);
+    // Strictly in this order, before anything the preview brings along.
+    head.prepend(charsetMeta, cspMeta, dnsPrefetchMeta, styleEl);
 
     const body = doc.body ?? doc.createElement("body");
     if (!doc.body) {
@@ -339,6 +344,7 @@ svg { max-width: 100%; height: auto; }`;
 <head>
 <meta charset="utf-8" />
 <meta http-equiv="Content-Security-Policy" content="${SANDBOX_CSP}" />
+<meta http-equiv="x-dns-prefetch-control" content="off" />
 <style data-dispatch-theme="true">${themeCss}</style>
 </head>
 <body>

@@ -319,7 +319,10 @@ describe("SafeMarkdown", () => {
     expect(headChildren[1]?.getAttribute("content")).toContain(
       "default-src 'none'",
     );
-    expect(headChildren[2]?.tagName).toBe("STYLE");
+    expect(headChildren[2]?.outerHTML).toBe(
+      '<meta http-equiv="x-dns-prefetch-control" content="off">',
+    );
+    expect(headChildren[3]?.tagName).toBe("STYLE");
 
     // Untrusted <base> and attacker CSP meta must be completely stripped.
     expect(parsed.querySelectorAll("base")).toHaveLength(0);
@@ -356,10 +359,34 @@ describe("SafeMarkdown", () => {
       Array.from(parsed.querySelectorAll("meta[http-equiv]"), (meta) =>
         meta.getAttribute("http-equiv"),
       ),
-    ).toEqual(["Content-Security-Policy"]);
+    ).toEqual(["Content-Security-Policy", "x-dns-prefetch-control"]);
+    // The preview's own opt-out, not the opt-in it brought along.
+    expect(
+      parsed
+        .querySelector('meta[http-equiv="x-dns-prefetch-control"]')
+        ?.getAttribute("content"),
+    ).toBe("off");
     expect(srcDoc).not.toContain("evil.test");
     expect(parsed.querySelector('meta[name="author"]')).not.toBeNull();
     expect(parsed.querySelector("p")?.textContent).toBe("Report");
+  });
+
+  it("strips every link an HTML preview brings along, which could look up a host name", () => {
+    const srcDoc = buildSandboxedHtmlSrcDoc(
+      [
+        '<head><link rel="dns-prefetch" href="//head.evil.test"></head>',
+        '<p>Report <a href="#details">details</a></p>',
+        '<div><LINK REL="preconnect" HREF="https://body.evil.test"></div>',
+        '<template><link rel="dns-prefetch" href="//template.evil.test"></template>',
+        '<svg><link rel="dns-prefetch" href="//svg.evil.test"></link></svg>',
+      ].join(""),
+      "sbx_sec_links",
+      {},
+    );
+
+    expect(srcDoc).not.toMatch(/<link/i);
+    expect(srcDoc).not.toContain("evil.test");
+    expect(srcDoc).toContain('<p>Report <a href="#details">details</a></p>');
   });
 
   it.each([

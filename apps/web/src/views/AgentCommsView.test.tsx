@@ -14,7 +14,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   ApiError,
   type CommsEventsStreamOptions,
@@ -27,6 +27,7 @@ import { createCommsStreamHub } from "../lib/globalCommsStream";
 import { makeQuestion } from "../test/agentQuestionFixture";
 import {
   apiError,
+  createDeferred,
   createFakeWorkspace,
   makeCommsEvent,
   makeCommsRoom,
@@ -967,6 +968,10 @@ function createCommsMockHarness(): CommsTestHarness {
     },
   };
 }
+
+/** The question whether to close the open room, if it is being asked. */
+const closeConfirm = () =>
+  screen.queryByRole("alertdialog", { name: "Close this room permanently?" });
 
 /** Brings the default room up to one agent more than a message may mention. */
 function addFourthParticipant(
@@ -4059,11 +4064,67 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     for (const button of [0, 1, 2]) {
       expect(fireEvent.mouseDown(close, { button })).toBe(false);
     }
-    expect(client.closeCommsRoom).not.toHaveBeenCalled();
+    expect(closeConfirm()).toBeNull();
     act(() => close.click());
-    await waitFor(() =>
-      expect(client.closeCommsRoom).toHaveBeenCalledTimes(1),
+    expect(closeConfirm()).toBeVisible();
+    expect(client.closeCommsRoom).not.toHaveBeenCalled();
+  });
+
+  it("closes a room with /close only once that is confirmed", async () => {
+    const user = userEvent.setup();
+    const { client } = createCommsMockHarness();
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({
+          initialEntries: ["/comms?room=room_active_1"],
+        })}
+      />,
     );
+    const textarea = await screen.findByLabelText("Room message");
+
+    // A second Enter and Escape both keep the room open, and lead back to the composer.
+    for (const key of ["{Enter}", "{Escape}"]) {
+      await user.type(textarea, "/close{Enter}");
+      expect(closeConfirm()).toHaveAccessibleDescription(
+        /takes no more messages/,
+      );
+      expect(textarea).toHaveValue("");
+      expect(screen.getByRole("button", { name: "Keep Open" })).toHaveFocus();
+      await user.keyboard(key);
+      expect(closeConfirm()).toBeNull();
+      expect(textarea).toHaveFocus();
+    }
+
+    // Sent with the button, and then abandoned for something else.
+    const send = screen.getByRole("button", { name: "Send" });
+    fireEvent.change(textarea, { target: { value: "/close " } });
+    await user.click(send);
+    expect(closeConfirm()).toBeVisible();
+    await user.type(textarea, "One more thing");
+    await user.click(send);
+    await waitFor(() => expect(client.postCommsRoomMessage).toHaveBeenCalled());
+    expect(closeConfirm()).toBeNull();
+
+    // The question is about one room, so it does not follow the owner to another.
+    await waitFor(() => expect(textarea).toBeEnabled());
+    await user.type(textarea, "/close{Enter}");
+    expect(closeConfirm()).toBeVisible();
+    await user.click(screen.getByText("Architecture Budget Review"));
+    await screen.findByRole("heading", { name: "Architecture Budget Review" });
+    expect(closeConfirm()).toBeNull();
+    expect(client.closeCommsRoom).not.toHaveBeenCalled();
+
+    await user.type(screen.getByLabelText("Room message"), "/close{Enter}");
+    await user.click(screen.getByRole("button", { name: "Close Permanently" }));
+    expect(
+      await screen.findByText("This room is closed. Transcript is read-only."),
+    ).toBeInTheDocument();
+    expect(client.closeCommsRoom).toHaveBeenCalledOnce();
+    expect(client.closeCommsRoom).toHaveBeenCalledWith("room_paused_limit", {
+      orgId: "org_demo",
+    });
+    expect(closeConfirm()).toBeNull();
   });
 
   describe("slash completion inside a longer draft", () => {
@@ -4178,11 +4239,66 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       await setDraft("/clo|");
       expect(options()).toContain("/close");
       await user.keyboard("{Tab}");
-      await waitFor(() =>
-        expect(client.closeCommsRoom).toHaveBeenCalledTimes(1),
-      );
+      expect(closeConfirm()).toBeVisible();
+      expect(client.closeCommsRoom).not.toHaveBeenCalled();
       expect(input).toHaveValue("");
     });
+  });
+
+  it("limits messages in UTF-8 bytes, as the server does", async () => {
+    const user = userEvent.setup();
+    const { client } = createCommsMockHarness();
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({
+          initialEntries: ["/comms?room=room_active_1"],
+        })}
+      />,
+    );
+    const textarea = await screen.findByLabelText("Room message");
+    const send = screen.getByRole("button", { name: "Send" });
+    // Each has far fewer characters than the limit of 8,192 bytes, but more bytes.
+    for (const [text, count] of [
+      ["界".repeat(2731), "8,193 / 8,192 bytes"],
+      ["🚀".repeat(2049), "8,196 / 8,192 bytes"],
+    ] as const) {
+      fireEvent.change(textarea, { target: { value: text } });
+      expect(screen.getByRole("alert")).toHaveTextContent("too long to send");
+      expect(screen.getByText(count)).toBeVisible();
+      expect(send).toBeDisabled();
+      await user.type(textarea, "{Enter}");
+      expect(textarea).toHaveValue(text);
+    }
+    expect(client.postCommsRoomMessage).not.toHaveBeenCalled();
+
+    // Exactly as long as the server allows.
+    const fitting = `${"界".repeat(2730)}ok`;
+    fireEvent.change(textarea, { target: { value: fitting } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText("8,192 / 8,192 bytes")).toBeVisible();
+    await user.click(send);
+    await waitFor(() =>
+      expect(client.postCommsRoomMessage).toHaveBeenCalledWith(
+        "room_active_1",
+        { content: fitting, mentioned_agent_ids: [] },
+        { orgId: "org_demo" },
+      ),
+    );
+
+    // An opening message is a message like any other.
+    await user.click(screen.getByRole("button", { name: "New Room" }));
+    const dialog = screen.getByRole("dialog", { name: "New Agent Room" });
+    const opening = within(dialog).getByLabelText("Opening Message (optional)");
+    const create = within(dialog).getByRole("button", { name: "Create Room" });
+    fireEvent.change(opening, { target: { value: "🚀".repeat(2049) } });
+    expect(within(dialog).getByRole("alert")).toHaveTextContent(
+      "too long to send",
+    );
+    expect(create).toBeDisabled();
+    fireEvent.change(opening, { target: { value: "🚀".repeat(2048) } });
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+    expect(create).toBeEnabled();
   });
 
   it("tells same-named agents apart in New Room and rejects a deselected one", async () => {
@@ -5739,6 +5855,59 @@ describe("Agent Rooms when a refresh fails", () => {
     ).toBeNull();
   });
 
+  it("does not show a turn as running again for text that trails in after its end", async () => {
+    const { list, pane, emit } = await openDuringOutage();
+    const spinner = () => within(list).queryByLabelText("Agent turn running");
+    expect(spinner()).toBeVisible();
+    emit("message_posted", {
+      message: {
+        ...ownerMessage,
+        id: "cmsg_2",
+        seq: 2,
+        sender_kind: "agent",
+        sender_agent_id: "agent_1",
+        sender_name: "Ada",
+        content: "Tagging the release now",
+      } satisfies CommsMessageItem,
+    });
+    emit("turn_completed");
+    await within(pane).findByRole("alert");
+    expect(spinner()).toBeNull();
+
+    emit("delta_text", { delta: "straggler" });
+    expect(spinner()).toBeNull();
+  });
+
+  it("does not show a turn of another room as running again either", async () => {
+    const other = makeCommsRoom({ id: "room_other", title: "Incident review" });
+    const { client, commsStream } = createFakeWorkspace(
+      { commsRooms: [room, other] },
+      { getCommsRoomDetail: async () => detail },
+    );
+    renderApp(`/comms?room=${room.id}`, client);
+    const row = await screen.findByRole("button", { name: /Incident review/ });
+    await screen.findByText("Ship on Monday.");
+    await waitFor(() => expect(commsStream.openCount()).toBe(1));
+    const emit = (event_type: string, seq: number, payload_json: object = {}) =>
+      commsStream.emit(
+        makeCommsEvent({
+          event_type,
+          room_id: other.id,
+          turn_id: "cturn_9",
+          seq,
+          payload_json: { turn_id: "cturn_9", ...payload_json },
+        }),
+      );
+    const spinner = () => within(row).queryByLabelText("Agent turn running");
+
+    emit("delta_text", 2, { delta: "Looking" });
+    expect(spinner()).toBeVisible();
+    emit("turn_completed", 3);
+    expect(spinner()).toBeNull();
+    emit("delta_text", 4, { delta: "straggler" });
+    expect(spinner()).toBeNull();
+  });
+
   it("goes on saying so while the stream adds to the room", async () => {
     const { client, user, pane, emit } = await openDuringOutage();
     emit("turn_queued", { turn_id: "cturn_2" });
@@ -5844,5 +6013,161 @@ describe("Agent Rooms when a refresh fails", () => {
     expect(
       within(pane).queryByRole("article", { name: /response from/ }),
     ).toBeNull();
+  });
+});
+
+describe("Agent Rooms that fail to load", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** Opens the page while the rooms cannot be read, with the event stream still connecting. */
+  async function openWithoutRooms(status: number) {
+    const room = makeCommsRoom({ title: "Release sync" });
+    const { client, commsStream } = createFakeWorkspace(
+      { commsRooms: [room] },
+      {
+        getCommsRoomDetail: async () => ({
+          room,
+          participants: [],
+          messages: [],
+          turns: [],
+          events: [],
+        }),
+      },
+    );
+    const listRooms = client.listCommsRooms.getMockImplementation()!;
+    client.listCommsRooms.mockRejectedValue(apiError(status, "Not now."));
+    renderApp("/comms", client);
+    const list = await screen.findByLabelText("Agent rooms list");
+    await within(list).findByText("Not now.");
+    await waitFor(() => expect(commsStream.openCount()).toBe(1));
+    return {
+      list,
+      commsStream,
+      recover: () => client.listCommsRooms.mockImplementation(listRooms),
+      /** Only the page asks for closed rooms. The badges poll for the others. */
+      reads: () =>
+        client.listCommsRooms.mock.calls.filter(
+          ([params]) => typeof params === "object" && params.status === "closed",
+        ).length,
+    };
+  }
+
+  it("are asked for again as soon as the stream shows that the server is there", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const { list, commsStream, recover, reads } = await openWithoutRooms(503);
+    recover();
+    commsStream.setState("open");
+
+    // Well before a failed read is repeated.
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    expect(await within(list).findByText("Release sync")).toBeVisible();
+    expect(reads()).toBe(2);
+  });
+
+  it("are asked for until they load, and then left to the stream", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const { list, recover, reads } = await openWithoutRooms(503);
+    await act(() => vi.advanceTimersByTimeAsync(20_000));
+    expect(reads()).toBe(2);
+    recover();
+    await act(() => vi.advanceTimersByTimeAsync(20_000));
+    expect(await within(list).findByText("Release sync")).toBeVisible();
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(reads()).toBe(3);
+  });
+
+  it("are not asked for again once they were refused", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const { reads } = await openWithoutRooms(403);
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(reads()).toBe(1);
+  });
+});
+
+describe("Creating a room with an opening message", () => {
+  it("shows the reply of an agent that answered before the room was returned", async () => {
+    const room = makeCommsRoom({ title: "Kickoff" });
+    const opening: CommsMessageItem = {
+      id: "cmsg_1",
+      room_id: room.id,
+      seq: 1,
+      sender_kind: "owner",
+      sender_name: "Owner",
+      content: "Kick us off",
+      mentioned_agent_ids: ["agent_1"],
+      created_at: NOW,
+    };
+    const reply: CommsMessageItem = {
+      ...opening,
+      id: "cmsg_2",
+      seq: 2,
+      sender_kind: "agent",
+      sender_agent_id: "agent_1",
+      sender_name: "Ada Builder",
+      content: "Kicking off",
+      mentioned_agent_ids: [],
+    };
+    const turn: CommsTurnItem = {
+      id: "cturn_1",
+      room_id: room.id,
+      triggered_by_message_id: opening.id,
+      target_agent_id: "agent_1",
+      target_agent_name: "Ada Builder",
+      status: "queued",
+      created_at: NOW,
+    };
+    // How the room was when it was created, and how it is by the time that is answered.
+    const created: CommsRoomDetailResponse = {
+      room,
+      participants: [],
+      messages: [opening],
+      turns: [turn],
+      events: [],
+    };
+    const current: CommsRoomDetailResponse = {
+      ...created,
+      messages: [opening, reply],
+      turns: [{ ...turn, status: "completed", completed_at: NOW }],
+    };
+    const answer = createDeferred<CommsRoomDetailResponse>();
+    const { client, commsStream } = createFakeWorkspace(
+      {},
+      {
+        createCommsRoom: () => answer.promise,
+        getCommsRoomDetail: async () => current,
+      },
+    );
+    const { user } = renderApp("/comms", client);
+    await waitFor(() => expect(commsStream.openCount()).toBe(1));
+    await user.click(await screen.findByRole("button", { name: "New Room" }));
+    const dialog = screen.getByRole("dialog", { name: "New Agent Room" });
+    await user.type(within(dialog).getByLabelText("Room Title"), room.title);
+    await user.click(within(dialog).getByText("Ada Builder"));
+    await user.type(
+      within(dialog).getByLabelText("Opening Message (optional)"),
+      opening.content,
+    );
+    await user.click(
+      within(dialog).getByRole("button", { name: "Create Room" }),
+    );
+    for (const [event_type, payload] of [
+      ["turn_started", {}],
+      ["message_posted", { message: reply }],
+      ["turn_completed", {}],
+    ] as const) {
+      commsStream.emit(
+        makeCommsEvent({
+          event_type,
+          turn_id: turn.id,
+          payload_json: { turn_id: turn.id, ...payload },
+        }),
+      );
+    }
+
+    await act(async () => answer.resolve(created));
+    expect(await screen.findByText("Kicking off")).toBeVisible();
+    expect(screen.queryByText("Queued next:")).toBeNull();
   });
 });

@@ -7,6 +7,7 @@ import {
   makeChatEvent,
   makeChatSession,
   makeCommsRoom,
+  makeInboxCard,
   ORG_ID,
 } from "../test/fakeClient";
 import { currentUrl, renderApp } from "../test/renderWithClient";
@@ -202,6 +203,46 @@ describe("attention badges", () => {
     await act(async () => refresh.reject(apiError(503, "The store is offline.")));
 
     expect(screen.getByLabelText("2 items need attention")).toBeInTheDocument();
+  });
+});
+
+describe("open Inbox", () => {
+  it("gains and loses the approval of a product's chat without a reload", async () => {
+    const title = "Chat Approval Request: Release check";
+    const workspace = createFakeWorkspace();
+    renderApp("/inbox", workspace.client);
+    await waitFor(() => expect(workspace.chatStream.openCount()).toBe(1));
+    await waitFor(() => expect(workspace.client.listInbox).toHaveBeenCalled());
+    await act(async () => {});
+    expect(screen.queryByRole("option", { name: new RegExp(title) })).toBeNull();
+
+    workspace.state.inboxCards = [makeInboxCard({ title })];
+    workspace.state.attention = { total_attention_count: 1 };
+    workspace.chatStream.emit(
+      makeChatEvent({
+        kind: "approval_requested",
+        latest_event_seq: 2,
+        pending_approval_count: 1,
+      }),
+    );
+    expect(
+      await screen.findByRole("option", { name: new RegExp(title) }),
+    ).toBeVisible();
+    expect(
+      await screen.findByLabelText("1 item needs attention"),
+    ).toBeInTheDocument();
+
+    workspace.state.inboxCards = [];
+    workspace.state.attention = {};
+    workspace.chatStream.emit(
+      makeChatEvent({ kind: "approval_resolved", latest_event_seq: 3 }),
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("option", { name: new RegExp(title) }),
+      ).toBeNull();
+      expect(screen.queryByLabelText("1 item needs attention")).toBeNull();
+    });
   });
 });
 

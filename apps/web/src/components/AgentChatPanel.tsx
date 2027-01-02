@@ -83,7 +83,13 @@ import {
 import { ActionIcon, type ActionIconName } from "./ActionIcon";
 import { ChatComposer, type SlashPaletteEntry } from "./ChatComposer";
 import { CopyErrorButton } from "./CopyErrorButton";
-import { ErrorBanner, StaleDataBanner } from "./ErrorBanner";
+import {
+  ErrorBanner,
+  MAX_MESSAGE_BYTES,
+  messageByteLength,
+  MessageLengthNotice,
+  StaleDataBanner,
+} from "./ErrorBanner";
 import { InlineQuestionCard } from "./InlineQuestionCard";
 import { ModalLayer } from "./ModalLayer";
 import { SafeMarkdown } from "./SafeMarkdown";
@@ -2159,6 +2165,8 @@ export function AgentChatPanel({
   const activeTurn = runtimeState.activeTurn;
   const hasActiveTurn = activeTurn !== null;
   const hasDraft = messageDraft.trim().length > 0;
+  const draftBytes = messageByteLength(messageDraft);
+  const isDraftTooLong = draftBytes > MAX_MESSAGE_BYTES;
 
   // Coalesced auto mark-read: strictly gated on transcript ready, not creatingNew,
   // active (not archived/snoozed), and visible tab. Immediate on idle view; debounced
@@ -3571,7 +3579,7 @@ export function AgentChatPanel({
       return;
     }
     const trimmed = messageDraft.trim();
-    if (!trimmed) {
+    if (!trimmed || isDraftTooLong) {
       return;
     }
     if (
@@ -3622,7 +3630,7 @@ export function AgentChatPanel({
       return;
     }
     const trimmed = messageDraft.trim();
-    if (!trimmed || isSteerPendingForActive) {
+    if (!trimmed || isDraftTooLong || isSteerPendingForActive) {
       return;
     }
     setHasInteractedWithSession(true);
@@ -5017,6 +5025,12 @@ export function AgentChatPanel({
               {failedSend ? null : (
                 <StaleDataBanner
                   query={detailQuery.isError ? detailQuery : turnsQuery}
+                  // The transcript shows without its turns, but not the other way round: a chat
+                  // that never loaded has its error in the transcript's place.
+                  hasData={
+                    detailQuery.data !== undefined ||
+                    (!detailQuery.isError && turnsQuery.data !== undefined)
+                  }
                   message="Unable to refresh this chat"
                   className="agent-chat-inline-alert"
                   sessionId={activeSession.id}
@@ -5812,7 +5826,7 @@ export function AgentChatPanel({
                         ? "Queue"
                         : "Send"
                   }
-                  sendDisabled={composerDisabled || !hasDraft}
+                  sendDisabled={composerDisabled || !hasDraft || isDraftTooLong}
                   notices={
                     <>
                       {isSessionArchived && !isScopeArchived ? (
@@ -5842,6 +5856,7 @@ export function AgentChatPanel({
                           }}
                           retryDisabled={
                             !isTranscriptReady ||
+                            isDraftTooLong ||
                             isSteerPendingForActive ||
                             isScopeArchived ||
                             isSessionArchived ||
@@ -5860,6 +5875,7 @@ export function AgentChatPanel({
                           }
                         />
                       ) : null}
+                      <MessageLengthNotice bytes={draftBytes} />
                     </>
                   }
                   tools={
@@ -5994,6 +6010,7 @@ export function AgentChatPanel({
                         disabled={
                           composerDisabled ||
                           !hasDraft ||
+                          isDraftTooLong ||
                           isSteerPendingForActive
                         }
                         onClick={handleSteerClick}

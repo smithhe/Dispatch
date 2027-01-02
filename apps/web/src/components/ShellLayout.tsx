@@ -522,6 +522,14 @@ export function ShellLayout() {
           refreshInboxCounts();
           void queryClient.invalidateQueries({ queryKey: ["comms-rooms"] });
         }
+        // The approvals of a chat that belongs to a product are Inbox cards too. The event does
+        // not say whether this one is.
+        if (
+          event.kind === "approval_requested" ||
+          event.kind === "approval_resolved"
+        ) {
+          refreshInboxCounts();
+        }
         if (event.kind === "comms_room_opened") {
           scheduleCommsRoomsRefresh();
         }
