@@ -1134,6 +1134,43 @@ impl ChatRuntimeEngine {
         }
     }
 
+    /// Record a Stop on a turn that a local worker is claiming or requeuing. The turn can
+    /// move from queued to running between the two writes of one attempt, so neither
+    /// applies. Returns an unfinished turn only once its Stop is stored.
+    async fn persist_handoff_interrupt(
+        &self,
+        owner: &OwnerService,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        turn_id: &ChatTurnId,
+        reason: &str,
+    ) -> Result<AgentChatTurnRecord, OwnerError> {
+        const ATTEMPTS: usize = 3;
+        let mut attempt = 1;
+        loop {
+            let err = match self
+                .persist_turn_interrupt(owner, org_id, session_id, turn_id, reason)
+                .await
+            {
+                Err(err @ OwnerError::Conflict(super::backend::CHAT_TURN_NOT_RUNNING)) => err,
+                result => return result,
+            };
+            // The turn may have finished, or its worker may have stored this Stop already.
+            if let Some(latest) = owner
+                .backend()
+                .get_chat_turn(org_id, session_id, turn_id)
+                .await?
+                .filter(|t| t.status.is_terminal() || t.interrupt_requested_at.is_some())
+            {
+                return Ok(latest);
+            }
+            if attempt == ATTEMPTS {
+                return Err(err);
+            }
+            attempt += 1;
+        }
+    }
+
     async fn publish_cancelled_turn(
         &self,
         owner: &OwnerService,
@@ -1683,21 +1720,14 @@ impl ChatRuntimeEngine {
                 // A live draining worker owns this session (e.g., transitioning between claim
                 // and active registration). Do not finalize it as orphaned out from under the worker.
                 // Record the Stop here too, in case the worker exits before consuming it.
-                let latest = match self
-                    .persist_turn_interrupt(owner, &org_id, session_id, turn_id, &safe_reason)
-                    .await
+                let recorded = self
+                    .persist_handoff_interrupt(owner, &org_id, session_id, turn_id, &safe_reason)
+                    .await;
+                // The worker needs the pending entry only for a recorded Stop on a live turn.
+                if !recorded
+                    .as_ref()
+                    .is_ok_and(|latest| !latest.status.is_terminal())
                 {
-                    Ok(stopped) => stopped,
-                    // Either finished, or claimed just now. The worker persists the pending
-                    // interrupt when it registers the claim.
-                    Err(OwnerError::Conflict(super::backend::CHAT_TURN_NOT_RUNNING)) => owner
-                        .backend()
-                        .get_chat_turn(&org_id, session_id, turn_id)
-                        .await?
-                        .unwrap_or(turn),
-                    Err(err) => return Err(err),
-                };
-                if latest.status.is_terminal() {
                     let mut st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
                     st.pending_interrupts.remove(&(
                         org_id.clone(),
@@ -1706,7 +1736,7 @@ impl ChatRuntimeEngine {
                     ));
                 }
                 Ok(InterruptChatTurnResponse {
-                    turn: format_chat_turn(latest),
+                    turn: format_chat_turn(recorded?),
                     interrupt_requested: true,
                 })
             }
@@ -4980,7 +5010,9 @@ impl ChatRuntimeEngine {
                             redacted_final.replace('\0', "").trim(),
                             dispatch_core::MAX_CHAT_MESSAGE_CONTENT_LEN,
                         );
-                        if output.interrupted || interrupt_flag.load(Ordering::SeqCst) {
+                        // Only the provider knows whether it stopped early. A result that
+                        // finished despite a Stop is discarded at completion.
+                        if output.interrupted {
                             break (
                                 ChatTurnStatus::Interrupted,
                                 ChatMessageStatus::Completed,
@@ -5103,18 +5135,11 @@ impl ChatRuntimeEngine {
                     )
                     .await;
                 if interrupt_flag.load(Ordering::SeqCst) {
-                    let partial = ai_res.ok().and_then(|resp| {
-                        let (r, _) = ai_service.redact_text(&resp.reply);
-                        let clean = truncate_utf8_bytes(
-                            r.replace('\0', "").trim(),
-                            dispatch_core::MAX_CHAT_MESSAGE_CONTENT_LEN,
-                        );
-                        (!clean.is_empty()).then_some(clean)
-                    });
+                    // This harness cannot stop early, so any reply is a finished result.
                     (
                         ChatTurnStatus::Interrupted,
                         ChatMessageStatus::Completed,
-                        partial,
+                        None,
                         None,
                         Some(current_interrupt_reason()),
                         false,
@@ -5256,22 +5281,26 @@ impl ChatRuntimeEngine {
         }
         match agent_message {
             Ok(agent_message) => {
-                self.finalize_turn_safely(
-                    backend.as_ref(),
-                    &turn,
-                    CompleteChatTurnInput {
-                        org_id: org_id.clone(),
-                        session_id: session_id.clone(),
-                        turn_id: turn.id.clone(),
-                        status: final_turn_status,
-                        agent_message,
-                        checkpoint_ref: created_checkpoint_ref,
-                        error_summary,
-                        mark_needs_attention: mark_attention,
-                    },
-                    effects,
-                )
-                .await
+                let mut input = CompleteChatTurnInput {
+                    org_id: org_id.clone(),
+                    session_id: session_id.clone(),
+                    turn_id: turn.id.clone(),
+                    status: final_turn_status,
+                    agent_message,
+                    checkpoint_ref: created_checkpoint_ref,
+                    error_summary,
+                    mark_needs_attention: mark_attention,
+                };
+                // The backend discards a finished result once a Stop is stored. Do the same
+                // for a Stop that storage rejected, which only this process knows about.
+                if final_turn_status != ChatTurnStatus::Interrupted
+                    && interrupt_flag.load(Ordering::SeqCst)
+                {
+                    input = input.interrupted(current_interrupt_reason());
+                    effects = ChatTurnEffects::default();
+                }
+                self.finalize_turn_safely(backend.as_ref(), &turn, input, effects)
+                    .await
             }
             Err(_) => {
                 self.emit_and_finalize_failed_turn(
@@ -6535,6 +6564,7 @@ mod tests {
                 RuntimeKind::Codex,
                 crate::runtime::HarnessCapabilities {
                     supports_interrupt: true,
+                    supports_steer: true,
                     ..Default::default()
                 },
             ));
@@ -7644,6 +7674,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn handoff_stop_is_acknowledged_only_after_it_is_stored() {
+        // Each race requeues the turn under one attempt and claims it again before the
+        // queued cancellation, so that attempt stores nothing.
+        for (races, storage_fails, stored) in [
+            (1, false, true),
+            (2, false, true),
+            (3, false, false),
+            (1, true, false),
+        ] {
+            let f = ChatFixture::new().await;
+            let id = f.enqueue("race").await;
+            f.claim().await;
+            f.engine
+                .active_turns
+                .lock()
+                .unwrap()
+                .claiming_sessions
+                .insert(f.key());
+            f.backend.requeue_races.store(races, Ordering::SeqCst);
+            if storage_fails {
+                f.backend.fail_after("request_chat_turn_interrupt", 1);
+            }
+
+            let result = f.stop(&id, "stop").await;
+            assert_eq!(f.backend.requeue_races.load(Ordering::SeqCst), 0);
+            let turn = f.turn(&id).await;
+            assert_eq!(turn.status, ChatTurnStatus::Running);
+            assert_eq!(turn.interrupt_requested_at.is_some(), stored);
+            let pending: Vec<_> = {
+                let active = f.engine.active_turns.lock().unwrap();
+                active.pending_interrupts.values().cloned().collect()
+            };
+            if stored {
+                assert!(result.unwrap().interrupt_requested);
+                assert_eq!(turn.interrupt_reason.as_deref(), Some("stop"));
+                assert_eq!(pending, ["stop"]);
+            } else {
+                match result {
+                    Err(OwnerError::Internal) => assert!(storage_fails),
+                    Err(OwnerError::Conflict(crate::owner::backend::CHAT_TURN_NOT_RUNNING)) => {
+                        assert!(!storage_fails)
+                    }
+                    other => panic!("unstored Stop must fail: {other:?}"),
+                }
+                assert!(pending.is_empty());
+                // Nothing is left behind, so the owner can simply repeat the Stop.
+                f.backend.clear_failure();
+                assert!(f.stop(&id, "again").await.unwrap().interrupt_requested);
+                assert_eq!(f.turn(&id).await.interrupt_reason.as_deref(), Some("again"));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn pending_stop_is_persisted_when_the_claim_registers() {
         for shutdown in [false, true] {
             let f = ChatFixture::new().await;
@@ -7932,6 +8016,105 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(std::fs::read_to_string(edited).unwrap(), "partial edit");
+    }
+
+    #[tokio::test]
+    async fn finished_result_survives_shutdown_but_not_a_stop_that_storage_rejected() {
+        for shutdown in [false, true] {
+            let mut f = ChatFixture::new().await;
+            use_product_session(&mut f).await;
+            let root = tempfile::tempdir().unwrap();
+            let wt = init_checkout(root.path(), &[]);
+            // The provider rejects the interrupt and runs to completion.
+            let provider = ScriptedProvider::new(&f, 1, || {});
+            f.engine = f
+                .engine
+                .with_provider(provider)
+                .with_worktree_manager(Arc::new(GitChatWorktreeManager::new(
+                    ChatWorktreeConfig::new(root.path().into()),
+                )));
+            f.backend
+                .set_chat_session_worktree_path(&f.org, &f.session, wt.to_str().unwrap())
+                .await
+                .unwrap();
+            f.provider
+                .push_behavior(crate::runtime::MockTurnBehavior::WaitForControl {
+                    initial_events: vec![],
+                    partial_text: "reply".into(),
+                    max_wait: Duration::from_secs(60),
+                    new_handle: Some(json!({"thread": "finished"})),
+                });
+            let id = f.enqueue("finish").await;
+            let finish = async {
+                while f.provider.calls().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                if shutdown {
+                    f.engine.shutdown();
+                } else {
+                    f.backend.fail_after("request_chat_turn_interrupt", 0);
+                    assert!(matches!(
+                        f.stop(&id, "stop").await,
+                        Err(OwnerError::Internal)
+                    ));
+                }
+                f.provider
+                    .steer_turn(&f.session, &id, "finish")
+                    .await
+                    .unwrap();
+            };
+            tokio::join!(f.drain(), finish);
+
+            let turn = f.turn(&id).await;
+            assert!(turn.interrupt_requested_at.is_none());
+            let handle = f
+                .backend
+                .get_chat_runtime_handle(&f.org, &f.session)
+                .await
+                .unwrap();
+            if shutdown {
+                assert_eq!(turn.status, ChatTurnStatus::Completed);
+            } else {
+                assert_eq!(turn.status, ChatTurnStatus::Interrupted);
+                assert_eq!(turn.error_summary.as_deref(), Some("stop"));
+            }
+            assert_eq!(turn.agent_message_id.is_some(), shutdown);
+            assert_eq!(handle.is_some(), shutdown);
+            // Neither case may touch the worktree.
+            assert!(turn.checkpoint_ref.is_none());
+            let refs = std::process::Command::new("git")
+                .current_dir(&wt)
+                .args(["for-each-ref", "refs/dispatch/checkpoints"])
+                .output()
+                .unwrap();
+            assert!(refs.status.success() && refs.stdout.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_reply_that_finishes_after_a_stop_is_discarded() {
+        let mut f = ChatFixture::new().await;
+        f.engine = ChatRuntimeEngine::new(
+            HarnessProviderRegistry::new(),
+            Arc::new(NoopChatWorktreeManager),
+        );
+        let active_turns = Arc::clone(&f.engine.active_turns);
+        let key = f.key();
+        let harness = crate::owner::ai::MockWorkspaceAiHarness::new(move |_| {
+            assert!(active_turns.lock().unwrap().turns[&key].request_interrupt("stop"));
+            Ok(crate::owner::ai::WorkspaceAiPromptResponse {
+                reply: "finished reply".into(),
+                model: None,
+            })
+        });
+        f.ai = WorkspaceAiService::new(Arc::new(harness), 1, Duration::from_secs(5));
+        let id = f.enqueue("fallback").await;
+        f.drain().await;
+        let turn = f.turn(&id).await;
+        assert_eq!(turn.status, ChatTurnStatus::Interrupted);
+        assert_eq!(turn.error_summary.as_deref(), Some("stop"));
+        assert!(turn.agent_message_id.is_none());
+        assert_eq!(f.event_types().await, ["turn_started", "turn_interrupted"]);
     }
 
     #[tokio::test]

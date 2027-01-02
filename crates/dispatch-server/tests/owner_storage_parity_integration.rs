@@ -4,6 +4,7 @@
 
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -384,6 +385,8 @@ contracts!(
     peer_stop_waits_for_provider_exit,
     stale_provider_cannot_mutate_session,
     stopped_provider_keeps_partial_checkpoint,
+    same_replica_stop_discards_finished_result,
+    peer_stop_discards_finished_result,
     chat_turn_claims_have_one_winner,
     chat_replay_and_read_watermarks,
     chat_pagination_and_runtime_handles,
@@ -1406,6 +1409,9 @@ struct PausedProvider {
     started: Notify,
     interrupted: Notify,
     release: Notify,
+    /// Set when the result is already final, so an interrupt comes too late.
+    finished: AtomicBool,
+    stopped: AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -1447,7 +1453,7 @@ impl HarnessProvider for PausedProvider {
             final_text: Some("late".into()),
             new_handle: Some(json!({"thread":"late"})),
             model: None,
-            interrupted: false,
+            interrupted: self.stopped.load(Ordering::SeqCst),
         })
     }
 
@@ -1467,6 +1473,10 @@ impl HarnessProvider for PausedProvider {
         reason: &str,
     ) -> Result<(), ChatProviderError> {
         assert_eq!(reason, "Stop on peer");
+        if self.finished.load(Ordering::SeqCst) {
+            return Err(ChatProviderError::TurnNotRunning);
+        }
+        self.stopped.store(true, Ordering::SeqCst);
         self.interrupted.notify_one();
         Ok(())
     }
@@ -1767,11 +1777,11 @@ async fn start_paused_worktree_turn(
     Ok((engine, provider, input, root))
 }
 
-async fn stopped_provider_keeps_partial_checkpoint(db: Store) -> Result<()> {
-    let org = &org();
-    let (engine, provider, input, _root) = start_paused_worktree_turn(&db, "partial").await?;
-    let id = &input.session_id;
-    let claim = db.get_chat_turn(org, id, &input.turn_id).await?.unwrap();
+async fn stop_on_same_replica(
+    db: &Store,
+    engine: &ChatRuntimeEngine,
+    input: &EnqueueChatTurnInput,
+) -> Result<()> {
     engine
         .interrupt_turn(
             &OwnerService::new(
@@ -1779,14 +1789,23 @@ async fn stopped_provider_keeps_partial_checkpoint(db: Store) -> Result<()> {
                 Arc::new(ServerConfig::from_map(&Default::default())?),
             ),
             &WorkspaceAiService::unconfigured(),
-            Some(org.as_str()),
-            id,
+            Some(org().as_str()),
+            &input.session_id,
             &input.turn_id,
             InterruptChatTurnRequest {
                 reason: Some("Stop on peer".into()),
             },
         )
         .await?;
+    Ok(())
+}
+
+async fn stopped_provider_keeps_partial_checkpoint(db: Store) -> Result<()> {
+    let org = &org();
+    let (engine, provider, input, _root) = start_paused_worktree_turn(&db, "partial").await?;
+    let id = &input.session_id;
+    let claim = db.get_chat_turn(org, id, &input.turn_id).await?.unwrap();
+    stop_on_same_replica(&db, &engine, &input).await?;
     // The same-replica Stop is durable, so neither shutdown nor a late result can undo it.
     let pending = db.get_chat_turn(org, id, &input.turn_id).await?.unwrap();
     assert!(pending.interrupt_requested_at.is_some());
@@ -1808,6 +1827,60 @@ async fn stopped_provider_keeps_partial_checkpoint(db: Store) -> Result<()> {
         ["delta_text", "checkpoint_created", "turn_interrupted"]
     );
     assert_eq!(events[1].payload_json["checkpoint_ref"], checkpoint);
+    Ok(())
+}
+
+async fn same_replica_stop_discards_finished_result(db: Store) -> Result<()> {
+    stop_discards_finished_result(db, true).await
+}
+
+async fn peer_stop_discards_finished_result(db: Store) -> Result<()> {
+    stop_discards_finished_result(db, false).await
+}
+
+/// The provider never stopped, so nothing it produced may outlive the Stop.
+async fn stop_discards_finished_result(db: Store, same_replica: bool) -> Result<()> {
+    let org = &org();
+    let (engine, provider, input, root) = start_paused_worktree_turn(&db, "finished").await?;
+    let id = &input.session_id;
+    provider.finished.store(true, Ordering::SeqCst);
+    if same_replica {
+        stop_on_same_replica(&db, &engine, &input).await?;
+    } else {
+        // The worker learns about this Stop only when it confirms the claim to checkpoint.
+        db.request_chat_turn_interrupt(org, id, &input.turn_id, "Stop on peer")
+            .await?;
+    }
+    provider.release.notify_one();
+    wait_for_worker_exit(&engine, id).await?;
+    let stopped = db.get_chat_turn(org, id, &input.turn_id).await?.unwrap();
+    assert_eq!(stopped.status, ChatTurnStatus::Interrupted);
+    assert_eq!(stopped.error_summary.as_deref(), Some("Stop on peer"));
+    assert!(stopped.agent_message_id.is_none() && stopped.checkpoint_ref.is_none());
+    assert_eq!(
+        db.list_chat_messages_for_session(org, id).await?.len(),
+        1,
+        "only the owner message remains"
+    );
+    assert!(db.get_chat_runtime_handle(org, id).await?.is_none());
+    let events = db.list_chat_events_since(org, id, 0).await?;
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.event_type.as_str())
+            .collect::<Vec<_>>(),
+        ["delta_text", "turn_interrupted"]
+    );
+    assert!(events[1].payload_json["partial_text"].is_null());
+    assert_no_checkpoint_refs(&root)
+}
+
+fn assert_no_checkpoint_refs(root: &tempfile::TempDir) -> Result<()> {
+    let refs = std::process::Command::new("git")
+        .current_dir(root.path().join("checkout"))
+        .args(["for-each-ref", "refs/dispatch/checkpoints"])
+        .output()?;
+    assert!(refs.status.success() && refs.stdout.is_empty());
     Ok(())
 }
 
@@ -1834,12 +1907,7 @@ async fn stale_provider_cannot_mutate_session(db: Store) -> Result<()> {
     wait_for_worker_exit(&engine, id).await?;
     assert_eq!(db.get_chat_runtime_handle(org, id).await?, Some(winner));
     assert_eq!(db.list_chat_events_since(org, id, 0).await?, [terminal]);
-    let refs = std::process::Command::new("git")
-        .current_dir(root.path().join("checkout"))
-        .args(["for-each-ref", "refs/dispatch/checkpoints"])
-        .output()?;
-    assert!(refs.status.success() && refs.stdout.is_empty());
-    Ok(())
+    assert_no_checkpoint_refs(&root)
 }
 
 async fn chat_turn_claims_have_one_winner(db: Store) -> Result<()> {

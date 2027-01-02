@@ -107,6 +107,9 @@ pub struct InMemoryOwnerBackend {
     /// Takes the turn out of `running` just before the next Stop is recorded.
     #[cfg(test)]
     pub(crate) close_before_interrupt: std::sync::Mutex<Option<ChatTurnStatus>>,
+    /// How many Stops find the turn requeued, then claimed again before they can cancel it.
+    #[cfg(test)]
+    pub(crate) requeue_races: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     claim_shutdown: std::sync::Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
 }
@@ -2869,6 +2872,8 @@ impl OwnerBackend for InMemoryOwnerBackend {
         turn_id: &ChatTurnId,
         reason: &str,
     ) -> Result<AgentChatTurnRecord, OwnerError> {
+        #[cfg(test)]
+        self.check_failure("request_chat_turn_interrupt")?;
         let mut guard = self.inner.write().await;
         let turn = guard
             .chat_turns
@@ -2879,6 +2884,10 @@ impl OwnerBackend for InMemoryOwnerBackend {
         if let Some(status) = self.close_before_interrupt.lock().unwrap().take() {
             turn.status = status;
             turn.leased_until = None;
+        }
+        #[cfg(test)]
+        if self.requeue_races.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            turn.status = ChatTurnStatus::Queued;
         }
         if turn.status != ChatTurnStatus::Running {
             return Err(OwnerError::Conflict(super::backend::CHAT_TURN_NOT_RUNNING));
@@ -3144,6 +3153,12 @@ impl OwnerBackend for InMemoryOwnerBackend {
         let Some(turn) = turns.iter_mut().find(|t| &t.id == turn_id) else {
             return Ok(None);
         };
+        #[cfg(test)]
+        if self.requeue_races.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            self.requeue_races
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            turn.status = ChatTurnStatus::Running;
+        }
         if turn.status != ChatTurnStatus::Queued {
             return Ok(None);
         }
