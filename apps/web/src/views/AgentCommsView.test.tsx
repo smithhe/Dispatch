@@ -6194,6 +6194,87 @@ describe("Agent Rooms when a refresh fails", () => {
     },
   );
 
+  it.each(["never opened", "dropped by the cache"])(
+    "does not show a turn of a room that was %s as running again once many other rooms had turns end",
+    async (kind) => {
+      const other = makeCommsRoom({ id: "room_other", title: "Incident review" });
+      const { client, commsStream } = createFakeWorkspace(
+        { commsRooms: [room, other] },
+        {
+          getCommsRoomDetail: async (id) =>
+            id === other.id ? { ...detail, room: other, turns: [] } : detail,
+        },
+      );
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      queryClient.setQueryDefaults(["comms-room-detail"], { gcTime: 0 });
+      const user = userEvent.setup();
+      const start = kind === "never opened" ? room : other;
+      render(
+        <App
+          apiClient={client}
+          queryClient={queryClient}
+          history={createMemoryHistory({
+            initialEntries: [`/comms?room=${start.id}`],
+          })}
+        />,
+      );
+      const row = await screen.findByRole("button", { name: /Incident review/ });
+      await screen.findByRole("heading", { name: start.title });
+      await screen.findByText("Ship on Monday.");
+      await waitFor(() => expect(commsStream.openCount()).toBe(1));
+      if (start === other) {
+        await user.click(screen.getByRole("button", { name: /Release sync/ }));
+        await screen.findByRole("heading", { name: room.title });
+      }
+      await waitFor(() =>
+        expect(
+          queryClient.getQueryData(["comms-room-detail", other.id]),
+        ).toBeUndefined(),
+      );
+
+      let seq = 1;
+      const event = (
+        event_type: string,
+        room_id: string,
+        turn_id: string,
+        payload_json: object = {},
+      ) =>
+        makeCommsEvent({
+          event_type,
+          room_id,
+          turn_id,
+          seq: (seq += 1),
+          payload_json: { turn_id, ...payload_json },
+        });
+      const spinner = () => within(row).queryByLabelText("Agent turn running");
+
+      commsStream.emit(
+        event("delta_text", other.id, "cturn_9", { delta: "Looking" }),
+      );
+      expect(spinner()).toBeVisible();
+      // Both arrive before anything is rendered.
+      commsStream.emit(
+        event("turn_completed", other.id, "cturn_9"),
+        event("delta_text", other.id, "cturn_9", { delta: "straggler" }),
+      );
+      expect(spinner()).toBeNull();
+      commsStream.emit(
+        event("delta_text", other.id, "cturn_9", { delta: "another" }),
+      );
+      expect(spinner()).toBeNull();
+
+      // More rooms than ended turns are remembered of, so that this one is forgotten.
+      commsStream.emit(
+        ...Array.from({ length: 25 }, (_, index) =>
+          event("turn_completed", `room_busy_${index}`, `cturn_busy_${index}`),
+        ),
+      );
+      expect(spinner()).toBeNull();
+    },
+  );
+
   it("goes on saying so while the stream adds to the room", async () => {
     const { client, user, pane, emit } = await openDuringOutage();
     emit("turn_queued", { turn_id: "cturn_2" });

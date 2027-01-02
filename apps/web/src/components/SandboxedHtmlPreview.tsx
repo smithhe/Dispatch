@@ -211,6 +211,15 @@ function collectActiveThemeVars(): Record<string, string> {
  * Scripts are off while this parses and on in the preview, which would read the same
  * `<noscript>` as text, up to the first `</noscript>` even inside an attribute, and the rest as
  * markup nobody has looked at.
+ *
+ * Security boundary: this covers markup, not what scripts do. Stripping these and parsing the
+ * result again blocks declarative `<link>`, `<iframe>`, `<meta http-equiv>`, `<base>`, and
+ * `<noscript>` in what an agent wrote, also when they only appear because HTML parses
+ * differently the second time (mXSS). But interactive visuals need their inline scripts, so the
+ * frame keeps `sandbox="allow-scripts"` and the CSP `script-src 'unsafe-inline'`, and no static
+ * stripping can stop such a script from appending `<link rel="dns-prefetch">` or
+ * `<iframe srcdoc>` once it runs. Blocking scripted DNS prefetching would take disabling inline
+ * scripts by default, or running them only after the user explicitly opts in.
  */
 const UNTRUSTED_ELEMENTS = "meta[http-equiv], base, link, noscript, iframe";
 

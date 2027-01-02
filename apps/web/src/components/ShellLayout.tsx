@@ -283,6 +283,8 @@ export function ShellLayout() {
   }, [scheduleDashboardRefresh]);
 
   const refreshInboxCounts = useCallback(() => {
+    // Makes up for a refresh of the Inbox that is still scheduled, too.
+    inboxRefreshDueRef.current = false;
     queryRefresher.refresh(["inbox"]);
     scheduleDashboardRefresh();
   }, [queryRefresher, scheduleDashboardRefresh]);

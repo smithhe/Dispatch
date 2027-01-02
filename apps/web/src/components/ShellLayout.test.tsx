@@ -327,6 +327,34 @@ describe("open Inbox", () => {
     expect(screen.getByLabelText("1 item needs attention")).toBeInTheDocument();
     expect(client.listInbox).toHaveBeenCalledTimes(2);
   });
+
+  it.each(["reconnected", "dropped events"])(
+    "catches up once when an approval follows right after the chat stream %s",
+    async (cause) => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      onTestFinished(() => void vi.useRealTimers());
+      const { client, chatStream } = await openInboxAndMissApproval();
+      if (cause === "reconnected") {
+        chatStream.setState("reconnecting", "open");
+      } else {
+        chatStream.emit(
+          makeChatEvent({ kind: "session_snapshot", session_id: "chat_1" }),
+        );
+      }
+      // The refresh for that is scheduled, but not under way yet.
+      expect(client.listInbox).toHaveBeenCalledTimes(1);
+      chatStream.emit(
+        makeChatEvent({ kind: "approval_requested", latest_event_seq: 2 }),
+      );
+
+      await act(() => vi.advanceTimersByTimeAsync(1_000));
+      expect(approval()).toBeVisible();
+      expect(
+        screen.getByLabelText("1 item needs attention"),
+      ).toBeInTheDocument();
+      expect(client.listInbox).toHaveBeenCalledTimes(2);
+    },
+  );
 });
 
 describe("live updates", () => {

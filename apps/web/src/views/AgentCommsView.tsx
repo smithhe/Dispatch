@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -1203,6 +1204,18 @@ export function AgentCommsView({
   const [terminalTurnIdsByRoom, setTerminalTurnIdsByRoom] = useState<
     Record<string, string[]>
   >({});
+  // The same, for stream events that arrive before the state is rendered.
+  const terminalTurnIdsByRoomRef = useRef(terminalTurnIdsByRoom);
+  const updateTerminalTurnIds = useCallback(
+    (
+      update: (prev: Record<string, string[]>) => Record<string, string[]>,
+    ) => {
+      const next = update(terminalTurnIdsByRoomRef.current);
+      terminalTurnIdsByRoomRef.current = next;
+      setTerminalTurnIdsByRoom(next);
+    },
+    [],
+  );
   // Keyed by decision card id
   const [localApprovalOutcomes, setLocalApprovalOutcomes] = useState<
     Record<string, CommsApprovalOutcome>
@@ -1576,7 +1589,7 @@ export function AgentCommsView({
       loaded.turns.filter((t) => isTerminalTurnStatus(t.status)).map((t) => t.id),
     );
     if (terminalTurnIds.size === 0) return;
-    setTerminalTurnIdsByRoom((prev) => {
+    updateTerminalTurnIds((prev) => {
       const existing = prev[roomId] ?? [];
       // Oldest first, as the room lists them. What only the stream reported so far is newer.
       const merged = [...new Set([...terminalTurnIds, ...existing])];
@@ -1608,7 +1621,7 @@ export function AgentCommsView({
       if (!changed) return prev;
       return { ...prev, [roomId]: nextRoomTurns };
     });
-  }, [detailQuery.data, detailQuery.dataUpdatedAt]);
+  }, [detailQuery.data, detailQuery.dataUpdatedAt, updateTerminalTurnIds]);
 
   // Drop approval state the persisted room now reflects. `dataUpdatedAt` covers refetches
   // that return unchanged data after a live event was buffered.
@@ -1713,7 +1726,14 @@ export function AgentCommsView({
       turnId: string,
       event: CommsStreamEvent,
     ) => {
-      if (isPersistedAsEnded(roomId, turnId)) return;
+      // Most rooms are not loaded, or no longer are. What trails in after a turn of theirs has
+      // ended would show it as running again once the room is evicted from the ended turns.
+      if (
+        isPersistedAsEnded(roomId, turnId) ||
+        terminalTurnIdsByRoomRef.current[roomId]?.includes(turnId)
+      ) {
+        return;
+      }
       setLiveTurnEventsByRoom((prev) => {
         const roomTurns = prev[roomId] ?? {};
         const existingEvents = roomTurns[turnId] ?? [];
@@ -1766,7 +1786,7 @@ export function AgentCommsView({
 
     const markTurnTerminal = (roomId: string, turnId: string) => {
       const activeRoomId = selectedRoomIdRef.current;
-      setTerminalTurnIdsByRoom((prev) => {
+      updateTerminalTurnIds((prev) => {
         const existing = prev[roomId] ?? [];
         if (existing.includes(turnId)) return prev;
         return boundInactiveRoomBuffers(
@@ -2041,6 +2061,7 @@ export function AgentCommsView({
     queryClient,
     scheduleSharedRoomsRefresh,
     subscribeShared,
+    updateTerminalTurnIds,
   ]);
 
   const newRoomParticipants = useMemo<MentionParticipant[]>(
