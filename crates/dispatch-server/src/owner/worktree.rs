@@ -934,7 +934,7 @@ mod tests {
                 let mut cmd = Command::new("/bin/sh");
                 cmd.env("PID_FILE", &pid_file_for_cmd).args([
                     "-c",
-                    "(sleep 30 </dev/null >/dev/null &) ; echo $! > \"$PID_FILE\"; \
+                    "(sleep 30 </dev/null >/dev/null & echo $! > \"$PID_FILE\") ; \
                      dd if=/dev/zero bs=1024 count=64 2>/dev/null | tr '\\0' 'Z'",
                 ]);
                 run_command_bounded(cmd, "diff", 1024)
@@ -944,18 +944,19 @@ mod tests {
         .expect("bounded truncation must not block on descendant holding stderr open")
         .expect("blocking task panicked")
         .expect("truncated command should succeed");
-        if let Ok(raw_pid) = std::fs::read_to_string(&pid_file)
-            && let Ok(desc_pid) = raw_pid.trim().parse::<u32>()
-        {
-            let _ = Command::new("/bin/sh")
-                .args([
-                    "-c",
-                    "kill -KILL \"$1\" 2>/dev/null || true",
-                    "_",
-                    &desc_pid.to_string(),
-                ])
-                .status();
-        }
+        let raw_pid = std::fs::read_to_string(&pid_file).expect("descendant pid file written");
+        let desc_pid: u32 = raw_pid
+            .trim()
+            .parse()
+            .expect("descendant pid file must contain background sleep PID");
+        let _ = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "kill -KILL \"$1\" 2>/dev/null || true",
+                "_",
+                &desc_pid.to_string(),
+            ])
+            .status();
         assert!(helper_truncated);
         assert_eq!(helper_out.len(), 1024);
         assert!(helper_out.bytes().all(|b| b == b'Z'));

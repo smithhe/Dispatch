@@ -5570,7 +5570,13 @@ async fn round8_tombstone_preservation_post_restart_poll_cleanup_and_orphaned_ca
         .force_kill(&r_pc.handle.session_id)
         .await
         .unwrap();
-    assert!(matches!(fk, ForceKillResult::ConfirmedKilled { .. }));
+    assert!(matches!(
+        fk,
+        ForceKillResult::AlreadyTerminal {
+            outcome: TerminalOutcome::Completed,
+            ..
+        }
+    ));
     let cached = transport_before
         .cached_terminal_outcome(&r_pc.handle.session_id)
         .await

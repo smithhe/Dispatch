@@ -371,7 +371,7 @@ async fn cleanup_cancelled_spawned_pid(
 ) {
     cleanup.record_spawned_pid(&pid);
     match transport.force_kill(&pid).await {
-        Ok(ForceKillResult::ConfirmedKilled { .. }) => {
+        Ok(ForceKillResult::ConfirmedKilled { .. } | ForceKillResult::AlreadyTerminal { .. }) => {
             transport.cleanup_reconciled_state(&pid).await;
             cleanup.finish_confirmed_clean(Some(&pid));
         }
@@ -898,7 +898,7 @@ impl RuntimeAdapter for AntigravityAdapter {
             let mut h = handoff.lock().unwrap_or_else(|e| e.into_inner());
             match std::mem::replace(&mut *h, SpawnHandoff::Taken) {
                 SpawnHandoff::Completed(res) => res,
-                _ => Err(RuntimeError::Transport {
+                _ => Err(RuntimeError::AmbiguousLaunch {
                     runtime: RuntimeKind::Antigravity,
                     message: "transport spawn handoff did not complete".to_string(),
                 }),
@@ -921,7 +921,8 @@ impl RuntimeAdapter for AntigravityAdapter {
             // the agent occupancy slot if termination is confirmed.
             if matches!(
                 self.transport.force_kill(&receipt.process_id).await,
-                Ok(ForceKillResult::ConfirmedKilled { .. })
+                Ok(ForceKillResult::ConfirmedKilled { .. }
+                    | ForceKillResult::AlreadyTerminal { .. })
             ) {
                 self.transport
                     .cleanup_reconciled_state(&receipt.process_id)
@@ -1140,6 +1141,30 @@ impl RuntimeAdapter for AntigravityAdapter {
                     Some(&handle.idempotency_key),
                 );
                 Ok(RuntimeStopVerification::ConfirmedStopped { detail })
+            }
+            Ok(ForceKillResult::AlreadyTerminal { outcome, detail }) => {
+                {
+                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard
+                        .reconcilable_process_ids
+                        .insert(handle.execution_id.clone(), handle.session_id.clone());
+                }
+                self.release_agent_if_owned(
+                    &handle.agent_id,
+                    &handle.execution_id,
+                    Some(&handle.idempotency_key),
+                );
+                match outcome {
+                    natural @ (TerminalOutcome::Completed | TerminalOutcome::Failed) => {
+                        Ok(RuntimeStopVerification::AlreadyTerminal {
+                            outcome: natural,
+                            detail,
+                        })
+                    }
+                    TerminalOutcome::Cancelled => {
+                        Ok(RuntimeStopVerification::ConfirmedStopped { detail })
+                    }
+                }
             }
             Ok(ForceKillResult::StillAlive { detail }) => {
                 Ok(RuntimeStopVerification::StillRunning { detail })
@@ -1613,5 +1638,208 @@ mod tests {
         assert_eq!(res_b.handle.session_id, "gated-agy-1");
         assert!(!res_a.deduplicated);
         assert!(res_b.deduplicated);
+    }
+
+    #[tokio::test]
+    async fn spawn_blocking_panic_retains_occupancy_for_normal_and_cancelled_launches() {
+        // 1) Normal launch hitting a `spawn_blocking` panic inside `StdAcpProcessTransport::spawn`
+        //    MUST receive `AmbiguousLaunch` and retain occupancy until reconciliation.
+        let transport_normal = Arc::new(
+            StdAcpProcessTransport::new()
+                .with_spawn_blocking_hook(Arc::new(|| panic!("simulated normal spawn panic"))),
+        );
+        let adapter_normal = AntigravityAdapter::new(
+            AntigravityAdapterConfig::default(),
+            transport_normal as Arc<dyn AcpProcessTransport>,
+        )
+        .unwrap();
+        let agent_normal = AgentId::new("agent_spawn_panic_normal").unwrap();
+        let exec_normal = ExecutionId::new("exec_spawn_panic_normal").unwrap();
+
+        let err = adapter_normal
+            .launch(sample_req(
+                exec_normal.as_str(),
+                "ticket_spawn_panic_normal",
+                agent_normal.as_str(),
+                "idem_spawn_panic_normal",
+            ))
+            .await
+            .expect_err("panicking spawn_blocking must fail with AmbiguousLaunch");
+        assert!(
+            matches!(err, RuntimeError::AmbiguousLaunch { .. }),
+            "expected AmbiguousLaunch, got: {err:?}"
+        );
+        assert_eq!(
+            adapter_normal
+                .active_execution_for_agent(&agent_normal)
+                .await,
+            Some(exec_normal.clone()),
+            "occupancy must be retained after spawn_blocking panic"
+        );
+        let overlap = adapter_normal
+            .launch(sample_req(
+                "exec_spawn_panic_overlap",
+                "ticket_spawn_panic_overlap",
+                agent_normal.as_str(),
+                "idem_spawn_panic_overlap",
+            ))
+            .await
+            .expect_err("overlapping launch must be rejected while occupancy is retained");
+        assert!(matches!(overlap, RuntimeError::AgentOccupied { .. }));
+        adapter_normal
+            .release_reconciled_slot(&exec_normal, &agent_normal, None)
+            .await;
+        assert_eq!(
+            adapter_normal
+                .active_execution_for_agent(&agent_normal)
+                .await,
+            None
+        );
+
+        // 2) Cancelled launch whose inner `spawn_blocking` panics MUST also fail closed in
+        //    `AntigravityLaunchGuard` handoff: retain occupancy and resolve waiters with
+        //    `AmbiguousLaunch` instead of releasing occupancy cleanly!
+        let gate = Arc::new((StdMutex::new((false, false)), std::sync::Condvar::new()));
+        let hook_gate = Arc::clone(&gate);
+        let transport_cancel = Arc::new(StdAcpProcessTransport::new().with_spawn_blocking_hook(
+            Arc::new(move || {
+                let (lock, cvar) = &*hook_gate;
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                state.0 = true;
+                cvar.notify_all();
+                while !state.1 {
+                    state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+                panic!("simulated cancelled spawn_blocking panic");
+            }),
+        ));
+        let adapter_cancel = Arc::new(
+            AntigravityAdapter::new(
+                AntigravityAdapterConfig::default(),
+                transport_cancel as Arc<dyn AcpProcessTransport>,
+            )
+            .unwrap(),
+        );
+        let agent_cancel = AgentId::new("agent_spawn_panic_cancel").unwrap();
+        let exec_cancel = ExecutionId::new("exec_spawn_panic_cancel").unwrap();
+        let idem_cancel = "idem_spawn_panic_cancel";
+        let req_leader = sample_req(
+            exec_cancel.as_str(),
+            "ticket_spawn_panic_cancel",
+            agent_cancel.as_str(),
+            idem_cancel,
+        );
+        let req_waiter = req_leader.clone();
+
+        let ad_leader = Arc::clone(&adapter_cancel);
+        let leader = tokio::spawn(async move { ad_leader.launch(req_leader).await });
+
+        let wait_gate = Arc::clone(&gate);
+        tokio::task::spawn_blocking(move || {
+            let (lock, cvar) = &*wait_gate;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !state.0 {
+                state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        })
+        .await
+        .unwrap();
+
+        let ad_waiter = Arc::clone(&adapter_cancel);
+        let waiter = tokio::spawn(async move { ad_waiter.launch(req_waiter).await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while adapter_cancel.in_flight_waiter_count(idem_cancel) < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("waiter must subscribe to in-flight launch");
+
+        leader.abort();
+        let _ = leader.await;
+
+        {
+            let (lock, cvar) = &*gate;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.1 = true;
+            cvar.notify_all();
+        }
+
+        let waiter_err = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter resolves once panicking spawn_blocking completes")
+            .unwrap()
+            .expect_err("waiter must receive AmbiguousLaunch");
+        assert!(
+            matches!(waiter_err, RuntimeError::AmbiguousLaunch { .. }),
+            "expected AmbiguousLaunch for waiter, got: {waiter_err:?}"
+        );
+        assert_eq!(
+            adapter_cancel
+                .active_execution_for_agent(&agent_cancel)
+                .await,
+            Some(exec_cancel.clone()),
+            "cancelled launch handoff must retain occupancy when spawn_blocking panics"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_propagates_already_terminal_when_force_kill_drains_late_completion() {
+        for expected_outcome in [TerminalOutcome::Completed, TerminalOutcome::Failed] {
+            let transport = Arc::new(GatedMockTransport::new());
+            *transport.force_kill_outcome.lock().unwrap() = Ok(ForceKillResult::AlreadyTerminal {
+                outcome: expected_outcome,
+                detail: Some("delayed natural prompt outcome".to_string()),
+            });
+            let cfg = AntigravityAdapterConfig {
+                cancel_grace_period: Duration::from_millis(15),
+                cancel_poll_interval: Duration::from_millis(5),
+                ..AntigravityAdapterConfig::default()
+            };
+            let adapter = Arc::new(
+                AntigravityAdapter::new(
+                    cfg,
+                    Arc::clone(&transport) as Arc<dyn AcpProcessTransport>,
+                )
+                .unwrap(),
+            );
+            let agent =
+                AgentId::new(format!("agent_late_{expected_outcome:?}").to_lowercase()).unwrap();
+            let req = sample_req(
+                &format!("exec_late_{expected_outcome:?}").to_lowercase(),
+                &format!("ticket_late_{expected_outcome:?}").to_lowercase(),
+                agent.as_str(),
+                &format!("idem_late_{expected_outcome:?}").to_lowercase(),
+            );
+
+            let ad_launch = Arc::clone(&adapter);
+            let launch_task = tokio::spawn(async move { ad_launch.launch(req).await });
+            transport.spawn_entered.notified().await;
+            transport.spawn_release.notify_one();
+            let receipt = launch_task.await.unwrap().expect("launch succeeds");
+
+            let stop = adapter
+                .cancel(&receipt.handle, "stop racing late completion")
+                .await
+                .expect("cancel succeeds");
+            assert_eq!(
+                *transport.killed_pids.lock().unwrap(),
+                vec![receipt.handle.session_id.clone()],
+                "cancel must have escalated to force_kill"
+            );
+            assert!(
+                matches!(
+                    stop,
+                    RuntimeStopVerification::AlreadyTerminal { outcome, .. }
+                        if outcome == expected_outcome
+                ),
+                "expected AlreadyTerminal({expected_outcome:?}), got: {stop:?}"
+            );
+            assert_eq!(
+                adapter.active_execution_for_agent(&agent).await,
+                None,
+                "agent occupancy should be released once terminal outcome is confirmed"
+            );
+        }
     }
 }
