@@ -2,10 +2,12 @@ import { useLayoutEffect, useRef, type ReactNode } from "react";
 
 export function ModalLayer({
   labelledBy,
+  describedBy,
   onDismiss,
   children,
 }: {
   labelledBy: string;
+  describedBy?: string;
   onDismiss: () => void;
   children: ReactNode;
 }) {
@@ -50,6 +52,7 @@ export function ModalLayer({
       role="dialog"
       aria-modal="true"
       aria-labelledby={labelledBy}
+      aria-describedby={describedBy}
       onCancel={(event) => {
         event.preventDefault();
         event.stopPropagation();

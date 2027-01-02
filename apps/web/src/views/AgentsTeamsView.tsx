@@ -148,7 +148,7 @@ function collectExcludedManagerIds(
   return excluded;
 }
 
-/** The fields of the Agent Settings dialog, as they are edited. */
+/** The fields of the Agent Settings dialog, as they are edited, apart from the autonomy mode. */
 interface AgentSettingsValues {
   name: string;
   role: string;
@@ -156,9 +156,12 @@ interface AgentSettingsValues {
   runtime: RuntimeKind;
   hostId: string;
   availability: OwnerAgentStatus;
-  chatAutonomyMode: ChatAutonomyMode;
   model: string;
   reportsTo: string;
+}
+
+function savedAutonomyMode(agent: OwnerAgentDetail): ChatAutonomyMode {
+  return agent.chat_autonomy_mode ?? "approval_required";
 }
 
 export function AgentsTeamsView({
@@ -217,8 +220,11 @@ export function AgentsTeamsView({
   const [editHostId, setEditHostId] = useState<string>("");
   const [editAvailability, setEditAvailability] =
     useState<OwnerAgentStatus>("active");
-  const [editChatAutonomyMode, setEditChatAutonomyMode] =
-    useState<ChatAutonomyMode>("approval_required");
+  // The mode the owner picked in the dialog, or null while they have not. It then follows the
+  // roster instead of what the dialog opened with: that may since have been narrowed elsewhere,
+  // and saving something else must never widen it again.
+  const [pickedAutonomyMode, setPickedAutonomyMode] =
+    useState<ChatAutonomyMode | null>(null);
   const [editModel, setEditModel] = useState<string>("");
   const [editReportsTo, setEditReportsTo] = useState<string>("");
   const [editError, setEditError] = useState<string | null>(null);
@@ -266,7 +272,6 @@ export function AgentsTeamsView({
     editingSessionRef.current += 1;
     editingAgentIdRef.current = agent.id;
     setEditingAgentId(agent.id);
-    const initialAutonomy = agent.chat_autonomy_mode ?? "approval_required";
     const opened: AgentSettingsValues = {
       name: agent.name,
       role: resolveInitialRole(agent.role),
@@ -274,11 +279,6 @@ export function AgentsTeamsView({
       runtime: agent.runtime,
       hostId: agent.host_id ?? LOCAL_HOST_ID,
       availability: agent.status,
-      chatAutonomyMode:
-        initialAutonomy === "auto_approve" &&
-        !supportsAutoApproveForRuntime(agent.runtime)
-          ? "approval_required"
-          : initialAutonomy,
       model: agent.model ?? "",
       reportsTo: agent.reports_to ?? "",
     };
@@ -289,27 +289,11 @@ export function AgentsTeamsView({
     setEditRuntime(opened.runtime);
     setEditHostId(opened.hostId);
     setEditAvailability(opened.availability);
-    setEditChatAutonomyMode(opened.chatAutonomyMode);
+    setPickedAutonomyMode(null);
     setEditModel(opened.model);
     setEditReportsTo(opened.reportsTo);
     setEditError(null);
   }
-
-  useEffect(() => {
-    if (
-      editingAgent?.active_execution &&
-      editChatAutonomyMode === "auto_approve" &&
-      editChatAutonomyMode !== openedSettings?.chatAutonomyMode &&
-      !supportsAutoApproveForRuntime(editingAgent.runtime)
-    ) {
-      setEditChatAutonomyMode("approval_required");
-    }
-  }, [
-    editingAgent?.active_execution,
-    editingAgent?.runtime,
-    editChatAutonomyMode,
-    openedSettings?.chatAutonomyMode,
-  ]);
 
   function cancelEditing() {
     editingSessionRef.current += 1;
@@ -550,6 +534,17 @@ export function AgentsTeamsView({
     agent: OwnerAgentDetail,
     opened: AgentSettingsValues,
   ) {
+    const willSwitchRuntime =
+      !agent.active_execution && editRuntime !== opened.runtime;
+    const nextRuntime = willSwitchRuntime ? editRuntime : agent.runtime;
+    // The server refuses any change that would leave the agent in a mode its harness cannot
+    // run. Only what is shown and saved is narrowed, so switching the harness back restores it.
+    const wantedAutonomyMode = pickedAutonomyMode ?? savedAutonomyMode(agent);
+    const nextAutonomyMode: ChatAutonomyMode =
+      wantedAutonomyMode === "auto_approve" &&
+      !supportsAutoApproveForRuntime(nextRuntime)
+        ? "approval_required"
+        : wantedAutonomyMode;
     return (
       <ModalLayer
         key={agent.id}
@@ -623,16 +618,9 @@ export function AgentsTeamsView({
                   className="field-select inbox-field-control"
                   value={agent.active_execution ? agent.runtime : editRuntime}
                   disabled={Boolean(agent.active_execution)}
-                  onChange={(e) => {
-                    const nextRuntime = e.target.value as RuntimeKind;
-                    setEditRuntime(nextRuntime);
-                    if (
-                      editChatAutonomyMode === "auto_approve" &&
-                      !supportsAutoApproveForRuntime(nextRuntime)
-                    ) {
-                      setEditChatAutonomyMode("approval_required");
-                    }
-                  }}
+                  onChange={(e) =>
+                    setEditRuntime(e.target.value as RuntimeKind)
+                  }
                 >
                   {ALL_RUNTIMES.map((rt) => (
                     <option key={rt} value={rt}>
@@ -780,12 +768,10 @@ export function AgentsTeamsView({
                   : trimmedCurrent
                     ? syntheticValueFor(trimmedCurrent)
                     : "";
-                const pendingRuntimeChange =
-                  !agent.active_execution && editRuntime !== opened.runtime;
                 const draftHostId = editHostId.trim() || LOCAL_HOST_ID;
                 const pendingHostChange =
                   !agent.active_execution &&
-                  !pendingRuntimeChange &&
+                  !willSwitchRuntime &&
                   draftHostId !== opened.hostId;
                 const allowlistActive = Boolean(
                   agentModelsQuery.data?.allowlist_active,
@@ -816,7 +802,7 @@ export function AgentsTeamsView({
                   agent.host_name ??
                   "Local Host";
                 const modelPickerDisabled =
-                  pendingRuntimeChange ||
+                  willSwitchRuntime ||
                   Boolean(blockedStatus) ||
                   (agentModelsQuery.isLoading &&
                     !agentModelsQuery.data &&
@@ -856,7 +842,7 @@ export function AgentsTeamsView({
                         type="button"
                         className="inbox-btn roster-btn-sm"
                         disabled={
-                          agentModelsQuery.isFetching || pendingRuntimeChange
+                          agentModelsQuery.isFetching || willSwitchRuntime
                         }
                         onClick={() => void agentModelsQuery.refetch()}
                       >
@@ -1070,7 +1056,7 @@ export function AgentsTeamsView({
                       ))}
                     </div>
 
-                    {pendingRuntimeChange ? (
+                    {willSwitchRuntime ? (
                       <span className="chat-hub-field-hint">
                         Save Harness changes first to discover models for the
                         new harness.
@@ -1121,43 +1107,31 @@ export function AgentsTeamsView({
               })()}
             </div>
 
-            {(() => {
-              const effectiveRuntime: RuntimeKind = agent.active_execution
-                ? agent.runtime
-                : editRuntime;
-              const effectiveAutonomyMode: ChatAutonomyMode =
-                editChatAutonomyMode === "auto_approve" &&
-                !supportsAutoApproveForRuntime(effectiveRuntime)
-                  ? "approval_required"
-                  : editChatAutonomyMode;
-              return (
-                <div className="form-field">
-                  <label htmlFor={`autonomy-${agent.id}`}>
-                    Chat Autonomy Mode
-                  </label>
-                  <select
-                    id={`autonomy-${agent.id}`}
-                    className="field-select inbox-field-control"
-                    value={effectiveAutonomyMode}
-                    onChange={(e) =>
-                      setEditChatAutonomyMode(
-                        e.target.value as ChatAutonomyMode,
-                      )
-                    }
-                  >
-                    {getSupportedAutonomyModes(effectiveRuntime).map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-                  <span className="chat-hub-field-hint">
-                    Product safety policies and Review-vs-Trust settings always
-                    cap an agent&apos;s effective authority.
-                  </span>
-                </div>
-              );
-            })()}
+            <div className="form-field">
+              <label htmlFor={`autonomy-${agent.id}`}>Chat Autonomy Mode</label>
+              <select
+                id={`autonomy-${agent.id}`}
+                className="field-select inbox-field-control"
+                value={nextAutonomyMode}
+                onChange={(e) => {
+                  const picked = e.target.value as ChatAutonomyMode;
+                  // Back to the saved mode is no edit.
+                  setPickedAutonomyMode(
+                    picked === savedAutonomyMode(agent) ? null : picked,
+                  );
+                }}
+              >
+                {getSupportedAutonomyModes(nextRuntime).map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+              <span className="chat-hub-field-hint">
+                Product safety policies and Review-vs-Trust settings always cap
+                an agent&apos;s effective authority.
+              </span>
+            </div>
 
             {(() => {
               const excludedIds = collectExcludedManagerIds(agent.id, agents);
@@ -1212,35 +1186,13 @@ export function AgentsTeamsView({
                 const trimmedHost = editHostId.trim();
                 const nextEffectiveHost = trimmedHost || LOCAL_HOST_ID;
                 const hostChanged = nextEffectiveHost !== opened.hostId;
-                const runtimeChanged = editRuntime !== opened.runtime;
-                const willSwitchRuntime = !hasActiveExec && runtimeChanged;
-                const effectiveRuntime: RuntimeKind = hasActiveExec
-                  ? agent.runtime
-                  : editRuntime;
-                const effectiveAutonomyMode: ChatAutonomyMode =
-                  editChatAutonomyMode === "auto_approve" &&
-                  !supportsAutoApproveForRuntime(effectiveRuntime)
-                    ? "approval_required"
-                    : editChatAutonomyMode;
-                // The server refuses any change that would leave the agent in a mode its
-                // harness cannot run.
-                const savedAutonomyUnsupported =
-                  agent.chat_autonomy_mode === "auto_approve" &&
-                  !supportsAutoApproveForRuntime(
-                    willSwitchRuntime ? editRuntime : agent.runtime,
-                  );
-                const autonomyChanged =
-                  editChatAutonomyMode !== opened.chatAutonomyMode ||
-                  savedAutonomyUnsupported;
                 const prevModel = opened.model.trim();
                 const trimmedModel = editModel.trim();
                 const modelChanged = trimmedModel !== prevModel;
                 const prevReportsTo = opened.reportsTo;
                 const nextReportsTo = editReportsTo.trim();
                 const reportsToChanged = nextReportsTo !== prevReportsTo;
-                updateAgentMutation.mutate({
-                  agent,
-                  sessionId: editingSessionRef.current,
+                const changes = {
                   name: trimmedName !== opened.name ? trimmedName : undefined,
                   role:
                     trimmedRole && trimmedRole !== opened.role
@@ -1250,35 +1202,29 @@ export function AgentsTeamsView({
                     !hasActiveExec && editTeamId && editTeamId !== opened.teamId
                       ? editTeamId
                       : undefined,
-                  runtime_kind:
-                    !hasActiveExec && runtimeChanged ? editRuntime : undefined,
+                  runtime_kind: willSwitchRuntime ? editRuntime : undefined,
                   host_id:
                     !hasActiveExec && hostChanged && trimmedHost.length > 0
                       ? trimmedHost
                       : undefined,
-                  clear_host_id:
-                    !hasActiveExec &&
-                    hostChanged &&
-                    trimmedHost.length === 0 &&
-                    Boolean(agent.host_id),
                   availability:
                     editAvailability !== opened.availability
                       ? editAvailability
                       : undefined,
-                  chat_autonomy_mode: autonomyChanged
-                    ? effectiveAutonomyMode
-                    : undefined,
+                  chat_autonomy_mode:
+                    nextAutonomyMode !== savedAutonomyMode(agent)
+                      ? nextAutonomyMode
+                      : undefined,
                   model:
                     !willSwitchRuntime && modelChanged && trimmedModel.length > 0
                       ? trimmedModel
                       : undefined,
-                  clear_model: willSwitchRuntime
-                    ? prevModel.length > 0
-                      ? true
-                      : undefined
-                    : modelChanged &&
-                        trimmedModel.length === 0 &&
-                        prevModel.length > 0
+                  // The server clears the model when the harness really changes. Asking for it
+                  // would also clear one that was chosen since the harness was changed elsewhere.
+                  clear_model:
+                    !willSwitchRuntime &&
+                    modelChanged &&
+                    trimmedModel.length === 0
                       ? true
                       : undefined,
                   reports_to:
@@ -1291,6 +1237,24 @@ export function AgentsTeamsView({
                     prevReportsTo.length > 0
                       ? true
                       : undefined,
+                };
+                const clearHostId =
+                  !hasActiveExec &&
+                  hostChanged &&
+                  trimmedHost.length === 0 &&
+                  Boolean(agent.host_id);
+                if (
+                  !clearHostId &&
+                  Object.values(changes).every((value) => value === undefined)
+                ) {
+                  cancelEditing();
+                  return;
+                }
+                updateAgentMutation.mutate({
+                  agent,
+                  sessionId: editingSessionRef.current,
+                  ...changes,
+                  clear_host_id: clearHostId,
                 });
               }}
             >

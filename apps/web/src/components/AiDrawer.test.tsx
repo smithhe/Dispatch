@@ -1,4 +1,4 @@
-import { screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createFakeWorkspace } from "../test/fakeClient";
 import {
@@ -21,6 +21,34 @@ const drawer = () =>
   screen.queryByRole("complementary", { name: "AI Assistant panel" });
 const ticketPane = () =>
   screen.queryByRole("complementary", { name: "Ticket detail pane" });
+
+describe("sending from the AI drawer with Enter", () => {
+  it.each([
+    ["while composing", { isComposing: true }],
+    ["as Safari reports the end of a composition", { keyCode: 229 }],
+  ])("leaves an input method its Enter, %s", async (_when, press) => {
+    const { client } = createFakeWorkspace();
+    client.sendAiChat.mockReturnValue(new Promise(() => {}));
+    const { user } = renderWithClient(
+      <AiDrawer open onClose={vi.fn()} serverMeta={null} />,
+      client,
+    );
+    const question = screen.getByRole("textbox", { name: "Ask Workspace AI" });
+    await user.type(question, "にほんご");
+
+    // The input method needs the key's default action to take the text over.
+    expect(fireEvent.keyDown(question, { key: "Enter", ...press })).toBe(true);
+    // A request would start a moment after the key press.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(client.sendAiChat).not.toHaveBeenCalled();
+    expect(question).toHaveValue("にほんご");
+
+    await user.type(question, "{Enter}");
+    await waitFor(() =>
+      expect(client.sendAiChat).toHaveBeenCalledOnce(),
+    );
+  });
+});
 
 describe("closing the AI drawer with Escape", () => {
   function setup(neighbor?: React.ReactNode) {

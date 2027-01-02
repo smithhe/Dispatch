@@ -171,8 +171,13 @@ test.describe("completing", () => {
     board,
     guard,
   }) => {
+    const { title } = TICKETS.inProgress;
+    // Before In Review the server refuses any code ticket, merged or not.
+    await board.move(title, "In Review");
+    await board.expectInColumn(title, "In Review");
+
     guard.expectHttpError(409, "POST", STAGE_PATH);
-    await board.move(TICKETS.inProgress.title, "Done");
+    await board.move(title, "Done");
     const dialog = board.completeDialog;
     await expect(dialog).toBeVisible();
     const markDone = dialog.getByRole("button", { name: "Mark Done" });
@@ -185,11 +190,13 @@ test.describe("completing", () => {
       await dialog.getByRole("checkbox", { name }).check();
     }
     await markDone.click();
-    await expect(dialog.getByRole("alert")).toBeVisible();
+    await expect(dialog.getByRole("alert")).toHaveText(
+      "code ticket requires an approved pull request review gate before completion",
+    );
     await dialog.getByRole("button", { name: "Cancel" }).click();
-    await board.expectInColumn(TICKETS.inProgress.title, "In Progress");
+    await board.expectInColumn(title, "In Review");
     await page.reload();
-    await board.expectInColumn(TICKETS.inProgress.title, "In Progress");
+    await board.expectInColumn(title, "In Review");
   });
 });
 

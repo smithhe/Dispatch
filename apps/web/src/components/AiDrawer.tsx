@@ -18,7 +18,7 @@ import {
   clampAiWidth,
   computeMaxAiWidth,
 } from "../lib/layout";
-import { isEscapeClaimedElsewhere } from "../lib/escapeKey";
+import { isComposingKey, isEscapeClaimedElsewhere } from "../lib/escapeKey";
 import { formatGuardrailDuration } from "../lib/meta";
 import type {
   DashboardResponse,
@@ -427,7 +427,11 @@ export function AiDrawer({
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
+              if (
+                e.key === "Enter" &&
+                !e.shiftKey &&
+                !isComposingKey(e.nativeEvent)
+              ) {
                 e.preventDefault();
                 handleSend(e);
               }

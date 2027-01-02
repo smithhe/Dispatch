@@ -137,11 +137,23 @@ function formatTargetEnvironment(card: InboxCardItem): string | null {
   return environment ? `${environment.name} (${environment.tier})` : null;
 }
 
-/** The rest of the queue around a card, nearest first and later cards before earlier ones. */
+/** The rest of the queue around a card, nearest first. The later of two equally near is first. */
 function neighborIds(queue: readonly string[], cardId: string): string[] {
   const index = queue.indexOf(cardId);
   if (index === -1) return [];
-  return [...queue.slice(index + 1), ...queue.slice(0, index).reverse()];
+  return queue
+    .flatMap((_, step) => [queue[index + step + 1], queue[index - step - 1]])
+    .filter((id) => id !== undefined);
+}
+
+/**
+ * The card the owner picked, by clicking it, following its link, or answering it. Every pick
+ * is a new object, which tells picking the same card again from picking nothing.
+ */
+interface CardPick {
+  cardId: string | null;
+  /** The picked card that left the queue, when the view moved on to this one by itself. */
+  insteadOf?: string;
 }
 
 /** Names what the collapsed section holds so nothing is hidden silently. */
@@ -291,28 +303,25 @@ export function InboxView({
   const [statusFilter, setStatusFilter] =
     useState<InboxStatusFilter>("pending");
   const [kindFilter, setKindFilter] = useState<OwnerDecisionCardKind | "">("");
-  const [selectedCardId, setSelectedCardId] = useState<string | null>(
-    initialCardId ?? null,
-  );
+  const [pick, setPick] = useState<CardPick>({ cardId: initialCardId ?? null });
+  const selectedCardId = pick.cardId;
   // The `?card=` id whose starting filter is already decided. A card that leaves
   // Pending after that was resolved, and must not pull the view over to All.
   const [settledDeepLink, setSettledDeepLink] = useState<string | null>(null);
   // The `?card=` id that the last completed Pending request was started for.
   // Cached lists never set it, so they cannot decide where a new link opens.
   const pendingFetchedForRef = useRef<string | null>(null);
-  // Queue order after the submitted card, nearest first, as it was on submit. A
-  // refetch can drop that card before the response arrives.
-  const [successorIds, setSuccessorIds] = useState<string[]>([]);
   // Id of the card that was just resolved, until focus has moved to what replaced it.
   const focusAfterCardRef = useRef<string | null>(null);
-  // The card last on screen and the queue around it, under the filters it was shown with.
+  // The card last on screen and the queue around it, with the filters and the pick it was
+  // shown for.
   const shownRef = useRef<{
     filters: string;
+    pick: CardPick;
     cardId: string;
     queue: string[];
   } | null>(null);
   const mountedRef = useRef(false);
-  const splitRef = useRef<HTMLDivElement | null>(null);
   const viewerHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const [selectedOption, setSelectedOption] = useState<string>("");
   // Separate drafts: text typed into a reply form can never become the Accept note.
@@ -344,9 +353,8 @@ export function InboxView({
   useEffect(() => {
     pendingFetchedForRef.current = null;
     setSettledDeepLink(null);
-    setSuccessorIds([]);
     if (initialCardId) {
-      setSelectedCardId(initialCardId);
+      setPick({ cardId: initialCardId });
       setStatusFilter("pending");
       setKindFilter("");
     }
@@ -416,23 +424,24 @@ export function InboxView({
     selectedCardId,
   ]);
 
-  const firstSuccessorId = successorIds.find((id) =>
-    cards.some((c) => c.id === id),
-  );
   // A refetch can reorder the queue, add cards to it, or drop the one on screen. The owner
-  // stays on their card while it is there, and moves to its nearest neighbor once it is not.
+  // stays on their card while it is there, even when it only stood in for a linked card that
+  // arrives later, and moves to its nearest neighbor once it is not.
   const filters = `${statusFilter}:${kindFilter}`;
   const shown =
     shownRef.current?.filters === filters ? shownRef.current : null;
-  const activeCardId = [
-    selectedCardId,
-    firstSuccessorId,
-    ...(shown
-      ? [shown.cardId, ...neighborIds(shown.queue, shown.cardId)]
-      : []),
-  ].find((id) => cards.some((c) => c.id === id));
   const activeCard: InboxCardItem | null =
-    cards.find((c) => c.id === activeCardId) ?? cards[0] ?? null;
+    [
+      shown?.pick === pick ? shown.cardId : null,
+      selectedCardId,
+      ...(shown
+        ? [shown.cardId, ...neighborIds(shown.queue, shown.cardId)]
+        : []),
+    ]
+      .map((id) => cards.find((c) => c.id === id))
+      .find((card) => card !== undefined) ??
+    cards[0] ??
+    null;
   const activeSource = activeCard ? conversationSource(activeCard) : null;
   const activeTarget = activeCard ? conversationTarget(activeCard) : null;
   const activeQuestions = activeCard ? promotedQuestions(activeCard) : [];
@@ -444,36 +453,31 @@ export function InboxView({
   const activeCardIdRef = useRef<string | null>(null);
   activeCardIdRef.current = activeCard?.id ?? null;
 
-  useEffect(() => {
-    if (activeCard) {
-      resetDrafts();
-      setActionError(null);
-    }
-  }, [activeCard?.id]);
+  // Drafts belong to one card. Resetting them while rendering keeps the next card from ever
+  // being on screen with them.
+  const [draftsCardId, setDraftsCardId] = useState<string | null>(null);
+  if (draftsCardId !== (activeCard?.id ?? null)) {
+    setDraftsCardId(activeCard?.id ?? null);
+    resetDrafts();
+    setActionError(null);
+  }
 
   // Runs on every render, so that it always compares with what was last on screen.
   useEffect(() => {
+    // No card is on screen meanwhile, and one that was linked to may still be under All.
+    if (isLocatingDeepLink) return;
     shownRef.current = activeCard
-      ? { filters, cardId: activeCard.id, queue: cards.map((c) => c.id) }
+      ? { filters, pick, cardId: activeCard.id, queue: cards.map((c) => c.id) }
       : null;
-    // While an answer is being submitted, `retireResolvedCard` moves the selection. A card
-    // that was linked to may still be found under All.
-    if (
-      resolveMutation.isPending ||
-      deepLinkUndecided ||
-      !shown ||
-      !activeCard ||
-      activeCard.id === shown.cardId ||
-      cards.some((c) => c.id === shown.cardId)
-    ) {
-      return;
+    if (!shown || cards.some((c) => c.id === shown.cardId)) return;
+    // The card has left the queue. Its replacement takes over the pick, so that the old card
+    // cannot take the view back.
+    if (activeCard && selectedCardId === shown.cardId) {
+      setPick({ cardId: activeCard.id, insteadOf: shown.cardId });
     }
-    // The card was answered elsewhere. Its replacement takes over the selection, so that
-    // the old card cannot take the view back, and the focus, so that a key pressed for the
-    // old card's buttons does not answer this one.
-    if (selectedCardId === shown.cardId) setSelectedCardId(activeCard.id);
-    const focused = document.activeElement;
-    if (focused === document.body || splitRef.current?.contains(focused)) {
+    // The focus was lost if it was on the card or its queue entry. Anywhere else, such as on
+    // another queue entry, the owner has put it there.
+    if (!focusAfterCardRef.current && document.activeElement === document.body) {
       viewerHeadingRef.current?.focus({ preventScroll: true });
     }
   });
@@ -484,8 +488,13 @@ export function InboxView({
     const resolvedId = focusAfterCardRef.current;
     if (!resolvedId || activeCard?.id === resolvedId) return;
     focusAfterCardRef.current = null;
-    // Never pull the owner out of a field they have since started typing in.
-    if (document.activeElement?.matches("input, textarea, select")) return;
+    // Never pull the owner out of a field they have since started typing in, or off the
+    // queue entry they have since moved to.
+    if (
+      document.activeElement?.matches('input, textarea, select, [role="option"]')
+    ) {
+      return;
+    }
     viewerHeadingRef.current?.focus();
   });
 
@@ -561,13 +570,15 @@ export function InboxView({
 
   /**
    * Takes a resolved card out of the Pending list at once instead of leaving it
-   * there until the refetch lands, and moves the selection to its neighbour.
+   * there until the refetch lands. The view then moves on to its neighbor.
    */
   function retireResolvedCard(resolved: InboxCardItem) {
-    // Submitting selects the card, so any other selection is the owner's own.
-    if (statusFilter === "pending" && selectedCardId === resolved.id) {
-      setSelectedCardId(firstSuccessorId ?? null);
-      setSuccessorIds([]);
+    // Submitting picks the card, so any other pick is the owner's own, unless a refetch has
+    // dropped the card already.
+    if (
+      statusFilter === "pending" &&
+      (selectedCardId === resolved.id || pick.insteadOf === resolved.id)
+    ) {
       focusAfterCardRef.current = resolved.id;
     }
     for (const [queryKey, data] of queryClient.getQueriesData<InboxListResponse>(
@@ -666,13 +677,7 @@ export function InboxView({
     card: InboxCardItem,
     payload: Omit<ResolvePayload, "cardId">,
   ) {
-    setSuccessorIds(
-      neighborIds(
-        cards.map((c) => c.id),
-        card.id,
-      ),
-    );
-    setSelectedCardId(card.id);
+    setPick({ cardId: card.id });
     // Once answered here, its leaving Pending must not open All.
     if (card.id === initialCardId) setSettledDeepLink(card.id);
     resolveMutation.mutate({ cardId: card.id, ...payload });
@@ -783,7 +788,6 @@ export function InboxView({
                   // The owner's own choice of filter outranks the link's.
                   setSettledDeepLink(initialCardId ?? null);
                   setStatusFilter(tab.id);
-                  setSuccessorIds([]);
                   setActionError(null);
                   setActionSuccess(null);
                 }}
@@ -800,7 +804,6 @@ export function InboxView({
             onChange={(event) => {
               setSettledDeepLink(initialCardId ?? null);
               setKindFilter(event.target.value as OwnerDecisionCardKind | "");
-              setSuccessorIds([]);
             }}
           >
             <option value="">All decision types</option>
@@ -933,7 +936,7 @@ export function InboxView({
           </p>
         </section>
       ) : (
-        <div className="inbox-split" ref={splitRef}>
+        <div className="inbox-split">
           {/* Left queue list */}
           <div
             className="inbox-queue"
@@ -951,8 +954,7 @@ export function InboxView({
                   aria-selected={isSelected}
                   className={`inbox-queue-item${isSelected ? " active" : ""}`}
                   onClick={() => {
-                    setSelectedCardId(card.id);
-                    setSuccessorIds([]);
+                    setPick({ cardId: card.id });
                     setActionError(null);
                     setActionSuccess(null);
                   }}
@@ -987,8 +989,11 @@ export function InboxView({
             })}
           </div>
 
+          {/* Each card gets a viewer of its own. A press that started on one card's button
+              can then never end as a click on the button that takes its place. */}
           {activeCard && activeSource ? (
             <ConversationCard
+              key={activeCard.id}
               card={activeCard}
               source={activeSource}
               questions={activeQuestions}
@@ -999,6 +1004,7 @@ export function InboxView({
           {/* Decision card: the question, the recommendation with its buttons, then everything else */}
           {activeCard && !activeSource ? (
             <section
+              key={activeCard.id}
               className="inbox-viewer decision-card"
               aria-label={`Decision Card: ${activeCard.title}`}
             >
@@ -1307,7 +1313,7 @@ export function InboxView({
                 )}
               </div>
 
-              <details key={activeCard.id} className="decision-details">
+              <details className="decision-details">
                 <summary>
                   <ActionIcon name="chevron" />
                   <span className="decision-details-title">

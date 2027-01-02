@@ -535,6 +535,115 @@ describe("InboxView refetches in the background", () => {
     await viewer("b");
   });
 
+  it("moves to the nearer neighbor when several cards leave at once", async () => {
+    const inbox = renderInbox(["a", "b", "c", "d"].map((id) => makeCard(id)));
+    await viewer("a");
+    await inbox.user.click(screen.getByRole("option", { name: /Title b/ }));
+
+    await refetchWith(inbox, ["a", "d"]);
+
+    await viewer("a");
+  });
+
+  it("follows the queue as it is now, not as it was when a question was asked", async () => {
+    const inbox = renderInbox(["a", "b", "c", "d"].map((id) => makeCard(id)));
+    const { user } = inbox;
+    await viewer("a");
+    await user.click(screen.getByRole("button", { name: "Ask a question" }));
+    await user.type(screen.getByLabelText("What do you want to know?"), "Why?");
+    await user.click(screen.getByRole("button", { name: "Send question" }));
+    await screen.findByText(/card remains pending/);
+
+    await refetchWith(inbox, ["b", "d", "a", "c"]);
+    await refetchWith(inbox, ["b", "d", "c"]);
+
+    await viewer("c");
+  });
+
+  it("never lets a press on one card's button end on another card's", async () => {
+    const inbox = renderInbox([makeCard("a"), makeCard("b")]);
+    const { user, client } = inbox;
+    await viewer("a");
+    const accept = () => screen.getByRole("button", { name: "Accept" });
+    await user.pointer({ keys: "[MouseLeft>]", target: accept() });
+
+    await refetchWith(inbox, ["b"]);
+    await viewer("b");
+    await user.pointer({ keys: "[/MouseLeft]", target: accept() });
+
+    expect(client.resolveInboxCard).not.toHaveBeenCalled();
+    await user.click(accept());
+    expect(client.resolveInboxCard).toHaveBeenCalledExactlyOnceWith(
+      "b",
+      expect.objectContaining({ action: "accept" }),
+    );
+  });
+
+  it("does not carry an open note over to the next card", async () => {
+    const inbox = renderInbox([makeCard("a"), makeCard("b")]);
+    await viewer("a");
+    await inbox.user.click(screen.getByRole("button", { name: "Add a note" }));
+    await inbox.user.type(screen.getByLabelText("Note (optional)"), "For a");
+
+    await refetchWith(inbox, ["b"]);
+
+    await viewer("b");
+    expect(screen.queryByLabelText("Note (optional)")).toBeNull();
+    expect(screen.getByRole("heading", { name: "Title b" })).toHaveFocus();
+  });
+
+  it("stays on the card shown for a missing link when the linked one arrives", async () => {
+    const inbox = renderInbox([makeCard("a")], "/inbox?card=b");
+    const { user, client } = inbox;
+    await viewer("a");
+    act(() => screen.getByRole("button", { name: "Accept" }).focus());
+
+    await refetchWith(inbox, ["b", "a"]);
+
+    await viewer("a");
+    expect(screen.getByRole("button", { name: "Accept" })).toHaveFocus();
+    // The linked card is one click away.
+    await user.click(screen.getByRole("option", { name: /Title b/ }));
+    await viewer("b");
+    await user.click(screen.getByRole("option", { name: /Title a/ }));
+    await viewer("a");
+
+    act(() => screen.getByRole("button", { name: "Accept" }).focus());
+    await user.keyboard("{Enter}");
+    expect(client.resolveInboxCard).toHaveBeenCalledExactlyOnceWith(
+      "a",
+      expect.objectContaining({ action: "accept" }),
+    );
+  });
+
+  it("opens a linked card that arrived late when its link is followed again", async () => {
+    const inbox = renderInbox([makeCard("a")], "/inbox?card=b");
+    await viewer("a");
+    // Following it twice in a row is one visit, so the first has to have been left.
+    await act(async () => {
+      inbox.history.push("/inbox");
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await viewer("a");
+    inbox.setCards([makeCard("a"), makeCard("b")]);
+
+    act(() => inbox.history.push("/inbox?card=b"));
+
+    await viewer("b");
+  });
+
+  it("leaves the focus on another queue entry", async () => {
+    const inbox = renderInbox(["a", "b", "c"].map((id) => makeCard(id)));
+    await viewer("a");
+    const entry = screen.getByRole("option", { name: /Title c/ });
+    act(() => entry.focus());
+
+    await refetchWith(inbox, ["b", "c"]);
+
+    await viewer("b");
+    expect(entry).toHaveFocus();
+  });
+
   it("does not take the focus from the rest of the page", async () => {
     const inbox = renderInbox([makeCard("a"), makeCard("b")]);
     await viewer("a");

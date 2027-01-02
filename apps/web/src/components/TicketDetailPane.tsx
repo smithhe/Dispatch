@@ -149,7 +149,10 @@ export function TicketDetailPane({
   // What the fields are compared with: the ticket as it was loaded or last sent to be saved.
   const savedDraftRef = useRef<TicketDraft | null>(null);
   const paneRef = useRef<HTMLElement>(null);
-  const [pendingLeave, setPendingLeave] = useState<PendingLeave | null>(null);
+  // The ref decides who answers the question, the state shows it. Between two renders the
+  // state would hand the same question to a second click.
+  const pendingLeaveRef = useRef<PendingLeave | null>(null);
+  const [isAskingToLeave, setIsAskingToLeave] = useState(false);
   activeTicketIdRef.current = ticketId;
 
   function setDirtyState(next: boolean) {
@@ -195,34 +198,47 @@ export function TicketDetailPane({
     );
   }
 
+  /** Takes the question down and carries out its answer, if nothing has answered it yet. */
+  function settlePendingLeave(answer: keyof PendingLeave) {
+    const settled = pendingLeaveRef.current;
+    pendingLeaveRef.current = null;
+    setIsAskingToLeave(false);
+    settled?.[answer]?.();
+  }
+
+  /** Asks about `next`. What was asked about before stays, or its navigation would hang. */
+  function replacePendingLeave(next: PendingLeave) {
+    settlePendingLeave("stay");
+    pendingLeaveRef.current = next;
+    setIsAskingToLeave(true);
+  }
+
   /** Runs `leave` at once, or asks first when it would discard edits. */
   function requestLeave(leave: () => void) {
     if (!hasUnsavedEdits()) {
       leave();
       return;
     }
-    setPendingLeave({ leave });
+    replacePendingLeave({ leave });
   }
 
   function keepEditing() {
-    setPendingLeave(null);
-    pendingLeave?.stay?.();
+    settlePendingLeave("stay");
   }
 
   function discardEdits() {
-    setPendingLeave(null);
+    if (!pendingLeaveRef.current) return;
     setDirtyState(false);
     setSaveMessage(null);
     setSaveError(null);
-    pendingLeave?.leave();
+    settlePendingLeave("leave");
   }
 
   /** Resolves to whether a navigation that would leave the ticket is to be blocked. */
   function askBeforeNavigating(nextTicketId: unknown): boolean | Promise<boolean> {
     if (nextTicketId === ticketId || !hasUnsavedEdits()) return false;
-    pendingLeave?.stay?.();
     return new Promise((resolve) => {
-      setPendingLeave({
+      replacePendingLeave({
         leave: () => resolve(false),
         stay: () => resolve(true),
       });
@@ -240,6 +256,10 @@ export function TicketDetailPane({
 
   const detail = detailQuery.data;
   const ticket = detail?.ticket;
+
+  // The question is about the edits to this ticket. Once another one is shown, or the pane is
+  // gone, there is nothing left to ask, and a navigation must not wait for the answer.
+  useEffect(() => () => settlePendingLeave("stay"), [ticketId]);
 
   useEffect(() => {
     if (!ticketId) {
@@ -1529,8 +1549,12 @@ export function TicketDetailPane({
       {isDirty && hasRouter ? (
         <NavigationHold askBeforeNavigating={askBeforeNavigating} />
       ) : null}
-      {pendingLeave ? (
-        <ModalLayer labelledBy="discard-edits-title" onDismiss={keepEditing}>
+      {isAskingToLeave ? (
+        <ModalLayer
+          labelledBy="discard-edits-title"
+          describedBy="discard-edits-description"
+          onDismiss={keepEditing}
+        >
           <div className="modal-dialog">
             <div className="modal-head">
               <h2 id="discard-edits-title" className="modal-title">
@@ -1538,7 +1562,7 @@ export function TicketDetailPane({
               </h2>
             </div>
             <div className="modal-body">
-              <p className="view-subtitle">
+              <p id="discard-edits-description" className="view-subtitle">
                 Your edits to {displayKey} have not been saved.
               </p>
             </div>

@@ -5,6 +5,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { createBrowserHistory } from "@tanstack/react-router";
 import { describe, expect, it, vi } from "vitest";
 import type { DispatchApiClient } from "../api/client";
 import {
@@ -107,7 +108,12 @@ function setup(workspace: FakeWorkspace, ticketId = "tkt_export") {
   };
 }
 
-const findTitle = () => screen.findByRole("textbox", { name: "Title" });
+/** Waits for the ticket's own title: the field is there a moment before it is filled. */
+async function findTitle() {
+  const field = await screen.findByRole("textbox", { name: "Title" });
+  await waitFor(() => expect(field).not.toHaveValue(""));
+  return field;
+}
 const title = () => screen.getByRole("textbox", { name: "Title" });
 const description = () => screen.getByRole("textbox", { name: "Description" });
 const assignee = () => screen.getByRole("combobox", { name: "Assigned Agent" });
@@ -578,6 +584,48 @@ describe("leaving with unsaved changes", () => {
     expect(assignee()).toHaveValue("agent_lin");
   });
 
+  it("takes a click beside the question as Keep Editing", async () => {
+    const { user, onClose } = setup(createWorkspace());
+    await user.type(await findTitle(), " nightly");
+    await user.click(screen.getByRole("button", { name: "Close" }));
+    expect(question()).toHaveAccessibleDescription(
+      /^Your edits to \S+ have not been saved\.$/,
+    );
+
+    await user.click(question()!);
+
+    expect(question()).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(title()).toHaveValue("Build the export job nightly");
+  });
+
+  it("leaves only once, however often Discard is pressed", async () => {
+    const { user, onClose } = setup(createWorkspace());
+    await user.type(await findTitle(), " nightly");
+    await user.click(screen.getByRole("button", { name: "Close" }));
+
+    // Both clicks arrive before the page is drawn again.
+    const button = discard();
+    act(() => {
+      button.click();
+      button.click();
+    });
+
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("does not ask once the changes are saved", async () => {
+    const { user, onClose } = setup(createWorkspace());
+    await user.type(await findTitle(), " nightly");
+    await user.click(saveButton());
+    await screen.findByText("Saved changes.");
+
+    await user.click(screen.getByRole("button", { name: "Close" }));
+
+    expect(question()).not.toBeInTheDocument();
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
   it("does not ask about changes that are being saved", async () => {
     const workspace = createWorkspace();
     workspace.client.updateTicket.mockReturnValueOnce(
@@ -640,5 +688,95 @@ describe("leaving with unsaved changes", () => {
     await waitFor(() => expect(title()).toHaveValue("Build the import job"));
     expect(currentUrl(history)).toBe("/board?ticket=tkt_import");
     expect(workspace.client.updateTicket).not.toHaveBeenCalled();
+  });
+
+  it("holds the browser's Back button", async () => {
+    window.history.replaceState(null, "", "/dashboard");
+    const history = createBrowserHistory();
+    try {
+      const { user } = renderApp(
+        "/dashboard",
+        createWorkspace().client,
+        history,
+      );
+      act(() => history.push("/board?ticket=tkt_export"));
+      await user.type(await findTitle(), " nightly");
+
+      act(() => history.back());
+      await user.click(
+        await screen.findByRole("button", { name: "Keep Editing" }),
+      );
+      await waitFor(() =>
+        expect(window.location.search).toBe("?ticket=tkt_export"),
+      );
+      expect(title()).toHaveValue("Build the export job nightly");
+
+      act(() => history.back());
+      await user.click(await screen.findByRole("button", { name: "Discard" }));
+      await waitFor(() => expect(currentUrl(history)).toBe("/dashboard"));
+      expect(window.location.pathname).toBe("/dashboard");
+      expect(
+        screen.queryByRole("textbox", { name: "Title" }),
+      ).not.toBeInTheDocument();
+    } finally {
+      history.destroy();
+      window.history.replaceState(null, "", "/");
+    }
+  });
+
+  /** Starts a navigation away from edits. Resolves to whether the pane blocked it. */
+  async function navigateAway(view: View): Promise<boolean> {
+    const block = vi.spyOn(view.history, "block");
+    await view.user.type(await findTitle(), " nightly");
+    const [{ blockerFn }] = block.mock.lastCall!;
+    const { location } = view.history;
+    const blocked = blockerFn({
+      currentLocation: location,
+      nextLocation: { ...location, pathname: "/elsewhere", href: "/elsewhere" },
+      action: "PUSH",
+    });
+    await waitFor(() => expect(question()).toBeVisible());
+    return blocked;
+  }
+
+  it.each<[string, (view: View) => void]>([
+    ["another ticket is shown", ({ show }) => show("tkt_import")],
+    ["the pane is gone", ({ unmount }) => unmount()],
+  ])("stops asking, and blocks what it held, once %s", async (_when, happen) => {
+    const view = setup(
+      createWorkspace([
+        makeTicket(),
+        makeTicket({ id: "tkt_import", title: "Build the import job" }),
+      ]),
+    );
+    const answer = vi.fn();
+    void navigateAway(view).then(answer);
+    await waitFor(() => expect(question()).toBeVisible());
+    expect(answer).not.toHaveBeenCalled();
+
+    happen(view);
+
+    await waitFor(() => expect(answer).toHaveBeenCalledExactlyOnceWith(true));
+    expect(question()).not.toBeInTheDocument();
+  });
+
+  it("asks nothing about the next ticket, which has no edits", async () => {
+    const view = setup(
+      createWorkspace([
+        makeTicket(),
+        makeTicket({ id: "tkt_import", title: "Build the import job" }),
+      ]),
+    );
+    await view.user.type(await findTitle(), " nightly");
+    await view.user.click(screen.getByRole("button", { name: "Close" }));
+    expect(question()).toBeVisible();
+
+    view.show("tkt_import");
+
+    expect(question()).not.toBeInTheDocument();
+    await waitFor(() => expect(title()).toHaveValue("Build the import job"));
+    expect(view.onClose).not.toHaveBeenCalled();
+    await view.user.click(screen.getByRole("button", { name: "Close" }));
+    expect(view.onClose).toHaveBeenCalledOnce();
   });
 });
