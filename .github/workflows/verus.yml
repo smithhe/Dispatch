@@ -48,14 +48,14 @@ jobs:
       - name: Read pinned Verus release
         id: verus
         run: |
-          version=$(./verification/verus/check.sh --version)
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          cache_key=$(./verification/verus/check.sh --cache-key)
+          echo "cache_key=$cache_key" >> "$GITHUB_OUTPUT"
 
-      - name: Cache extracted Verus bundle
+      - name: Cache Verus archive
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/verus
-          key: verus-${{ runner.os }}-${{ runner.arch }}-${{ steps.verus.outputs.version }}-${{ env.RUST_TOOLCHAIN }}
+          key: verus-${{ runner.os }}-${{ runner.arch }}-${{ steps.verus.outputs.cache_key }}
 
       - name: Verify ReviewGate
         env:

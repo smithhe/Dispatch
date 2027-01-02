@@ -5,16 +5,41 @@ if [[ -n ${VERUS_BIN:-} && $VERUS_BIN == */* && $VERUS_BIN != /* ]]; then
   VERUS_BIN="${PWD%/}/$VERUS_BIN"
 fi
 
+if [[ -n ${VERUS_CACHE_DIR:-} && $VERUS_CACHE_DIR != /* ]]; then
+  VERUS_CACHE_DIR="${PWD%/}/$VERUS_CACHE_DIR"
+fi
+
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
 version=0.2026.12.27.fb52791
 sha256=5ba9497f2f90cf652b3aced4b5cb259cac6345b69f47c4c704c6a8702e78ac75
 minimum=4
 
-if [[ ${1:-} == --version ]]; then
-  echo "$version"
-  exit 0
+if [[ $# -gt 1 ]]; then
+  echo "Usage: $0 [--version | --cache-key]" >&2
+  exit 2
 fi
+
+case ${1:-} in
+  --version)
+    printf '%s\n' "$version"
+    exit 0
+    ;;
+  --cache-key)
+    printf '%s-%s\n' "$version" "$sha256"
+    exit 0
+    ;;
+  "")
+    ;;
+  *)
+    echo "Usage: $0 [--version | --cache-key]" >&2
+    exit 2
+    ;;
+esac
+
+# Fail closed if verus_keep_ghost_body or any non-allowlisted verus_keep_ghost
+# token sequence appears in dispatch-kernels.
+python3 verification/verus/check_cfg_guard.py crates/dispatch-kernels/src
 
 if [[ -z ${VERUS_BIN:-} ]]; then
   if [[ $(uname -sm) != "Linux x86_64" ]]; then
@@ -22,45 +47,36 @@ if [[ -z ${VERUS_BIN:-} ]]; then
     exit 1
   fi
   cache=${VERUS_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/dispatch/verus}
-  VERUS_BIN="$cache/$version/verus"
-  if [[ ! -x $VERUS_BIN ]]; then
-    mkdir -p "$cache"
-    staging=$(mktemp -d "$cache/.download.XXXXXXXX")
-    trap 'rm -rf -- "$staging"' EXIT
-    url="https://github.com/verus-lang/verus/releases/download/release/$version"
-    curl --proto '=https' --tlsv1.2 -fsSL --retry 3 "$url/verus-$version-x86-linux.zip" -o "$staging/verus.zip"
-    echo "$sha256  $staging/verus.zip" | sha256sum --check -
-    unzip -q "$staging/verus.zip" -d "$staging"
-    if [[ -e "$cache/$version" && ! -x "$VERUS_BIN" ]]; then
-      rm -rf -- "${cache:?}/$version"
-    fi
-    if ! mv -T "$staging/verus-x86-linux" "$cache/$version" 2>/dev/null; then
-      [[ -x "$VERUS_BIN" ]]
-    fi
-  fi
-fi
+  archive="$cache/verus-$version-x86-linux.zip"
+  mkdir -p "$cache"
+  staging=$(mktemp -d "$cache/.staging.XXXXXXXX")
+  trap 'rm -rf -- "$staging"' EXIT
 
-# Fail closed if negated or runtime verus_keep_ghost cfgs appear in dispatch-kernels.
-if ! find -L crates/dispatch-kernels/src -type f -exec awk '
-  BEGIN { prev = ""; buf = ""; bad = 0 }
-  function check(name, text) {
-    if (text ~ /(^|[^A-Za-z0-9_])(not[ \t\r\n]*\(|cfg![ \t\r\n]*[([{])[^]});#]*verus_keep_ghost/) {
-      print "Disallowed negated or runtime verus_keep_ghost cfg in " name > "/dev/stderr"
-      bad = 1
-    }
-  }
-  FNR == 1 {
-    if (prev != "") check(prev, buf)
-    prev = FILENAME
-    buf = ""
-  }
-  { buf = buf "\n" $0 }
-  END {
-    if (prev != "") check(prev, buf)
-    exit bad
-  }
-' {} +; then
-  exit 1
+  if [[ ! -f $archive ]]; then
+    if [[ -e $archive || -L $archive ]]; then
+      echo "Refusing non-regular cached archive path: $archive" >&2
+      exit 1
+    fi
+    url="https://github.com/verus-lang/verus/releases/download/release/$version"
+    curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+      "$url/verus-$version-x86-linux.zip" -o "$staging/verus.zip"
+    if ! printf '%s  %s\n' "$sha256" "$staging/verus.zip" | sha256sum --check --status; then
+      echo "SHA-256 verification failed for downloaded Verus archive" >&2
+      exit 1
+    fi
+    if ! ln "$staging/verus.zip" "$archive" 2>/dev/null; then
+      [[ -f $archive ]] || mv -f "$staging/verus.zip" "$archive"
+    fi
+    rm -f -- "$staging/verus.zip"
+  fi
+
+  if ! printf '%s  %s\n' "$sha256" "$archive" | sha256sum --check --status; then
+    echo "SHA-256 verification failed for cached Verus archive: $archive" >&2
+    exit 1
+  fi
+
+  unzip -q "$archive" -d "$staging"
+  VERUS_BIN="$staging/verus-x86-linux/verus"
 fi
 
 # --no-cheating disallows module filters. Only ReviewGate opts in to verification.

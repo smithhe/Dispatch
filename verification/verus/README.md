@@ -1,18 +1,22 @@
 # Verus proofs for ReviewGate
 
 Run `./verification/verus/check.sh` from the repository root. On Linux x86_64,
-install Rust 1.100.1 with rustup and have Bash, curl, sha256sum, unzip and jq
-on PATH. The runner downloads Verus `release/0.2026.12.27.fb52791`, checks the
-archive SHA-256 before extraction and reuses the bundle under
-`${XDG_CACHE_HOME:-$HOME/.cache}/dispatch/verus`. Set `VERUS_CACHE_DIR` to
-move the cache or `VERUS_BIN` to use a trusted installation of the same release.
+install Rust 1.100.1 with rustup and have Bash, curl, sha256sum, unzip, jq and
+python3 on PATH. The runner caches the Verus `release/0.2026.12.27.fb52791`
+archive under `${XDG_CACHE_HOME:-$HOME/.cache}/dispatch/verus`, verifies its
+SHA-256 before every run, and extracts it into a temporary staging directory
+removed on exit. Set `VERUS_CACHE_DIR` to move the cache or `VERUS_BIN` to use
+a trusted installation of the same release.
 
 The runner invokes Verus on the [kernel crate](../../crates/dispatch-kernels/src/lib.rs)
 with `-F unsafe-code --no-cheating --output-json --time-expanded`. This release disallows module
 filters with `--no-cheating`, so only [ReviewGate](../../crates/dispatch-kernels/src/domain/review_gate.rs)
 opts in through `verus_keep_ghost` annotations. Cargo and Kani omit them.
-Before invoking Verus, the runner fails closed if `not(verus_keep_ghost)` or
-`cfg!(verus_keep_ghost)` appears in `crates/dispatch-kernels/src/`. The report
+Before invoking Verus, [check_cfg_guard.py](check_cfg_guard.py) tokenizes every
+`.rs` file in `crates/dispatch-kernels/src/` and fails closed if
+`verus_keep_ghost_body` appears anywhere or if `verus_keep_ghost` appears
+outside the allowlisted Verus attributes, top-level `vstd` imports, or
+top-level `verus!` blocks. The report
 must show entire-crate verification with no compiler or VIR errors, success for
 all four specified functions, zero verification errors, and at least 4 verified
 checks.
