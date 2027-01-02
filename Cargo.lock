@@ -640,6 +640,7 @@ dependencies = [
  "axum",
  "chrono",
  "dispatch-core",
+ "dispatch-kernels",
  "dispatch-server",
  "futures-util",
  "http",
