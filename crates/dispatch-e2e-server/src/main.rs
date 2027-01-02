@@ -101,6 +101,9 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cfg = parse_args(std::env::args().skip(1))?;
+    // Install SIGINT/SIGTERM listeners BEFORE starting listeners or emitting the readiness line
+    // so an immediate post-readiness SIGTERM is always caught and exits cleanly.
+    let signals = ShutdownSignals::install()?;
     let handle = start_e2e_server(cfg).await?;
 
     let ready_line = serde_json::to_string(handle.readiness())?;
@@ -109,37 +112,52 @@ async fn main() -> anyhow::Result<()> {
     stdout.flush()?;
     drop(stdout);
 
-    shutdown_signal().await;
+    signals.wait().await;
     handle.shutdown().await;
     Ok(())
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        if let Err(err) = tokio::signal::ctrl_c().await {
-            tracing::error!(error = %err, "failed to listen for SIGINT");
-            std::future::pending::<()>().await;
-        }
-    };
-
+struct ShutdownSignals {
     #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut stream) => {
-                stream.recv().await;
+    sigint: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    sigterm: tokio::signal::unix::Signal,
+}
+
+impl ShutdownSignals {
+    fn install() -> anyhow::Result<Self> {
+        #[cfg(unix)]
+        {
+            let sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+            let sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            Ok(Self { sigint, sigterm })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {})
+        }
+    }
+
+    async fn wait(mut self) {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = self.sigint.recv() => {
+                    tracing::info!("SIGINT received, shutting down dispatch-e2e-server");
+                }
+                _ = self.sigterm.recv() => {
+                    tracing::info!("SIGTERM received, shutting down dispatch-e2e-server");
+                }
             }
-            Err(err) => {
-                tracing::error!(error = %err, "failed to listen for SIGTERM");
+        }
+        #[cfg(not(unix))]
+        {
+            if let Err(err) = tokio::signal::ctrl_c().await {
+                tracing::error!(error = %err, "failed to listen for SIGINT");
                 std::future::pending::<()>().await;
             }
+            tracing::info!("SIGINT received, shutting down dispatch-e2e-server");
         }
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        () = ctrl_c => tracing::info!("SIGINT received, shutting down dispatch-e2e-server"),
-        () = terminate => tracing::info!("SIGTERM received, shutting down dispatch-e2e-server"),
     }
 }

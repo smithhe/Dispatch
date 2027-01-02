@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::time::Duration;
 
 use anyhow::Context;
 use axum::Router;
@@ -71,15 +72,20 @@ pub struct E2eReadinessInfo {
 }
 
 /// Active application state swapped atomically on `POST /__e2e/reset`.
+///
+/// Each `ActiveApp` owns its own isolated [`HarnessController`] so lingering turns or gate waits
+/// from a previous test can never contaminate the next test's calls or gates.
 pub struct ActiveApp {
     pub state: AppState,
     pub router: Router,
+    pub harness: Arc<HarnessController>,
     pub owner_backend: Arc<InMemoryOwnerBackend>,
     pub worker_backend: Arc<InMemoryWorkerBackend>,
 }
 
 impl ActiveApp {
     pub async fn shutdown(self) {
+        self.harness.reset();
         self.state.comms_runtime.shutdown();
         self.state.chat_runtime.shutdown();
         self.state.hosts.shutdown_all().await;
@@ -87,7 +93,7 @@ impl ActiveApp {
     }
 }
 
-/// Running handle to the three loopback E2E listeners with graceful shutdown.
+/// Running handle to the three loopback E2E listeners with bounded graceful shutdown.
 pub struct E2eServerHandle {
     pub readiness: E2eReadinessInfo,
     shutdown_tx: watch::Sender<bool>,
@@ -97,28 +103,47 @@ pub struct E2eServerHandle {
     control_task: Option<tokio::task::JoinHandle<()>>,
 }
 
+const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
 impl E2eServerHandle {
     pub fn readiness(&self) -> &E2eReadinessInfo {
         &self.readiness
     }
 
-    /// Gracefully stops all three HTTP listeners and tears down active runtime engines.
+    /// Gracefully stops active runtimes, cancels gates/turns, and shuts down all three HTTP
+    /// listeners within a bounded drain timeout so open SSE connections never hang shutdown.
     pub async fn shutdown(mut self) {
-        let _ = self.shutdown_tx.send(true);
-        if let Some(h) = self.control_task.take() {
-            let _ = h.await;
-        }
-        if let Some(h) = self.app_task.take() {
-            let _ = h.await;
-        }
-        if let Some(h) = self.idp_task.take() {
-            let _ = h.await;
-        }
-        let state_to_stop = { self.active.read().await.state.clone() };
+        let (state_to_stop, harness_to_stop) = {
+            let guard = self.active.read().await;
+            (guard.state.clone(), Arc::clone(&guard.harness))
+        };
+        harness_to_stop.reset();
         state_to_stop.comms_runtime.shutdown();
         state_to_stop.chat_runtime.shutdown();
         state_to_stop.hosts.shutdown_all().await;
         state_to_stop.providers.shutdown_all().await;
+
+        let _ = self.shutdown_tx.send(true);
+
+        let mut tasks = [
+            self.control_task.take(),
+            self.app_task.take(),
+            self.idp_task.take(),
+        ];
+        let deadline = tokio::time::Instant::now() + GRACEFUL_DRAIN_TIMEOUT;
+        for slot in &mut tasks {
+            if let Some(handle) = slot.as_mut() {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() || tokio::time::timeout(remaining, handle).await.is_err() {
+                    if let Some(timed_out) = slot.take() {
+                        timed_out.abort();
+                        let _ = timed_out.await;
+                    }
+                } else {
+                    slot.take();
+                }
+            }
+        }
     }
 }
 
@@ -157,8 +182,8 @@ fn build_server_config(
 async fn build_active_app(
     server_config: Arc<ServerConfig>,
     sessions: Arc<InMemorySessionStore>,
-    harness: Arc<HarnessController>,
 ) -> anyhow::Result<ActiveApp> {
+    let harness = Arc::new(HarnessController::new());
     let owner_backend = Arc::new(InMemoryOwnerBackend::new());
     let worker_backend = Arc::new(InMemoryWorkerBackend::new());
     seed_baseline_workspace(&owner_backend, &worker_backend).await?;
@@ -196,6 +221,7 @@ async fn build_active_app(
     Ok(ActiveApp {
         state,
         router,
+        harness,
         owner_backend,
         worker_backend,
     })
@@ -221,21 +247,15 @@ pub async fn start_e2e_server(cfg: E2eServerConfig) -> anyhow::Result<E2eServerH
     .await?;
     let idp_url = idp.issuer().to_string();
 
-    // 3. Build initial seeded AppState + Router backed by shared scripted harnesses.
+    // 3. Build initial seeded AppState + Router backed by its own isolated scripted harness.
     let server_config = build_server_config(&app_url, &idp_url, &cfg)?;
-    let harness = Arc::new(HarnessController::new());
     let shared_sessions = Arc::new(RwLock::new(Arc::new(InMemorySessionStore::new())));
     let initial_sessions = Arc::clone(&*shared_sessions.read().await);
-    let initial_app = build_active_app(
-        Arc::clone(&server_config),
-        initial_sessions,
-        Arc::clone(&harness),
-    )
-    .await?;
+    let initial_app = build_active_app(Arc::clone(&server_config), initial_sessions).await?;
     let active = Arc::new(RwLock::new(initial_app));
 
     // 4. Serve Dispatch HTTP router through a hot-swappable proxy so `/__e2e/reset` swaps
-    //    the entire backend/runtime atomically without any production backdoors in dispatch-server.
+    //    the entire backend/runtime/harness atomically without any production backdoors.
     let active_for_proxy = Arc::clone(&active);
     let proxy_router = Router::new().fallback_service(tower::service_fn(move |req: Request| {
         let active = Arc::clone(&active_for_proxy);
@@ -264,11 +284,9 @@ pub async fn start_e2e_server(cfg: E2eServerConfig) -> anyhow::Result<E2eServerH
 
     // 5. Start private control plane on its own ephemeral listener.
     let rebuild_config = Arc::clone(&server_config);
-    let rebuild_harness = Arc::clone(&harness);
     let rebuild_sessions = Arc::clone(&shared_sessions);
     let rebuild_app = Arc::new(move |clear_sessions: bool| {
         let server_config = Arc::clone(&rebuild_config);
-        let harness = Arc::clone(&rebuild_harness);
         let sessions_lock = Arc::clone(&rebuild_sessions);
         Box::pin(async move {
             let sessions = if clear_sessions {
@@ -278,7 +296,7 @@ pub async fn start_e2e_server(cfg: E2eServerConfig) -> anyhow::Result<E2eServerH
             } else {
                 Arc::clone(&*sessions_lock.read().await)
             };
-            build_active_app(server_config, sessions, harness).await
+            build_active_app(server_config, sessions).await
         })
             as std::pin::Pin<
                 Box<dyn std::future::Future<Output = anyhow::Result<ActiveApp>> + Send>,
@@ -288,7 +306,6 @@ pub async fn start_e2e_server(cfg: E2eServerConfig) -> anyhow::Result<E2eServerH
     let control_state = Arc::new(ControlState {
         active: Arc::clone(&active),
         rebuild_app,
-        harness,
         idp,
         default_subject: cfg.allowed_subject,
         next_question_seq: AtomicU64::new(1),

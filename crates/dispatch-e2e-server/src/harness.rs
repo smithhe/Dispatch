@@ -62,9 +62,18 @@ pub struct HarnessCallRecord {
     pub had_mcp_bridge: bool,
 }
 
+/// Outcome of awaiting a named synchronization gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateWaitOutcome {
+    Reached,
+    Cancelled,
+    TimedOut,
+}
+
 struct GateEntry {
     reached: bool,
     released: bool,
+    waiters: usize,
     reached_notify: Arc<Notify>,
     released_notify: Arc<Notify>,
 }
@@ -74,16 +83,41 @@ impl GateEntry {
         Self {
             reached: false,
             released: false,
+            waiters: 0,
             reached_notify: Arc::new(Notify::new()),
             released_notify: Arc::new(Notify::new()),
         }
     }
 }
 
+struct GateWaiterGuard<'a> {
+    registry: &'a GateRegistry,
+    name: String,
+}
+
+impl Drop for GateWaiterGuard<'_> {
+    fn drop(&mut self) {
+        let mut inner = self
+            .registry
+            .gates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = inner.entries.get_mut(&self.name) {
+            entry.waiters = entry.waiters.saturating_sub(1);
+        }
+    }
+}
+
+#[derive(Default)]
+struct GateRegistryInner {
+    cancelled: bool,
+    entries: HashMap<String, GateEntry>,
+}
+
 /// Race-free named gate registry enabling deterministic turn pausing & release over HTTP.
 #[derive(Default)]
 pub struct GateRegistry {
-    gates: StdMutex<HashMap<String, GateEntry>>,
+    gates: StdMutex<GateRegistryInner>,
 }
 
 impl GateRegistry {
@@ -92,61 +126,109 @@ impl GateRegistry {
     }
 
     pub fn mark_reached(&self, name: &str) {
-        let mut map = self.gates.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map.entry(name.to_string()).or_insert_with(GateEntry::new);
+        let mut inner = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.cancelled {
+            return;
+        }
+        let entry = inner
+            .entries
+            .entry(name.to_string())
+            .or_insert_with(GateEntry::new);
         entry.reached = true;
         entry.reached_notify.notify_waiters();
     }
 
     pub fn is_reached(&self, name: &str) -> bool {
-        let map = self.gates.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(name).is_some_and(|e| e.reached)
+        let inner = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+        inner.entries.get(name).is_some_and(|e| e.reached)
     }
 
     pub fn is_released(&self, name: &str) -> bool {
-        let map = self.gates.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(name).is_some_and(|e| e.released)
+        let inner = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+        inner.entries.get(name).is_some_and(|e| e.released)
+    }
+
+    pub fn waiter_count(&self, name: &str) -> usize {
+        let inner = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+        inner.entries.get(name).map_or(0, |e| e.waiters)
     }
 
     pub fn release(&self, name: &str) {
-        let mut map = self.gates.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map.entry(name.to_string()).or_insert_with(GateEntry::new);
+        let mut inner = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.cancelled {
+            return;
+        }
+        let entry = inner
+            .entries
+            .entry(name.to_string())
+            .or_insert_with(GateEntry::new);
         entry.released = true;
         entry.released_notify.notify_waiters();
     }
 
-    /// Awaits until `name` is marked reached or `timeout` elapses, returning `true` when reached.
-    pub async fn wait_reached(&self, name: &str, timeout: Duration) -> bool {
+    /// Awaits until `name` is marked reached, cancelled by reset/shutdown, or `timeout` elapses.
+    pub async fn wait_reached(&self, name: &str, timeout: Duration) -> GateWaitOutcome {
         let notify = {
-            let mut map = self.gates.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = map.entry(name.to_string()).or_insert_with(GateEntry::new);
-            if entry.reached {
-                return true;
+            let mut inner = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.cancelled {
+                return GateWaitOutcome::Cancelled;
             }
+            let entry = inner
+                .entries
+                .entry(name.to_string())
+                .or_insert_with(GateEntry::new);
+            if entry.reached {
+                return GateWaitOutcome::Reached;
+            }
+            entry.waiters += 1;
             Arc::clone(&entry.reached_notify)
+        };
+        let _waiter_guard = GateWaiterGuard {
+            registry: self,
+            name: name.to_string(),
         };
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let fut = notify.notified();
             tokio::pin!(fut);
             fut.as_mut().enable();
-            if self.is_reached(name) {
-                return true;
+            {
+                let inner = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+                if inner.cancelled {
+                    return GateWaitOutcome::Cancelled;
+                }
+                if inner.entries.get(name).is_some_and(|e| e.reached) {
+                    return GateWaitOutcome::Reached;
+                }
             }
             tokio::select! {
                 () = &mut fut => {}
                 () = tokio::time::sleep_until(deadline) => {
-                    return self.is_reached(name);
+                    let inner = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+                    if inner.cancelled {
+                        return GateWaitOutcome::Cancelled;
+                    }
+                    return if inner.entries.get(name).is_some_and(|e| e.reached) {
+                        GateWaitOutcome::Reached
+                    } else {
+                        GateWaitOutcome::TimedOut
+                    };
                 }
             }
         }
     }
 
-    /// Awaits until `name` is released.
+    /// Awaits until `name` is released or the registry is cancelled by reset/shutdown.
     pub async fn wait_released(&self, name: &str) {
         let notify = {
-            let mut map = self.gates.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = map.entry(name.to_string()).or_insert_with(GateEntry::new);
+            let mut inner = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.cancelled {
+                return;
+            }
+            let entry = inner
+                .entries
+                .entry(name.to_string())
+                .or_insert_with(GateEntry::new);
             if entry.released {
                 return;
             }
@@ -156,21 +238,26 @@ impl GateRegistry {
             let fut = notify.notified();
             tokio::pin!(fut);
             fut.as_mut().enable();
-            if self.is_released(name) {
-                return;
+            {
+                let inner = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+                if inner.cancelled || inner.entries.get(name).is_some_and(|e| e.released) {
+                    return;
+                }
             }
             fut.await;
         }
     }
 
-    /// Releases any currently waiting turns and clears all gates for a fresh test run.
+    /// Cancels all pending gate waiters, releases any currently waiting turns, and clears all gates.
     pub fn reset(&self) {
-        let mut map = self.gates.lock().unwrap_or_else(|e| e.into_inner());
-        for entry in map.values_mut() {
+        let mut inner = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+        inner.cancelled = true;
+        for entry in inner.entries.values_mut() {
             entry.released = true;
+            entry.reached_notify.notify_waiters();
             entry.released_notify.notify_waiters();
         }
-        map.clear();
+        inner.entries.clear();
     }
 }
 
@@ -372,6 +459,35 @@ enum Directive {
         to: String,
         text: String,
     },
+}
+
+/// Checks that `history` contains a genuine, non-empty server-generated compaction summary
+/// (with prior turn bullets) and explicitly rejects generic missing-summary fallback strings.
+pub(crate) fn has_non_empty_compaction_summary(history: &[(String, String)]) -> bool {
+    history.iter().any(|(role, content)| {
+        if role != "system" {
+            return false;
+        }
+        let trimmed = content.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("earlier conversation context was compacted")
+            || lower.contains("earlier conversation was compacted")
+            || lower.contains("was compacted. continue cleanly")
+            || lower.contains("no prior messages")
+        {
+            return false;
+        }
+        if !trimmed.starts_with("Compacted conversation summary") {
+            return false;
+        }
+        trimmed.lines().skip(1).any(|line| {
+            let line = line.trim();
+            line.starts_with("- ")
+                && line
+                    .split_once("): ")
+                    .is_some_and(|(_, body)| !body.trim().is_empty())
+        })
+    })
 }
 
 /// Extracts ONLY the latest user/room prompt turn so prior transcript lines never retrigger
@@ -752,22 +868,90 @@ impl HarnessProvider for ScriptedHarnessProvider {
                     }
                     if let Some(gate_name) = gate {
                         self.controller.gates().mark_reached(&gate_name);
-                        tokio::select! {
-                            () = self.controller.gates().wait_released(&gate_name) => {}
-                            _ = cancel_rx.changed() => {
-                                let reason = cancel_rx
-                                    .borrow()
-                                    .clone()
-                                    .unwrap_or_else(|| "interrupted".to_string());
-                                self.controller.update_call(call_seq, |c| c.interrupted = true);
+                        loop {
+                            if let Some(reason) = cancel_rx.borrow().clone() {
+                                self.controller
+                                    .update_call(call_seq, |c| c.interrupted = true);
                                 return Err(ChatProviderError::Interrupted {
                                     partial_text: (!accumulated.is_empty()).then_some(accumulated),
                                     reason,
                                 });
                             }
+                            tokio::select! {
+                                biased;
+                                _ = cancel_rx.changed() => {
+                                    let reason = cancel_rx
+                                        .borrow()
+                                        .clone()
+                                        .unwrap_or_else(|| "interrupted".to_string());
+                                    self.controller.update_call(call_seq, |c| c.interrupted = true);
+                                    return Err(ChatProviderError::Interrupted {
+                                        partial_text: (!accumulated.is_empty()).then_some(accumulated),
+                                        reason,
+                                    });
+                                }
+                                Some(cmd) = steer_rx.recv() => {
+                                    self.controller.update_call(call_seq, |c| {
+                                        c.steers.push(cmd.guidance.clone());
+                                    });
+                                    let delta = format!(" STEERED:{}", cmd.guidance);
+                                    let _ = event_tx
+                                        .send(ChatTurnEvent::DeltaText {
+                                            delta: delta.clone(),
+                                        })
+                                        .await;
+                                    accumulated.push_str(&delta);
+                                    let _ = cmd.ack.send(Ok(()));
+                                }
+                                () = self.controller.gates().wait_released(&gate_name) => {
+                                    while let Ok(cmd) = steer_rx.try_recv() {
+                                        self.controller.update_call(call_seq, |c| {
+                                            c.steers.push(cmd.guidance.clone());
+                                        });
+                                        let delta = format!(" STEERED:{}", cmd.guidance);
+                                        let _ = event_tx
+                                            .send(ChatTurnEvent::DeltaText {
+                                                delta: delta.clone(),
+                                            })
+                                            .await;
+                                        accumulated.push_str(&delta);
+                                        let _ = cmd.ack.send(Ok(()));
+                                    }
+                                    if let Some(reason) = cancel_rx.borrow().clone() {
+                                        self.controller
+                                            .update_call(call_seq, |c| c.interrupted = true);
+                                        return Err(ChatProviderError::Interrupted {
+                                            partial_text: (!accumulated.is_empty()).then_some(accumulated),
+                                            reason,
+                                        });
+                                    }
+                                    break;
+                                }
+                            }
                         }
                     }
                     for chunk in iter {
+                        while let Ok(cmd) = steer_rx.try_recv() {
+                            self.controller.update_call(call_seq, |c| {
+                                c.steers.push(cmd.guidance.clone());
+                            });
+                            let delta = format!(" STEERED:{}", cmd.guidance);
+                            let _ = event_tx
+                                .send(ChatTurnEvent::DeltaText {
+                                    delta: delta.clone(),
+                                })
+                                .await;
+                            accumulated.push_str(&delta);
+                            let _ = cmd.ack.send(Ok(()));
+                        }
+                        if let Some(reason) = cancel_rx.borrow().clone() {
+                            self.controller
+                                .update_call(call_seq, |c| c.interrupted = true);
+                            return Err(ChatProviderError::Interrupted {
+                                partial_text: (!accumulated.is_empty()).then_some(accumulated),
+                                reason,
+                            });
+                        }
                         let _ = event_tx
                             .send(ChatTurnEvent::DeltaText {
                                 delta: chunk.clone(),
@@ -927,7 +1111,28 @@ impl HarnessProvider for ScriptedHarnessProvider {
                     accumulated.push_str(initial);
                     self.controller.gates().mark_reached(&gate);
 
+                    if let Some(reason) = cancel_rx.borrow().clone() {
+                        self.controller
+                            .update_call(call_seq, |c| c.interrupted = true);
+                        return Err(ChatProviderError::Interrupted {
+                            partial_text: Some(accumulated),
+                            reason,
+                        });
+                    }
+
                     tokio::select! {
+                        biased;
+                        _ = cancel_rx.changed() => {
+                            let reason = cancel_rx
+                                .borrow()
+                                .clone()
+                                .unwrap_or_else(|| "interrupted".to_string());
+                            self.controller.update_call(call_seq, |c| c.interrupted = true);
+                            return Err(ChatProviderError::Interrupted {
+                                partial_text: Some(accumulated),
+                                reason,
+                            });
+                        }
                         Some(cmd) = steer_rx.recv() => {
                             self.controller.update_call(call_seq, |c| {
                                 c.steers.push(cmd.guidance.clone());
@@ -940,17 +1145,6 @@ impl HarnessProvider for ScriptedHarnessProvider {
                                 .await;
                             accumulated.push_str(&delta);
                             let _ = cmd.ack.send(Ok(()));
-                        }
-                        _ = cancel_rx.changed() => {
-                            let reason = cancel_rx
-                                .borrow()
-                                .clone()
-                                .unwrap_or_else(|| "interrupted".to_string());
-                            self.controller.update_call(call_seq, |c| c.interrupted = true);
-                            return Err(ChatProviderError::Interrupted {
-                                partial_text: Some(accumulated),
-                                reason,
-                            });
                         }
                         () = self.controller.gates().wait_released(&gate) => {
                             let delta = " DONE";
@@ -979,9 +1173,7 @@ impl HarnessProvider for ScriptedHarnessProvider {
                     });
                 }
                 Directive::Handle => {
-                    let has_summary = req.history.iter().any(|(role, content)| {
-                        role == "system" && content.to_ascii_lowercase().contains("compact")
-                    }) || req.prompt.to_ascii_lowercase().contains("compacted");
+                    let has_summary = has_non_empty_compaction_summary(&req.history);
                     let reuse_label = if reused { "REUSED" } else { "FRESH" };
                     let summary_label = if has_summary { "yes" } else { "no" };
                     let text =
@@ -1044,7 +1236,18 @@ impl HarnessProvider for ScriptedHarnessProvider {
                             retryable: false,
                         });
                     }
-                    let qid = body["question_id"].as_str().unwrap_or("aq_unknown");
+                    let Some(qid) = body["question_id"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return Err(ChatProviderError::Unavailable {
+                            reason: format!(
+                                "worker question response missing non-empty question_id: {body}"
+                            ),
+                            retryable: false,
+                        });
+                    };
                     let out_text = format!("QUESTION:{qid}: {text}");
                     let _ = event_tx
                         .send(ChatTurnEvent::DeltaText {
@@ -1203,6 +1406,23 @@ impl HarnessProvider for ScriptedHarnessProvider {
     ) -> Result<ChatSessionCompactOutput, ChatProviderError> {
         let caps = Self::capabilities_for(self.runtime_kind);
         if !caps.supports_native_compact {
+            let call_seq = self.controller.next_call_seq();
+            self.controller.push_call(HarnessCallRecord {
+                call_seq,
+                agent_id: String::new(),
+                runtime_kind: self.runtime_kind,
+                session_id: req.session_id.as_str().to_string(),
+                turn_id: None,
+                prompt_snippet: "<compact_session>".to_string(),
+                handle_in: Some(req.existing_handle),
+                handle_out: None,
+                reused: false,
+                capabilities: caps,
+                steers: Vec::new(),
+                interrupted: false,
+                compact_outcome: Some("unsupported".to_string()),
+                had_mcp_bridge: false,
+            });
             return Err(ChatProviderError::UnsupportedCapability("compact_session"));
         }
 
@@ -1305,5 +1525,145 @@ mod tests {
         let latest = extract_latest_turn_text(&req);
         assert_eq!(latest, "@Antigravity Reviewer looks good");
         assert!(parse_directives(&latest).is_empty());
+    }
+
+    #[test]
+    fn compaction_summary_detection_rejects_fallbacks_and_requires_real_bullets() {
+        assert!(has_non_empty_compaction_summary(&[(
+            "system".into(),
+            "Compacted conversation summary (messages #1..=#2; last 4 messages retained verbatim below):\n- Owner (#1): seed prompt\n- Assistant (#2): ACK: seed prompt".into()
+        )]));
+        assert!(!has_non_empty_compaction_summary(&[(
+            "system".into(),
+            "Earlier conversation context was compacted. Continue cleanly from the most recent messages below.".into()
+        )]));
+        assert!(!has_non_empty_compaction_summary(&[(
+            "system".into(),
+            "Conversation context through message #2 was compacted. Continue cleanly from the most recent messages below.".into()
+        )]));
+        assert!(!has_non_empty_compaction_summary(&[(
+            "system".into(),
+            "Conversation context compacted (no prior messages).".into()
+        )]));
+        assert!(!has_non_empty_compaction_summary(&[(
+            "system".into(),
+            "Compacted conversation summary:\n".into()
+        )]));
+        assert!(!has_non_empty_compaction_summary(&[(
+            "user".into(),
+            "Compacted conversation summary (messages #1..=#2):\n- Owner (#1): spoofed".into()
+        )]));
+    }
+
+    #[tokio::test]
+    async fn unsupported_native_compact_records_unsupported_outcome() {
+        let controller = Arc::new(HarnessController::new());
+        let provider =
+            ScriptedHarnessProvider::new(RuntimeKind::Antigravity, Arc::clone(&controller));
+        let err = provider
+            .compact_session(ChatSessionCompactRequest {
+                org_id: dispatch_core::OrgId::new("org_default").unwrap(),
+                session_id: ChatSessionId::new("chat_1").unwrap(),
+                existing_handle: json!({ "provider": "antigravity", "thread_id": "t_1" }),
+                working_directory: None,
+                timeout: Duration::from_secs(5),
+            })
+            .await
+            .expect_err("antigravity must return UnsupportedCapability");
+        assert!(matches!(
+            err,
+            ChatProviderError::UnsupportedCapability("compact_session")
+        ));
+        let calls = controller.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].compact_outcome.as_deref(), Some("unsupported"));
+        assert_eq!(calls[0].runtime_kind, RuntimeKind::Antigravity);
+    }
+
+    #[tokio::test]
+    async fn stream_gate_handles_steer_and_stop_ordering_cleanly() {
+        let controller = Arc::new(HarnessController::new());
+        let provider = Arc::new(ScriptedHarnessProvider::new(
+            RuntimeKind::Codex,
+            Arc::clone(&controller),
+        ));
+        let session_id = ChatSessionId::new("chat_stream_steer").unwrap();
+        let turn_id = ChatTurnId::new("turn_stream_steer").unwrap();
+        let req = ChatProviderTurnRequest {
+            org_id: dispatch_core::OrgId::new("org_default").unwrap(),
+            session_id: session_id.clone(),
+            turn_id: turn_id.clone(),
+            turn_seq: 1,
+            agent_id: dispatch_core::AgentId::new("agent_codex").unwrap(),
+            agent_name: "Codex Builder".into(),
+            agent_role: "engineer".into(),
+            model: None,
+            profile: None,
+            prompt: r#"[[e2e:stream chunks="first|second" gate=sg_steer]]"#.into(),
+            workspace_context: String::new(),
+            history: Vec::new(),
+            effective_autonomy: dispatch_core::ChatAutonomyMode::ApprovalRequired,
+            working_directory: None,
+            repository: None,
+            base_ref: None,
+            existing_handle: None,
+            mcp_bridge: None,
+            timeout: Duration::from_secs(5),
+            approval_bridge: None,
+            approval_timeout: None,
+        };
+        let (tx, _rx) = mpsc::channel(32);
+        let run_provider = Arc::clone(&provider);
+        let handle = tokio::spawn(async move { run_provider.run_turn(req, tx).await });
+
+        assert_eq!(
+            controller
+                .gates()
+                .wait_reached("sg_steer", Duration::from_secs(2))
+                .await,
+            GateWaitOutcome::Reached
+        );
+        provider
+            .steer_turn(&session_id, &turn_id, "adjust plan")
+            .await
+            .expect("steer during gated stream must succeed");
+        provider
+            .interrupt_turn(&session_id, &turn_id, "stop after steer")
+            .await
+            .expect("interrupt after steer must succeed");
+
+        let res = handle.await.expect("join turn");
+        match res {
+            Err(ChatProviderError::Interrupted {
+                partial_text,
+                reason,
+            }) => {
+                assert_eq!(reason, "stop after steer");
+                assert_eq!(partial_text.as_deref(), Some("first STEERED:adjust plan"));
+            }
+            other => panic!("expected Interrupted with steered partial text, got: {other:?}"),
+        }
+        let calls = controller.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].steers, vec!["adjust plan"]);
+        assert!(calls[0].interrupted);
+    }
+
+    #[tokio::test]
+    async fn gate_registry_reset_cancels_pending_wait_immediately() {
+        let gates = Arc::new(GateRegistry::new());
+        let waiter_gates = Arc::clone(&gates);
+        let waiter = tokio::spawn(async move {
+            waiter_gates
+                .wait_reached("never_reached", Duration::from_secs(30))
+                .await
+        });
+        tokio::task::yield_now().await;
+        gates.reset();
+        let outcome = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("reset must wake pending gate wait promptly")
+            .expect("join waiter");
+        assert_eq!(outcome, GateWaitOutcome::Cancelled);
     }
 }

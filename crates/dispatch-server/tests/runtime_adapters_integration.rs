@@ -3915,15 +3915,51 @@ async fn antigravity_with_std_process_state_dir_checkpoints_unwritable_dir_and_m
 
     // 3) Persisted state file missing `start_ticks` (`null`) while referencing a real live PGID
     //    MUST fail closed to `Unknown` and refuse to signal or kill that process group!
+    struct ChildKillGuard {
+        child: Option<std::process::Child>,
+    }
+
+    impl ChildKillGuard {
+        fn new(child: std::process::Child) -> Self {
+            Self { child: Some(child) }
+        }
+
+        fn id(&self) -> u32 {
+            self.child.as_ref().expect("active child").id()
+        }
+
+        fn is_running(&mut self) -> bool {
+            self.child
+                .as_mut()
+                .expect("active child")
+                .try_wait()
+                .unwrap()
+                .is_none()
+        }
+    }
+
+    impl Drop for ChildKillGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
     let unverified_dir = tempfile::tempdir().unwrap();
-    let mut live_cmd = std::process::Command::new("/bin/sh");
-    live_cmd.args(["-c", "sleep 60"]);
+    let mut live_cmd = std::process::Command::new("sleep");
+    live_cmd
+        .arg("60")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
         live_cmd.process_group(0);
     }
-    let mut live_child = live_cmd.spawn().unwrap();
+    let mut live_child = ChildKillGuard::new(live_cmd.spawn().unwrap());
     let live_pgid = live_child.id();
     let unverified_session = "agy-unverified-start-ticks";
     std::fs::write(
@@ -3966,10 +4002,9 @@ async fn antigravity_with_std_process_state_dir_checkpoints_unwritable_dir_and_m
             .unwrap(),
         RuntimeStopVerification::Unknown { .. }
     ));
-    // Prove the unverified process group was NOT killed, then clean it up explicitly.
-    assert!(live_child.try_wait().unwrap().is_none());
-    let _ = live_child.kill();
-    let _ = live_child.wait();
+    // Prove the unverified process group was NOT killed; `ChildKillGuard::drop` kills and reaps it.
+    assert!(live_child.is_running());
+    drop(live_child);
 }
 
 #[tokio::test]
@@ -6887,7 +6922,12 @@ async fn postgres_runtime_store_sessions_monotonic_upsert_ancestor_stops_and_reh
     )
     .unwrap();
 
-    let sub_child = domain.subtask(child_ticket.as_str());
+    let sub_child = domain
+        .subtask(gp_ticket.as_str())
+        .narrow_child(parent_ticket.clone(), domain.project_scope.scope().clone())
+        .unwrap()
+        .narrow_child(child_ticket.clone(), domain.project_scope.scope().clone())
+        .unwrap();
     let exec_id = ExecutionId::new("exec-pg-rt-1").unwrap();
     let receipt = supervisor
         .launch_execution(
@@ -6908,8 +6948,26 @@ async fn postgres_runtime_store_sessions_monotonic_upsert_ancestor_stops_and_reh
         .await
         .unwrap();
 
-    // 2) Verify `0005_runtime_sessions.sql` CHECK constraint rejects non-object `handle_json`.
-    let bad_json_res = sqlx::query(
+    // 2) Verify `0005_runtime_sessions.sql` CHECK constraint rejects non-object `handle_json`
+    //    against a valid `execution_runs` FK (asserting exact SQLSTATE 23514 + constraint name).
+    sqlx::query(
+        r#"
+        INSERT INTO execution_runs (
+            id, org_id, project_id, ticket_id, agent_id, outcome, started_at, updated_at, finished_at
+        ) VALUES ($1, $2, $3, $4, $5, 'completed', $6, $6, $6)
+        "#,
+    )
+    .bind("exec-pg-bad-json")
+    .bind(domain.org_id.as_str())
+    .bind(domain.project_id.as_str())
+    .bind(gp_ticket.as_str())
+    .bind(domain.agent_antigravity.as_str())
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("seed completed execution_runs row for handle_json CHECK constraint test");
+
+    let bad_json_err = sqlx::query(
         r#"
         INSERT INTO runtime_sessions (
             execution_id, handle_json, started_at, last_activity_at, last_accounted_at, next_checkpoint_secs
@@ -6919,10 +6977,20 @@ async fn postgres_runtime_store_sessions_monotonic_upsert_ancestor_stops_and_reh
     .bind("exec-pg-bad-json")
     .bind(now)
     .execute(&pool)
-    .await;
-    assert!(
-        bad_json_res.is_err(),
-        "non-object handle_json must be rejected by CHECK constraint"
+    .await
+    .expect_err("non-object handle_json must be rejected by CHECK constraint");
+    let db_err = bad_json_err
+        .as_database_error()
+        .expect("expected PostgreSQL database error for non-object handle_json");
+    assert_eq!(
+        db_err.code().as_deref(),
+        Some("23514"),
+        "expected PostgreSQL CHECK violation SQLSTATE 23514, got: {db_err}"
+    );
+    assert_eq!(
+        db_err.constraint(),
+        Some("runtime_sessions_handle_json_check"),
+        "expected runtime_sessions_handle_json_check constraint violation, got: {db_err}"
     );
 
     // 3) Verify CRUD + `ON CONFLICT` monotonic `LEAST(started_at)` / `GREATEST(...)` upsert.

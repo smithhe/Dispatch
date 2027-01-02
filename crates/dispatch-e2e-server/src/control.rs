@@ -20,7 +20,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{RwLock, watch};
 
 use crate::ActiveApp;
-use crate::harness::{CompactMode, HarnessController};
+use crate::harness::{CompactMode, GateWaitOutcome, HarnessController};
 use crate::oidc_idp::LoopbackOidcIdp;
 use crate::seed::{DEFAULT_AGENT_CODEX_ID, DEFAULT_ORG_ID, DEFAULT_TICKET_ID};
 
@@ -32,10 +32,13 @@ pub type RebuildAppFn = Arc<dyn Fn(bool) -> RebuildAppFuture + Send + Sync>;
 pub struct ControlState {
     pub active: Arc<RwLock<ActiveApp>>,
     pub rebuild_app: RebuildAppFn,
-    pub harness: Arc<HarnessController>,
     pub idp: LoopbackOidcIdp,
     pub default_subject: String,
     pub next_question_seq: AtomicU64,
+}
+
+async fn current_harness(ctrl: &ControlState) -> Arc<HarnessController> {
+    Arc::clone(&ctrl.active.read().await.harness)
 }
 
 pub async fn start_control_plane(
@@ -97,9 +100,6 @@ async fn reset_handler(
         })?
     };
 
-    ctrl.harness.reset();
-    ctrl.idp.reset(&ctrl.default_subject).await;
-
     let fresh = (ctrl.rebuild_app)(req.clear_sessions)
         .await
         .map_err(|err| {
@@ -109,10 +109,15 @@ async fn reset_handler(
             )
         })?;
 
+    ctrl.idp.reset(&ctrl.default_subject).await;
+
+    // Swap `fresh` into `ctrl.active` FIRST so old lingering turns/gate waits can never
+    // contaminate the next test's isolated `HarnessController` or gates.
     let old = {
         let mut guard = ctrl.active.write().await;
         std::mem::replace(&mut *guard, fresh)
     };
+    old.harness.reset();
     old.shutdown().await;
 
     Ok(Json(json!({ "ok": true })))
@@ -122,10 +127,12 @@ async fn gate_reached_handler(
     State(ctrl): State<Arc<ControlState>>,
     Path(name): Path<String>,
 ) -> Json<Value> {
+    let harness = current_harness(&ctrl).await;
     Json(json!({
         "name": name,
-        "reached": ctrl.harness.gates().is_reached(&name),
-        "released": ctrl.harness.gates().is_released(&name),
+        "reached": harness.gates().is_reached(&name),
+        "released": harness.gates().is_released(&name),
+        "waiters": harness.gates().waiter_count(&name),
     }))
 }
 
@@ -133,7 +140,8 @@ async fn gate_release_handler(
     State(ctrl): State<Arc<ControlState>>,
     Path(name): Path<String>,
 ) -> Json<Value> {
-    ctrl.harness.gates().release(&name);
+    let harness = current_harness(&ctrl).await;
+    harness.gates().release(&name);
     Json(json!({
         "name": name,
         "released": true,
@@ -151,21 +159,24 @@ async fn gate_wait_handler(
     Query(query): Query<GateWaitQuery>,
 ) -> (StatusCode, Json<Value>) {
     let timeout_ms = query.timeout_ms.unwrap_or(10_000).clamp(1, 60_000);
-    let reached = ctrl
-        .harness
+    let harness = current_harness(&ctrl).await;
+    match harness
         .gates()
         .wait_reached(&name, Duration::from_millis(timeout_ms))
-        .await;
-    if reached {
-        (
+        .await
+    {
+        GateWaitOutcome::Reached => (
             StatusCode::OK,
             Json(json!({ "name": name, "reached": true })),
-        )
-    } else {
-        (
+        ),
+        GateWaitOutcome::Cancelled => (
+            StatusCode::CONFLICT,
+            Json(json!({ "name": name, "reached": false, "cancelled": true })),
+        ),
+        GateWaitOutcome::TimedOut => (
             StatusCode::REQUEST_TIMEOUT,
             Json(json!({ "name": name, "reached": false })),
-        )
+        ),
     }
 }
 
@@ -178,7 +189,8 @@ async fn compact_mode_handler(
     State(ctrl): State<Arc<ControlState>>,
     Json(req): Json<CompactModeRequest>,
 ) -> Json<Value> {
-    ctrl.harness.set_compact_mode(req.mode);
+    let harness = current_harness(&ctrl).await;
+    harness.set_compact_mode(req.mode);
     Json(json!({ "mode": req.mode.as_str() }))
 }
 
@@ -203,12 +215,14 @@ async fn oidc_subject_handler(
 }
 
 async fn harness_calls_handler(State(ctrl): State<Arc<ControlState>>) -> Json<Value> {
-    let calls = ctrl.harness.calls();
+    let harness = current_harness(&ctrl).await;
+    let calls = harness.calls();
     Json(json!({ "calls": calls }))
 }
 
 async fn harness_calls_clear_handler(State(ctrl): State<Arc<ControlState>>) -> Json<Value> {
-    ctrl.harness.clear_calls();
+    let harness = current_harness(&ctrl).await;
+    harness.clear_calls();
     Json(json!({ "cleared": true }))
 }
 
