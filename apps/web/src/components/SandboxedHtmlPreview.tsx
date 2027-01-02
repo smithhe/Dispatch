@@ -205,34 +205,43 @@ function collectActiveThemeVars(): Record<string, string> {
 }
 
 /**
- * Removes the elements that could steer a preview from anywhere in it: `<base>` and
- * `<meta http-equiv>` (`refresh`, CSP, ...), `<link>`, whose `dns-prefetch` the CSP does not
- * stop, and `<noscript>`. Scripts are off while this parses and on in the preview, which would
- * read the same `<noscript>` as text, up to the first `</noscript>` even inside an attribute,
- * and the rest as markup nobody has looked at.
+ * The elements that could steer a preview from anywhere in it: `<base>` and `<meta http-equiv>`
+ * (`refresh`, CSP, ...), `<link>`, whose `dns-prefetch` the CSP does not stop, `<iframe>`, whose
+ * `srcdoc` the CSP lets through as a document without the DNS prefetch opt-out, and `<noscript>`.
+ * Scripts are off while this parses and on in the preview, which would read the same
+ * `<noscript>` as text, up to the first `</noscript>` even inside an attribute, and the rest as
+ * markup nobody has looked at.
  */
-function stripUntrustedElements(root: ParentNode): void {
-  for (const el of Array.from(
-    root.querySelectorAll("meta[http-equiv], base, link, noscript"),
-  )) {
-    el.remove();
-  }
-  // The content of a template is a document of its own, which selectors do not reach. One in
-  // SVG or MathML is an ordinary element, without `content`, whose children they do reach.
-  for (const template of Array.from(root.querySelectorAll("template"))) {
-    if (template instanceof HTMLTemplateElement) {
-      stripUntrustedElements(template.content);
-    }
-  }
+const UNTRUSTED_ELEMENTS = "meta[http-equiv], base, link, noscript, iframe";
+
+/** How often a preview may be parsed anew before it is shown as text. */
+const MAX_PARSES = 3;
+
+/** Finds elements in a document and in its templates. */
+function findElements(root: ParentNode, selector: string): Element[] {
+  return [
+    ...root.querySelectorAll(selector),
+    // The content of a template is a document of its own, which selectors do not reach. One in
+    // SVG or MathML is an ordinary element, without `content`, whose children they do reach.
+    ...Array.from(root.querySelectorAll("template")).flatMap((template) =>
+      template instanceof HTMLTemplateElement
+        ? findElements(template.content, selector)
+        : [],
+    ),
+  ];
 }
 
 /**
  * Builds an isolated HTML document for `<iframe sandbox="allow-scripts" srcDoc={...}>`
  * using an inert `DOMParser` (avoiding regex injection bypasses and `$` replacement
- * interpolation bugs). Strips any untrusted `<meta http-equiv>`, `<base>`, `<link>`, or
- * `<noscript>`, prepends strict CSP, the DNS prefetch opt-out, and active Dispatch theme
- * variables as the first children of `<head>`, and appends a height-reporting
- * `ResizeObserver` script to `<body>`.
+ * interpolation bugs). Strips the `UNTRUSTED_ELEMENTS`, prepends strict CSP, the DNS prefetch
+ * opt-out, and active Dispatch theme variables as the first children of `<head>`, and appends
+ * a height-reporting `ResizeObserver` script to `<body>`.
+ *
+ * Markup can be written so that it parses differently once it has been parsed and serialized,
+ * which turns what was text into elements. So this returns only what it has parsed again
+ * without finding anything to strip. MathML makes that possible, by switching between its own
+ * rules and those of HTML, so it goes as soon as anything does turn up.
  *
  * A document's own CSP cannot stop its scripts from navigating it (`location = ...`), which
  * would carry data out in the URL. `frame-src 'none'` in `index.html` does: it governs every
@@ -299,44 +308,61 @@ svg { max-width: 100%; height: auto; }`;
   const trimmed = code.trim();
 
   if (typeof DOMParser === "function") {
-    const doc = new DOMParser().parseFromString(trimmed, "text/html");
+    const parse = (html: string) =>
+      new DOMParser().parseFromString(html, "text/html");
 
-    stripUntrustedElements(doc);
+    /** Adds what every preview has to a document, and serializes it. */
+    const assemble = (doc: Document): string => {
+      const charsetMeta = doc.createElement("meta");
+      charsetMeta.setAttribute("charset", "utf-8");
 
-    const head = doc.head ?? doc.createElement("head");
-    if (!doc.head) {
-      doc.documentElement.insertBefore(head, doc.documentElement.firstChild);
+      const cspMeta = doc.createElement("meta");
+      cspMeta.setAttribute("http-equiv", "Content-Security-Policy");
+      cspMeta.setAttribute("content", SANDBOX_CSP);
+
+      // Links in the text would otherwise have their host names looked up ahead of a click.
+      const dnsPrefetchMeta = doc.createElement("meta");
+      dnsPrefetchMeta.setAttribute("http-equiv", "x-dns-prefetch-control");
+      dnsPrefetchMeta.setAttribute("content", "off");
+
+      const styleEl = doc.createElement("style");
+      styleEl.setAttribute("data-dispatch-theme", "true");
+      styleEl.textContent = themeCss;
+
+      // Strictly in this order, before anything the preview brings along.
+      doc.head.prepend(charsetMeta, cspMeta, dnsPrefetchMeta, styleEl);
+
+      const scriptEl = doc.createElement("script");
+      scriptEl.setAttribute("data-dispatch-resize", "true");
+      scriptEl.textContent = resizeJs;
+      doc.body.appendChild(scriptEl);
+
+      return `<!DOCTYPE html>\n${doc.documentElement.outerHTML}`;
+    };
+
+    /** Whether the preview will find no untrusted elements but the two `<meta>` added here. */
+    const isClean = (srcDoc: string): boolean => {
+      const doc = parse(srcDoc);
+      const added = Array.from(doc.head.children).slice(1, 3);
+      return findElements(doc, UNTRUSTED_ELEMENTS).every((el) =>
+        added.includes(el),
+      );
+    };
+
+    let html = trimmed;
+    for (let parses = 1; parses <= MAX_PARSES; parses += 1) {
+      const doc = parse(html);
+      const selector =
+        parses === 1 ? UNTRUSTED_ELEMENTS : `${UNTRUSTED_ELEMENTS}, math`;
+      for (const el of findElements(doc, selector)) el.remove();
+      html = doc.documentElement.outerHTML;
+      const srcDoc = assemble(doc);
+      if (isClean(srcDoc)) return srcDoc;
     }
 
-    const charsetMeta = doc.createElement("meta");
-    charsetMeta.setAttribute("charset", "utf-8");
-
-    const cspMeta = doc.createElement("meta");
-    cspMeta.setAttribute("http-equiv", "Content-Security-Policy");
-    cspMeta.setAttribute("content", SANDBOX_CSP);
-
-    // Links in the text would otherwise have their host names looked up ahead of a click.
-    const dnsPrefetchMeta = doc.createElement("meta");
-    dnsPrefetchMeta.setAttribute("http-equiv", "x-dns-prefetch-control");
-    dnsPrefetchMeta.setAttribute("content", "off");
-
-    const styleEl = doc.createElement("style");
-    styleEl.setAttribute("data-dispatch-theme", "true");
-    styleEl.textContent = themeCss;
-
-    // Strictly in this order, before anything the preview brings along.
-    head.prepend(charsetMeta, cspMeta, dnsPrefetchMeta, styleEl);
-
-    const body = doc.body ?? doc.createElement("body");
-    if (!doc.body) {
-      doc.documentElement.appendChild(body);
-    }
-    const scriptEl = doc.createElement("script");
-    scriptEl.setAttribute("data-dispatch-resize", "true");
-    scriptEl.textContent = resizeJs;
-    body.appendChild(scriptEl);
-
-    return `<!DOCTYPE html>\n${doc.documentElement.outerHTML}`;
+    const asText = parse("<pre></pre>");
+    asText.querySelector("pre")!.textContent = trimmed;
+    return assemble(asText);
   }
 
   return `<!DOCTYPE html>

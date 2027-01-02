@@ -21,6 +21,7 @@ import {
   messageQueuesTurns,
   snapshotRoom,
   type CommsStreamListener,
+  type ScheduleRoomsRefresh,
 } from "../lib/globalCommsStream";
 import {
   CHAT_WORKSPACE_TITLES,
@@ -36,6 +37,7 @@ import { isServerMeta } from "../lib/meta";
 import {
   createQueryRefresher,
   refetchAfterTransientError,
+  wasRefused,
 } from "../lib/queryRefresher";
 import { createStreamGreeting } from "../lib/streamGreeting";
 import type { NavSection, OrgChatStreamEvent } from "../types";
@@ -256,12 +258,17 @@ export function ShellLayout() {
   // The Dashboard shows both Inbox counts and who is busy. One timer serves both, so that
   // refreshing them together fetches it once.
   const dashboardRefreshTimerRef = useRef<number | null>(null);
+  const inboxRefreshDueRef = useRef(false);
   const agentsRefreshDueRef = useRef(false);
   const scheduleDashboardRefresh = useCallback(() => {
     if (dashboardRefreshTimerRef.current !== null) return;
     dashboardRefreshTimerRef.current = window.setTimeout(() => {
       dashboardRefreshTimerRef.current = null;
       queryRefresher.refresh(["dashboard"]);
+      if (inboxRefreshDueRef.current) {
+        inboxRefreshDueRef.current = false;
+        queryRefresher.refresh(["inbox"]);
+      }
       if (agentsRefreshDueRef.current) {
         agentsRefreshDueRef.current = false;
         queryRefresher.refresh(["agents-teams"]);
@@ -276,23 +283,34 @@ export function ShellLayout() {
   }, [scheduleDashboardRefresh]);
 
   const refreshInboxCounts = useCallback(() => {
-    void queryClient.invalidateQueries({ queryKey: ["inbox"] });
+    queryRefresher.refresh(["inbox"]);
     scheduleDashboardRefresh();
-  }, [queryClient, scheduleDashboardRefresh]);
+  }, [queryRefresher, scheduleDashboardRefresh]);
+
+  // For when the Inbox may have changed unseen, which a burst of snapshots can report.
+  const scheduleInboxRefresh = useCallback(() => {
+    inboxRefreshDueRef.current = true;
+    scheduleDashboardRefresh();
+  }, [scheduleDashboardRefresh]);
 
   const commsRefreshTimerRef = useRef<number | null>(null);
-  const inboxRefreshDueRef = useRef(false);
-  const scheduleCommsRoomsRefresh = useCallback(() => {
-    if (commsRefreshTimerRef.current !== null) return;
-    commsRefreshTimerRef.current = window.setTimeout(() => {
-      commsRefreshTimerRef.current = null;
-      void queryClient.invalidateQueries({ queryKey: ["comms-rooms"] });
-      if (inboxRefreshDueRef.current) {
-        inboxRefreshDueRef.current = false;
-        void queryClient.invalidateQueries({ queryKey: ["inbox"] });
-      }
-    }, 250);
-  }, [queryClient]);
+  const refusedRoomsRefreshDueRef = useRef(false);
+  const scheduleCommsRoomsRefresh = useCallback<ScheduleRoomsRefresh>(
+    ({ skipRefused = false } = {}) => {
+      if (!skipRefused) refusedRoomsRefreshDueRef.current = true;
+      if (commsRefreshTimerRef.current !== null) return;
+      commsRefreshTimerRef.current = window.setTimeout(() => {
+        commsRefreshTimerRef.current = null;
+        const includesRefused = refusedRoomsRefreshDueRef.current;
+        refusedRoomsRefreshDueRef.current = false;
+        void queryClient.invalidateQueries({
+          queryKey: ["comms-rooms"],
+          predicate: (query) => includesRefused || !wasRefused(query),
+        });
+      }, 250);
+    },
+    [queryClient],
+  );
 
   const cancelScheduledRefreshes = useCallback(() => {
     for (const timerRef of [commsRefreshTimerRef, dashboardRefreshTimerRef]) {
@@ -303,6 +321,7 @@ export function ShellLayout() {
     }
     inboxRefreshDueRef.current = false;
     agentsRefreshDueRef.current = false;
+    refusedRoomsRefreshDueRef.current = false;
     queryRefresher.cancel();
   }, [queryRefresher]);
   useEffect(() => cancelScheduledRefreshes, [cancelScheduledRefreshes]);
@@ -382,6 +401,7 @@ export function ShellLayout() {
           scheduleSessionsRefresh();
           void queryClient.invalidateQueries({ queryKey: ["chat-turns"] });
           schedulePresenceRefresh();
+          scheduleInboxRefresh();
         } else if (state === "open") {
           // The server is there, so a list that failed to load need not wait for an event.
           const failedLists = queryClient.getQueryCache().findAll({
@@ -500,7 +520,11 @@ export function ShellLayout() {
         );
         switch (event.kind) {
           case "session_snapshot":
-            if (isLagRecovery) schedulePresenceRefresh();
+            // Approvals and turns may have changed unseen. These come in bursts, one per chat.
+            if (isLagRecovery) {
+              schedulePresenceRefresh();
+              scheduleInboxRefresh();
+            }
             break;
           case "turn_queued":
           case "turn_started":
@@ -550,6 +574,7 @@ export function ShellLayout() {
     refreshInboxCounts,
     resolvedOrgId,
     scheduleCommsRoomsRefresh,
+    scheduleInboxRefresh,
     schedulePresenceRefresh,
   ]);
 
@@ -602,7 +627,7 @@ export function ShellLayout() {
         } else if (state === "open" && sawDisconnect) {
           sawDisconnect = false;
           markCachedRoomsStale();
-          scheduleCommsRoomsRefresh();
+          scheduleCommsRoomsRefresh({ skipRefused: true });
           refreshInboxCounts();
           schedulePresenceRefresh();
         }
@@ -666,11 +691,13 @@ export function ShellLayout() {
             if (!room) break;
             // Attention and turns may have changed unseen. These come in bursts, one per room.
             if (isLagRecovery) {
-              inboxRefreshDueRef.current = true;
+              scheduleInboxRefresh();
               schedulePresenceRefresh();
             }
+            // Every connection starts with these too, so they do not show that a list which
+            // was refused would be granted now.
             if (isLagRecovery || roomNeedsAttention(room)) {
-              scheduleCommsRoomsRefresh();
+              scheduleCommsRoomsRefresh({ skipRefused: true });
             }
             break;
           }
@@ -693,6 +720,7 @@ export function ShellLayout() {
     refreshInboxCounts,
     resolvedOrgId,
     scheduleCommsRoomsRefresh,
+    scheduleInboxRefresh,
     schedulePresenceRefresh,
   ]);
 

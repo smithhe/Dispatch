@@ -1,7 +1,13 @@
-import { createRef } from "react";
+import { createRef, useState } from "react";
 import { fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ChatComposer, type SlashPaletteEntry } from "./ChatComposer";
+import {
+  ChatComposer,
+  type ChatComposerMentionPalette,
+  type SlashPaletteEntry,
+} from "./ChatComposer";
+import { messageByteLength } from "./ErrorBanner";
 
 const entries = (count: number): SlashPaletteEntry[] =>
   Array.from({ length: count }, (_, i) => ({
@@ -41,6 +47,7 @@ describe("ChatComposer palette fit", () => {
         textareaLabel="Message"
         placeholder=""
         value=""
+        valueBytes={0}
         disabled={false}
         onValueChange={() => {}}
         onKeyDown={() => {}}
@@ -95,5 +102,86 @@ describe("ChatComposer palette fit", () => {
     layout.top = 400;
     fireEvent.scroll(window);
     expect(palette.style.marginBottom).toBe("0px");
+  });
+});
+
+describe("ChatComposer message length", () => {
+  function Composer({ mention }: { mention?: ChatComposerMentionPalette }) {
+    const [value, setValue] = useState("");
+    const [wrapRef] = useState(() => createRef<HTMLDivElement>());
+    const [textareaRef] = useState(() => createRef<HTMLTextAreaElement>());
+    return (
+      <ChatComposer
+        wrapRef={wrapRef}
+        textareaRef={textareaRef}
+        textareaLabel="Message"
+        placeholder=""
+        value={value}
+        valueBytes={messageByteLength(value)}
+        disabled={false}
+        onValueChange={setValue}
+        onKeyDown={() => {}}
+        onSubmit={() => {}}
+        slash={{
+          open: false,
+          query: "",
+          entries: [],
+          activeIndex: 0,
+          onActiveIndexChange: () => {},
+          onSelect: () => {},
+          onToggle: () => {},
+        }}
+        mention={mention}
+        sendLabel="Send"
+        sendDisabled={false}
+      />
+    );
+  }
+
+  it("keeps all of a pasted text that is too long, and says so", async () => {
+    const user = userEvent.setup();
+    render(<Composer />);
+    const textarea = screen.getByRole("textbox", { name: "Message" });
+    expect(textarea).not.toHaveAttribute("aria-invalid");
+    expect(textarea).not.toHaveAttribute("aria-describedby");
+
+    await user.click(textarea);
+    // One byte to a character, so a limit in characters would cut it off in silence.
+    await user.paste("a".repeat(8193));
+    expect(textarea).toHaveValue("a".repeat(8193));
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "This message exceeds the 8,192-byte limit.",
+    );
+    expect(textarea).toBeInvalid();
+    expect(textarea).toHaveAccessibleDescription(
+      "This message exceeds the 8,192-byte limit. 8,193 / 8,192 bytes",
+    );
+
+    await user.keyboard("{Backspace}");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(textarea).toBeValid();
+    expect(textarea).toHaveAccessibleDescription("8,192 / 8,192 bytes");
+  });
+
+  it("describes the field with the note of its palette as well", async () => {
+    render(
+      <Composer
+        mention={{
+          open: true,
+          query: "",
+          entries: [],
+          activeIndex: -1,
+          note: "Max 3 mentions per message",
+          onActiveIndexChange: () => {},
+          onSelect: () => {},
+        }}
+      />,
+    );
+    const textarea = screen.getByRole("textbox", { name: "Message" });
+    expect(textarea).toHaveAccessibleDescription("Max 3 mentions per message");
+    fireEvent.change(textarea, { target: { value: "a".repeat(8192) } });
+    expect(textarea).toHaveAccessibleDescription(
+      "8,192 / 8,192 bytes Max 3 mentions per message",
+    );
   });
 });

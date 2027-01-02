@@ -108,6 +108,7 @@ function renderPanel({
   turns = [],
   hasMore = false,
   chatProviders = [],
+  sessions = [session],
   ...props
 }: {
   messages?: AgentChatMessageItem[];
@@ -116,6 +117,7 @@ function renderPanel({
   turns?: AgentChatTurnItem[];
   hasMore?: boolean;
   chatProviders?: ChatProvidersResponse["providers"];
+  sessions?: AgentChatSessionSummary[];
 } & Partial<AgentChatPanelProps> = {}) {
   let current = questions;
   let stream: ChatSessionStreamOptions | undefined;
@@ -135,7 +137,7 @@ function renderPanel({
     listChatSkills: vi.fn(async () => ({ commands: [], skills: [] })),
     listChatSessions: vi.fn(async () => ({
       org_id: "org_demo",
-      sessions: [session],
+      sessions,
     })),
     getChatSession: vi.fn(async (id: string) => ({
       session: { ...session, id },
@@ -607,8 +609,12 @@ describe("AgentChatPanel message length", () => {
     const composer = screen.getByRole("textbox");
     fireEvent.change(composer, { target: { value: text } });
 
-    expect(screen.getByRole("alert")).toHaveTextContent("too long to send");
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "This message exceeds the 8,192-byte limit.",
+    );
     expect(screen.getByText(count)).toBeVisible();
+    expect(composer).toBeInvalid();
+    expect(composer).toHaveAccessibleDescription(new RegExp(`${count}$`));
     expect(screen.getByRole("button", { name: "Queue" })).toBeDisabled();
     expect(await steer()).toBeDisabled();
     await user.type(composer, "{Enter}");
@@ -617,8 +623,9 @@ describe("AgentChatPanel message length", () => {
 
     // Exactly as long as the server allows. What surrounds the text is not sent.
     const fitting = `${"界".repeat(2730)}ok`;
-    fireEvent.change(composer, { target: { value: `\n${fitting}  ` } });
+    fireEvent.change(composer, { target: { value: `\n${fitting} \u0085` } });
     expect(screen.queryByRole("alert")).toBeNull();
+    expect(composer).toBeValid();
     expect(screen.getByText("8,192 / 8,192 bytes")).toBeVisible();
     expect(await steer()).toBeEnabled();
     client.createChatTurn.mockReturnValue(new Promise(() => {}));
@@ -804,7 +811,7 @@ describe("AgentChatPanel live turns", () => {
 
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent(
-      "Unable to refresh this chat: The store is offline.",
+      "Unable to load chat turns: The store is offline.",
     );
     expect(screen.getByText("I will wait for you.")).toBeInTheDocument();
 
@@ -814,12 +821,10 @@ describe("AgentChatPanel live turns", () => {
   });
 
   it("says once that a listed chat failed to load, although its turns did not", async () => {
-    const { client, showSession } = renderPanel();
-    await screen.findByText("I will wait for you.");
-    client.listChatSessions.mockResolvedValue({
-      org_id: "org_demo",
+    const { client, showSession } = renderPanel({
       sessions: [session, { ...session, id: "chat_2", title: "Listed" }],
     });
+    await screen.findByText("I will wait for you.");
     client.getChatSession.mockRejectedValue(
       new ApiError(503, "unavailable", "The store is offline."),
     );
@@ -835,6 +840,11 @@ describe("AgentChatPanel live turns", () => {
       ),
     );
     await act(async () => {});
+    // The list knows the chat, so it shows as one, with the error where its messages would be.
+    expect(
+      screen.getByRole("log", { name: "Transcript for Listed" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Unable to load chat session")).toBeNull();
     expect(screen.getAllByRole("alert")).toHaveLength(1);
   });
 

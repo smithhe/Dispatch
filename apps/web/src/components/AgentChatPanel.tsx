@@ -87,8 +87,8 @@ import {
   ErrorBanner,
   MAX_MESSAGE_BYTES,
   messageByteLength,
-  MessageLengthNotice,
   StaleDataBanner,
+  trimMessage,
 } from "./ErrorBanner";
 import { InlineQuestionCard } from "./InlineQuestionCard";
 import { ModalLayer } from "./ModalLayer";
@@ -2164,8 +2164,11 @@ export function AgentChatPanel({
   );
   const activeTurn = runtimeState.activeTurn;
   const hasActiveTurn = activeTurn !== null;
-  const hasDraft = messageDraft.trim().length > 0;
-  const draftBytes = messageByteLength(messageDraft);
+  const draftBytes = useMemo(
+    () => messageByteLength(messageDraft),
+    [messageDraft],
+  );
+  const hasDraft = draftBytes > 0;
   const isDraftTooLong = draftBytes > MAX_MESSAGE_BYTES;
 
   // Coalesced auto mark-read: strictly gated on transcript ready, not creatingNew,
@@ -3578,7 +3581,7 @@ export function AgentChatPanel({
     ) {
       return;
     }
-    const trimmed = messageDraft.trim();
+    const trimmed = trimMessage(messageDraft);
     if (!trimmed || isDraftTooLong) {
       return;
     }
@@ -3629,7 +3632,7 @@ export function AgentChatPanel({
     if (!activeSession || !activeTurn || !canSteerNow) {
       return;
     }
-    const trimmed = messageDraft.trim();
+    const trimmed = trimMessage(messageDraft);
     if (!trimmed || isDraftTooLong || isSteerPendingForActive) {
       return;
     }
@@ -5031,7 +5034,11 @@ export function AgentChatPanel({
                     detailQuery.data !== undefined ||
                     (!detailQuery.isError && turnsQuery.data !== undefined)
                   }
-                  message="Unable to refresh this chat"
+                  message={
+                    !detailQuery.isError && turnsQuery.data === undefined
+                      ? "Unable to load chat turns"
+                      : "Unable to refresh this chat"
+                  }
                   className="agent-chat-inline-alert"
                   sessionId={activeSession.id}
                   onRetry={() => {
@@ -5786,6 +5793,7 @@ export function AgentChatPanel({
                             : `Message ${activeSession.agent_name}... (Type / for commands & skills, Shift+Enter for newline)`
                   }
                   value={messageDraft}
+                  valueBytes={draftBytes}
                   disabled={composerDisabled}
                   onValueChange={(nextVal) => {
                     setMessageDraft(nextVal);
@@ -5864,7 +5872,7 @@ export function AgentChatPanel({
                           }
                           onRetry={() =>
                             // The draft may be an edit of the failed message.
-                            messageDraft.trim()
+                            hasDraft
                               ? handleSendSubmit()
                               : sendMessage(failedSend.content)
                           }
@@ -5875,7 +5883,6 @@ export function AgentChatPanel({
                           }
                         />
                       ) : null}
-                      <MessageLengthNotice bytes={draftBytes} />
                     </>
                   }
                   tools={

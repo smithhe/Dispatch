@@ -400,7 +400,11 @@ test("nothing an agent writes reaches another host by itself", async ({
       await expect
         .poll(async () => {
           const frame = await frames.last().elementHandle();
-          return (await frame?.contentFrame())?.url();
+          try {
+            return (await frame?.contentFrame())?.url();
+          } finally {
+            await frame?.dispose();
+          }
         })
         .toBe("chrome-error://chromewebdata/");
     }
