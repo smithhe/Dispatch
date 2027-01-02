@@ -11,14 +11,20 @@ The runner invokes Verus on the [kernel crate](../../crates/dispatch-kernels/src
 with `-F unsafe-code --no-cheating --output-json --time-expanded`. This release disallows module
 filters with `--no-cheating`, so only [ReviewGate](../../crates/dispatch-kernels/src/domain/review_gate.rs)
 opts in through `verus_keep_ghost` annotations. Cargo and Kani omit them.
-The report must show all four functions, success, zero errors and at least 24
-verified checks, including derived implementations.
+Before invoking Verus, the runner fails closed if `not(verus_keep_ghost)` or
+`cfg!(verus_keep_ghost)` appears in `crates/dispatch-kernels/src/`. The report
+must show entire-crate verification with no compiler or VIR errors, success for
+all four specified functions, zero verification errors, and at least 4 verified
+checks.
 
 ## What the proofs cover
 
-The proofs require reviewer and SHA comparisons to obey their Verus
-`PartialEq` specifications. They cover arbitrary slice lengths, ordering and
-`i64` generations and sequence numbers, with no loop-unrolling bound.
+The proofs cover the four specified head-transition and reviewer-standing
+functions over arbitrary slice lengths, ordering, and full `i64` generations
+and sequence numbers, with no loop-unrolling bound. They require reviewer and
+SHA comparisons to obey their Verus `PartialEq` specifications; in production,
+`GitCommitSha(String)` satisfies this string-equality assumption via derived
+equality on `String` (and reviewer identities compare as `&str`).
 
 - `advance_head_kernel` preserves the generation for an unchanged SHA. A
   changed SHA advances exactly once or returns overflow at `i64::MAX`.

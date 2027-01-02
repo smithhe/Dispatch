@@ -27,7 +27,8 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
-  # Keep in sync with rust-toolchain.toml.
+  # Must match the rustc version required by the pinned Verus release in
+  # verification/verus/check.sh (currently matching rust-toolchain.toml).
   RUST_TOOLCHAIN: "1.100.1"
 
 jobs:
@@ -37,10 +38,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
@@ -51,7 +52,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Cache extracted Verus bundle
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/verus
           key: verus-${{ runner.os }}-${{ runner.arch }}-${{ steps.verus.outputs.version }}-${{ env.RUST_TOOLCHAIN }}
