@@ -719,9 +719,20 @@ pub trait OwnerBackend: Send + Sync {
         session_id: &ChatSessionId,
     ) -> Result<ClaimNextChatTurnResult, OwnerError>;
 
-    /// Both operations compare the monotonic claim generation so a stale worker cannot
-    /// mutate a later claim of the same queued turn.
-    async fn renew_chat_turn_lease(&self, claim: &AgentChatTurnRecord) -> Result<bool, OwnerError>;
+    /// Record the first owner Stop without releasing the session to another worker.
+    async fn request_chat_turn_interrupt(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        turn_id: &ChatTurnId,
+        reason: &str,
+    ) -> Result<AgentChatTurnRecord, OwnerError>;
+
+    /// Extend the original generation's lease even while the provider is stopping.
+    async fn renew_chat_turn_lease(
+        &self,
+        claim: &AgentChatTurnRecord,
+    ) -> Result<ChatLeaseRenewal, OwnerError>;
     async fn requeue_claimed_chat_turn(
         &self,
         claim: &AgentChatTurnRecord,
@@ -741,7 +752,25 @@ pub trait OwnerBackend: Send + Sync {
         input: &CompleteChatTurnInput,
         only_if_orphaned: bool,
         claim_generation: Option<i64>,
-    ) -> Result<CompleteChatTurnResult, OwnerError>;
+    ) -> Result<CompleteChatTurnResult, OwnerError> {
+        self.complete_chat_turn_with_effects(
+            input,
+            only_if_orphaned,
+            claim_generation,
+            &ChatTurnEffects::default(),
+        )
+        .await
+        .map(|(completion, _)| completion)
+    }
+
+    /// Fence the provider handle and final events in the same transaction as the reply.
+    async fn complete_chat_turn_with_effects(
+        &self,
+        input: &CompleteChatTurnInput,
+        only_if_orphaned: bool,
+        claim_generation: Option<i64>,
+        effects: &ChatTurnEffects,
+    ) -> Result<(CompleteChatTurnResult, Vec<AgentChatEventRecord>), OwnerError>;
 
     async fn cancel_queued_chat_turn(
         &self,
@@ -749,7 +778,7 @@ pub trait OwnerBackend: Send + Sync {
         session_id: &ChatSessionId,
         turn_id: &ChatTurnId,
         reason: &str,
-    ) -> Result<Option<AgentChatTurnRecord>, OwnerError>;
+    ) -> Result<Option<(AgentChatTurnRecord, AgentChatEventRecord)>, OwnerError>;
 
     async fn append_chat_event(
         &self,
@@ -1979,6 +2008,7 @@ pub struct AgentChatMessageRecord {
     pub created_at: DateTime<Utc>,
 }
 
+pub(super) const CHAT_TURN_NOT_ORPHANED: &str = "chat turn is not orphaned";
 pub(super) const CHAT_TURN_FINALIZED: &str = "chat turn is already finalized";
 pub(super) const CHAT_CLAIM_LOST: &str = "chat turn lease lost";
 pub(super) const CHAT_LEASE: ChronoDuration = ChronoDuration::seconds(90);
@@ -1989,9 +2019,10 @@ pub(super) async fn maintain_turn_lease<F: Future<Output = Result<bool, OwnerErr
     turn_id: &str,
     mut last_renewed_at: tokio::time::Instant,
     lease_duration: Duration,
+    max_interval: Duration,
     renew: impl Fn() -> F,
 ) {
-    let interval = (lease_duration / 3).min(Duration::from_secs(30));
+    let interval = (lease_duration / 3).min(max_interval);
     let mut delay = interval.saturating_sub(last_renewed_at.elapsed());
     let mut retry = Duration::from_millis(100);
     loop {
@@ -2020,6 +2051,13 @@ pub(super) async fn maintain_turn_lease<F: Future<Output = Result<bool, OwnerErr
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ChatLeaseRenewal {
+    Lost,
+    Renewed,
+    InterruptRequested(String),
+}
+
 /// Persisted durable chat turn row in `agent_chat_turns`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentChatTurnRecord {
@@ -2028,6 +2066,8 @@ pub struct AgentChatTurnRecord {
     pub session_id: ChatSessionId,
     pub turn_seq: i64,
     pub claim_generation: i64,
+    pub interrupt_requested_at: Option<DateTime<Utc>>,
+    pub interrupt_reason: Option<String>,
     pub mode: ChatTurnMode,
     pub status: ChatTurnStatus,
     pub owner_message_id: Option<ChatMessageId>,
@@ -2154,9 +2194,7 @@ pub struct ClaimNextChatTurnResult {
     /// The next queued turn claimed and transitioned to `running`, if any.
     pub claimed: Option<AgentChatTurnRecord>,
     /// Queued turns cleanly interrupted because the session, product, or agent became inactive.
-    pub interrupted: Vec<AgentChatTurnRecord>,
-    /// Human-readable reason recorded on `interrupted` turns.
-    pub interrupted_reason: Option<String>,
+    pub interrupted: Vec<(AgentChatTurnRecord, AgentChatEventRecord)>,
 }
 
 /// Validated input for finalizing a running chat turn and optionally persisting an agent reply.
@@ -2170,6 +2208,58 @@ pub struct CompleteChatTurnInput {
     pub checkpoint_ref: Option<String>,
     pub error_summary: Option<String>,
     pub mark_needs_attention: bool,
+}
+
+#[derive(Default)]
+pub(super) enum ChatHandleUpdate {
+    #[default]
+    Unchanged,
+    Delete,
+    Upsert(AgentChatRuntimeHandleRecord),
+}
+
+/// Writes that are valid only if the worker wins completion.
+#[derive(Default)]
+pub struct ChatTurnEffects {
+    pub(super) runtime_handle: ChatHandleUpdate,
+    pub(super) events: Vec<crate::runtime::ChatTurnEvent>,
+}
+
+impl ChatTurnEffects {
+    pub(super) fn events_for<'a>(
+        &'a self,
+        turn: &'a AgentChatTurnRecord,
+    ) -> impl Iterator<Item = AppendChatEventInput> + 'a {
+        self.events.iter().map(|event| AppendChatEventInput {
+            org_id: turn.org_id.clone(),
+            session_id: turn.session_id.clone(),
+            turn_id: Some(turn.id.clone()),
+            event_type: event.kind().as_str().to_string(),
+            payload_json: event.to_payload_json(),
+            mark_needs_attention: false,
+        })
+    }
+}
+
+impl CompleteChatTurnInput {
+    /// A Stop can race the last renewal. Decide the outcome under the turn lock,
+    /// keeping partial output only when the provider itself stopped.
+    pub(super) fn interrupted(&self, reason: String) -> Self {
+        Self {
+            org_id: self.org_id.clone(),
+            session_id: self.session_id.clone(),
+            turn_id: self.turn_id.clone(),
+            status: ChatTurnStatus::Interrupted,
+            agent_message: if self.status == ChatTurnStatus::Interrupted {
+                self.agent_message.clone()
+            } else {
+                None
+            },
+            checkpoint_ref: None,
+            error_summary: Some(reason),
+            mark_needs_attention: false,
+        }
+    }
 }
 
 /// The session, turn, optional reply and terminal event committed together.

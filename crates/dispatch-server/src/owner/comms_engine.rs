@@ -5550,8 +5550,15 @@ impl CommsRuntimeEngine {
                 lease,
             )
         };
-        let heartbeat =
-            |start| maintain_turn_lease(turn.id.as_str(), start, self.lease_duration(), renew);
+        let heartbeat = |start| {
+            maintain_turn_lease(
+                turn.id.as_str(),
+                start,
+                self.lease_duration(),
+                Duration::from_secs(30),
+                renew,
+            )
+        };
         let fail_lease = || {
             self.finish_turn(
                 backend.as_ref(),

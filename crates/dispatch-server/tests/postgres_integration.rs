@@ -190,8 +190,8 @@ mod turn_leases {
     use super::*;
     use dispatch_core::{ChatSessionId, ChatTurnStatus, CommsTurnStatus, RoomId};
     use dispatch_server::owner::backend::{
-        AgentChatTurnRecord, ClaimNextCommsTurnResult, CommsTurnRecord, CompleteChatTurnInput,
-        CompleteCommsTurnInput,
+        AgentChatTurnRecord, ChatLeaseRenewal, ClaimNextCommsTurnResult, CommsTurnRecord,
+        CompleteChatTurnInput, CompleteCommsTurnInput,
     };
     use dispatch_server::owner::{OwnerBackend, OwnerError, PostgresOwnerBackend};
 
@@ -259,6 +259,76 @@ mod turn_leases {
         .await
         .unwrap();
         assert!(terminated);
+    }
+
+    #[tokio::test]
+    async fn peer_stop_recovers_expired_or_disconnected_claim_with_original_reason() {
+        use dispatch_server::owner::{
+            ChatRuntimeEngine, InterruptChatTurnRequest, OwnerService, WorkspaceAiService,
+        };
+
+        for expired in [true, false] {
+            let Some(db) = TestDb::setup().await else {
+                return;
+            };
+            let Claims { backend, chat, .. } = claim_both(&db).await;
+            let peer = Arc::new(PostgresOwnerBackend::new(db.repos()));
+            let owner = OwnerService::new(
+                peer.clone(),
+                Arc::new(ServerConfig::from_map(&Default::default()).unwrap()),
+            );
+            let engine = ChatRuntimeEngine::from_env_map(&Default::default());
+            let ai = WorkspaceAiService::unconfigured();
+            let stop = async |reason: &str| {
+                engine
+                    .interrupt_turn(
+                        &owner,
+                        &ai,
+                        Some(chat.org_id.as_str()),
+                        &chat.session_id,
+                        &chat.id,
+                        InterruptChatTurnRequest {
+                            reason: Some(reason.into()),
+                        },
+                    )
+                    .await
+                    .unwrap()
+            };
+            if expired {
+                sqlx::query("UPDATE agent_chat_turns SET leased_until = clock_timestamp() - interval '1 second'")
+                    .execute(&db.pool).await.unwrap();
+            } else {
+                assert_eq!(
+                    stop("original reason").await.turn.status,
+                    ChatTurnStatus::Running
+                );
+                assert_eq!(
+                    backend.renew_chat_turn_lease(&chat).await.unwrap(),
+                    ChatLeaseRenewal::InterruptRequested("original reason".into())
+                );
+                let key = sqlx::query_scalar("SELECT lease_owner FROM agent_chat_turns")
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap();
+                disconnect_owner(&db, key).await;
+            }
+            let response = stop("stop orphan").await;
+            assert!(response.interrupt_requested);
+            assert_eq!(response.turn.status, ChatTurnStatus::Interrupted);
+            let expected = if expired {
+                "stop orphan"
+            } else {
+                "original reason"
+            };
+            assert_eq!(response.turn.error_summary.as_deref(), Some(expected));
+            let events = peer
+                .list_chat_events_since(&chat.org_id, &chat.session_id, 0)
+                .await
+                .unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].payload_json["reason"], expected);
+            db.cleanup().await;
+        }
     }
 
     #[tokio::test]
@@ -382,7 +452,10 @@ mod turn_leases {
                 .unwrap();
             let renew = async || {
                 if is_chat {
-                    backend.renew_chat_turn_lease(&chat).await
+                    backend
+                        .renew_chat_turn_lease(&chat)
+                        .await
+                        .map(|renewal| renewal == ChatLeaseRenewal::Renewed)
                 } else {
                     backend
                         .renew_comms_turn_lease(
@@ -524,10 +597,19 @@ mod turn_leases {
         assert_eq!(current.claim_generation, chat.claim_generation + 1);
         // Force the stale record's timestamp to match, simulating identical clock readings.
         chat.started_at = current.started_at;
-        assert!(!backend.renew_chat_turn_lease(&chat).await.unwrap());
+        assert_eq!(
+            backend.renew_chat_turn_lease(&chat).await.unwrap(),
+            ChatLeaseRenewal::Lost
+        );
         assert!(!backend.requeue_claimed_chat_turn(&chat).await.unwrap());
-        assert!(backend.renew_chat_turn_lease(&current).await.unwrap());
-        assert!(!peer.renew_chat_turn_lease(&current).await.unwrap());
+        assert_eq!(
+            backend.renew_chat_turn_lease(&current).await.unwrap(),
+            ChatLeaseRenewal::Renewed
+        );
+        assert_eq!(
+            peer.renew_chat_turn_lease(&current).await.unwrap(),
+            ChatLeaseRenewal::Lost
+        );
 
         assert!(!peer.requeue_claimed_comms_turn(&comms).await.unwrap());
         assert!(backend.requeue_claimed_comms_turn(&comms).await.unwrap());
@@ -712,9 +794,12 @@ mod turn_leases {
         let renewed = backend.renew_chat_turn_lease(&chat).await;
         match renewed {
             Err(OwnerError::ServiceUnavailable(_)) => {
-                assert!(backend.renew_chat_turn_lease(&chat).await.unwrap())
+                assert_eq!(
+                    backend.renew_chat_turn_lease(&chat).await.unwrap(),
+                    ChatLeaseRenewal::Renewed
+                )
             }
-            other => assert!(other.unwrap()),
+            other => assert_eq!(other.unwrap(), ChatLeaseRenewal::Renewed),
         }
         // Both kinds of heartbeat must reestablish the original key, even if
         // the other kind of turn was the one that created the session.
@@ -729,7 +814,8 @@ mod turn_leases {
             peer.complete_chat_turn_checked(&chat_recovery, true, None),
             peer.transition_comms_turn(&room_recovery, true),
         );
-        assert!(chat_live.unwrap() && room_live.unwrap());
+        assert_eq!(chat_live.unwrap(), ChatLeaseRenewal::Renewed);
+        assert!(room_live.unwrap());
         assert!(matches!(chat_check, Err(OwnerError::Conflict(_))));
         assert!(!room_check.unwrap().unwrap().1);
 
@@ -759,7 +845,10 @@ mod turn_leases {
                 .unwrap()
                 .1
         );
-        assert!(!backend.renew_chat_turn_lease(&chat).await.unwrap());
+        assert_eq!(
+            backend.renew_chat_turn_lease(&chat).await.unwrap(),
+            ChatLeaseRenewal::Lost
+        );
         assert!(!renew_room().await.unwrap());
         db.cleanup().await;
     }
@@ -7823,7 +7912,7 @@ async fn live_chat_runtime_engine_migration_0012_turns_events_handles_and_guards
     );
 
     // Cancel queued turn 2 while turn 1 is running.
-    let cancelled_2 = backend
+    let (cancelled_2, cancelled_event) = backend
         .cancel_queued_chat_turn(&org_a, &sess_a, &turn2_id, "cancelled before start")
         .await
         .expect("cancel queued turn 2")
@@ -7845,7 +7934,9 @@ async fn live_chat_runtime_engine_migration_0012_turns_events_handles_and_guards
         })
         .await
         .expect("append event 1");
-    assert_eq!(ev1.seq, 1);
+    assert_eq!(cancelled_event.seq, 1);
+    assert_eq!(cancelled_event.event_type, "turn_interrupted");
+    assert_eq!(ev1.seq, 2);
 
     // Complete turn 1 with agent reply, checkpoint ref and terminal event.
     let (sess_done, completed_1, agent_msg_1, ev2) = backend
@@ -7918,14 +8009,14 @@ async fn live_chat_runtime_engine_migration_0012_turns_events_handles_and_guards
     );
 
     // 4. `agent_chat_events`: ordered append, `since_seq`, JSON object CHECK, cross-session turn FK.
-    assert_eq!(ev2.seq, 2);
+    assert_eq!(ev2.seq, 3);
 
     let tail = backend
-        .list_chat_events_since(&org_a, &sess_a, 1)
+        .list_chat_events_since(&org_a, &sess_a, 2)
         .await
-        .expect("list events since seq 1");
+        .expect("list events since seq 2");
     assert_eq!(tail.len(), 1);
-    assert_eq!(tail[0].seq, 2);
+    assert_eq!(tail[0].seq, 3);
     assert_eq!(tail[0].event_type, "turn_completed");
 
     // Cross-org read returns empty.
@@ -8057,13 +8148,13 @@ async fn live_chat_runtime_engine_migration_0012_turns_events_handles_and_guards
     assert!(updated_meta.needs_attention);
     assert!(updated_meta.snoozed_until.is_some());
 
-    // Monotonic read cursor clears `needs_attention` once caught up to latest event seq (2).
+    // Monotonic read cursor clears `needs_attention` once caught up to latest event seq (3).
     let after_read = backend
-        .mark_chat_session_read(&org_a, &sess_a, Some(2))
+        .mark_chat_session_read(&org_a, &sess_a, Some(3))
         .await
         .expect("mark read")
         .expect("session exists");
-    assert_eq!(after_read.last_read_seq, 2);
+    assert_eq!(after_read.last_read_seq, 3);
     assert!(!after_read.needs_attention);
 
     // Lower read_seq does not regress `last_read_seq`.
@@ -8072,7 +8163,7 @@ async fn live_chat_runtime_engine_migration_0012_turns_events_handles_and_guards
         .await
         .expect("mark read lower")
         .expect("session exists");
-    assert_eq!(after_lower_read.last_read_seq, 2);
+    assert_eq!(after_lower_read.last_read_seq, 3);
 
     // Negative `last_read_seq` fails CHECK constraint (23514).
     let neg_read_err = sqlx::query(
@@ -8243,7 +8334,9 @@ async fn live_chat_runtime_engine_migration_0012_turns_events_handles_and_guards
         2,
         "remaining queued turns must be returned as interrupted when session is archived"
     );
-    assert!(arch_claim.interrupted_reason.is_some());
+    assert!(arch_claim.interrupted.iter().all(
+        |(turn, event)| turn.error_summary.is_some() && event.event_type == "turn_interrupted"
+    ));
 
     db.cleanup().await;
 }

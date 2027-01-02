@@ -21,6 +21,7 @@ use dispatch_core::{
     StopScope, TargetEnvironment, Team, TeamId, TerminalOutcome, TicketId, TicketKind, TicketStage,
     TicketWorkflow,
 };
+use dispatch_server::auth::AuthService;
 use dispatch_server::db::{
     ExecutionRunRecord, PendingQuestionRecord, PendingQuestionStatus, ProjectRecord, ProjectStatus,
     Repositories, RoutineRecord, TicketRecord, run_migrations,
@@ -39,12 +40,18 @@ use dispatch_server::owner::backend::{
 };
 use dispatch_server::owner::{
     AgentQuestionAnswer, AgentQuestionItem, AgentQuestionPrompt, AgentQuestionSourceKind,
-    AgentQuestionStatus, InMemoryOwnerBackend, InboxResolutionAction, OwnerBackend, OwnerError,
-    OwnerService, PostgresOwnerBackend, TicketListQuery,
+    AgentQuestionStatus, ChatRuntimeEngine, ChatWorktreeConfig, GitChatWorktreeManager,
+    InMemoryOwnerBackend, InboxResolutionAction, InterruptChatTurnRequest, OwnerBackend,
+    OwnerError, OwnerService, PostgresOwnerBackend, TicketListQuery, WorkspaceAiService,
+};
+use dispatch_server::runtime::{
+    ChatProviderError, ChatProviderTurnOutput, ChatProviderTurnRequest, ChatTurnEvent,
+    HarnessCapabilities, HarnessProvider, HarnessProviderDescriptor, MockHarnessProvider,
 };
 use futures_util::FutureExt;
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
+use tokio::sync::Notify;
 
 struct Store {
     backend: Arc<dyn OwnerBackend>,
@@ -374,6 +381,8 @@ contracts!(
     runtime_configuration_and_harness_auth,
     chat_workspace_and_session_lifecycle,
     chat_turn_claims_and_interruptions,
+    peer_stop_waits_for_provider_exit,
+    stale_provider_cannot_mutate_session,
     chat_turn_claims_have_one_winner,
     chat_replay_and_read_watermarks,
     chat_pagination_and_runtime_handles,
@@ -1348,11 +1357,12 @@ async fn chat_turn_claims_and_interruptions(db: Store) -> Result<()> {
     ));
     assert_eq!(db.list_chat_messages_for_session(org, id).await?.len(), 4);
 
-    let cancelled = db
+    let (cancelled, cancelled_event) = db
         .cancel_queued_chat_turn(org, id, &second.turn_id, "Stop")
         .await?
         .unwrap();
     assert_eq!(cancelled.status, ChatTurnStatus::Interrupted);
+    assert_eq!(cancelled_event.event_type, "turn_interrupted");
     assert!(
         db.cancel_queued_chat_turn(org, id, &second.turn_id, "Retry")
             .await?
@@ -1371,12 +1381,11 @@ async fn chat_turn_claims_and_interruptions(db: Store) -> Result<()> {
     let interrupted = db.claim_next_queued_chat_turn(org, id).await?;
     assert!(interrupted.claimed.is_none());
     assert_eq!(interrupted.interrupted.len(), 1);
-    assert_eq!(interrupted.interrupted[0].id, third.turn_id);
-    assert_eq!(
-        interrupted.interrupted[0].status,
-        ChatTurnStatus::Interrupted
-    );
-    assert!(interrupted.interrupted_reason.is_some());
+    let (archived, event) = interrupted.interrupted.into_iter().next().unwrap();
+    assert_eq!(archived.id, third.turn_id);
+    assert_eq!(archived.status, ChatTurnStatus::Interrupted);
+    assert!(archived.error_summary.is_some());
+    assert_eq!(event.event_type, "turn_interrupted");
     assert!(
         db.claim_next_queued_chat_turn(org, id)
             .await?
@@ -1385,10 +1394,391 @@ async fn chat_turn_claims_and_interruptions(db: Store) -> Result<()> {
     );
     assert!(db.list_active_chat_turns().await?.is_empty());
     let turns = db.list_chat_turns_for_session(org, id).await?;
-    assert_eq!(
-        turns,
-        [completed, cancelled, interrupted.interrupted[0].clone()]
+    assert_eq!(turns, [completed, cancelled, archived]);
+    Ok(())
+}
+
+// Keep the provider alive after acknowledging Stop so the other replica can
+// attempt a claim in the exact window between interrupt delivery and exit.
+#[derive(Default)]
+struct PausedProvider {
+    started: Notify,
+    interrupted: Notify,
+    release: Notify,
+}
+
+#[async_trait::async_trait]
+impl HarnessProvider for PausedProvider {
+    fn runtime_kind(&self) -> RuntimeKind {
+        RuntimeKind::Codex
+    }
+
+    fn descriptor(&self) -> HarnessProviderDescriptor {
+        MockHarnessProvider::new(
+            self.runtime_kind(),
+            HarnessCapabilities {
+                supports_interrupt: true,
+                ..Default::default()
+            },
+        )
+        .descriptor()
+    }
+
+    async fn run_turn(
+        &self,
+        req: ChatProviderTurnRequest,
+        events: tokio::sync::mpsc::Sender<ChatTurnEvent>,
+    ) -> Result<ChatProviderTurnOutput, ChatProviderError> {
+        if req.repository.is_some() {
+            assert!(
+                req.working_directory.is_some(),
+                "checkpoint path must be active"
+            );
+        }
+        self.started.notify_one();
+        self.release.notified().await;
+        let _ = events
+            .send(ChatTurnEvent::DeltaText {
+                delta: "late".into(),
+            })
+            .await;
+        Ok(ChatProviderTurnOutput {
+            final_text: Some("late".into()),
+            new_handle: Some(json!({"thread":"late"})),
+            model: None,
+            interrupted: false,
+        })
+    }
+
+    async fn steer_turn(
+        &self,
+        _: &ChatSessionId,
+        _: &ChatTurnId,
+        _: &str,
+    ) -> Result<(), ChatProviderError> {
+        Err(ChatProviderError::UnsupportedCapability("steer"))
+    }
+
+    async fn interrupt_turn(
+        &self,
+        _: &ChatSessionId,
+        _: &ChatTurnId,
+        reason: &str,
+    ) -> Result<(), ChatProviderError> {
+        assert_eq!(reason, "Stop on peer");
+        self.interrupted.notify_one();
+        Ok(())
+    }
+}
+
+async fn start_paused_turn(
+    db: &Store,
+    engine: ChatRuntimeEngine,
+) -> Result<(ChatRuntimeEngine, Arc<PausedProvider>)> {
+    let config = Arc::new(ServerConfig::from_map(&Default::default())?);
+    let owner = OwnerService::new(db.backend.clone(), config.clone());
+    let provider = Arc::new(PausedProvider::default());
+    let engine = engine.with_provider(provider.clone());
+    engine
+        .recover_stale_turns(
+            &owner,
+            &AuthService::in_memory(config),
+            &WorkspaceAiService::unconfigured(),
+        )
+        .await?;
+    tokio::time::timeout(Duration::from_secs(5), provider.started.notified()).await?;
+    Ok((engine, provider))
+}
+
+async fn peer_stop_waits_for_provider_exit(db: Store) -> Result<()> {
+    let org = &org();
+    let id = &db.create_chat_session(&chat("chat_peer_stop")).await?.id;
+    let first = queued(id, "live");
+    let next = queued(id, "next");
+    db.enqueue_chat_turn(&first).await?;
+    db.enqueue_chat_turn(&next).await?;
+    let peer: Arc<dyn OwnerBackend> = match &db.fixtures {
+        Fixtures::Memory(memory) => memory.clone(),
+        Fixtures::Postgres(repos) => Arc::new(PostgresOwnerBackend::new(repos.clone())),
+    };
+    let other_owner = OwnerService::new(
+        peer.clone(),
+        Arc::new(ServerConfig::from_map(&Default::default())?),
     );
+    let ai = WorkspaceAiService::unconfigured();
+    let engine = ChatRuntimeEngine::from_env_map(&Default::default())
+        .with_heartbeat_interval(Duration::from_millis(25));
+    let (engine, provider) = start_paused_turn(&db, engine).await?;
+    let other = ChatRuntimeEngine::from_env_map(&Default::default());
+    let response = other
+        .interrupt_turn(
+            &other_owner,
+            &ai,
+            Some(org.as_str()),
+            id,
+            &first.turn_id,
+            InterruptChatTurnRequest {
+                reason: Some("Stop on peer".into()),
+            },
+        )
+        .await?;
+    assert!(response.interrupt_requested);
+    assert_eq!(response.turn.status, ChatTurnStatus::Running);
+    let pending = peer.get_chat_turn(org, id, &first.turn_id).await?.unwrap();
+    assert!(pending.interrupt_requested_at.is_some());
+    let repeated = peer
+        .request_chat_turn_interrupt(org, id, &first.turn_id, "duplicate")
+        .await?;
+    assert_eq!(
+        repeated.interrupt_requested_at,
+        pending.interrupt_requested_at
+    );
+    assert_eq!(repeated.interrupt_reason.as_deref(), Some("Stop on peer"));
+    assert!(
+        peer.claim_next_queued_chat_turn(org, id)
+            .await?
+            .claimed
+            .is_none()
+    );
+    tokio::time::timeout(Duration::from_secs(5), provider.interrupted.notified()).await?;
+    assert!(
+        peer.claim_next_queued_chat_turn(org, id)
+            .await?
+            .claimed
+            .is_none()
+    );
+    assert!(db.list_chat_events_since(org, id, 0).await?.is_empty());
+    engine.shutdown();
+    provider.release.notify_one();
+    wait_for_worker_exit(&engine, id).await?;
+    let stopped = peer.get_chat_turn(org, id, &first.turn_id).await?.unwrap();
+    assert_eq!(stopped.status, ChatTurnStatus::Interrupted);
+    assert_eq!(stopped.error_summary.as_deref(), Some("Stop on peer"));
+    assert_eq!(
+        db.list_chat_events_since(org, id, 0)
+            .await?
+            .last()
+            .unwrap()
+            .event_type,
+        "turn_interrupted"
+    );
+    assert!(db.get_chat_runtime_handle(org, id).await?.is_none());
+    let claimed = peer
+        .claim_next_queued_chat_turn(org, id)
+        .await?
+        .claimed
+        .unwrap();
+    assert_eq!(claimed.id, next.turn_id);
+
+    // Stop can also commit between the last renewal and a successful result.
+    db.request_chat_turn_interrupt(org, id, &claimed.id, "last moment")
+        .await?;
+    let success = CompleteChatTurnInput {
+        agent_message: Some(message(
+            id,
+            "msg_late",
+            ChatMessageRole::Agent,
+            "late reply",
+        )),
+        checkpoint_ref: Some("late checkpoint".into()),
+        ..completion(&next)
+    };
+    let (_, stopped, reply, event) = peer
+        .complete_chat_turn_checked(&success, false, Some(claimed.claim_generation))
+        .await?;
+    assert_eq!(stopped.status, ChatTurnStatus::Interrupted);
+    assert!(reply.is_none() && stopped.checkpoint_ref.is_none());
+    assert_eq!(event.payload_json["reason"], "last moment");
+    Ok(())
+}
+
+async fn wait_for_worker_exit(engine: &ChatRuntimeEngine, id: &ChatSessionId) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while engine.try_acquire_legacy_session_slot(&org(), id).is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_unavailable_lease_session_leaves_completion_for_recovery() -> Result<()> {
+    run_postgres(async |db| {
+        let Fixtures::Postgres(repos) = &db.fixtures else {
+            unreachable!()
+        };
+        let id = &db.create_chat_session(&chat("chat_outage")).await?.id;
+        let input = queued(id, "outage");
+        db.enqueue_chat_turn(&input).await?;
+        let (engine, provider) =
+            start_paused_turn(&db, ChatRuntimeEngine::from_env_map(&Default::default())).await?;
+        let claim = db.get_chat_turn(&org(), id, &input.turn_id).await?.unwrap();
+
+        // Disconnect this fixture's lease session and keep its key unavailable
+        // across the worker's completion retries by holding a recovery probe.
+        let mut probe = repos.pool().begin().await?;
+        let (key, disconnected): (i64, bool) = sqlx::query_as(
+            "SELECT lease_owner, pg_terminate_backend(pid, 5000)
+             FROM agent_chat_turns JOIN pg_locks
+               ON ((classid::bigint << 32) | objid::bigint) = lease_owner
+             WHERE locktype = 'advisory' AND objsubid = 1 AND pg_locks.mode = 'ExclusiveLock' AND granted
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+        )
+        .fetch_one(&mut *probe)
+        .await?;
+        assert!(disconnected);
+        sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+            .bind(key)
+            .execute(&mut *probe)
+            .await?;
+        assert!(matches!(
+            db.renew_chat_turn_lease(&claim).await,
+            Err(OwnerError::ServiceUnavailable(_))
+        ));
+        engine.shutdown();
+        provider.release.notify_one();
+        wait_for_worker_exit(&engine, id).await?;
+        probe.rollback().await?;
+        let turn = db.get_chat_turn(&org(), id, &input.turn_id).await?.unwrap();
+        assert_eq!(turn.status, ChatTurnStatus::Running);
+        assert!(turn.agent_message_id.is_none() && turn.error_summary.is_none());
+        let peer = PostgresOwnerBackend::new(repos.clone());
+        let (_, recovered, _, event) = peer
+            .complete_chat_turn_checked(
+                &CompleteChatTurnInput {
+                    status: ChatTurnStatus::Interrupted,
+                    ..completion(&input)
+                },
+                true,
+                None,
+            )
+            .await?;
+        assert_eq!(recovered.status, ChatTurnStatus::Interrupted);
+        assert_eq!(event.event_type, "turn_interrupted");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn postgres_transient_completion_errors_never_replace_reply_with_failure() -> Result<()> {
+    run_postgres(async |db| {
+        let Fixtures::Postgres(repos) = &db.fixtures else {
+            unreachable!()
+        };
+        // Sequence increments survive transaction rollback. A stripped Failed
+        // fallback would bypass the trigger and incorrectly close the turn.
+        sqlx::raw_sql(
+            r#"
+            CREATE SEQUENCE completion_attempts;
+            CREATE FUNCTION reject_completion() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval('completion_attempts');
+                RAISE EXCEPTION 'temporary conflict' USING ERRCODE = '40001';
+            END $$;
+            CREATE TRIGGER reject_completion BEFORE UPDATE OF status ON agent_chat_turns
+                FOR EACH ROW WHEN (NEW.status = 'completed')
+                EXECUTE FUNCTION reject_completion();
+        "#,
+        )
+        .execute(repos.pool())
+        .await?;
+        let id = &db.create_chat_session(&chat("chat_retry")).await?.id;
+        let input = queued(id, "retry");
+        db.enqueue_chat_turn(&input).await?;
+        let (engine, provider) =
+            start_paused_turn(&db, ChatRuntimeEngine::from_env_map(&Default::default())).await?;
+        engine.shutdown();
+        provider.release.notify_one();
+        wait_for_worker_exit(&engine, id).await?;
+        let attempts: i64 = sqlx::query_scalar("SELECT last_value FROM completion_attempts")
+            .fetch_one(repos.pool())
+            .await?;
+        assert_eq!(attempts, 4);
+        let turn = db.get_chat_turn(&org(), id, &input.turn_id).await?.unwrap();
+        assert_eq!(turn.status, ChatTurnStatus::Running);
+        assert!(turn.agent_message_id.is_none() && turn.error_summary.is_none());
+        assert!(db.get_chat_runtime_handle(&org(), id).await?.is_none());
+        assert_eq!(
+            db.list_chat_messages_for_session(&org(), id).await?.len(),
+            1
+        );
+        Ok(())
+    })
+    .await
+}
+
+async fn stale_provider_cannot_mutate_session(db: Store) -> Result<()> {
+    let org = &org();
+    let policy = create_product(&db, "app").await?;
+    let id = &db
+        .create_chat_session(&NewChatSessionInput {
+            scope_kind: ChatScopeKind::Product,
+            product_id: Some(policy.product_id),
+            repository: Some("example/app".into()),
+            ..chat("chat_stale")
+        })
+        .await?
+        .id;
+    let root = tempfile::tempdir()?;
+    let wt = root.path().join("checkout");
+    std::fs::create_dir(&wt)?;
+    for args in [
+        vec!["init", "-q"],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&wt)
+                .args(args)
+                .status()?
+                .success()
+        );
+    }
+    db.set_chat_session_worktree_path(org, id, wt.to_str().unwrap())
+        .await?;
+    let input = queued(id, "stale");
+    db.enqueue_chat_turn(&input).await?;
+    let engine =
+        ChatRuntimeEngine::from_env_map(&Default::default()).with_worktree_manager(Arc::new(
+            GitChatWorktreeManager::new(ChatWorktreeConfig::new(root.path().into())),
+        ));
+    let (engine, provider) = start_paused_turn(&db, engine).await?;
+    // A different worker wins between the dispatch check and the next heartbeat.
+    let (_, _, _, terminal) = db
+        .complete_chat_turn(&CompleteChatTurnInput {
+            status: ChatTurnStatus::Interrupted,
+            ..completion(&input)
+        })
+        .await?;
+    let winner = AgentChatRuntimeHandleRecord {
+        org_id: org.clone(),
+        session_id: id.clone(),
+        runtime_kind: RuntimeKind::Codex,
+        handle_json: json!({"thread":"winner"}),
+        updated_at: timestamp(),
+    };
+    db.upsert_chat_runtime_handle(&winner).await?;
+    provider.release.notify_one();
+    wait_for_worker_exit(&engine, id).await?;
+    assert_eq!(db.get_chat_runtime_handle(org, id).await?, Some(winner));
+    assert_eq!(db.list_chat_events_since(org, id, 0).await?, [terminal]);
+    let refs = std::process::Command::new("git")
+        .current_dir(&wt)
+        .args(["for-each-ref", "refs/dispatch/checkpoints"])
+        .output()?;
+    assert!(refs.status.success() && refs.stdout.is_empty());
     Ok(())
 }
 
@@ -1525,12 +1915,22 @@ async fn chat_replay_and_read_watermarks(db: Store) -> Result<()> {
         Err(OwnerError::NotFound(_))
     ));
     next.turn_id = Some(turn.turn_id);
-    assert_eq!(db.append_chat_event(&next).await?.seq, high + 1);
+    for kind in ["delta_text", "approval_requested", "checkpoint_created"] {
+        next.event_type = kind.into();
+        assert!(matches!(
+            db.append_chat_event(&next).await,
+            Err(OwnerError::Conflict("chat turn is already finalized"))
+        ));
+    }
+    assert!(db.list_chat_events_since(org, id, high).await?.is_empty());
+    next.turn_id = None;
+    next.event_type = "question_requested".into();
+    let session_event = db.append_chat_event(&next).await?;
+    assert_eq!(session_event.seq, high + 1);
     assert_eq!(
         db.list_chat_events_since_filtered(org, id, high, true)
             .await?,
-        (vec![], high + 1),
-        "the cursor must advance past hidden trailing deltas"
+        (vec![session_event], high + 1)
     );
     let unread = db.get_chat_session(org, id).await?.unwrap();
     assert_eq!(

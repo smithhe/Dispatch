@@ -33,8 +33,9 @@ use super::backend::{
     AgentHarnessAuthRecord, AgentMetadata, AppendChatEventInput, AppendChatMessageInput,
     AppendCommsEventInput, AppendCommsMessageInput, AppendCommsMessageResult,
     COMMS_ERR_ESCALATION_CARD_MISMATCH, COMMS_ERR_ROOM_CLOSED, COMMS_ERR_ROOM_NOT_ACTIVE,
-    ChatSessionMutation, ClaimNextChatTurnResult, ClaimNextCommsTurnResult, CloseCommsRoomResult,
-    CommsEventRecord, CommsMessageRecord, CommsParticipantRecord, CommsRoomRecord, CommsTurnRecord,
+    ChatHandleUpdate, ChatLeaseRenewal, ChatSessionMutation, ChatTurnEffects,
+    ClaimNextChatTurnResult, ClaimNextCommsTurnResult, CloseCommsRoomResult, CommsEventRecord,
+    CommsMessageRecord, CommsParticipantRecord, CommsRoomRecord, CommsTurnRecord,
     CompleteChatTurnInput, CompleteChatTurnResult, CompleteCommsTurnInput, ConsumeHostPairingInput,
     CreateAgentQuestionRecord, DecisionCardRecord, DecisionCardResolutionPlan,
     EnqueueChatTurnInput, EnqueueCommsTurnInput, EscalateCommsRoomInput, EscalateCommsRoomResult,
@@ -101,6 +102,9 @@ pub struct InMemoryOwnerBackend {
     inner: RwLock<MemoryOwnerState>,
     #[cfg(test)]
     failure: std::sync::Mutex<Option<(&'static str, usize)>>,
+    #[cfg(test)]
+    pub(crate) unavailable_chat_commits:
+        std::sync::Mutex<Option<(usize, Vec<CompleteChatTurnInput>)>>,
     #[cfg(test)]
     claim_shutdown: std::sync::Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
 }
@@ -2600,6 +2604,8 @@ impl OwnerBackend for InMemoryOwnerBackend {
             session_id: input.session_id.clone(),
             turn_seq,
             claim_generation: 0,
+            interrupt_requested_at: None,
+            interrupt_reason: None,
             mode: input.mode,
             status: input.initial_status,
             owner_message_id: Some(input.owner_message_id.clone()),
@@ -2808,10 +2814,16 @@ impl OwnerBackend for InMemoryOwnerBackend {
                 interrupted.push(t.clone());
             }
             interrupted.sort_by_key(|t| t.turn_seq);
+            let interrupted = interrupted
+                .into_iter()
+                .map(|turn| {
+                    let event = insert_chat_event(&mut guard, &terminal_chat_event(&turn, None));
+                    (turn, event)
+                })
+                .collect();
             return Ok(ClaimNextChatTurnResult {
                 claimed: None,
                 interrupted,
-                interrupted_reason: Some(reason.to_string()),
             });
         }
 
@@ -2837,11 +2849,36 @@ impl OwnerBackend for InMemoryOwnerBackend {
         Ok(ClaimNextChatTurnResult {
             claimed: Some(next.clone()),
             interrupted: Vec::new(),
-            interrupted_reason: None,
         })
     }
 
-    async fn renew_chat_turn_lease(&self, claim: &AgentChatTurnRecord) -> Result<bool, OwnerError> {
+    async fn request_chat_turn_interrupt(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        turn_id: &ChatTurnId,
+        reason: &str,
+    ) -> Result<AgentChatTurnRecord, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let turn = guard
+            .chat_turns
+            .get_mut(&(org_id.clone(), session_id.clone()))
+            .and_then(|turns| turns.iter_mut().find(|t| &t.id == turn_id))
+            .ok_or(OwnerError::NotFound("chat turn not found"))?;
+        if turn.status != ChatTurnStatus::Running {
+            return Err(OwnerError::Conflict("chat turn is not running"));
+        }
+        if turn.interrupt_requested_at.is_none() {
+            turn.interrupt_requested_at = Some(Utc::now());
+            turn.interrupt_reason = Some(reason.to_string());
+        }
+        Ok(turn.clone())
+    }
+
+    async fn renew_chat_turn_lease(
+        &self,
+        claim: &AgentChatTurnRecord,
+    ) -> Result<ChatLeaseRenewal, OwnerError> {
         #[cfg(test)]
         self.check_failure("renew_chat_turn_lease")?;
         let mut guard = self.inner.write().await;
@@ -2856,10 +2893,17 @@ impl OwnerBackend for InMemoryOwnerBackend {
                     && t.leased_until.is_some_and(|until| until > now)
             })
         else {
-            return Ok(false);
+            return Ok(ChatLeaseRenewal::Lost);
         };
         turn.leased_until = Some(now + super::backend::CHAT_LEASE);
-        Ok(true)
+        Ok(match turn.interrupt_requested_at {
+            Some(_) => ChatLeaseRenewal::InterruptRequested(
+                turn.interrupt_reason
+                    .clone()
+                    .unwrap_or_else(|| "Interrupted by owner".into()),
+            ),
+            None => ChatLeaseRenewal::Renewed,
+        })
     }
 
     async fn requeue_claimed_chat_turn(
@@ -2874,6 +2918,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .filter(|t| {
                 t.status == ChatTurnStatus::Running
                     && t.claim_generation == claim.claim_generation
+                    && t.interrupt_requested_at.is_none()
                     && t.leased_until.is_some()
             })
         else {
@@ -2885,14 +2930,22 @@ impl OwnerBackend for InMemoryOwnerBackend {
         Ok(true)
     }
 
-    async fn complete_chat_turn_checked(
+    async fn complete_chat_turn_with_effects(
         &self,
         input: &CompleteChatTurnInput,
         only_if_orphaned: bool,
         claim_generation: Option<i64>,
-    ) -> Result<CompleteChatTurnResult, OwnerError> {
+        effects: &ChatTurnEffects,
+    ) -> Result<(CompleteChatTurnResult, Vec<AgentChatEventRecord>), OwnerError> {
         #[cfg(test)]
         self.check_failure("complete_chat_turn_checked")?;
+        #[cfg(test)]
+        if let Some((failures, attempts)) = self.unavailable_chat_commits.lock().unwrap().as_mut() {
+            attempts.push(input.clone());
+            if attempts.len() <= *failures {
+                return Err(OwnerError::ServiceUnavailable("temporary outage"));
+            }
+        }
         if !input.status.is_terminal() {
             return Err(OwnerError::BadRequest(
                 "chat turn completion status must be terminal",
@@ -2916,7 +2969,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             && (current.status != ChatTurnStatus::Running
                 || current.leased_until.is_some_and(|until| until > Utc::now()))
         {
-            return Err(OwnerError::Conflict("chat turn is not orphaned"));
+            return Err(OwnerError::Conflict(super::backend::CHAT_TURN_NOT_ORPHANED));
         }
         if current.status.is_terminal() {
             return Err(OwnerError::Conflict(super::backend::CHAT_TURN_FINALIZED));
@@ -2930,6 +2983,15 @@ impl OwnerBackend for InMemoryOwnerBackend {
         {
             return Err(OwnerError::Conflict(super::backend::CHAT_CLAIM_LOST));
         }
+        let interrupted = current.interrupt_requested_at.map(|_| {
+            input.interrupted(
+                current
+                    .interrupt_reason
+                    .clone()
+                    .unwrap_or_else(|| "Interrupted by owner".into()),
+            )
+        });
+        let input = interrupted.as_ref().unwrap_or(input);
         let mut inserted_msg: Option<AgentChatMessageRecord> = None;
         let mut preview_content: Option<String> = None;
 
@@ -3002,6 +3064,23 @@ impl OwnerBackend for InMemoryOwnerBackend {
         turn.completed_at = Some(now);
         let updated_turn = turn.clone();
 
+        let mut preceding = Vec::new();
+        if interrupted.is_none() {
+            match &effects.runtime_handle {
+                ChatHandleUpdate::Unchanged => {}
+                ChatHandleUpdate::Upsert(handle) => {
+                    guard
+                        .chat_runtime_handles
+                        .insert(key.clone(), handle.clone());
+                }
+                ChatHandleUpdate::Delete => {
+                    guard.chat_runtime_handles.remove(&key);
+                }
+            }
+            for event in effects.events_for(&updated_turn) {
+                preceding.push(insert_chat_event(&mut guard, &event));
+            }
+        }
         let event = insert_chat_event(
             &mut guard,
             &terminal_chat_event(&updated_turn, inserted_msg.as_ref()),
@@ -3025,7 +3104,10 @@ impl OwnerBackend for InMemoryOwnerBackend {
         updated_session.pending_question_count =
             count_pending_chat_questions(&guard, &input.org_id, &input.session_id);
 
-        Ok((updated_session, updated_turn, inserted_msg, event))
+        Ok((
+            (updated_session, updated_turn, inserted_msg, event),
+            preceding,
+        ))
     }
 
     async fn cancel_queued_chat_turn(
@@ -3034,7 +3116,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
         session_id: &ChatSessionId,
         turn_id: &ChatTurnId,
         reason: &str,
-    ) -> Result<Option<AgentChatTurnRecord>, OwnerError> {
+    ) -> Result<Option<(AgentChatTurnRecord, AgentChatEventRecord)>, OwnerError> {
         let mut guard = self.inner.write().await;
         let key = (org_id.clone(), session_id.clone());
         let Some(turns) = guard.chat_turns.get_mut(&key) else {
@@ -3050,7 +3132,9 @@ impl OwnerBackend for InMemoryOwnerBackend {
         turn.status = ChatTurnStatus::Interrupted;
         turn.error_summary = Some(reason.trim().to_string()).filter(|s| !s.is_empty());
         turn.completed_at = Some(now);
-        Ok(Some(turn.clone()))
+        let turn = turn.clone();
+        let event = insert_chat_event(&mut guard, &terminal_chat_event(&turn, None));
+        Ok(Some((turn, event)))
     }
 
     async fn append_chat_event(
@@ -3074,12 +3158,13 @@ impl OwnerBackend for InMemoryOwnerBackend {
             return Err(OwnerError::NotFound("chat session not found"));
         }
         if let Some(ref turn_id) = input.turn_id {
-            let exists = guard
+            let turn = guard
                 .chat_turns
                 .get(&key)
-                .is_some_and(|turns| turns.iter().any(|t| &t.id == turn_id));
-            if !exists {
-                return Err(OwnerError::NotFound("chat turn not found"));
+                .and_then(|turns| turns.iter().find(|t| &t.id == turn_id))
+                .ok_or(OwnerError::NotFound("chat turn not found"))?;
+            if turn.status.is_terminal() {
+                return Err(OwnerError::Conflict(super::backend::CHAT_TURN_FINALIZED));
             }
         }
         Ok(insert_chat_event(&mut guard, input))

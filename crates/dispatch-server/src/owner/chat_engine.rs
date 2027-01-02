@@ -35,9 +35,9 @@ use super::ai::{WorkspaceAiHarnessError, WorkspaceAiService};
 use super::backend::{
     AgentChatEventRecord, AgentChatMessageRecord, AgentChatRuntimeHandleRecord,
     AgentChatSessionRecord, AgentChatTurnRecord, AppendChatEventInput, AppendChatMessageInput,
-    ClaimNextChatTurnResult, CompleteChatTurnInput, DECISION_CARD_ALREADY_RESOLVED_ERR,
-    DecisionCardRecord, EnqueueChatTurnInput, OwnerBackend, ResolveDecisionCardInput,
-    maintain_turn_lease,
+    ChatHandleUpdate, ChatLeaseRenewal, ChatTurnEffects, ClaimNextChatTurnResult,
+    CompleteChatTurnInput, DECISION_CARD_ALREADY_RESOLVED_ERR, DecisionCardRecord,
+    EnqueueChatTurnInput, OwnerBackend, ResolveDecisionCardInput, maintain_turn_lease,
 };
 use super::service::OwnerService;
 use super::types::{
@@ -88,6 +88,21 @@ struct ActiveTurnControl {
     provider: Option<Arc<dyn HarnessProvider>>,
     interrupt_requested: Arc<AtomicBool>,
     interrupt_reason: Arc<StdMutex<Option<ChatInterrupt>>>,
+}
+
+impl ActiveTurnControl {
+    fn request_interrupt(&self, reason: &str) -> bool {
+        let mut current = self
+            .interrupt_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if current.is_some() {
+            return false;
+        }
+        *current = Some(ChatInterrupt::Owner(reason.to_string()));
+        self.interrupt_requested.store(true, Ordering::SeqCst);
+        true
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -381,6 +396,7 @@ pub struct ChatRuntimeEngine {
     shutdown_notify: Arc<Notify>,
     claims: tokio::sync::watch::Sender<()>,
     lease_duration: Duration,
+    heartbeat_interval: Duration,
     #[cfg(test)]
     test_fail_post_acquire_get_agent_remaining: Arc<StdMutex<usize>>,
     #[cfg(test)]
@@ -448,6 +464,7 @@ impl ChatRuntimeEngine {
             lease_duration: super::backend::CHAT_LEASE
                 .to_std()
                 .expect("positive chat lease"),
+            heartbeat_interval: Duration::from_secs(5),
             #[cfg(test)]
             test_fail_post_acquire_get_agent_remaining: Arc::new(StdMutex::new(0)),
             #[cfg(test)]
@@ -513,6 +530,12 @@ impl ChatRuntimeEngine {
     /// Replaces the [`ChatWorktreeManager`].
     pub fn with_worktree_manager(mut self, worktrees: Arc<dyn ChatWorktreeManager>) -> Self {
         self.worktrees = worktrees;
+        self
+    }
+
+    /// Limit how long a running provider waits to notice a Stop on another replica.
+    pub fn with_heartbeat_interval(mut self, interval: Duration) -> Self {
+        self.heartbeat_interval = interval.max(Duration::from_millis(10));
         self
     }
 
@@ -944,13 +967,12 @@ impl ChatRuntimeEngine {
                         continue;
                     }
                     match self
-                        .finalize_running_interrupt(
+                        .finalize_orphan(
                             owner,
                             &turn.org_id,
                             &turn.session_id,
                             &turn.id,
                             "Interrupted by server restart",
-                            true,
                         )
                         .await
                     {
@@ -1021,13 +1043,12 @@ impl ChatRuntimeEngine {
     async fn finalize_lost_claim(&self, owner: &OwnerService, turn: &AgentChatTurnRecord) {
         // A peer may already have completed the turn or reclaimed a newer generation.
         if let Err(err) = self
-            .finalize_running_interrupt(
+            .finalize_orphan(
                 owner,
                 &turn.org_id,
                 &turn.session_id,
                 &turn.id,
                 CHAT_LEASE_LOST,
-                true,
             )
             .await
             && !matches!(err, OwnerError::Conflict(_))
@@ -1036,14 +1057,36 @@ impl ChatRuntimeEngine {
         }
     }
 
-    async fn finalize_running_interrupt(
+    async fn stop_unowned_turn(
         &self,
         owner: &OwnerService,
         org_id: &OrgId,
         session_id: &ChatSessionId,
         turn_id: &ChatTurnId,
         reason: &str,
-        only_if_orphaned: bool,
+    ) -> Result<AgentChatTurnRecord, OwnerError> {
+        match self
+            .finalize_orphan(owner, org_id, session_id, turn_id, reason)
+            .await
+        {
+            Err(OwnerError::Conflict(super::backend::CHAT_TURN_NOT_ORPHANED)) => {
+                // A live peer must retain the running slot until its provider has stopped.
+                owner
+                    .backend()
+                    .request_chat_turn_interrupt(org_id, session_id, turn_id, reason)
+                    .await
+            }
+            result => result,
+        }
+    }
+
+    async fn finalize_orphan(
+        &self,
+        owner: &OwnerService,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        turn_id: &ChatTurnId,
+        reason: &str,
     ) -> Result<AgentChatTurnRecord, OwnerError> {
         let backend = owner.backend();
         let (updated_session, updated_turn, _, event) = backend
@@ -1058,7 +1101,7 @@ impl ChatRuntimeEngine {
                     error_summary: Some(reason.to_string()),
                     mark_needs_attention: false,
                 },
-                only_if_orphaned,
+                true,
                 None,
             )
             .await?;
@@ -1479,27 +1522,12 @@ impl ChatRuntimeEngine {
             .collect();
 
         if turn.status == ChatTurnStatus::Queued
-            && let Some(cancelled) = owner
+            && let Some((cancelled, persisted)) = owner
                 .backend()
                 .cancel_queued_chat_turn(&org_id, session_id, turn_id, &safe_reason)
                 .await?
         {
             self.notify_waiting_session(&org_id, session_id);
-            let ev = ChatTurnEvent::TurnInterrupted {
-                partial_text: None,
-                reason: safe_reason,
-            };
-            let persisted = owner
-                .backend()
-                .append_chat_event(&AppendChatEventInput {
-                    org_id: org_id.clone(),
-                    session_id: session_id.clone(),
-                    turn_id: Some(turn_id.clone()),
-                    event_type: ev.kind().as_str().to_string(),
-                    payload_json: ev.to_payload_json(),
-                    mark_needs_attention: false,
-                })
-                .await?;
             let item = format_chat_event(persisted);
             self.publish_session_event(&item);
             if let Some(session_rec) = owner
@@ -1546,19 +1574,11 @@ impl ChatRuntimeEngine {
         };
         match lookup {
             InterruptLookup::Active(active) => {
-                {
-                    let mut reason = active
-                        .interrupt_reason
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if !matches!(*reason, Some(ChatInterrupt::LeaseLost)) {
-                        *reason = Some(ChatInterrupt::Owner(safe_reason.clone()));
-                    }
+                if active.request_interrupt(&safe_reason) {
+                    self.notify_waiting_session(&org_id, session_id);
+                    self.interrupt_provider(&org_id, session_id, &active, &safe_reason)
+                        .await;
                 }
-                active.interrupt_requested.store(true, Ordering::SeqCst);
-                self.notify_waiting_session(&org_id, session_id);
-                self.interrupt_provider(&org_id, session_id, &active, &safe_reason)
-                    .await;
             }
             InterruptLookup::DrainingHandoff => {
                 // A live draining worker owns this session (e.g., transitioning between claim
@@ -1582,20 +1602,11 @@ impl ChatRuntimeEngine {
                 });
             }
             InterruptLookup::Orphaned => {
-                // An explicit owner Stop also applies to a peer's live turn. Its next
-                // heartbeat will observe the terminal row and interrupt the provider.
-                let finalized = self
-                    .finalize_running_interrupt(
-                        owner,
-                        &org_id,
-                        session_id,
-                        turn_id,
-                        &safe_reason,
-                        false,
-                    )
+                let updated = self
+                    .stop_unowned_turn(owner, &org_id, session_id, turn_id, &safe_reason)
                     .await?;
                 return Ok(InterruptChatTurnResponse {
-                    turn: format_chat_turn(finalized),
+                    turn: format_chat_turn(updated),
                     interrupt_requested: true,
                 });
             }
@@ -2263,7 +2274,8 @@ impl ChatRuntimeEngine {
             .append_chat_event(&AppendChatEventInput {
                 org_id: org_id.clone(),
                 session_id: session_id.clone(),
-                turn_id: Some(turn_id.clone()),
+                // The session audit payload identifies the checkpoint's completed turn.
+                turn_id: None,
                 event_type: "checkpoint_rolled_back".to_string(),
                 payload_json: json!({
                     "event_type": "checkpoint_rolled_back",
@@ -2766,7 +2778,8 @@ impl ChatRuntimeEngine {
             .append_chat_event(&AppendChatEventInput {
                 org_id: org_id.clone(),
                 session_id: session_id.clone(),
-                turn_id,
+                // Inbox cards may be resolved after their originating turn has closed.
+                turn_id: if is_live_pause { turn_id } else { None },
                 event_type: event.kind().as_str().to_string(),
                 payload_json: event.to_payload_json(),
                 mark_needs_attention: false,
@@ -2926,13 +2939,12 @@ impl ChatRuntimeEngine {
                 // The backend checks the deadline in the same clock domain as
                 // renewal. A skewed worker clock must not defer recovery forever.
                 match self
-                    .finalize_running_interrupt(
+                    .finalize_orphan(
                         &owner,
                         &org_id,
                         &session_id,
                         &remote.id,
                         "Interrupted after chat worker lease expired",
-                        true,
                     )
                     .await
                 {
@@ -2989,13 +3001,12 @@ impl ChatRuntimeEngine {
                             && turn_rec.status == ChatTurnStatus::Running
                         {
                             let _ = self
-                                .finalize_running_interrupt(
+                                .stop_unowned_turn(
                                     &owner,
                                     &org_id,
                                     &session_id,
                                     &orphaned_turn_id,
                                     &reason,
-                                    false,
                                 )
                                 .await;
                         }
@@ -3348,56 +3359,22 @@ impl ChatRuntimeEngine {
                     && turn_rec.status == ChatTurnStatus::Running
                 {
                     let _ = self
-                        .finalize_running_interrupt(
-                            &owner,
-                            &org_id,
-                            &session_id,
-                            &orphaned_turn_id,
-                            &reason,
-                            false,
-                        )
+                        .stop_unowned_turn(&owner, &org_id, &session_id, &orphaned_turn_id, &reason)
                         .await;
                 }
             }
 
-            if !claim_result.interrupted.is_empty() {
-                let fallback_reason = claim_result.interrupted_reason.as_deref().unwrap_or(
-                    "Queued turn interrupted because session, product, or agent is unavailable",
-                );
-                for cancelled_turn in claim_result.interrupted {
-                    let reason = cancelled_turn
-                        .error_summary
-                        .as_deref()
-                        .unwrap_or(fallback_reason)
-                        .to_string();
-                    let ev = ChatTurnEvent::TurnInterrupted {
-                        partial_text: None,
-                        reason,
-                    };
-                    if let Ok(persisted) = owner
-                        .backend()
-                        .append_chat_event(&AppendChatEventInput {
-                            org_id: org_id.clone(),
-                            session_id: session_id.clone(),
-                            turn_id: Some(cancelled_turn.id.clone()),
-                            event_type: ev.kind().as_str().to_string(),
-                            payload_json: ev.to_payload_json(),
-                            mark_needs_attention: false,
-                        })
-                        .await
-                    {
-                        self.publish_session_event(&format_chat_event(persisted));
-                    }
-                    if let Ok(Some(session_rec)) =
-                        owner.backend().get_chat_session(&org_id, &session_id).await
-                    {
-                        self.publish_org_event(org_event_from_session(
-                            &session_rec,
-                            "turn_interrupted",
-                            Some(cancelled_turn.id),
-                            Some(ChatTurnStatus::Interrupted),
-                        ));
-                    }
+            for (cancelled_turn, persisted) in claim_result.interrupted {
+                self.publish_session_event(&format_chat_event(persisted));
+                if let Ok(Some(session_rec)) =
+                    owner.backend().get_chat_session(&org_id, &session_id).await
+                {
+                    self.publish_org_event(org_event_from_session(
+                        &session_rec,
+                        "turn_interrupted",
+                        Some(cancelled_turn.id),
+                        Some(ChatTurnStatus::Interrupted),
+                    ));
                 }
             }
 
@@ -3485,10 +3462,7 @@ impl ChatRuntimeEngine {
             }
 
             // Keep the claim alive through host reassignment, provider work and approval waits.
-            let heartbeat =
-                maintain_turn_lease(turn.id.as_str(), claimed_at, self.lease_duration, || {
-                    owner.backend().renew_chat_turn_lease(&turn)
-                });
+            let heartbeat = self.maintain_chat_lease(owner.backend().as_ref(), &turn, claimed_at);
             let execute = self.execute_single_turn(
                 &owner,
                 &auth,
@@ -3526,6 +3500,55 @@ impl ChatRuntimeEngine {
         }
     }
 
+    async fn maintain_chat_lease(
+        &self,
+        backend: &dyn OwnerBackend,
+        turn: &AgentChatTurnRecord,
+        claimed_at: tokio::time::Instant,
+    ) {
+        let (tx, mut rx) = mpsc::channel(1);
+        let renew = maintain_turn_lease(
+            turn.id.as_str(),
+            claimed_at,
+            self.lease_duration,
+            self.heartbeat_interval,
+            || async {
+                match backend.renew_chat_turn_lease(turn).await? {
+                    ChatLeaseRenewal::Lost => return Ok(false),
+                    ChatLeaseRenewal::Renewed => {}
+                    ChatLeaseRenewal::InterruptRequested(reason) => {
+                        let key = (turn.org_id.clone(), turn.session_id.clone());
+                        let active = self
+                            .active_turns
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .turns
+                            .get(&key)
+                            .filter(|ctrl| ctrl.turn_id == turn.id)
+                            .cloned();
+                        if let Some(active) = active
+                            && active.request_interrupt(&reason)
+                        {
+                            self.notify_waiting_session(&turn.org_id, &turn.session_id);
+                            let _ = tx.try_send((active, reason));
+                        }
+                    }
+                }
+                Ok(true)
+            },
+        );
+        // Keep both execution and lease renewal polled during the interrupt RPC.
+        tokio::pin!(renew);
+        tokio::select! {
+            _ = &mut renew => {}
+            _ = async {
+                if let Some((active, reason)) = rx.recv().await {
+                    self.interrupt_provider(&turn.org_id, &turn.session_id, &active, &reason).await;
+                }
+            } => renew.await,
+        }
+    }
+
     async fn stop_before_dispatch_on_shutdown(
         &self,
         backend: &dyn OwnerBackend,
@@ -3547,7 +3570,17 @@ impl ChatRuntimeEngine {
         }
         for attempt in 0..3 {
             match backend.requeue_claimed_chat_turn(turn).await {
-                Ok(_) => break,
+                Ok(true) => break,
+                Ok(false) => {
+                    // A durable Stop prevents requeue. A stale generation cannot commit.
+                    self.emit_and_finalize_interrupted_turn(
+                        backend,
+                        turn,
+                        "Interrupted by server shutdown".into(),
+                    )
+                    .await;
+                    break;
+                }
                 Err(err) => {
                     tracing::error!(turn_id = %turn.id, error = ?err, "failed to requeue chat turn during shutdown");
                     if attempt < 2 {
@@ -3564,6 +3597,7 @@ impl ChatRuntimeEngine {
         backend: &dyn OwnerBackend,
         claim: &AgentChatTurnRecord,
         input: CompleteChatTurnInput,
+        effects: ChatTurnEffects,
     ) {
         // Pre-existing running turns have no queue claim. Never drop a worker's
         // generation on a retry or on the failure fallback.
@@ -3571,16 +3605,23 @@ impl ChatRuntimeEngine {
         let mut retries = 0;
         let result = loop {
             match backend
-                .complete_chat_turn_checked(&input, false, generation)
+                .complete_chat_turn_with_effects(&input, false, generation, &effects)
                 .await
             {
                 Ok(committed) => break committed,
                 Err(OwnerError::Conflict(
                     super::backend::CHAT_TURN_FINALIZED | super::backend::CHAT_CLAIM_LOST,
                 )) => return,
-                Err(OwnerError::ServiceUnavailable(_)) if retries < 2 => {
+                Err(
+                    err @ (OwnerError::ServiceUnavailable(_)
+                    | OwnerError::Conflict(super::backend::OWNER_ERR_TRANSIENT_DB_CONFLICT)),
+                ) => {
+                    if retries == 3 {
+                        tracing::warn!(turn_id = %input.turn_id, error = ?err, "chat completion unavailable; leaving claim for recovery");
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50 << retries)).await;
                     retries += 1;
-                    tokio::time::sleep(Duration::from_millis(50)).await;
                 }
                 Err(err) => {
                     tracing::error!(turn_id = %input.turn_id, error = ?err, "chat turn commit failed");
@@ -3596,7 +3637,7 @@ impl ChatRuntimeEngine {
                         .complete_chat_turn_checked(&fallback, false, generation)
                         .await
                     {
-                        Ok(committed) => break committed,
+                        Ok(committed) => break (committed, Vec::new()),
                         Err(err) => {
                             tracing::error!(turn_id = %fallback.turn_id, error = ?err, "chat turn fallback commit failed");
                             return;
@@ -3605,7 +3646,10 @@ impl ChatRuntimeEngine {
                 }
             }
         };
-        let (session, turn, _, event) = result;
+        let ((session, turn, _, event), preceding) = result;
+        for event in preceding {
+            self.publish_session_event(&format_chat_event(event));
+        }
         self.publish_committed_turn(session, &turn, event);
     }
 
@@ -3664,6 +3708,7 @@ impl ChatRuntimeEngine {
                 error_summary: Some(reason),
                 mark_needs_attention: false,
             },
+            ChatTurnEffects::default(),
         )
         .await;
     }
@@ -3687,6 +3732,7 @@ impl ChatRuntimeEngine {
                 error_summary: Some(error),
                 mark_needs_attention: true,
             },
+            ChatTurnEffects::default(),
         )
         .await;
     }
@@ -4191,6 +4237,68 @@ impl ChatRuntimeEngine {
             None
         };
 
+        // Database writes after execution are fenced by completion itself. Confirm
+        // immediately before external mutations and dispatch, including retries.
+        let confirm_claim = async || {
+            if turn.leased_until.is_none() {
+                return true;
+            }
+            // The outer heartbeat enforces the remaining claim deadline and signals
+            // lease loss through this same notifier, even during a stalled RPC.
+            let (_guard, wake) = self.register_session_wait(&key, agent.id());
+            let shutdown = self.shutdown_notify.notified();
+            tokio::pin!(shutdown);
+            shutdown.as_mut().enable();
+            let deadline = tokio::time::Instant::now() + self.lease_duration;
+            let mut delay = Duration::ZERO;
+            while !interrupt_flag.load(Ordering::SeqCst)
+                && !self.shutting_down.load(Ordering::SeqCst)
+            {
+                let renewed = tokio::select! {
+                    biased;
+                    _ = &mut shutdown => break,
+                    _ = wake.notified() => continue,
+                    _ = tokio::time::sleep_until(deadline) => Ok(ChatLeaseRenewal::Lost),
+                    result = async {
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        backend.renew_chat_turn_lease(&turn).await
+                    } => result,
+                };
+                match renewed {
+                    Ok(ChatLeaseRenewal::Renewed) => break,
+                    Ok(ChatLeaseRenewal::InterruptRequested(reason)) => {
+                        interrupt_reason
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get_or_insert(ChatInterrupt::Owner(reason));
+                        interrupt_flag.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    Ok(ChatLeaseRenewal::Lost) => {
+                        *interrupt_reason.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(ChatInterrupt::LeaseLost);
+                        interrupt_flag.store(true, Ordering::SeqCst);
+                        self.finalize_lost_claim(owner, &turn).await;
+                        return false;
+                    }
+                    Err(err) => {
+                        tracing::warn!(turn_id = %turn.id, error = ?err, "failed to confirm chat turn lease");
+                        delay =
+                            (delay * 2).clamp(Duration::from_millis(100), Duration::from_secs(2));
+                    }
+                }
+            }
+            !lease_lost()
+        };
+
+        let can_mutate_worktree = async || {
+            confirm_claim().await
+                && !interrupt_flag.load(Ordering::SeqCst)
+                && !self.shutting_down.load(Ordering::SeqCst)
+        };
+
         // Lazily provision isolated worktree ONLY for policy-allowed repo-bound non-read-only
         // Local Host sessions.
         if allow_worktree
@@ -4198,6 +4306,7 @@ impl ChatRuntimeEngine {
             && let Some(ref repo) = parsed_repo
             && session.worktree_path.is_none()
             && self.worktrees.is_configured()
+            && can_mutate_worktree().await
         {
             let base_ref = session.base_ref.as_deref().unwrap_or("main");
             match self
@@ -4466,6 +4575,7 @@ impl ChatRuntimeEngine {
             None
         };
 
+        let mut effects = ChatTurnEffects::default();
         let existing_handle = match read_turn!(
             backend.get_chat_runtime_handle(org_id, session_id),
             "runtime handle"
@@ -4474,7 +4584,7 @@ impl ChatRuntimeEngine {
                 let stale_pre_compaction = !latest_compaction_preserves_handle
                     && compacted_at_ts.is_some_and(|ts| h.updated_at <= ts);
                 if stale_pre_compaction {
-                    let _ = backend.delete_chat_runtime_handle(org_id, session_id).await;
+                    effects.runtime_handle = ChatHandleUpdate::Delete;
                     None
                 } else {
                     Some(h.handle_json)
@@ -4483,45 +4593,7 @@ impl ChatRuntimeEngine {
             _ => None,
         };
 
-        if turn.leased_until.is_some() && !interrupt_flag.load(Ordering::SeqCst) {
-            // The outer heartbeat enforces the remaining claim deadline and signals
-            // lease loss through this same notifier, even during a stalled RPC.
-            let (_guard, wake) = self.register_session_wait(&key, agent.id());
-            let shutdown = self.shutdown_notify.notified();
-            tokio::pin!(shutdown);
-            shutdown.as_mut().enable();
-            let deadline = tokio::time::Instant::now() + self.lease_duration;
-            let mut delay = Duration::ZERO;
-            while !interrupt_flag.load(Ordering::SeqCst)
-                && !self.shutting_down.load(Ordering::SeqCst)
-            {
-                let renewed = tokio::select! {
-                    biased;
-                    _ = &mut shutdown => break,
-                    _ = wake.notified() => continue,
-                    _ = tokio::time::sleep_until(deadline) => Ok(false),
-                    result = async {
-                        if !delay.is_zero() {
-                            tokio::time::sleep(delay).await;
-                        }
-                        backend.renew_chat_turn_lease(&turn).await
-                    } => result,
-                };
-                match renewed {
-                    Ok(true) => break,
-                    Ok(false) => {
-                        self.finalize_lost_claim(owner, &turn).await;
-                        return;
-                    }
-                    Err(err) => {
-                        tracing::warn!(turn_id = %turn.id, error = ?err, "failed to confirm chat turn lease");
-                        delay =
-                            (delay * 2).clamp(Duration::from_millis(100), Duration::from_secs(2));
-                    }
-                }
-            }
-        }
-        if lease_lost() {
+        if !confirm_claim().await {
             return;
         }
         if !interrupt_flag.load(Ordering::SeqCst)
@@ -4735,7 +4807,10 @@ impl ChatRuntimeEngine {
                     Err(ChatProviderError::HandleExpired { .. })
                         if current_handle.is_some() && attempt == 1 =>
                     {
-                        let _ = backend.delete_chat_runtime_handle(org_id, session_id).await;
+                        if !confirm_claim().await {
+                            return;
+                        }
+                        effects.runtime_handle = ChatHandleUpdate::Delete;
                         current_handle = None;
                         continue;
                     }
@@ -4743,15 +4818,14 @@ impl ChatRuntimeEngine {
                         if let Some(new_handle) = output.new_handle
                             && new_handle.is_object()
                         {
-                            let _ = backend
-                                .upsert_chat_runtime_handle(&AgentChatRuntimeHandleRecord {
+                            effects.runtime_handle =
+                                ChatHandleUpdate::Upsert(AgentChatRuntimeHandleRecord {
                                     org_id: org_id.clone(),
                                     session_id: session_id.clone(),
                                     runtime_kind,
                                     handle_json: new_handle,
                                     updated_at: Utc::now(),
-                                })
-                                .await;
+                                });
                         }
                         let buffered = partial_acc
                             .lock()
@@ -4908,19 +4982,7 @@ impl ChatRuntimeEngine {
                             let delta_ev = ChatTurnEvent::DeltaText {
                                 delta: resp.reply.clone(),
                             };
-                            if let Ok(persisted) = backend
-                                .append_chat_event(&AppendChatEventInput {
-                                    org_id: org_id.clone(),
-                                    session_id: session_id.clone(),
-                                    turn_id: Some(turn.id.clone()),
-                                    event_type: delta_ev.kind().as_str().to_string(),
-                                    payload_json: delta_ev.to_payload_json(),
-                                    mark_needs_attention: false,
-                                })
-                                .await
-                            {
-                                self.publish_session_event(&format_chat_event(persisted));
-                            }
+                            effects.events.push(delta_ev);
                             (
                                 ChatTurnStatus::Completed,
                                 ChatMessageStatus::Completed,
@@ -4986,6 +5048,7 @@ impl ChatRuntimeEngine {
                 final_turn_status,
                 ChatTurnStatus::Completed | ChatTurnStatus::Interrupted
             )
+            && can_mutate_worktree().await
         {
             match self
                 .worktrees
@@ -5007,22 +5070,7 @@ impl ChatRuntimeEngine {
                         commit_sha: Some(snapshot.commit_sha),
                         summary: snapshot.summary,
                     };
-                    if let Ok(persisted) = backend
-                        .append_chat_event(&AppendChatEventInput {
-                            org_id: org_id.clone(),
-                            session_id: session_id.clone(),
-                            turn_id: Some(turn.id.clone()),
-                            event_type: cp_ev.kind().as_str().to_string(),
-                            payload_json: cp_ev.to_payload_json(),
-                            mark_needs_attention: false,
-                        })
-                        .await
-                    {
-                        if lease_lost() {
-                            return;
-                        }
-                        self.publish_session_event(&format_chat_event(persisted));
-                    }
+                    effects.events.push(cp_ev);
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -5072,6 +5120,7 @@ impl ChatRuntimeEngine {
                         error_summary,
                         mark_needs_attention: mark_attention,
                     },
+                    effects,
                 )
                 .await
             }
@@ -6526,6 +6575,7 @@ mod tests {
                             status: ChatMessageStatus::Completed,
                         }),
                     },
+                    ChatTurnEffects::default(),
                 )
                 .await;
             assert!(matches!(
@@ -6861,6 +6911,7 @@ mod tests {
                     checkpoint_ref: None,
                     mark_needs_attention: false,
                 },
+                ChatTurnEffects::default(),
             )
             .await;
         let events = f.events().await;
@@ -6888,7 +6939,7 @@ mod tests {
         assert_eq!(f.turn(&id).await.status, ChatTurnStatus::Completed);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn live_chat_claim_survives_peer_recovery_but_owner_stop_interrupts_provider() {
         let mut f = ChatFixture::new().await;
         f.engine.lease_duration = Duration::from_millis(150);
@@ -6915,7 +6966,10 @@ mod tests {
                     .unwrap(),
                 0
             );
-            assert!(f.backend.renew_chat_turn_lease(&claim).await.unwrap());
+            assert_eq!(
+                f.backend.renew_chat_turn_lease(&claim).await.unwrap(),
+                ChatLeaseRenewal::Renewed
+            );
             let res = peer
                 .interrupt_turn(
                     &f.owner,
@@ -6930,9 +6984,32 @@ mod tests {
                 .await
                 .unwrap();
             assert!(res.interrupt_requested);
-            assert_eq!(res.turn.status, ChatTurnStatus::Interrupted);
-            assert!(!f.backend.renew_chat_turn_lease(&claim).await.unwrap());
+            assert_eq!(res.turn.status, ChatTurnStatus::Running);
+            let pending = f.turn(&id).await;
+            assert!(pending.interrupt_requested_at.is_some());
+            assert_eq!(pending.interrupt_reason.as_deref(), Some("Stop from peer"));
+            assert_eq!(
+                f.backend
+                    .request_chat_turn_interrupt(&f.org, &f.session, &id, "duplicate")
+                    .await
+                    .unwrap(),
+                pending
+            );
+            f.enqueue("next").await;
+            assert!(
+                f.backend
+                    .claim_next_queued_chat_turn(&f.org, &f.session)
+                    .await
+                    .unwrap()
+                    .claimed
+                    .is_none()
+            );
+            assert_eq!(
+                f.backend.renew_chat_turn_lease(&claim).await.unwrap(),
+                ChatLeaseRenewal::InterruptRequested("Stop from peer".into())
+            );
             peer.shutdown();
+            f.engine.shutdown();
         };
         tokio::time::timeout(Duration::from_secs(3), async {
             tokio::join!(f.drain(), stop);
@@ -6941,7 +7018,13 @@ mod tests {
         .expect("owner heartbeat must interrupt the waiting provider");
         let turn = f.turn(&id).await;
         assert_eq!(turn.error_summary.as_deref(), Some("Stop from peer"));
-        assert!(turn.agent_message_id.is_none());
+        assert_eq!(turn.status, ChatTurnStatus::Interrupted);
+        assert!(turn.agent_message_id.is_some());
+        assert_eq!(
+            f.events().await.last().unwrap().payload_json["partial_text"],
+            "partial"
+        );
+        assert_eq!(f.claim().await.id.as_str(), "turn_next");
         assert_eq!(
             f.events()
                 .await
@@ -6950,6 +7033,117 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn peer_stop_before_dispatch_and_after_orphaning_preserves_first_reason() {
+        for (expired, requested) in [(false, true), (true, false), (true, true)] {
+            let f = ChatFixture::new().await;
+            let id = f.enqueue("stop").await;
+            let claim = f.claim().await;
+            if requested {
+                f.backend
+                    .request_chat_turn_interrupt(&f.org, &f.session, &id, "first")
+                    .await
+                    .unwrap();
+                assert!(!f.backend.requeue_claimed_chat_turn(&claim).await.unwrap());
+            }
+            if expired {
+                f.backend.expire_chat_lease(&f.org, &f.session).await;
+                let result = f
+                    .engine
+                    .interrupt_turn(
+                        &f.owner,
+                        &f.ai,
+                        Some(f.org.as_str()),
+                        &f.session,
+                        &id,
+                        InterruptChatTurnRequest {
+                            reason: Some("after expiry".into()),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(result.turn.status, ChatTurnStatus::Interrupted);
+            } else {
+                f.engine
+                    .execute_single_turn(
+                        &f.owner,
+                        &f.auth,
+                        &f.ai,
+                        &f.org,
+                        "Test",
+                        &f.session,
+                        claim,
+                        Arc::new(AtomicBool::new(false)),
+                        Arc::new(StdMutex::new(None)),
+                        None,
+                    )
+                    .await;
+            }
+            assert!(f.provider.calls().is_empty());
+            let turn = f.turn(&id).await;
+            assert_eq!(turn.status, ChatTurnStatus::Interrupted);
+            assert_eq!(
+                turn.error_summary.as_deref(),
+                Some(if requested { "first" } else { "after expiry" })
+            );
+            assert_eq!(f.events().await.len(), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unavailable_completion_retries_original_reply_and_never_commits_failure() {
+        for failures in [3, 4] {
+            let f = ChatFixture::new().await;
+            let turn_id = f.enqueue("retry_commit").await;
+            let claim = f.claim().await;
+            let input = CompleteChatTurnInput {
+                org_id: f.org.clone(),
+                session_id: f.session.clone(),
+                turn_id: turn_id.clone(),
+                status: ChatTurnStatus::Completed,
+                agent_message: Some(AppendChatMessageInput {
+                    id: ChatMessageId::new("cmsg_original").unwrap(),
+                    org_id: f.org.clone(),
+                    session_id: f.session.clone(),
+                    role: ChatMessageRole::Agent,
+                    content: "original".into(),
+                    model: None,
+                    status: ChatMessageStatus::Completed,
+                }),
+                checkpoint_ref: Some("refs/dispatch/checkpoints/test/1".into()),
+                error_summary: None,
+                mark_needs_attention: false,
+            };
+            *f.backend.unavailable_chat_commits.lock().unwrap() = Some((failures, Vec::new()));
+            f.engine
+                .finalize_turn_safely(
+                    f.backend.as_ref(),
+                    &claim,
+                    input.clone(),
+                    ChatTurnEffects::default(),
+                )
+                .await;
+            let (_, attempts) = f
+                .backend
+                .unavailable_chat_commits
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap();
+            assert_eq!(attempts, vec![input.clone(); 4]);
+            let turn = f.turn(&turn_id).await;
+            if failures == 3 {
+                assert_eq!(turn.status, ChatTurnStatus::Completed);
+                assert_eq!(turn.checkpoint_ref, input.checkpoint_ref);
+                assert_eq!(f.events().await[0].payload_json["final_text"], "original");
+            } else {
+                assert_eq!(turn.status, ChatTurnStatus::Running);
+                assert!(turn.agent_message_id.is_none());
+                assert!(f.events().await.is_empty());
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -6993,8 +7187,14 @@ mod tests {
             ..claim
         };
         assert!(!f.backend.requeue_claimed_chat_turn(&claim).await.unwrap());
-        assert!(!f.backend.renew_chat_turn_lease(&claim).await.unwrap());
-        assert!(f.backend.renew_chat_turn_lease(&new_claim).await.unwrap());
+        assert_eq!(
+            f.backend.renew_chat_turn_lease(&claim).await.unwrap(),
+            ChatLeaseRenewal::Lost
+        );
+        assert_eq!(
+            f.backend.renew_chat_turn_lease(&new_claim).await.unwrap(),
+            ChatLeaseRenewal::Renewed
+        );
     }
 
     #[tokio::test]
@@ -9315,6 +9515,18 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        let (_, _, approval_turn) = backend
+            .enqueue_chat_turn(&EnqueueChatTurnInput {
+                org_id: org_id.clone(),
+                session_id: ws_sess_id.clone(),
+                turn_id: ChatTurnId::new("turn_live_approvals").unwrap(),
+                owner_message_id: ChatMessageId::new("cmsg_live_approvals").unwrap(),
+                content: "Exercise live approvals".into(),
+                mode: ChatTurnMode::Send,
+                initial_status: ChatTurnStatus::Running,
+            })
+            .await
+            .unwrap();
         let bridge = EngineChatApprovalBridge {
             engine: engine.clone(),
             backend: backend.clone(),
@@ -9322,7 +9534,7 @@ mod tests {
             ai_service: ai_service.clone(),
             org_id: org_id.clone(),
             session: ws_sess_rec.clone(),
-            turn_id: t1.turn.id.clone(),
+            turn_id: approval_turn.id.clone(),
             worker_token_id: None,
             token_renew_interval: CHAT_APPROVAL_TOKEN_RENEW_INTERVAL,
         };
@@ -9464,6 +9676,10 @@ mod tests {
             0,
             "failed ApprovalRequested persistence must not leave a dangling pending waiter"
         );
+
+        engine
+            .emit_and_finalize_interrupted_turn(backend.as_ref(), &approval_turn, "Done".into())
+            .await;
 
         // 2. Product-scoped session approval resolved via `resolve_chat_approval` delegates cleanly
         //    to the durable `DecisionCard` and resumes the paused turn!
