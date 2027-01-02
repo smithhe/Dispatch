@@ -4445,6 +4445,12 @@ mod tests {
                 .await,
             ResolvedAgentHarness::LegacyFallback
         ));
+        let remote = agent.clone().with_host(HostId::new("host_remote").unwrap());
+        backend.fail_after("get_linked_host", 0);
+        assert!(matches!(
+            hosts.resolve_harness_provider_for_agent(&owner, &org, &remote).await,
+            ResolvedAgentHarness::AuthRequired(reason) if reason.contains("assigned host")
+        ));
         backend.fail_after("get_agent_harness_auth", 0);
         assert!(matches!(
             hosts

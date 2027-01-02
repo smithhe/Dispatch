@@ -204,6 +204,18 @@ impl AppState {
         let result = self.drain_server(server, signal, cancel_http).await;
         self.hosts.shutdown_all().await;
         self.providers.shutdown_all().await;
+        // Let workers finish any claim/requeue transaction before the runtime drops.
+        if tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                self.chat_runtime.drain_claims(),
+                self.comms_runtime.drain_claims()
+            );
+        })
+        .await
+        .is_err()
+        {
+            tracing::warn!("timed out draining chat and comms claims");
+        }
         result.context("dispatch-server terminated with error")
     }
 

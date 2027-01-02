@@ -186,6 +186,332 @@ async fn migrations_are_idempotent_on_fresh_database() {
     db.cleanup().await;
 }
 
+mod turn_leases {
+    use super::*;
+    use dispatch_core::{ChatSessionId, ChatTurnStatus, CommsTurnStatus, RoomId};
+    use dispatch_server::owner::backend::{
+        AgentChatTurnRecord, ClaimNextCommsTurnResult, CommsTurnRecord, CompleteChatTurnInput,
+        CompleteCommsTurnInput,
+    };
+    use dispatch_server::owner::{OwnerBackend, OwnerError, PostgresOwnerBackend};
+
+    struct Claims {
+        backend: PostgresOwnerBackend,
+        chat: AgentChatTurnRecord,
+        comms: CommsTurnRecord,
+    }
+
+    async fn claim_both(db: &TestDb) -> Claims {
+        // Omit the new columns to exercise migration 0019's defaults for existing queues.
+        sqlx::raw_sql(r#"
+            INSERT INTO organizations (id, name, slug) VALUES ('org', 'Org', 'org');
+            INSERT INTO teams (id, org_id, name, team_key) VALUES ('team', 'org', 'Team', 'TM');
+            INSERT INTO agents (id, org_id, team_id, name, role, runtime_kind)
+                VALUES ('agent', 'org', 'team', 'Agent', 'Engineer', 'codex');
+            INSERT INTO agent_chat_sessions (id, org_id, agent_id, scope_kind, title)
+                VALUES ('chat', 'org', 'agent', 'workspace', 'Chat');
+            INSERT INTO agent_chat_turns (id, org_id, session_id, turn_seq, mode, status)
+                VALUES ('send', 'org', 'chat', 1, 'send', 'queued');
+            INSERT INTO agent_comms_rooms (id, org_id, title, kind)
+                VALUES ('room', 'org', 'Room', 'intra_team');
+            INSERT INTO agent_comms_participants (org_id, room_id, agent_id)
+                VALUES ('org', 'room', 'agent');
+            INSERT INTO agent_comms_messages (id, org_id, room_id, seq, sender_kind, content)
+                VALUES ('msg', 'org', 'room', 1, 'owner', 'Hello');
+            INSERT INTO agent_comms_turns (id, org_id, room_id, target_agent_id, triggered_by_message_id)
+                VALUES ('turn', 'org', 'room', 'agent', 'msg');
+        "#).execute(&db.pool).await.unwrap();
+        let org = OrgId::new("org").unwrap();
+        let session = ChatSessionId::new("chat").unwrap();
+        let room = RoomId::new("room").unwrap();
+        let backend = PostgresOwnerBackend::new(db.repos());
+        let chat = backend
+            .claim_next_queued_chat_turn(&org, &session)
+            .await
+            .unwrap()
+            .claimed
+            .unwrap();
+        assert_eq!(chat.claim_generation, 1);
+        let ClaimNextCommsTurnResult::Claimed { turn: comms, .. } = backend
+            .claim_next_queued_comms_turn_with_lease(&org, &room, Some(ChronoDuration::seconds(60)))
+            .await
+            .unwrap()
+        else {
+            panic!("expected comms claim")
+        };
+        Claims {
+            backend,
+            chat,
+            comms,
+        }
+    }
+
+    async fn disconnect_owner(db: &TestDb, key: i64) {
+        // Target only this test backend's dedicated session, even under parallel tests.
+        let terminated: bool = sqlx::query_scalar(
+            "SELECT pg_terminate_backend(pid, 5000) FROM pg_locks
+             WHERE locktype = 'advisory' AND mode = 'ExclusiveLock' AND granted
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+               AND objsubid = 1 AND ((classid::bigint << 32) | objid::bigint) = $1",
+        )
+        .bind(key)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert!(terminated);
+    }
+
+    #[tokio::test]
+    async fn migration_0019_claim_generation_and_shutdown_requeue_fence_stale_workers() {
+        let Some(db) = TestDb::setup().await else {
+            return;
+        };
+        let Claims {
+            backend,
+            mut chat,
+            comms,
+        } = claim_both(&db).await;
+        let peer = PostgresOwnerBackend::new(db.repos());
+        let org = &chat.org_id;
+        let session = &chat.session_id;
+        let room = &comms.room_id;
+        assert!(!peer.requeue_claimed_chat_turn(&chat).await.unwrap());
+        assert!(backend.requeue_claimed_chat_turn(&chat).await.unwrap());
+        let queued = backend
+            .get_chat_turn(org, session, &chat.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(queued.status, ChatTurnStatus::Queued);
+        assert!(queued.leased_until.is_none() && queued.started_at.is_none());
+        let current = backend
+            .claim_next_queued_chat_turn(org, session)
+            .await
+            .unwrap()
+            .claimed
+            .unwrap();
+        assert_eq!(current.claim_generation, chat.claim_generation + 1);
+        // Force the stale record's timestamp to match, simulating identical clock readings.
+        chat.started_at = current.started_at;
+        assert!(!backend.renew_chat_turn_lease(&chat).await.unwrap());
+        assert!(!backend.requeue_claimed_chat_turn(&chat).await.unwrap());
+        assert!(backend.renew_chat_turn_lease(&current).await.unwrap());
+        assert!(!peer.renew_chat_turn_lease(&current).await.unwrap());
+
+        assert!(!peer.requeue_claimed_comms_turn(&comms).await.unwrap());
+        assert!(backend.requeue_claimed_comms_turn(&comms).await.unwrap());
+        assert!(!backend.requeue_claimed_comms_turn(&comms).await.unwrap());
+        let ClaimNextCommsTurnResult::Claimed {
+            room: updated,
+            turn,
+        } = backend
+            .claim_next_queued_comms_turn_with_lease(org, room, Some(ChronoDuration::seconds(10)))
+            .await
+            .unwrap()
+        else {
+            panic!("expected reclaimed turn")
+        };
+        assert_eq!(updated.turn_count, 1);
+        assert_eq!(comms.id, turn.id);
+        assert!(
+            !peer
+                .renew_comms_turn_lease(org, room, &turn.id, ChronoDuration::seconds(60))
+                .await
+                .unwrap()
+        );
+        assert!(
+            backend
+                .renew_comms_turn_lease(org, room, &turn.id, ChronoDuration::seconds(60))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !peer
+                .fail_stale_running_comms_turn_if_expired(
+                    org,
+                    room,
+                    &turn.id,
+                    Utc::now() + ChronoDuration::days(1),
+                    ChronoDuration::zero(),
+                    "expired"
+                )
+                .await
+                .unwrap()
+        );
+        sqlx::query(
+            "UPDATE agent_comms_turns SET leased_until = clock_timestamp() - interval '1 second'",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        assert!(
+            !backend
+                .renew_comms_turn_lease(org, room, &turn.id, ChronoDuration::seconds(60))
+                .await
+                .unwrap()
+        );
+        assert!(
+            peer.fail_stale_running_comms_turn_if_expired(
+                org,
+                room,
+                &turn.id,
+                Utc::now() - ChronoDuration::days(1),
+                ChronoDuration::zero(),
+                "expired"
+            )
+            .await
+            .unwrap()
+        );
+        let cleared: bool = sqlx::query_scalar("SELECT lease_owner IS NULL FROM agent_comms_turns")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert!(cleared);
+        db.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn comms_fallback_and_mentions_require_the_live_claim_in_the_append_transaction() {
+        use dispatch_core::{CommsMessageSenderKind, RoomMessageId, RoomTurnId};
+        use dispatch_server::owner::backend::{AppendCommsMessageInput, EnqueueCommsTurnInput};
+
+        let Some(db) = TestDb::setup().await else {
+            return;
+        };
+        let Claims { backend, comms, .. } = claim_both(&db).await;
+        let peer = PostgresOwnerBackend::new(db.repos());
+        let org = &comms.org_id;
+        let room = &comms.room_id;
+        let message = AppendCommsMessageInput {
+            id: RoomMessageId::new("reply").unwrap(),
+            org_id: org.clone(),
+            room_id: room.clone(),
+            sender_kind: CommsMessageSenderKind::Agent,
+            sender_agent_id: Some(comms.target_agent_id.clone()),
+            turn_id: Some(comms.id.clone()),
+            content: "Follow up".into(),
+            mentioned_agent_ids: vec![comms.target_agent_id.clone()],
+            model: None,
+            tool_summary_json: None,
+            resume_from_owner_input: false,
+            expected_escalation_card_id: None,
+            require_no_escalation_card: false,
+            allow_non_active_for_close: false,
+            delivery_events: vec![],
+        };
+        let followups = [EnqueueCommsTurnInput {
+            id: RoomTurnId::new("followup").unwrap(),
+            org_id: org.clone(),
+            room_id: room.clone(),
+            target_agent_id: comms.target_agent_id.clone(),
+            triggered_by_message_id: message.id.clone(),
+        }];
+        assert!(matches!(
+            peer.append_comms_message_and_enqueue_turns_checked(&message, &followups, Some(&comms))
+                .await,
+            Err(OwnerError::Conflict(_))
+        ));
+        assert_eq!(
+            backend.list_comms_messages(org, room).await.unwrap().len(),
+            1
+        );
+        assert_eq!(backend.list_comms_turns(org, room).await.unwrap().len(), 1);
+        let appended = backend
+            .append_comms_message_and_enqueue_turns_checked(&message, &followups, Some(&comms))
+            .await
+            .unwrap();
+        assert!(!appended.already_existed);
+        assert_eq!(appended.enqueued_turns.len(), 1);
+        db.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn migration_0019_shared_probes_and_reconnect_preserve_live_claims() {
+        let Some(db) = TestDb::setup().await else {
+            return;
+        };
+        let Claims {
+            backend,
+            chat,
+            comms,
+        } = claim_both(&db).await;
+        let peer = PostgresOwnerBackend::new(db.repos());
+        let key: i64 = sqlx::query_scalar(
+            "SELECT c.lease_owner FROM agent_chat_turns c JOIN agent_comms_turns r USING (lease_owner)"
+        ).fetch_one(&db.pool).await.unwrap();
+        let chat_recovery = CompleteChatTurnInput {
+            org_id: chat.org_id.clone(),
+            session_id: chat.session_id.clone(),
+            turn_id: chat.id.clone(),
+            status: ChatTurnStatus::Interrupted,
+            error_summary: Some("recovered".into()),
+            agent_message: None,
+            checkpoint_ref: None,
+            mark_needs_attention: false,
+        };
+        let room_recovery = CompleteCommsTurnInput {
+            org_id: comms.org_id.clone(),
+            room_id: comms.room_id.clone(),
+            turn_id: comms.id.clone(),
+            status: CommsTurnStatus::Interrupted,
+            error_message: Some("recovered".into()),
+        };
+        let renew_room = || {
+            backend.renew_comms_turn_lease(
+                &comms.org_id,
+                &comms.room_id,
+                &comms.id,
+                ChronoDuration::seconds(120),
+            )
+        };
+        disconnect_owner(&db, key).await;
+        assert!(backend.renew_chat_turn_lease(&chat).await.unwrap());
+        // Both kinds of heartbeat must reestablish the original key, even if
+        // the other kind of turn was the one that created the session.
+        disconnect_owner(&db, key).await;
+        assert!(renew_room().await.unwrap());
+        let (chat_live, room_live, chat_check, room_check) = tokio::join!(
+            backend.renew_chat_turn_lease(&chat),
+            renew_room(),
+            peer.complete_chat_turn_checked(&chat_recovery, true),
+            peer.transition_comms_turn(&room_recovery, true),
+        );
+        assert!(chat_live.unwrap() && room_live.unwrap());
+        assert!(matches!(chat_check, Err(OwnerError::Conflict(_))));
+        assert!(!room_check.unwrap().unwrap().1);
+
+        disconnect_owner(&db, key).await;
+        // Keep another recovery probe open across both transactions. An
+        // exclusive probe would mistake it for the original live owner.
+        let mut probe = db.pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+            .bind(key)
+            .execute(&mut *probe)
+            .await
+            .unwrap();
+        let (chat_check, room_check) = tokio::join!(
+            peer.complete_chat_turn_checked(&chat_recovery, true),
+            peer.transition_comms_turn(&room_recovery, true),
+        );
+        assert_eq!(chat_check.unwrap().1.status, ChatTurnStatus::Interrupted);
+        let (room, won) = room_check.unwrap().unwrap();
+        assert!(won);
+        assert_eq!(room.status, CommsTurnStatus::Interrupted);
+        probe.rollback().await.unwrap();
+        assert!(
+            !peer
+                .transition_comms_turn(&room_recovery, false)
+                .await
+                .unwrap()
+                .unwrap()
+                .1
+        );
+        assert!(!backend.renew_chat_turn_lease(&chat).await.unwrap());
+        assert!(!renew_room().await.unwrap());
+        db.cleanup().await;
+    }
+}
+
 #[tokio::test]
 async fn roster_repository_enforces_runtime_check_cross_org_isolation_and_acyclicity() {
     let Some(db) = TestDb::setup().await else {

@@ -426,6 +426,7 @@ pub struct CommsRuntimeEngine {
     room_event_locks: RoomEventLocks,
     shutting_down: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
+    claims: tokio::sync::watch::Sender<()>,
     turn_timeout: Duration,
     approval_timeout: Option<Duration>,
     orphan_running_grace: Duration,
@@ -494,6 +495,7 @@ impl CommsRuntimeEngine {
             room_event_locks: Arc::new(StdMutex::new(HashMap::new())),
             shutting_down: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(Notify::new()),
+            claims: tokio::sync::watch::Sender::new(()),
             turn_timeout: DEFAULT_ROOM_TURN_TIMEOUT,
             approval_timeout: None,
             orphan_running_grace: ORPHAN_RUNNING_TURN_GRACE,
@@ -649,7 +651,7 @@ impl CommsRuntimeEngine {
         org_id: &OrgId,
         room_id: &RoomId,
         turn_id: &RoomTurnId,
-        leased_until: chrono::DateTime<Utc>,
+        lease: ChronoDuration,
     ) -> Result<bool, OwnerError> {
         const RETRY_BACKOFFS_MS: [Option<u64>; 3] = [Some(50), Some(150), None];
         for (attempt, backoff_ms) in RETRY_BACKOFFS_MS.into_iter().enumerate() {
@@ -684,14 +686,14 @@ impl CommsRuntimeEngine {
                         ))
                     } else {
                         backend
-                            .renew_comms_turn_lease(org_id, room_id, turn_id, leased_until)
+                            .renew_comms_turn_lease(org_id, room_id, turn_id, lease)
                             .await
                     }
                 }
                 #[cfg(not(test))]
                 {
                     backend
-                        .renew_comms_turn_lease(org_id, room_id, turn_id, leased_until)
+                        .renew_comms_turn_lease(org_id, room_id, turn_id, lease)
                         .await
                 }
             };
@@ -801,6 +803,10 @@ impl CommsRuntimeEngine {
         if let Some(tx) = sender {
             let _ = tx.send(ev);
         }
+    }
+
+    pub(crate) async fn drain_claims(&self) {
+        self.claims.closed().await;
     }
 
     pub fn shutdown(&self) {
@@ -2910,7 +2916,7 @@ impl CommsRuntimeEngine {
                             &commit_org_id,
                             &commit_room_id,
                             &turn_id,
-                            Utc::now() + lease_chrono,
+                            lease_chrono,
                         )
                         .await
                     {
@@ -3111,7 +3117,7 @@ impl CommsRuntimeEngine {
                                 &org_id,
                                 room_id,
                                 &tid,
-                                Utc::now() + lease_chrono,
+                                lease_chrono,
                             )
                             .await
                         {
@@ -3640,7 +3646,7 @@ impl CommsRuntimeEngine {
                     &org_id,
                     room_id,
                     turn_id,
-                    Utc::now() + lease_chrono,
+                    lease_chrono,
                 )
                 .await
             {
@@ -4989,6 +4995,7 @@ impl CommsRuntimeEngine {
         let backend = owner.backend();
         let key = (org_id.clone(), room_id.clone());
         loop {
+            let _claim = self.claims.subscribe();
             if self.shutting_down.load(Ordering::SeqCst) {
                 break;
             }
@@ -5130,9 +5137,6 @@ impl CommsRuntimeEngine {
                         }
                     }
                         .filter(|running| {
-                            if self.effective_turn_lease_deadline(running) > now {
-                                return false;
-                            }
                             let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
                             !map.get(&key).is_some_and(|c| c.turn_id == running.id)
                         });
@@ -5295,6 +5299,28 @@ impl CommsRuntimeEngine {
         }
     }
 
+    async fn requeue_on_shutdown(
+        &self,
+        backend: &dyn OwnerBackend,
+        turn: &CommsTurnRecord,
+    ) -> bool {
+        if !self.shutting_down.load(Ordering::SeqCst) {
+            return false;
+        }
+        for attempt in 0..3 {
+            match backend.requeue_claimed_comms_turn(turn).await {
+                Ok(_) => break,
+                Err(err) => {
+                    tracing::error!(turn_id = %turn.id, error = ?err, "failed to requeue comms turn during shutdown");
+                    if attempt < 2 {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn execute_claimed_turn(
         &self,
@@ -5340,6 +5366,11 @@ impl CommsRuntimeEngine {
             active: Arc::clone(&self.active_turns),
             key: key.clone(),
         };
+
+        let stop_on_shutdown = || self.requeue_on_shutdown(backend.as_ref(), &turn);
+        if stop_on_shutdown().await {
+            return;
+        }
 
         // Re-read authoritative room status AFTER registering in `active_turns` so a concurrent
         // `pause_room` or `close_room` that raced between claim and registration is never missed.
@@ -5404,7 +5435,10 @@ impl CommsRuntimeEngine {
             }
         }
 
-        if interrupt_flag.load(Ordering::SeqCst) || self.shutting_down.load(Ordering::SeqCst) {
+        if stop_on_shutdown().await {
+            return;
+        }
+        if interrupt_flag.load(Ordering::SeqCst) {
             let reason = interrupt_reason
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -5477,6 +5511,9 @@ impl CommsRuntimeEngine {
             hosts.execution_limit(owner, org_id, &host_id),
             "host concurrency limit"
         );
+        if stop_on_shutdown().await {
+            return;
+        }
         if interrupt_flag.load(Ordering::SeqCst) {
             let reason = interrupt_reason
                 .lock()
@@ -5496,11 +5533,58 @@ impl CommsRuntimeEngine {
             .await;
             return;
         }
-        let _host_permit = match hosts
-            .scheduler()
-            .acquire(org_id.clone(), host_id, db_limit, Arc::clone(&wait_notify))
-            .await
-        {
+        // A host wait may outlive the claim. Never announce a start, mint a worker
+        // token, or invoke a provider after losing the running turn.
+        let lease = ChronoDuration::from_std(self.lease_duration())
+            .unwrap_or_else(|_| ChronoDuration::seconds(180));
+        let confirm_lease = async || {
+            if matches!(
+                self.renew_comms_turn_lease_with_retry(
+                    backend.as_ref(),
+                    org_id,
+                    room_id,
+                    &turn.id,
+                    lease
+                )
+                .await,
+                Ok(true)
+            ) {
+                return true;
+            }
+            self.finish_turn(
+                backend.as_ref(),
+                ai_service,
+                org_id,
+                room_id,
+                &turn,
+                CommsTurnStatus::Failed,
+                Some("Unable to confirm comms turn lease before dispatch".into()),
+                "turn_failed",
+            )
+            .await;
+            false
+        };
+        // Pin a single acquire future to retain FIFO position while renewing.
+        let acquire =
+            hosts
+                .scheduler()
+                .acquire(org_id.clone(), host_id, db_limit, Arc::clone(&wait_notify));
+        tokio::pin!(acquire);
+        let heartbeat_interval = (self.lease_duration() / 3).min(Duration::from_secs(30));
+        let outcome = loop {
+            tokio::select! {
+                outcome = &mut acquire => break outcome,
+                _ = tokio::time::sleep(heartbeat_interval) => {
+                    if stop_on_shutdown().await || !confirm_lease().await {
+                        return;
+                    }
+                }
+            }
+        };
+        if stop_on_shutdown().await {
+            return;
+        }
+        let _host_permit = match outcome {
             HostSlotAcquireOutcome::Acquired(permit) => Some(permit),
             HostSlotAcquireOutcome::Interrupted => {
                 let reason = interrupt_reason
@@ -5548,37 +5632,6 @@ impl CommsRuntimeEngine {
             return;
         }
 
-        // A host wait may outlive the claim. Never announce a start, mint a worker
-        // token, or invoke a provider after losing the running turn.
-        let confirm_lease = async || {
-            let lease = ChronoDuration::from_std(self.lease_duration())
-                .unwrap_or_else(|_| ChronoDuration::seconds(180));
-            if matches!(
-                self.renew_comms_turn_lease_with_retry(
-                    backend.as_ref(),
-                    org_id,
-                    room_id,
-                    &turn.id,
-                    Utc::now() + lease
-                )
-                .await,
-                Ok(true)
-            ) {
-                return true;
-            }
-            self.finish_turn(
-                backend.as_ref(),
-                ai_service,
-                org_id,
-                room_id,
-                &turn,
-                CommsTurnStatus::Failed,
-                Some("Unable to confirm comms turn lease before dispatch".into()),
-                "turn_failed",
-            )
-            .await;
-            false
-        };
         if !confirm_lease().await {
             return;
         }
@@ -5717,6 +5770,9 @@ impl CommsRuntimeEngine {
             }
         }
 
+        if stop_on_shutdown().await {
+            return;
+        }
         if interrupt_flag.load(Ordering::SeqCst) {
             let reason = interrupt_reason
                 .lock()
@@ -6218,7 +6274,7 @@ impl CommsRuntimeEngine {
         };
 
         // Token provisioning and provider setup can also outlive the lease.
-        if !confirm_lease().await {
+        if !confirm_lease().await || stop_on_shutdown().await {
             drop(ev_tx);
             let _ = consumer.await;
             if let Some(mut guard) = token_guard {
@@ -6237,6 +6293,26 @@ impl CommsRuntimeEngine {
                 drop(ev_tx);
                 None
             } else {
+                // Keep the advisory-lock session active during long provider calls,
+                // including calls that never enter an approval wait.
+                let heartbeat = async {
+                    loop {
+                        tokio::time::sleep(heartbeat_interval).await;
+                        if !matches!(
+                            self.renew_comms_turn_lease_with_retry(
+                                backend.as_ref(),
+                                org_id,
+                                room_id,
+                                &turn.id,
+                                lease
+                            )
+                            .await,
+                            Ok(true)
+                        ) {
+                            break;
+                        }
+                    }
+                };
                 tokio::select! {
                     biased;
                     _ = &mut cancelled => {
@@ -6246,6 +6322,13 @@ impl CommsRuntimeEngine {
                             .clone()
                             .unwrap_or_else(|| "Interrupted".to_string());
                         let _ = provider.interrupt_turn(&chat_sid, &chat_tid, &reason).await;
+                        None
+                    }
+                    _ = heartbeat => {
+                        let reason = "Lost comms turn lease during execution";
+                        *interrupt_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.into());
+                        interrupt_flag.store(true, Ordering::SeqCst);
+                        let _ = provider.interrupt_turn(&chat_sid, &chat_tid, reason).await;
                         None
                     }
                     res = provider.run_turn(provider_req, ev_tx) => Some(res),
@@ -6359,7 +6442,7 @@ impl CommsRuntimeEngine {
                                 &msg_id,
                                 &fallback_mentions,
                             ) && let Ok(append_res) = backend
-                                .append_comms_message_and_enqueue_turns(
+                                .append_comms_message_and_enqueue_turns_checked(
                                     &AppendCommsMessageInput {
                                         id: msg_id,
                                         org_id: org_id.clone(),
@@ -6378,6 +6461,7 @@ impl CommsRuntimeEngine {
                                         delivery_events: Vec::new(),
                                     },
                                     &turn_inputs,
+                                    Some(&turn),
                                 )
                                 .await
                             {
@@ -7197,7 +7281,7 @@ impl CommsRoomApprovalBridge {
                 &self.org_id,
                 &self.room.id,
                 &self.turn_id,
-                Utc::now() + ext_chrono,
+                ext_chrono,
             )
             .await
         {
@@ -7279,7 +7363,7 @@ impl CommsRoomApprovalBridge {
                                 &org_id,
                                 &room_id,
                                 &turn_id,
-                                Utc::now() + ext_chrono,
+                                ext_chrono,
                             ) => res,
                         };
                         if !matches!(stop_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
@@ -7359,7 +7443,7 @@ impl CommsRoomApprovalBridge {
                                     &org_id,
                                     &room_id,
                                     &turn_id,
-                                    Utc::now() + resume_lease,
+                                    resume_lease,
                                 ) => res,
                             };
                             if !matches!(stop_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
@@ -7549,6 +7633,8 @@ impl ChatApprovalBridge for CommsRoomApprovalBridge {
             // the requested action is privileged, deploys to an environment, or requires exact-plan
             // SHA approval without valid product/environment policy context.
             if self.room.product_id.is_some()
+                || self.room.project_id.is_some()
+                || self.room.ticket_id.is_some()
                 || req.action.is_privileged()
                 || req.action.requires_exact_plan_approval()
                 || req.action.requires_environment()
@@ -7844,7 +7930,7 @@ impl ChatApprovalBridge for CommsRoomApprovalBridge {
                 &self.org_id,
                 &self.room.id,
                 &self.turn_id,
-                Utc::now() + lease_chrono,
+                lease_chrono,
             )
             .await
         {
@@ -9438,6 +9524,174 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn comms_host_wait_renews_short_lease_and_shutdown_refunds_claim() {
+        for shutdown in [false, true] {
+            let mut f = setup_wake_test_fixture(false).await;
+            let mock = f.install_provider();
+            let engine = CommsRuntimeEngine::new()
+                .with_turn_timeout(Duration::from_millis(300))
+                .with_orphan_running_grace(Duration::ZERO);
+            let host = dispatch_core::HostId::local();
+            let scheduler = f.hosts.scheduler();
+            let HostSlotAcquireOutcome::Acquired(blocker) = scheduler
+                .acquire(
+                    f.org_id.clone(),
+                    host.clone(),
+                    Some(1),
+                    Arc::new(Notify::new()),
+                )
+                .await
+            else {
+                panic!("missing permit")
+            };
+            let (room, turn) = f.claim(&engine).await;
+            let run = engine.execute_claimed_turn(
+                &f.owner,
+                &f.auth,
+                &f.ai_service,
+                &f.chat_runtime,
+                &f.hosts,
+                room,
+                turn.clone(),
+            );
+            let release = async {
+                while scheduler.snapshot(&f.org_id, &host).queued_runs == 0 {
+                    tokio::task::yield_now().await;
+                }
+                if shutdown {
+                    engine.shutdown();
+                } else {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    assert!(turn.leased_until.unwrap() < Utc::now());
+                    assert!(f.first_turn().await.leased_until.unwrap() > Utc::now());
+                    assert!(mock.calls().is_empty());
+                }
+                drop(blocker);
+            };
+            tokio::time::timeout(Duration::from_secs(4), async {
+                tokio::join!(run, release);
+            })
+            .await
+            .unwrap();
+            let first = f.first_turn().await;
+            if shutdown {
+                assert!(mock.calls().is_empty());
+                assert_eq!(first.status, CommsTurnStatus::Queued);
+                assert!(first.started_at.is_none() && first.leased_until.is_none());
+                assert!(!f.backend.requeue_claimed_comms_turn(&turn).await.unwrap());
+                let (room, restarted) = f.claim(&CommsRuntimeEngine::new()).await;
+                assert_eq!(room.turn_count, 1);
+                assert_eq!(restarted.id, turn.id);
+            } else {
+                assert_eq!(mock.calls().len(), 1);
+                assert_eq!(first.status, CommsTurnStatus::Completed);
+            }
+            assert_eq!(scheduler.snapshot(&f.org_id, &host).active_runs, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_comms_worker_cannot_post_fallback_or_enqueue_mentions() {
+        let mut f = setup_wake_test_fixture(false).await;
+        let mock = f.install_provider();
+        mock.push_behavior(crate::runtime::MockTurnBehavior::Complete {
+            events: vec![],
+            final_text: "Please check @agent_wake_b".into(),
+            model: None,
+            new_handle: None,
+            delay: Duration::from_millis(100),
+        });
+        let engine = CommsRuntimeEngine::new();
+        let (room, turn) = f.claim(&engine).await;
+        let run = engine.execute_claimed_turn(
+            &f.owner,
+            &f.auth,
+            &f.ai_service,
+            &f.chat_runtime,
+            &f.hosts,
+            room,
+            turn.clone(),
+        );
+        let recover = async {
+            while mock.calls().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            f.backend
+                .complete_comms_turn(&CompleteCommsTurnInput {
+                    org_id: f.org_id.clone(),
+                    room_id: f.room_id.clone(),
+                    turn_id: turn.id,
+                    status: CommsTurnStatus::Interrupted,
+                    error_message: Some("peer recovered turn".into()),
+                })
+                .await
+                .unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(run, recover);
+        })
+        .await
+        .unwrap();
+        assert_eq!(f.first_turn().await.status, CommsTurnStatus::Interrupted);
+        assert_eq!(
+            f.backend
+                .list_comms_messages(&f.org_id, &f.room_id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            f.backend
+                .list_comms_turns(&f.org_id, &f.room_id)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn scoped_approval_lookup_errors_cannot_fall_back_to_inline_approval() {
+        for operation in ["get_project", "get_ticket"] {
+            let f = setup_wake_test_fixture(false).await;
+            let engine = CommsRuntimeEngine::new();
+            let (mut room, turn) = f.claim(&engine).await;
+            if operation == "get_project" {
+                room.project_id = Some(dispatch_core::ProjectId::new("project_lookup").unwrap());
+            } else {
+                room.ticket_id = Some(dispatch_core::TicketId::new("ticket_lookup").unwrap());
+            }
+            f.backend.fail_after(operation, 0);
+            let bridge = CommsRoomApprovalBridge {
+                engine,
+                backend: f.backend,
+                auth: f.auth,
+                ai_service: f.ai_service,
+                org_id: f.org_id,
+                room,
+                turn_id: turn.id,
+                target_agent_id: turn.target_agent_id,
+                approval_timeout: None,
+                interrupt_flag: Arc::new(AtomicBool::new(false)),
+                interrupt_reason: Arc::new(StdMutex::new(None)),
+                token_id_slot: Arc::new(StdMutex::new(None)),
+            };
+            assert!(
+                bridge
+                    .request_approval(ChatApprovalRequest {
+                        action: ActionType::RunTests,
+                        summary: "Check project".into(),
+                        repository: None,
+                    })
+                    .await
+                    .is_none(),
+                "{operation}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -11539,7 +11793,7 @@ mod tests {
                     &f.org_id,
                     &f.room_id,
                     &f.remote_turn_id,
-                    Utc::now() + ChronoDuration::seconds(30),
+                    ChronoDuration::seconds(30),
                 )
                 .await
                 .unwrap();
@@ -11567,7 +11821,7 @@ mod tests {
                     &f.org_id,
                     &f.room_id,
                     &f.remote_turn_id,
-                    Utc::now() + ChronoDuration::seconds(60),
+                    ChronoDuration::seconds(60),
                 )
                 .await
                 .unwrap();

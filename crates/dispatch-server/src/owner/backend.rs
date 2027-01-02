@@ -718,7 +718,7 @@ pub trait OwnerBackend: Send + Sync {
         session_id: &ChatSessionId,
     ) -> Result<ClaimNextChatTurnResult, OwnerError>;
 
-    /// Both operations compare the original claim timestamp so a stale worker cannot
+    /// Both operations compare the monotonic claim generation so a stale worker cannot
     /// mutate a later claim of the same queued turn.
     async fn renew_chat_turn_lease(&self, claim: &AgentChatTurnRecord) -> Result<bool, OwnerError>;
     async fn requeue_claimed_chat_turn(
@@ -1012,6 +1012,18 @@ pub trait OwnerBackend: Send + Sync {
         &self,
         input: &AppendCommsMessageInput,
         turns: &[EnqueueCommsTurnInput],
+    ) -> Result<AppendCommsMessageResult, OwnerError> {
+        self.append_comms_message_and_enqueue_turns_checked(input, turns, None)
+            .await
+    }
+
+    /// A worker fallback must still own its running turn under the same lock as
+    /// the message insert and all follow-up enqueues.
+    async fn append_comms_message_and_enqueue_turns_checked(
+        &self,
+        input: &AppendCommsMessageInput,
+        turns: &[EnqueueCommsTurnInput],
+        claim: Option<&CommsTurnRecord>,
     ) -> Result<AppendCommsMessageResult, OwnerError>;
 
     async fn enqueue_comms_turns(
@@ -1051,6 +1063,10 @@ pub trait OwnerBackend: Send + Sync {
         lease: Option<ChronoDuration>,
     ) -> Result<ClaimNextCommsTurnResult, OwnerError>;
 
+    /// Returns an undispatched claim to its queue and refunds its room turn count.
+    async fn requeue_claimed_comms_turn(&self, claim: &CommsTurnRecord)
+    -> Result<bool, OwnerError>;
+
     async fn complete_comms_turn(
         &self,
         input: &CompleteCommsTurnInput,
@@ -1076,7 +1092,7 @@ pub trait OwnerBackend: Send + Sync {
         org_id: &OrgId,
         room_id: &RoomId,
         turn_id: &RoomTurnId,
-        leased_until: DateTime<Utc>,
+        lease: ChronoDuration,
     ) -> Result<bool, OwnerError>;
 
     /// Atomically transitions a `running` comms turn to `failed` ONLY IF it is still `running`
@@ -1984,6 +2000,7 @@ pub struct AgentChatTurnRecord {
     pub org_id: OrgId,
     pub session_id: ChatSessionId,
     pub turn_seq: i64,
+    pub claim_generation: i64,
     pub mode: ChatTurnMode,
     pub status: ChatTurnStatus,
     pub owner_message_id: Option<ChatMessageId>,

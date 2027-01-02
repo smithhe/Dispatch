@@ -140,6 +140,20 @@ impl InMemoryOwnerBackend {
     }
 
     #[cfg(test)]
+    pub(crate) async fn expire_chat_lease(&self, org: &OrgId, session: &ChatSessionId) {
+        let mut guard = self.inner.write().await;
+        let turns = guard
+            .chat_turns
+            .get_mut(&(org.clone(), session.clone()))
+            .unwrap();
+        let running = turns
+            .iter_mut()
+            .find(|t| t.status == ChatTurnStatus::Running)
+            .unwrap();
+        running.leased_until = Some(Utc::now() - ChronoDuration::seconds(1));
+    }
+
+    #[cfg(test)]
     pub(crate) fn shutdown_during_claim(
         &self,
         flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -393,6 +407,8 @@ impl OwnerBackend for InMemoryOwnerBackend {
     }
 
     async fn get_organization(&self, org_id: &OrgId) -> Result<Option<Organization>, OwnerError> {
+        #[cfg(test)]
+        self.check_failure("get_organization")?;
         let guard = self.inner.read().await;
         Ok(guard.roster.organization(org_id).cloned())
     }
@@ -582,6 +598,8 @@ impl OwnerBackend for InMemoryOwnerBackend {
         org_id: &OrgId,
         project_id: &ProjectId,
     ) -> Result<Option<ProjectRecord>, OwnerError> {
+        #[cfg(test)]
+        self.check_failure("get_project")?;
         let guard = self.inner.read().await;
         Ok(guard
             .projects
@@ -611,6 +629,8 @@ impl OwnerBackend for InMemoryOwnerBackend {
         org_id: &OrgId,
         ticket_id: &TicketId,
     ) -> Result<Option<TicketRecord>, OwnerError> {
+        #[cfg(test)]
+        self.check_failure("get_ticket")?;
         let guard = self.inner.read().await;
         Ok(guard
             .tickets
@@ -2548,6 +2568,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             org_id: input.org_id.clone(),
             session_id: input.session_id.clone(),
             turn_seq,
+            claim_generation: 0,
             mode: input.mode,
             status: input.initial_status,
             owner_message_id: Some(input.owner_message_id.clone()),
@@ -2771,6 +2792,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
         else {
             return Ok(ClaimNextChatTurnResult::default());
         };
+        next.claim_generation += 1;
         next.status = ChatTurnStatus::Running;
         let now = Utc::now();
         next.started_at = Some(now);
@@ -2795,7 +2817,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .and_then(|turns| turns.iter_mut().find(|t| t.id == claim.id))
             .filter(|t| {
                 t.status == ChatTurnStatus::Running
-                    && t.started_at == claim.started_at
+                    && t.claim_generation == claim.claim_generation
                     && t.leased_until.is_some_and(|until| until > now)
             })
         else {
@@ -2816,7 +2838,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .and_then(|turns| turns.iter_mut().find(|t| t.id == claim.id))
             .filter(|t| {
                 t.status == ChatTurnStatus::Running
-                    && t.started_at == claim.started_at
+                    && t.claim_generation == claim.claim_generation
                     && t.leased_until.is_some()
             })
         else {
@@ -4083,10 +4105,11 @@ impl OwnerBackend for InMemoryOwnerBackend {
         Ok((res.room, res.message))
     }
 
-    async fn append_comms_message_and_enqueue_turns(
+    async fn append_comms_message_and_enqueue_turns_checked(
         &self,
         input: &AppendCommsMessageInput,
         turns: &[EnqueueCommsTurnInput],
+        claim: Option<&CommsTurnRecord>,
     ) -> Result<AppendCommsMessageResult, OwnerError> {
         let mut guard = self.inner.write().await;
         let key = (input.org_id.clone(), input.room_id.clone());
@@ -4124,6 +4147,20 @@ impl OwnerBackend for InMemoryOwnerBackend {
                 already_existed: true,
                 persisted_events: Vec::new(),
             });
+        }
+
+        if let Some(claim) = claim
+            && (input.turn_id.as_ref() != Some(&claim.id)
+                || !guard.comms_turns.get(&key).is_some_and(|turns| {
+                    turns.iter().any(|t| {
+                        t.id == claim.id
+                            && t.status == CommsTurnStatus::Running
+                            && t.started_at == claim.started_at
+                            && t.leased_until.is_some_and(|until| until > now)
+                    })
+                }))
+        {
+            return Err(OwnerError::Conflict("comms turn lease lost"));
         }
 
         let next_seq = guard
@@ -4486,6 +4523,39 @@ impl OwnerBackend for InMemoryOwnerBackend {
         })
     }
 
+    async fn requeue_claimed_comms_turn(
+        &self,
+        claim: &CommsTurnRecord,
+    ) -> Result<bool, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (claim.org_id.clone(), claim.room_id.clone());
+        let Some(room) = guard.comms_rooms.get(&key) else {
+            return Ok(false);
+        };
+        if room.status != CommsRoomStatus::Active {
+            return Ok(false);
+        }
+        let Some(turn) = guard
+            .comms_turns
+            .get_mut(&key)
+            .and_then(|turns| turns.iter_mut().find(|t| t.id == claim.id))
+            .filter(|t| {
+                t.status == CommsTurnStatus::Running
+                    && t.started_at == claim.started_at
+                    && t.leased_until.is_some()
+            })
+        else {
+            return Ok(false);
+        };
+        turn.status = CommsTurnStatus::Queued;
+        turn.started_at = None;
+        turn.leased_until = None;
+        let room = guard.comms_rooms.get_mut(&key).unwrap();
+        room.turn_count -= 1;
+        room.updated_at = advance_timestamp(room.updated_at, Utc::now());
+        Ok(true)
+    }
+
     async fn transition_comms_turn(
         &self,
         input: &CompleteCommsTurnInput,
@@ -4527,7 +4597,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
         org_id: &OrgId,
         room_id: &RoomId,
         turn_id: &RoomTurnId,
-        leased_until: DateTime<Utc>,
+        lease: ChronoDuration,
     ) -> Result<bool, OwnerError> {
         let mut guard = self.inner.write().await;
         let key = (org_id.clone(), room_id.clone());
@@ -4548,6 +4618,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
         {
             return Ok(false);
         }
+        let leased_until = Utc::now() + lease;
         turn.leased_until = Some(match turn.leased_until {
             Some(existing) if existing > leased_until => existing,
             _ => leased_until,

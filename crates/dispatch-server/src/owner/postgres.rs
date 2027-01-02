@@ -58,13 +58,15 @@ use super::types::{
 #[derive(Debug, Clone)]
 pub struct PostgresOwnerBackend {
     repos: Repositories,
-    lease_session: std::sync::Arc<tokio::sync::Mutex<Option<(i64, PgConnection)>>>,
+    lease_owner: i64,
+    lease_session: std::sync::Arc<tokio::sync::Mutex<Option<PgConnection>>>,
 }
 
 impl PostgresOwnerBackend {
     pub fn new(repos: Repositories) -> Self {
         Self {
             repos,
+            lease_owner: rand::random(),
             lease_session: Default::default(),
         }
     }
@@ -73,12 +75,32 @@ impl PostgresOwnerBackend {
     // PostgreSQL releases the advisory lock on disconnect, so startup can distinguish
     // a crashed process from a live peer without waiting out a long approval lease.
     async fn turn_lease_owner(&self) -> Result<i64, OwnerError> {
-        let mut session = self.lease_session.lock().await;
-        if let Some((key, conn)) = session.as_mut()
-            && conn.ping().await.is_ok()
-        {
-            return Ok(*key);
+        // Include mutex contention in the deadline. Discard a stalled session so
+        // the next heartbeat can reconnect with the same key as existing claims.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let timeout = || OwnerError::ServiceUnavailable("turn lease owner timed out");
+        let mut session = tokio::time::timeout_at(deadline, self.lease_session.lock())
+            .await
+            .map_err(|_| timeout())?;
+        if let Some(conn) = session.as_mut() {
+            match tokio::time::timeout_at(deadline, conn.ping()).await {
+                Ok(Ok(())) => return Ok(self.lease_owner),
+                Ok(Err(_)) => *session = None,
+                Err(_) => {
+                    *session = None;
+                    return Err(timeout());
+                }
+            }
         }
+        *session = Some(
+            tokio::time::timeout_at(deadline, self.connect_lease_session())
+                .await
+                .map_err(|_| timeout())??,
+        );
+        Ok(self.lease_owner)
+    }
+
+    async fn connect_lease_session(&self) -> Result<PgConnection, OwnerError> {
         // Never return a session-scoped lock to the pool or reserve a pool slot
         // while waiting for a second connection for the claim transaction.
         let mut conn = self
@@ -88,9 +110,12 @@ impl PostgresOwnerBackend {
             .await
             .map_err(|e| map_db_err(e.into()))?
             .detach();
-        let key = rand::random::<i64>();
+        sqlx::query("SET idle_session_timeout = 0")
+            .execute(&mut conn)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
         let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-            .bind(key)
+            .bind(self.lease_owner)
             .fetch_one(&mut conn)
             .await
             .map_err(|e| map_db_err(e.into()))?;
@@ -99,8 +124,7 @@ impl PostgresOwnerBackend {
                 "could not establish turn lease owner",
             ));
         }
-        *session = Some((key, conn));
-        Ok(key)
+        Ok(conn)
     }
 }
 
@@ -3578,6 +3602,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             org_id: input.org_id.clone(),
             session_id: input.session_id.clone(),
             turn_seq,
+            claim_generation: 0,
             mode: input.mode,
             status: input.initial_status,
             owner_message_id: Some(input.owner_message_id.clone()),
@@ -3602,7 +3627,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             SELECT
                 id, org_id, session_id, turn_seq, mode, status,
                 owner_message_id, agent_message_id, checkpoint_ref, error_summary,
-                created_at, started_at, completed_at, leased_until
+                created_at, started_at, completed_at, leased_until, claim_generation
             FROM agent_chat_turns
             WHERE org_id = $1 AND session_id = $2
             ORDER BY turn_seq ASC
@@ -3633,7 +3658,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             SELECT
                 id, org_id, session_id, turn_seq, mode, status,
                 owner_message_id, agent_message_id, checkpoint_ref, error_summary,
-                created_at, started_at, completed_at, leased_until
+                created_at, started_at, completed_at, leased_until, claim_generation
             FROM agent_chat_turns
             WHERE org_id = $1
               AND session_id = $2
@@ -3667,7 +3692,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             SELECT
                 id, org_id, session_id, turn_seq, mode, status,
                 owner_message_id, agent_message_id, checkpoint_ref, error_summary,
-                created_at, started_at, completed_at, leased_until
+                created_at, started_at, completed_at, leased_until, claim_generation
             FROM agent_chat_turns
             WHERE status IN ('running', 'queued')
             ORDER BY org_id ASC, session_id ASC, turn_seq ASC
@@ -3692,7 +3717,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             SELECT
                 t.id, t.org_id, t.session_id, t.turn_seq, t.mode, t.status,
                 t.owner_message_id, t.agent_message_id, t.checkpoint_ref, t.error_summary,
-                t.created_at, t.started_at, t.completed_at, t.leased_until,
+                t.created_at, t.started_at, t.completed_at, t.leased_until, t.claim_generation,
                 s.agent_id AS session_agent_id,
                 s.title AS session_title,
                 s.project_id AS session_project_id,
@@ -3746,7 +3771,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             SELECT
                 id, org_id, session_id, turn_seq, mode, status,
                 owner_message_id, agent_message_id, checkpoint_ref, error_summary,
-                created_at, started_at, completed_at, leased_until
+                created_at, started_at, completed_at, leased_until, claim_generation
             FROM agent_chat_turns
             WHERE org_id = $1 AND session_id = $2 AND id = $3
             "#,
@@ -3880,7 +3905,7 @@ impl OwnerBackend for PostgresOwnerBackend {
                 RETURNING
                     id, org_id, session_id, turn_seq, mode, status,
                     owner_message_id, agent_message_id, checkpoint_ref, error_summary,
-                    created_at, started_at, completed_at, leased_until
+                    created_at, started_at, completed_at, leased_until, claim_generation
                 "#,
             )
             .bind(org_id.as_str())
@@ -3916,51 +3941,34 @@ impl OwnerBackend for PostgresOwnerBackend {
             return Ok(ClaimNextChatTurnResult::default());
         }
 
-        let next_row = sqlx::query(
-            r#"
-            SELECT
-                id, org_id, session_id, turn_seq, mode, status,
-                owner_message_id, agent_message_id, checkpoint_ref, error_summary,
-                created_at, started_at, completed_at, leased_until
-            FROM agent_chat_turns
-            WHERE org_id = $1 AND session_id = $2 AND status = 'queued'
-            ORDER BY turn_seq ASC
-            LIMIT 1
-            FOR UPDATE
-            "#,
-        )
-        .bind(org_id.as_str())
-        .bind(session_id.as_str())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| map_db_err(e.into()))?;
-
-        let Some(next_row) = next_row else {
-            return Ok(ClaimNextChatTurnResult::default());
-        };
-        let mut turn = map_chat_turn_row(&next_row).map_err(map_db_err)?;
-        let now = Utc::now();
-        sqlx::query(
+        let claimed = sqlx::query(
             r#"
             UPDATE agent_chat_turns
-            SET status = 'running', started_at = $4, leased_until = $5, lease_owner = $6
-            WHERE org_id = $1 AND session_id = $2 AND id = $3
+            SET status = 'running', started_at = clock_timestamp(),
+                leased_until = clock_timestamp() + make_interval(secs => $3),
+                lease_owner = $4, claim_generation = claim_generation + 1
+            WHERE org_id = $1 AND session_id = $2 AND id = (
+                SELECT id FROM agent_chat_turns
+                WHERE org_id = $1 AND session_id = $2 AND status = 'queued'
+                ORDER BY turn_seq LIMIT 1 FOR UPDATE
+            )
+            RETURNING id, org_id, session_id, turn_seq, mode, status,
+                owner_message_id, agent_message_id, checkpoint_ref, error_summary,
+                created_at, started_at, completed_at, leased_until, claim_generation
             "#,
         )
         .bind(org_id.as_str())
         .bind(session_id.as_str())
-        .bind(turn.id.as_str())
-        .bind(now)
-        .bind(now + super::backend::CHAT_LEASE)
+        .bind(super::backend::CHAT_LEASE.as_seconds_f64())
         .bind(lease_owner)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| map_db_err(map_write_error(e)))?;
-
+        let Some(row) = claimed else {
+            return Ok(ClaimNextChatTurnResult::default());
+        };
+        let turn = map_chat_turn_row(&row).map_err(map_db_err)?;
         tx.commit().await.map_err(|e| map_db_err(e.into()))?;
-        turn.status = ChatTurnStatus::Running;
-        turn.started_at = Some(now);
-        turn.leased_until = Some(now + super::backend::CHAT_LEASE);
         Ok(ClaimNextChatTurnResult {
             claimed: Some(turn),
             interrupted: Vec::new(),
@@ -3969,17 +3977,22 @@ impl OwnerBackend for PostgresOwnerBackend {
     }
 
     async fn renew_chat_turn_lease(&self, claim: &AgentChatTurnRecord) -> Result<bool, OwnerError> {
+        let lease_owner = self.turn_lease_owner().await?;
         let res = sqlx::query(
-            "UPDATE agent_chat_turns SET leased_until = $5
-             WHERE org_id = $1 AND session_id = $2 AND id = $3 AND started_at = $4
+            "UPDATE agent_chat_turns
+             SET leased_until = clock_timestamp() + make_interval(secs => $5)
+             WHERE org_id = $1 AND session_id = $2 AND id = $3 AND claim_generation = $4
                AND status = 'running' AND leased_until > clock_timestamp()
-               AND (lease_owner IS NULL OR NOT pg_try_advisory_xact_lock(lease_owner))",
+               AND CASE WHEN lease_owner IS NULL THEN TRUE
+                        WHEN lease_owner = $6 THEN NOT pg_try_advisory_xact_lock_shared(lease_owner)
+                        ELSE FALSE END",
         )
         .bind(claim.org_id.as_str())
         .bind(claim.session_id.as_str())
         .bind(claim.id.as_str())
-        .bind(claim.started_at)
-        .bind(Utc::now() + super::backend::CHAT_LEASE)
+        .bind(claim.claim_generation)
+        .bind(super::backend::CHAT_LEASE.as_seconds_f64())
+        .bind(lease_owner)
         .execute(self.repos.pool())
         .await
         .map_err(|e| map_db_err(map_write_error(e)))?;
@@ -3992,13 +4005,14 @@ impl OwnerBackend for PostgresOwnerBackend {
     ) -> Result<bool, OwnerError> {
         let res = sqlx::query(
             "UPDATE agent_chat_turns SET status = 'queued', started_at = NULL, leased_until = NULL, lease_owner = NULL
-             WHERE org_id = $1 AND session_id = $2 AND id = $3 AND started_at = $4
-               AND status = 'running' AND leased_until IS NOT NULL",
+             WHERE org_id = $1 AND session_id = $2 AND id = $3 AND claim_generation = $4
+               AND status = 'running' AND lease_owner = $5",
         )
         .bind(claim.org_id.as_str())
         .bind(claim.session_id.as_str())
         .bind(claim.id.as_str())
-        .bind(claim.started_at)
+        .bind(claim.claim_generation)
+        .bind(self.lease_owner)
         .execute(self.repos.pool())
         .await
         .map_err(|e| map_db_err(map_write_error(e)))?;
@@ -4045,9 +4059,11 @@ impl OwnerBackend for PostgresOwnerBackend {
         // Lock and verify the turn exists and is still non-terminal BEFORE inserting any reply message.
         let existing_turn = sqlx::query(
             r#"
-            SELECT status, leased_until,
-                   CASE WHEN $4 AND lease_owner IS NOT NULL
-                        THEN pg_try_advisory_xact_lock(lease_owner) ELSE FALSE END AS owner_gone
+            SELECT status,
+                   CASE WHEN NOT $4 OR status <> 'running' THEN FALSE
+                        WHEN leased_until IS NULL OR leased_until <= clock_timestamp() THEN TRUE
+                        WHEN lease_owner IS NOT NULL THEN pg_try_advisory_xact_lock_shared(lease_owner)
+                        ELSE FALSE END AS orphaned
             FROM agent_chat_turns
             WHERE org_id = $1 AND session_id = $2 AND id = $3
             FOR UPDATE
@@ -4069,16 +4085,10 @@ impl OwnerBackend for PostgresOwnerBackend {
         let current_status: ChatTurnStatus = current_status_str
             .parse()
             .map_err(|_| OwnerError::Internal)?;
-        let lease: Option<DateTime<Utc>> = existing_turn
-            .try_get("leased_until")
+        let orphaned: bool = existing_turn
+            .try_get("orphaned")
             .map_err(|e| map_db_err(e.into()))?;
-        let owner_gone: bool = existing_turn
-            .try_get("owner_gone")
-            .map_err(|e| map_db_err(e.into()))?;
-        if only_if_orphaned
-            && (current_status != ChatTurnStatus::Running
-                || (!owner_gone && lease.is_some_and(|until| until > Utc::now())))
-        {
+        if only_if_orphaned && !orphaned {
             return Err(OwnerError::Conflict("chat turn is not orphaned"));
         }
         if current_status.is_terminal() {
@@ -4119,7 +4129,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             RETURNING
                 id, org_id, session_id, turn_seq, mode, status,
                 owner_message_id, agent_message_id, checkpoint_ref, error_summary,
-                created_at, started_at, completed_at, leased_until
+                created_at, started_at, completed_at, leased_until, claim_generation
             "#,
         )
         .bind(input.org_id.as_str())
@@ -4203,7 +4213,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             RETURNING
                 id, org_id, session_id, turn_seq, mode, status,
                 owner_message_id, agent_message_id, checkpoint_ref, error_summary,
-                created_at, started_at, completed_at, leased_until
+                created_at, started_at, completed_at, leased_until, claim_generation
             "#,
         )
         .bind(org_id.as_str())
@@ -6259,10 +6269,11 @@ impl OwnerBackend for PostgresOwnerBackend {
         Ok((res.room, res.message))
     }
 
-    async fn append_comms_message_and_enqueue_turns(
+    async fn append_comms_message_and_enqueue_turns_checked(
         &self,
         input: &AppendCommsMessageInput,
         turns: &[EnqueueCommsTurnInput],
+        claim: Option<&CommsTurnRecord>,
     ) -> Result<AppendCommsMessageResult, OwnerError> {
         let mut tx = self
             .repos
@@ -6348,6 +6359,28 @@ impl OwnerBackend for PostgresOwnerBackend {
 
         if room.status.is_closed() {
             return Err(OwnerError::Conflict(COMMS_ERR_ROOM_CLOSED));
+        }
+
+        if let Some(claim) = claim {
+            let owned = sqlx::query(
+                "SELECT 1 FROM agent_comms_turns
+                 WHERE org_id = $1 AND room_id = $2 AND id = $3 AND status = 'running'
+                   AND started_at = $4 AND leased_until > clock_timestamp()
+                   AND CASE WHEN lease_owner = $5 THEN NOT pg_try_advisory_xact_lock_shared(lease_owner)
+                            ELSE FALSE END
+                 FOR UPDATE",
+            )
+            .bind(input.org_id.as_str())
+            .bind(input.room_id.as_str())
+            .bind(claim.id.as_str())
+            .bind(claim.started_at)
+            .bind(self.lease_owner)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+            if input.turn_id.as_ref() != Some(&claim.id) || owned.is_none() {
+                return Err(OwnerError::Conflict("comms turn lease lost"));
+            }
         }
 
         let now = Utc::now();
@@ -6925,7 +6958,8 @@ impl OwnerBackend for PostgresOwnerBackend {
         let claimed_turn_row = sqlx::query(
             r#"
             UPDATE agent_comms_turns
-            SET status = 'running', started_at = $4, leased_until = $5, lease_owner = $6
+            SET status = 'running', started_at = clock_timestamp(),
+                leased_until = clock_timestamp() + make_interval(secs => $4), lease_owner = $5
             WHERE org_id = $1 AND room_id = $2 AND id = $3
             RETURNING
                 id, org_id, room_id, target_agent_id, triggered_by_message_id,
@@ -6935,8 +6969,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         .bind(org_id.as_str())
         .bind(room_id.as_str())
         .bind(&next_turn_id)
-        .bind(now)
-        .bind(lease.map(|duration| now + duration))
+        .bind(lease.map(|duration| duration.as_seconds_f64()))
         .bind(lease_owner)
         .fetch_one(&mut *tx)
         .await
@@ -6947,6 +6980,39 @@ impl OwnerBackend for PostgresOwnerBackend {
             room: map_comms_room_row(&updated_room_row).map_err(map_db_err)?,
             turn: map_comms_turn_row(&claimed_turn_row).map_err(map_db_err)?,
         })
+    }
+
+    async fn requeue_claimed_comms_turn(
+        &self,
+        claim: &CommsTurnRecord,
+    ) -> Result<bool, OwnerError> {
+        // Lock the room before the turn as in claim, and refund exactly once.
+        let result = sqlx::query(
+            r#"
+            WITH active AS (
+                SELECT id FROM agent_comms_rooms
+                WHERE org_id = $1 AND id = $2 AND status = 'active' FOR UPDATE
+            ), requeued AS (
+                UPDATE agent_comms_turns SET status = 'queued', started_at = NULL,
+                    leased_until = NULL, lease_owner = NULL
+                WHERE org_id = $1 AND room_id IN (SELECT id FROM active) AND id = $3
+                  AND status = 'running' AND started_at = $4 AND lease_owner = $5
+                RETURNING room_id
+            )
+            UPDATE agent_comms_rooms SET turn_count = turn_count - 1,
+                updated_at = GREATEST(updated_at + interval '1 microsecond', clock_timestamp())
+            WHERE org_id = $1 AND id IN (SELECT room_id FROM requeued)
+            "#,
+        )
+        .bind(claim.org_id.as_str())
+        .bind(claim.room_id.as_str())
+        .bind(claim.id.as_str())
+        .bind(claim.started_at)
+        .bind(self.lease_owner)
+        .execute(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+        Ok(result.rows_affected() == 1)
     }
 
     async fn transition_comms_turn(
@@ -6965,11 +7031,11 @@ impl OwnerBackend for PostgresOwnerBackend {
         let row = sqlx::query(
             r#"
             WITH existing AS (
-                SELECT status IN ('queued', 'running') AND
-                       (NOT $7 OR (status = 'running' AND (
-                            leased_until IS NULL OR leased_until <= $6
-                            OR (lease_owner IS NOT NULL AND pg_try_advisory_xact_lock(lease_owner))
-                       ))) AS transitioned
+                SELECT CASE WHEN NOT $7 THEN status IN ('queued', 'running')
+                            WHEN status <> 'running' THEN FALSE
+                            WHEN leased_until IS NULL OR leased_until <= clock_timestamp() THEN TRUE
+                            WHEN lease_owner IS NOT NULL THEN pg_try_advisory_xact_lock_shared(lease_owner)
+                            ELSE FALSE END AS transitioned
                 FROM agent_comms_turns
                 WHERE org_id = $1 AND room_id = $2 AND id = $3
                 FOR UPDATE
@@ -7034,15 +7100,18 @@ impl OwnerBackend for PostgresOwnerBackend {
         org_id: &OrgId,
         room_id: &RoomId,
         turn_id: &RoomTurnId,
-        leased_until: DateTime<Utc>,
+        lease: ChronoDuration,
     ) -> Result<bool, OwnerError> {
+        let lease_owner = self.turn_lease_owner().await?;
         let res = sqlx::query(
             r#"
             UPDATE agent_comms_turns
-            SET leased_until = GREATEST(COALESCE(leased_until, $4), $4)
+            SET leased_until = GREATEST(leased_until, clock_timestamp() + make_interval(secs => $4))
             WHERE org_id = $1 AND room_id = $2 AND id = $3 AND status = 'running'
               AND (leased_until IS NULL OR leased_until > clock_timestamp())
-              AND (lease_owner IS NULL OR NOT pg_try_advisory_xact_lock(lease_owner))
+              AND CASE WHEN lease_owner IS NULL THEN TRUE
+                       WHEN lease_owner = $5 THEN NOT pg_try_advisory_xact_lock_shared(lease_owner)
+                       ELSE FALSE END
               AND EXISTS (
                   SELECT 1 FROM agent_comms_rooms r
                   WHERE r.org_id = agent_comms_turns.org_id
@@ -7054,7 +7123,8 @@ impl OwnerBackend for PostgresOwnerBackend {
         .bind(org_id.as_str())
         .bind(room_id.as_str())
         .bind(turn_id.as_str())
-        .bind(leased_until)
+        .bind(lease.as_seconds_f64())
+        .bind(lease_owner)
         .execute(self.repos.pool())
         .await
         .map_err(|e| map_db_err(map_write_error(e)))?;
@@ -7066,7 +7136,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         org_id: &OrgId,
         room_id: &RoomId,
         turn_id: &RoomTurnId,
-        now: DateTime<Utc>,
+        _now: DateTime<Utc>,
         default_timeout_grace: ChronoDuration,
         error_message: &str,
     ) -> Result<bool, OwnerError> {
@@ -7077,26 +7147,24 @@ impl OwnerBackend for PostgresOwnerBackend {
             .await
             .map_err(|e| map_db_err(e.into()))?;
 
-        let started_cutoff = now - default_timeout_grace;
         let res = sqlx::query(
             r#"
             UPDATE agent_comms_turns
             SET status = 'failed',
-                error_message = $6,
-                completed_at = $5
+                error_message = $5, lease_owner = NULL,
+                completed_at = clock_timestamp()
             WHERE org_id = $1
               AND room_id = $2
               AND id = $3
               AND status = 'running'
-              AND COALESCE(started_at, created_at) <= $4
-              AND (leased_until IS NULL OR leased_until <= $5)
+              AND COALESCE(started_at, created_at) + make_interval(secs => $4) <= clock_timestamp()
+              AND (leased_until IS NULL OR leased_until <= clock_timestamp())
             "#,
         )
         .bind(org_id.as_str())
         .bind(room_id.as_str())
         .bind(turn_id.as_str())
-        .bind(started_cutoff)
-        .bind(now)
+        .bind(default_timeout_grace.as_seconds_f64())
         .bind(error_message)
         .execute(&mut *tx)
         .await
@@ -7107,13 +7175,12 @@ impl OwnerBackend for PostgresOwnerBackend {
             sqlx::query(
                 r#"
                 UPDATE agent_comms_rooms
-                SET updated_at = GREATEST(updated_at + interval '1 microsecond', $3)
+                SET updated_at = GREATEST(updated_at + interval '1 microsecond', clock_timestamp())
                 WHERE org_id = $1 AND id = $2
                 "#,
             )
             .bind(org_id.as_str())
             .bind(room_id.as_str())
-            .bind(now)
             .execute(&mut *tx)
             .await
             .map_err(|e| map_db_err(map_write_error(e)))?;
@@ -9627,6 +9694,7 @@ fn map_chat_turn_row(row: &sqlx::postgres::PgRow) -> Result<AgentChatTurnRecord,
         org_id,
         session_id,
         turn_seq,
+        claim_generation: row.try_get("claim_generation")?,
         mode,
         status,
         owner_message_id,
