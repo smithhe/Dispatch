@@ -1,3 +1,4 @@
+use dispatch_kernels::domain::ticket_workflow as kernels;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use utoipa::ToSchema;
@@ -27,15 +28,30 @@ impl TicketStage {
         Self::Done,
     ];
 
-    pub const fn as_str(self) -> &'static str {
+    pub(crate) const fn to_kernel(self) -> kernels::TicketStage {
         match self {
-            Self::Backlog => "backlog",
-            Self::Ready => "ready",
-            Self::InProgress => "in_progress",
-            Self::Blocked => "blocked",
-            Self::InReview => "in_review",
-            Self::Done => "done",
+            Self::Backlog => kernels::TicketStage::Backlog,
+            Self::Ready => kernels::TicketStage::Ready,
+            Self::InProgress => kernels::TicketStage::InProgress,
+            Self::Blocked => kernels::TicketStage::Blocked,
+            Self::InReview => kernels::TicketStage::InReview,
+            Self::Done => kernels::TicketStage::Done,
         }
+    }
+
+    pub(crate) const fn from_kernel(value: kernels::TicketStage) -> Self {
+        match value {
+            kernels::TicketStage::Backlog => Self::Backlog,
+            kernels::TicketStage::Ready => Self::Ready,
+            kernels::TicketStage::InProgress => Self::InProgress,
+            kernels::TicketStage::Blocked => Self::Blocked,
+            kernels::TicketStage::InReview => Self::InReview,
+            kernels::TicketStage::Done => Self::Done,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        self.to_kernel().as_str()
     }
 }
 
@@ -49,6 +65,22 @@ pub enum TicketKind {
     NonCode,
 }
 
+impl TicketKind {
+    pub(crate) const fn to_kernel(self) -> kernels::TicketKind {
+        match self {
+            Self::Code => kernels::TicketKind::Code,
+            Self::NonCode => kernels::TicketKind::NonCode,
+        }
+    }
+
+    pub(crate) const fn from_kernel(value: kernels::TicketKind) -> Self {
+        match value {
+            kernels::TicketKind::Code => Self::Code,
+            kernels::TicketKind::NonCode => Self::NonCode,
+        }
+    }
+}
+
 /// Blocker metadata retained while a ticket occupies the dedicated `Blocked` column.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct BlockerState {
@@ -59,17 +91,10 @@ pub struct BlockerState {
 }
 
 impl BlockerState {
-    fn validate(&self) -> Result<(), WorkflowError> {
-        if self.reason.trim().is_empty()
-            || self.owner.trim().is_empty()
-            || self.next_action.trim().is_empty()
-        {
-            return Err(WorkflowError::IncompleteBlockerMetadata);
-        }
-        if matches!(self.prior_stage, TicketStage::Blocked | TicketStage::Done) {
-            return Err(WorkflowError::InvalidPriorStage);
-        }
-        Ok(())
+    fn has_complete_metadata(&self) -> bool {
+        !self.reason.trim().is_empty()
+            && !self.owner.trim().is_empty()
+            && !self.next_action.trim().is_empty()
     }
 }
 
@@ -153,7 +178,67 @@ impl TryFrom<RawTicketWorkflow> for TicketWorkflow {
     }
 }
 
+fn map_workflow_kernel_error(err: kernels::WorkflowKernelError) -> WorkflowError {
+    match err {
+        kernels::WorkflowKernelError::AlreadyBlocked => WorkflowError::AlreadyBlocked,
+        kernels::WorkflowKernelError::CannotBlockDone => WorkflowError::CannotBlockDone,
+        kernels::WorkflowKernelError::BlockedRequiresMetadata => {
+            WorkflowError::BlockedRequiresMetadata
+        }
+        kernels::WorkflowKernelError::UnexpectedBlockerMetadata => {
+            WorkflowError::UnexpectedBlockerMetadata
+        }
+        kernels::WorkflowKernelError::InvalidPriorStage => WorkflowError::InvalidPriorStage,
+        kernels::WorkflowKernelError::NotBlocked => WorkflowError::NotBlocked,
+        kernels::WorkflowKernelError::IncompleteBlockerMetadata => {
+            WorkflowError::IncompleteBlockerMetadata
+        }
+        kernels::WorkflowKernelError::CompletionRequirementsUnmet => {
+            WorkflowError::CompletionRequirementsUnmet
+        }
+        kernels::WorkflowKernelError::InvalidCompletionStage { stage, kind } => {
+            WorkflowError::InvalidCompletionStage {
+                stage: TicketStage::from_kernel(stage),
+                kind: TicketKind::from_kernel(kind),
+            }
+        }
+        kernels::WorkflowKernelError::InvalidTransition { from, to } => {
+            WorkflowError::InvalidTransition {
+                from: TicketStage::from_kernel(from),
+                to: TicketStage::from_kernel(to),
+            }
+        }
+        kernels::WorkflowKernelError::MustUnblockFirst => WorkflowError::MustUnblockFirst,
+        kernels::WorkflowKernelError::UseCompleteForDone => WorkflowError::UseCompleteForDone,
+        kernels::WorkflowKernelError::CodeTicketRequiresPrMerge => {
+            WorkflowError::CodeTicketRequiresPrMerge
+        }
+        kernels::WorkflowKernelError::NonCodeTicketCannotUseReviewGate => {
+            WorkflowError::NonCodeTicketCannotUseReviewGate
+        }
+        kernels::WorkflowKernelError::PullRequestMismatch
+        | kernels::WorkflowKernelError::ReviewGateBlocked => {
+            unreachable!("PR and review-gate kernel errors are mapped explicitly by caller")
+        }
+    }
+}
+
 impl TicketWorkflow {
+    fn stage_machine(&self) -> kernels::TicketStageMachine {
+        let prior = self.blocker.as_ref().map(|b| b.prior_stage.to_kernel());
+        let complete = self
+            .blocker
+            .as_ref()
+            .is_some_and(BlockerState::has_complete_metadata);
+        kernels::TicketStageMachine::from_persisted(
+            self.stage.to_kernel(),
+            self.kind.to_kernel(),
+            prior,
+            complete,
+        )
+        .expect("TicketWorkflow maintains valid TicketStageMachine invariant")
+    }
+
     /// Creates a new code-ticket workflow in an active non-`Blocked`, non-`Done` stage.
     ///
     /// Use [`Self::new_blocked`] for blocked tickets, [`Self::complete_code_with_gate`] or
@@ -165,15 +250,13 @@ impl TicketWorkflow {
 
     /// Creates a new workflow with an explicit [`TicketKind`] in a non-`Blocked`, non-`Done` stage.
     pub fn new_with_kind(stage: TicketStage, kind: TicketKind) -> Result<Self, WorkflowError> {
-        match stage {
-            TicketStage::Blocked => Err(WorkflowError::BlockedRequiresMetadata),
-            TicketStage::Done => Err(WorkflowError::UseCompleteForDone),
-            _ => Ok(Self {
-                stage,
-                kind,
-                blocker: None,
-            }),
-        }
+        let machine = kernels::TicketStageMachine::new(stage.to_kernel(), kind.to_kernel())
+            .map_err(map_workflow_kernel_error)?;
+        Ok(Self {
+            stage: TicketStage::from_kernel(machine.stage()),
+            kind: TicketKind::from_kernel(machine.kind()),
+            blocker: None,
+        })
     }
 
     /// Restores a persisted workflow record (including `Done` or `Blocked`) while enforcing the
@@ -183,16 +266,22 @@ impl TicketWorkflow {
         kind: TicketKind,
         blocker: Option<BlockerState>,
     ) -> Result<Self, WorkflowError> {
-        match (stage, blocker) {
-            (TicketStage::Blocked, Some(blocker)) => Self::new_blocked_with_kind(blocker, kind),
-            (TicketStage::Blocked, None) => Err(WorkflowError::BlockedRequiresMetadata),
-            (_, Some(_)) => Err(WorkflowError::UnexpectedBlockerMetadata),
-            (stage, None) => Ok(Self {
-                stage,
-                kind,
-                blocker: None,
-            }),
-        }
+        let prior = blocker.as_ref().map(|b| b.prior_stage.to_kernel());
+        let complete = blocker
+            .as_ref()
+            .is_some_and(BlockerState::has_complete_metadata);
+        let machine = kernels::TicketStageMachine::from_persisted(
+            stage.to_kernel(),
+            kind.to_kernel(),
+            prior,
+            complete,
+        )
+        .map_err(map_workflow_kernel_error)?;
+        Ok(Self {
+            stage: TicketStage::from_kernel(machine.stage()),
+            kind: TicketKind::from_kernel(machine.kind()),
+            blocker,
+        })
     }
 
     /// Creates a code-ticket workflow already in `Blocked` with validated blocker metadata.
@@ -205,12 +294,7 @@ impl TicketWorkflow {
         blocker: BlockerState,
         kind: TicketKind,
     ) -> Result<Self, WorkflowError> {
-        blocker.validate()?;
-        Ok(Self {
-            stage: TicketStage::Blocked,
-            kind,
-            blocker: Some(blocker),
-        })
+        Self::restore(TicketStage::Blocked, kind, Some(blocker))
     }
 
     pub const fn stage(&self) -> TicketStage {
@@ -232,34 +316,12 @@ impl TicketWorkflow {
     /// [`Self::unblock`], and transitioning to `Done` must use
     /// [`Self::complete_code_with_gate`] or [`Self::complete_non_code`].
     pub fn transition_to(&mut self, target: TicketStage) -> Result<(), WorkflowError> {
-        if self.stage == TicketStage::Blocked {
-            return Err(WorkflowError::MustUnblockFirst);
-        }
-        if target == TicketStage::Blocked {
-            return Err(WorkflowError::BlockedRequiresMetadata);
-        }
-        if target == TicketStage::Done {
-            return Err(WorkflowError::UseCompleteForDone);
-        }
-
-        let allowed = matches!(
-            (self.stage, target),
-            (TicketStage::Backlog, TicketStage::Ready)
-                | (TicketStage::Ready, TicketStage::Backlog)
-                | (TicketStage::Ready, TicketStage::InProgress)
-                | (TicketStage::InProgress, TicketStage::Ready)
-                | (TicketStage::InProgress, TicketStage::InReview)
-                | (TicketStage::InReview, TicketStage::InProgress)
-        );
-        if !allowed {
-            return Err(WorkflowError::InvalidTransition {
-                from: self.stage,
-                to: target,
-            });
-        }
-
+        let mut machine = self.stage_machine();
+        machine
+            .transition_to(target.to_kernel())
+            .map_err(map_workflow_kernel_error)?;
         debug_assert!(self.blocker.is_none());
-        self.stage = target;
+        self.stage = TicketStage::from_kernel(machine.stage());
         Ok(())
     }
 
@@ -298,16 +360,12 @@ impl TicketWorkflow {
         expected_from: TicketStage,
         target: TicketStage,
     ) -> Result<(), WorkflowError> {
-        if self.stage == TicketStage::Blocked {
-            return Err(WorkflowError::MustUnblockFirst);
-        }
-        if self.stage != expected_from {
-            return Err(WorkflowError::InvalidTransition {
-                from: self.stage,
-                to: target,
-            });
-        }
-        self.transition_to(target)
+        let mut machine = self.stage_machine();
+        machine
+            .transition_from(expected_from.to_kernel(), target.to_kernel())
+            .map_err(map_workflow_kernel_error)?;
+        self.stage = TicketStage::from_kernel(machine.stage());
+        Ok(())
     }
 
     /// Moves a ticket into `Blocked` while remembering the previous stage for restoration.
@@ -317,32 +375,35 @@ impl TicketWorkflow {
         owner: impl Into<String>,
         next_action: impl Into<String>,
     ) -> Result<(), WorkflowError> {
-        match self.stage {
-            TicketStage::Blocked => return Err(WorkflowError::AlreadyBlocked),
-            TicketStage::Done => return Err(WorkflowError::CannotBlockDone),
-            _ => {}
-        }
+        let mut machine = self.stage_machine();
+        machine.can_block().map_err(map_workflow_kernel_error)?;
 
-        let blocker = BlockerState {
-            reason: reason.into(),
-            owner: owner.into(),
-            next_action: next_action.into(),
-            prior_stage: self.stage,
-        };
-        blocker.validate()?;
+        let reason = reason.into();
+        let owner = owner.into();
+        let next_action = next_action.into();
+        let metadata_complete =
+            !reason.trim().is_empty() && !owner.trim().is_empty() && !next_action.trim().is_empty();
 
-        self.stage = TicketStage::Blocked;
-        self.blocker = Some(blocker);
+        let prior = machine
+            .block(metadata_complete)
+            .map_err(map_workflow_kernel_error)?;
+
+        self.stage = TicketStage::from_kernel(machine.stage());
+        self.blocker = Some(BlockerState {
+            reason,
+            owner,
+            next_action,
+            prior_stage: TicketStage::from_kernel(prior),
+        });
         Ok(())
     }
 
     /// Restores a blocked ticket to the stage it occupied before blocking.
     pub fn unblock(&mut self) -> Result<TicketStage, WorkflowError> {
-        if self.stage != TicketStage::Blocked {
-            return Err(WorkflowError::NotBlocked);
-        }
-        let blocker = self.blocker.take().ok_or(WorkflowError::NotBlocked)?;
-        self.stage = blocker.prior_stage;
+        let mut machine = self.stage_machine();
+        let restored = machine.unblock().map_err(map_workflow_kernel_error)?;
+        self.blocker = None;
+        self.stage = TicketStage::from_kernel(restored);
         Ok(self.stage)
     }
 
@@ -352,31 +413,23 @@ impl TicketWorkflow {
     /// - [`TicketKind::Code`] tickets must be in `InReview` and satisfy `pr_merged && verified`.
     /// - [`TicketKind::NonCode`] tickets may complete from `InProgress` or `InReview` when
     ///   `verified` is true without requiring `pr_merged`.
+    #[cfg(test)]
     fn complete(&mut self, pr_merged: bool, verified: bool) -> Result<(), WorkflowError> {
-        if self.stage == TicketStage::Blocked {
-            return Err(WorkflowError::MustUnblockFirst);
-        }
-        let valid_stage = match self.kind {
-            TicketKind::Code => self.stage == TicketStage::InReview,
-            TicketKind::NonCode => {
-                matches!(self.stage, TicketStage::InProgress | TicketStage::InReview)
-            }
+        let mut machine = self.stage_machine();
+        let input = match self.kind {
+            TicketKind::Code => kernels::CompletionGateInput::CodeWithReviewGate {
+                pr_matches: true,
+                review_gate_ok: true,
+                pr_merged,
+                verified,
+            },
+            TicketKind::NonCode => kernels::CompletionGateInput::NonCode { verified },
         };
-        if !valid_stage {
-            return Err(WorkflowError::InvalidCompletionStage {
-                stage: self.stage,
-                kind: self.kind,
-            });
-        }
-        let satisfied = match self.kind {
-            TicketKind::Code => pr_merged && verified,
-            TicketKind::NonCode => verified,
-        };
-        if !satisfied {
-            return Err(WorkflowError::CompletionRequirementsUnmet);
-        }
+        machine
+            .complete_with_gates(input)
+            .map_err(map_workflow_kernel_error)?;
         debug_assert!(self.blocker.is_none());
-        self.stage = TicketStage::Done;
+        self.stage = TicketStage::from_kernel(machine.stage());
         Ok(())
     }
 
@@ -392,34 +445,46 @@ impl TicketWorkflow {
         pr_merged: bool,
         verified: bool,
     ) -> Result<(), WorkflowError> {
-        if self.stage == TicketStage::Blocked {
-            return Err(WorkflowError::MustUnblockFirst);
+        let pr_matches = gate.pr() == expected_pr;
+        let review_gate_result = if pr_matches {
+            gate.can_merge_with_policy(expected_head_sha, required_policy)
+        } else {
+            Ok(())
+        };
+        let mut machine = self.stage_machine();
+        match machine.complete_with_gates(kernels::CompletionGateInput::CodeWithReviewGate {
+            pr_matches,
+            review_gate_ok: review_gate_result.is_ok(),
+            pr_merged,
+            verified,
+        }) {
+            Ok(()) => {
+                debug_assert!(self.blocker.is_none());
+                self.stage = TicketStage::from_kernel(machine.stage());
+                Ok(())
+            }
+            Err(kernels::WorkflowKernelError::PullRequestMismatch) => {
+                Err(WorkflowError::PullRequestMismatch {
+                    expected: expected_pr.clone(),
+                    actual: gate.pr().clone(),
+                })
+            }
+            Err(kernels::WorkflowKernelError::ReviewGateBlocked) => {
+                Err(WorkflowError::ReviewGate(review_gate_result.unwrap_err()))
+            }
+            Err(err) => Err(map_workflow_kernel_error(err)),
         }
-        if self.kind != TicketKind::Code {
-            return Err(WorkflowError::NonCodeTicketCannotUseReviewGate);
-        }
-        if self.stage != TicketStage::InReview {
-            return Err(WorkflowError::InvalidCompletionStage {
-                stage: self.stage,
-                kind: self.kind,
-            });
-        }
-        if gate.pr() != expected_pr {
-            return Err(WorkflowError::PullRequestMismatch {
-                expected: expected_pr.clone(),
-                actual: gate.pr().clone(),
-            });
-        }
-        gate.can_merge_with_policy(expected_head_sha, required_policy)?;
-        self.complete(pr_merged, verified)
     }
 
     /// Marks a [`TicketKind::NonCode`] ticket `Done` once verified without requiring a merged PR.
     pub fn complete_non_code(&mut self, verified: bool) -> Result<(), WorkflowError> {
-        if self.kind != TicketKind::NonCode {
-            return Err(WorkflowError::CodeTicketRequiresPrMerge);
-        }
-        self.complete(false, verified)
+        let mut machine = self.stage_machine();
+        machine
+            .complete_with_gates(kernels::CompletionGateInput::NonCode { verified })
+            .map_err(map_workflow_kernel_error)?;
+        debug_assert!(self.blocker.is_none());
+        self.stage = TicketStage::from_kernel(machine.stage());
+        Ok(())
     }
 }
 
@@ -763,5 +828,31 @@ mod tests {
             );
             assert_eq!(wf.stage(), stage);
         }
+    }
+
+    #[test]
+    fn block_prechecks_stage_before_evaluating_into_string_conversions() {
+        struct PanicIntoString;
+        impl From<PanicIntoString> for String {
+            fn from(_: PanicIntoString) -> Self {
+                panic!("block() must reject Done/Blocked before converting Into<String> arguments");
+            }
+        }
+
+        let mut done = TicketWorkflow::restore(TicketStage::Done, TicketKind::Code, None)
+            .expect("restore done");
+        assert_eq!(
+            done.block(PanicIntoString, PanicIntoString, PanicIntoString),
+            Err(WorkflowError::CannotBlockDone)
+        );
+
+        let mut blocked = TicketWorkflow::new(TicketStage::Ready).expect("ready");
+        blocked
+            .block("waiting", "owner", "unblock")
+            .expect("block ready");
+        assert_eq!(
+            blocked.block(PanicIntoString, PanicIntoString, PanicIntoString),
+            Err(WorkflowError::AlreadyBlocked)
+        );
     }
 }

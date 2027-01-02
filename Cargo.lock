@@ -597,6 +597,7 @@ dependencies = [
 name = "dispatch-core"
 version = "0.1.0"
 dependencies = [
+ "dispatch-kernels",
  "proptest",
  "serde",
  "serde_json",
@@ -659,6 +660,10 @@ dependencies = [
  "webpki-roots 1.0.12",
  "zeroize",
 ]
+
+[[package]]
+name = "dispatch-kernels"
+version = "0.1.0"
 
 [[package]]
 name = "dispatch-mcp"

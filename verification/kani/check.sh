@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Run all Kani formal-verification proof harnesses in `crates/dispatch-core`.
+# Run all Kani formal-verification proof harnesses in `crates/dispatch-kernels`.
 #
 # Usage:
 #   ./verification/kani/check.sh                   # parallel with -j ${KANI_JOBS:-2}
@@ -41,6 +41,10 @@ while [[ $# -gt 0 ]]; do
       JOBS="${1#--jobs=}"
       shift
       ;;
+    -j=*)
+      JOBS="${1#-j=}"
+      shift
+      ;;
     -j*)
       JOBS="${1#-j}"
       shift
@@ -64,20 +68,25 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ ! "${JOBS}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "error: --jobs / KANI_JOBS must be a positive integer (got '${JOBS}')" >&2
+  exit 2
+fi
+
 cd "${REPO_ROOT}"
 
 echo "==> Kani toolchain:"
 cargo kani --version
 
 if [[ "${SEQUENTIAL}" -eq 1 ]]; then
-  echo "==> Running Kani proof harnesses sequentially (crates/dispatch-core)..."
+  echo "==> Running Kani proof harnesses sequentially (crates/dispatch-kernels)..."
   if [[ -n "${OUTPUT_FORMAT}" ]]; then
-    cargo kani -p dispatch-core --output-format "${OUTPUT_FORMAT}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+    cargo kani -p dispatch-kernels --output-format "${OUTPUT_FORMAT}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
   else
-    cargo kani -p dispatch-core ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+    cargo kani -p dispatch-kernels ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
   fi
 else
   FORMAT="${OUTPUT_FORMAT:-terse}"
-  echo "==> Running Kani proof harnesses with -j ${JOBS} (crates/dispatch-core)..."
-  cargo kani -p dispatch-core -j "${JOBS}" --output-format "${FORMAT}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+  echo "==> Running Kani proof harnesses with -j ${JOBS} (crates/dispatch-kernels)..."
+  cargo kani -p dispatch-kernels -j "${JOBS}" --output-format "${FORMAT}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 fi

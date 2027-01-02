@@ -2360,20 +2360,22 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
 
     const board = await screen.findByRole("region", { name: "Kanban board" });
     // Backlog column is hidden by default until toggled on (or enabled in Settings)
-    expect(board.querySelector('[data-stage="backlog"]')).toBeNull();
-    for (const stageId of [
-      "ready",
-      "blocked",
-      "in_progress",
-      "in_review",
-      "done",
-    ]) {
-      expect(board.querySelector(`[data-stage="${stageId}"]`)).not.toBeNull();
-    }
+    const shownColumns = () =>
+      within(board)
+        .getAllByRole("region", { name: / column$/ })
+        .map((column) => column.getAttribute("aria-label"));
+    const defaultColumns = [
+      "Ready column",
+      "Blocked column",
+      "In Progress column",
+      "In Review column",
+      "Done column",
+    ];
+    expect(shownColumns()).toEqual(defaultColumns);
 
     // Toggling Backlog reveals the Backlog column
     await user.click(screen.getByRole("switch", { name: /^Backlog/ }));
-    expect(board.querySelector('[data-stage="backlog"]')).not.toBeNull();
+    expect(shownColumns()).toEqual(["Backlog column", ...defaultColumns]);
 
     // Blocked card prominently renders reason, owner, next action
     expect(
@@ -2697,19 +2699,27 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
 
     await user.click(within(secondPane).getByRole("button", { name: "Close" }));
 
-    // 3. Saved view highlight clears when external navigation resets filters
+    // 3. A saved view's filters apply, and its pill is highlighted, until external navigation
+    // resets them. BoardView has no aria-pressed on its pills yet, so only the class says which
+    // view is active.
+    const blockedOnly = screen.getByRole("button", { name: "Blocked only" });
+    expect(blockedOnly).toHaveAttribute("aria-pressed", "false");
     const savedViewBtn = await screen.findByRole("button", {
       name: "Blocked Triage",
     });
     await user.click(savedViewBtn);
     await waitFor(() => {
+      expect(blockedOnly).toHaveAttribute("aria-pressed", "true");
       expect(savedViewBtn.closest(".saved-view-pill")).toHaveClass("active");
     });
 
     const nav = screen.getByRole("navigation", { name: "Primary navigation" });
     await user.click(within(nav).getByRole("link", { name: "Board" }));
     await waitFor(() => {
-      expect(savedViewBtn.closest(".saved-view-pill")).not.toHaveClass("active");
+      expect(blockedOnly).toHaveAttribute("aria-pressed", "false");
+      expect(savedViewBtn.closest(".saved-view-pill")).not.toHaveClass(
+        "active",
+      );
     });
 
     // 4. GlobalSearch displays 4xx ApiError validation message instead of offline copy
@@ -2877,16 +2887,28 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     );
     expect(filterInput).toHaveValue("OIDC");
 
-    // Saving a view while searchDraft is present keeps the newly created saved view active
+    // Saving a view while searchDraft is present applies the draft too, so the board shows
+    // exactly what the new view was saved with and the new view stays active
     await user.click(screen.getByRole("button", { name: "+ Save View" }));
     await user.type(screen.getByLabelText("Saved view name"), "OIDC Code");
     await user.click(screen.getByRole("button", { name: "Save" }));
-    const createdPillBtn = await screen.findByRole("button", {
+    const createdViewBtn = await screen.findByRole("button", {
       name: "OIDC Code",
     });
+    expect(client.createSavedView).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: "OIDC Code",
+        filters: expect.objectContaining({ kind: "code", q: "OIDC" }),
+      }),
+    );
     await waitFor(() => {
-      expect(createdPillBtn.closest(".saved-view-pill")).toHaveClass("active");
+      const shown = new URLSearchParams(boardHistory.location.search);
+      expect(shown.get("kind")).toBe("code");
+      expect(shown.get("q")).toBe("OIDC");
+      // BoardView has no aria-pressed on its pills yet, so only the class says this.
+      expect(createdViewBtn.closest(".saved-view-pill")).toHaveClass("active");
     });
+    expect(filterInput).toHaveValue("OIDC");
 
     // 4. External navigation (sidebar Board link) within debounce window cancels pending searchDraft
     await user.selectOptions(
@@ -5685,12 +5707,12 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     await within(transcript).findByText("All core checks are green.");
 
     // 1. Same-tick double submit must only fire createChatTurn once.
-    const composer = within(drawer).getByLabelText("Message Codex Builder");
+    const composer = within(drawer).getByLabelText<HTMLTextAreaElement>(
+      "Message Codex Builder",
+    );
     await user.type(composer, "Double-tap guard check");
-    const composerForm = composer.closest("form");
-    expect(composerForm).not.toBeNull();
-    fireEvent.submit(composerForm!);
-    fireEvent.submit(composerForm!);
+    fireEvent.submit(composer.form!);
+    fireEvent.submit(composer.form!);
     expect(
       await within(drawer).findByText(/Waiting for Codex Builder to reply/i),
     ).toBeInTheDocument();
@@ -6188,8 +6210,6 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     expect(within(remoteCard).getByText("Online")).toBeInTheDocument();
 
     for (const card of [localCard, remoteCard]) {
-      expect(card).toHaveClass("host-card");
-      expect(card.lastElementChild).toHaveClass("host-card-footer");
       expect(within(card).getByText("Available Harnesses")).toBeInTheDocument();
     }
     expect(
@@ -6266,30 +6286,17 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       await within(localCard).findByText("Limit: 1 concurrent"),
     ).toBeInTheDocument();
 
-    // Unlimited button is rendered in the host card footer row (not inside .host-concurrency-controls)
-    // on both Local Host and linked remote hosts.
-    const localFooter = localCard.querySelector("footer.host-card-footer")!;
-    expect(localFooter).not.toBeNull();
-    expect(
-      within(localFooter as HTMLElement).getByRole("button", {
+    // Local Host and linked remote hosts with a limit each offer one Unlimited button. It is not
+    // part of the limit form, so it can never submit the number typed there.
+    for (const card of [localCard, remoteCard]) {
+      const unlimited = within(card).getByRole<HTMLButtonElement>("button", {
         name: "Unlimited",
-      }),
-    ).toBeInTheDocument();
-    expect(
-      localCard.querySelector(".host-concurrency-controls button[type='button']"),
-    ).toBeNull();
-    const remoteFooter = remoteCard.querySelector("footer.host-card-footer")!;
-    expect(remoteFooter).not.toBeNull();
-    expect(
-      within(remoteFooter as HTMLElement).getByRole("button", {
-        name: "Unlimited",
-      }),
-    ).toBeInTheDocument();
-    expect(
-      within(remoteFooter as HTMLElement).getByRole("button", {
-        name: "Rename",
-      }),
-    ).toBeInTheDocument();
+      });
+      expect(unlimited.form).toBeNull();
+      expect(
+        within(card).getByRole("button", { name: "Rename" }),
+      ).toBeInTheDocument();
+    }
 
     // Failed Unlimited PATCH must preserve the input draft instead of blanking it out.
     vi.mocked(client.updateHost).mockRejectedValueOnce(

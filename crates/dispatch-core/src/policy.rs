@@ -1,7 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
+use dispatch_kernels::domain::policy_scope as kernels;
 use serde::{Deserialize, Serialize, Serializer};
 use thiserror::Error;
 use utoipa::ToSchema;
@@ -177,16 +178,28 @@ pub enum EnvironmentTier {
 impl EnvironmentTier {
     pub const ALL: [Self; 3] = [Self::Development, Self::Staging, Self::Production];
 
-    pub const fn as_str(self) -> &'static str {
+    pub(crate) const fn to_kernel(self) -> kernels::EnvironmentTier {
         match self {
-            Self::Development => "development",
-            Self::Staging => "staging",
-            Self::Production => "production",
+            Self::Development => kernels::EnvironmentTier::Development,
+            Self::Staging => kernels::EnvironmentTier::Staging,
+            Self::Production => kernels::EnvironmentTier::Production,
         }
     }
 
+    pub(crate) const fn from_kernel(value: kernels::EnvironmentTier) -> Self {
+        match value {
+            kernels::EnvironmentTier::Development => Self::Development,
+            kernels::EnvironmentTier::Staging => Self::Staging,
+            kernels::EnvironmentTier::Production => Self::Production,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        self.to_kernel().as_str()
+    }
+
     pub const fn is_production(self) -> bool {
-        matches!(self, Self::Production)
+        self.to_kernel().is_production()
     }
 }
 
@@ -282,14 +295,7 @@ impl TargetEnvironment {
     ///   ([`EnvironmentTier::Development`] or [`EnvironmentTier::Staging`]).
     /// - Other actions may target any environment tier permitted by the policy scope.
     pub const fn allows_action(&self, action: ActionType) -> bool {
-        match action {
-            ActionType::DeployProduction => matches!(self.tier, EnvironmentTier::Production),
-            ActionType::DeployStaging => matches!(
-                self.tier,
-                EnvironmentTier::Development | EnvironmentTier::Staging
-            ),
-            _ => true,
-        }
+        self.tier.to_kernel().allows_action(action.to_kernel())
     }
 }
 
@@ -334,20 +340,123 @@ impl TryFrom<RawPolicyScope> for PolicyScope {
 fn validate_unique_environment_names(
     environments: &BTreeSet<TargetEnvironment>,
 ) -> Result<(), PolicyError> {
-    let mut seen: BTreeMap<&str, EnvironmentTier> = BTreeMap::new();
-    for env in environments {
-        if let Some(&first) = seen.get(env.name())
-            && first != env.tier()
-        {
-            return Err(PolicyError::ConflictingEnvironmentTier {
-                name: env.name().to_string(),
-                first,
-                second: env.tier(),
-            });
-        }
-        seen.insert(env.name(), env.tier());
+    let bindings: Vec<kernels::EnvBinding<&str>> = environments
+        .iter()
+        .map(|env| kernels::EnvBinding {
+            key: env.name(),
+            tier: env.tier().to_kernel(),
+        })
+        .collect();
+    if let Err((first_idx, second_idx)) = kernels::check_unique_env_tiers(&bindings) {
+        return Err(PolicyError::ConflictingEnvironmentTier {
+            name: bindings[first_idx].key.to_string(),
+            first: EnvironmentTier::from_kernel(bindings[first_idx].tier),
+            second: EnvironmentTier::from_kernel(bindings[second_idx].tier),
+        });
     }
     Ok(())
+}
+
+fn actions_to_mask(actions: &BTreeSet<ActionType>) -> u16 {
+    let mut mask = 0u16;
+    for &action in actions {
+        mask |= action.to_kernel().bit();
+    }
+    mask
+}
+
+fn actions_from_mask(mask: u16) -> BTreeSet<ActionType> {
+    ActionType::ALL
+        .iter()
+        .copied()
+        .filter(|action| (mask & action.to_kernel().bit()) != 0)
+        .collect()
+}
+
+fn build_scope_widened_error(
+    child: &PolicyScope,
+    parent_repos: &[&RepoIdentifier],
+    parent_envs: &[kernels::EnvBinding<&str>],
+    unauthorized_actions_mask: u16,
+) -> PolicyError {
+    let unauthorized_repositories: BTreeSet<RepoIdentifier> = child
+        .repositories
+        .iter()
+        .filter(|repo| !kernels::slice_contains(parent_repos, repo))
+        .cloned()
+        .collect();
+    let unauthorized_environments: BTreeSet<TargetEnvironment> = child
+        .environments
+        .iter()
+        .filter(|env| {
+            !kernels::env_binding_allowed(
+                &kernels::EnvBinding {
+                    key: env.name(),
+                    tier: env.tier().to_kernel(),
+                },
+                parent_envs,
+            )
+        })
+        .cloned()
+        .collect();
+    let unauthorized_actions = actions_from_mask(unauthorized_actions_mask);
+    PolicyError::ScopeWidened {
+        unauthorized_repositories,
+        unauthorized_environments,
+        unauthorized_actions,
+    }
+}
+
+fn validate_org_and_scope_narrowing(
+    child_org: &OrgId,
+    parent_org: &OrgId,
+    child_scope: &PolicyScope,
+    parent_scope: &PolicyScope,
+) -> Result<(), PolicyError> {
+    let child_repos: Vec<&RepoIdentifier> = child_scope.repositories.iter().collect();
+    let parent_repos: Vec<&RepoIdentifier> = parent_scope.repositories.iter().collect();
+    let child_envs: Vec<kernels::EnvBinding<&str>> = child_scope
+        .environments
+        .iter()
+        .map(|env| kernels::EnvBinding {
+            key: env.name(),
+            tier: env.tier().to_kernel(),
+        })
+        .collect();
+    let parent_envs: Vec<kernels::EnvBinding<&str>> = parent_scope
+        .environments
+        .iter()
+        .map(|env| kernels::EnvBinding {
+            key: env.name(),
+            tier: env.tier().to_kernel(),
+        })
+        .collect();
+
+    match kernels::check_scope_narrowing(
+        child_org,
+        parent_org,
+        &child_repos,
+        &parent_repos,
+        &child_envs,
+        &parent_envs,
+        actions_to_mask(&child_scope.actions),
+        actions_to_mask(&parent_scope.actions),
+    ) {
+        Ok(()) => Ok(()),
+        Err(kernels::ScopeNarrowingError::OrgMismatch) => Err(PolicyError::OrgMismatch {
+            expected: parent_org.clone(),
+            actual: child_org.clone(),
+        }),
+        Err(kernels::ScopeNarrowingError::ScopeWidened {
+            unauthorized_actions_mask,
+            ..
+        }) => Err(build_scope_widened_error(
+            child_scope,
+            &parent_repos,
+            &parent_envs,
+            unauthorized_actions_mask,
+        )),
+    }
 }
 
 /// Concrete operation checked against a [`PolicyScope`].
@@ -387,55 +496,120 @@ impl PolicyScope {
 
     /// Returns true when every repository, environment, and action in `self` is permitted by `parent`.
     pub fn is_subset_of(&self, parent: &Self) -> bool {
-        self.repositories.is_subset(&parent.repositories)
-            && self.environments.is_subset(&parent.environments)
-            && self.actions.is_subset(&parent.actions)
+        let child_repos: Vec<&RepoIdentifier> = self.repositories.iter().collect();
+        let parent_repos: Vec<&RepoIdentifier> = parent.repositories.iter().collect();
+        let child_envs: Vec<kernels::EnvBinding<&str>> = self
+            .environments
+            .iter()
+            .map(|env| kernels::EnvBinding {
+                key: env.name(),
+                tier: env.tier().to_kernel(),
+            })
+            .collect();
+        let parent_envs: Vec<kernels::EnvBinding<&str>> = parent
+            .environments
+            .iter()
+            .map(|env| kernels::EnvBinding {
+                key: env.name(),
+                tier: env.tier().to_kernel(),
+            })
+            .collect();
+
+        kernels::check_policy_scope_narrowing(
+            &child_repos,
+            &parent_repos,
+            &child_envs,
+            &parent_envs,
+            actions_to_mask(&self.actions),
+            actions_to_mask(&parent.actions),
+        )
+        .is_ok()
     }
 
     /// Validates that `self` narrows (or equals) `parent` across all three scope dimensions.
     ///
     /// Fails closed with exact unauthorized entries if any dimension widens beyond `parent`.
     pub fn validate_narrowing(&self, parent: &Self) -> Result<(), PolicyError> {
-        let unauthorized_repositories: BTreeSet<_> = self
-            .repositories
-            .difference(&parent.repositories)
-            .cloned()
-            .collect();
-        let unauthorized_environments: BTreeSet<_> = self
+        let child_repos: Vec<&RepoIdentifier> = self.repositories.iter().collect();
+        let parent_repos: Vec<&RepoIdentifier> = parent.repositories.iter().collect();
+        let child_envs: Vec<kernels::EnvBinding<&str>> = self
             .environments
-            .difference(&parent.environments)
-            .cloned()
+            .iter()
+            .map(|env| kernels::EnvBinding {
+                key: env.name(),
+                tier: env.tier().to_kernel(),
+            })
             .collect();
-        let unauthorized_actions: BTreeSet<_> =
-            self.actions.difference(&parent.actions).copied().collect();
+        let parent_envs: Vec<kernels::EnvBinding<&str>> = parent
+            .environments
+            .iter()
+            .map(|env| kernels::EnvBinding {
+                key: env.name(),
+                tier: env.tier().to_kernel(),
+            })
+            .collect();
 
-        if !unauthorized_repositories.is_empty()
-            || !unauthorized_environments.is_empty()
-            || !unauthorized_actions.is_empty()
-        {
-            return Err(PolicyError::ScopeWidened {
-                unauthorized_repositories,
-                unauthorized_environments,
-                unauthorized_actions,
-            });
+        match kernels::check_policy_scope_narrowing(
+            &child_repos,
+            &parent_repos,
+            &child_envs,
+            &parent_envs,
+            actions_to_mask(&self.actions),
+            actions_to_mask(&parent.actions),
+        ) {
+            Ok(()) => Ok(()),
+            Err(kernels::ScopeNarrowingError::ScopeWidened {
+                unauthorized_actions_mask,
+                ..
+            }) => Err(build_scope_widened_error(
+                self,
+                &parent_repos,
+                &parent_envs,
+                unauthorized_actions_mask,
+            )),
+            Err(kernels::ScopeNarrowingError::OrgMismatch) => {
+                unreachable!("policy-only narrowing check never returns OrgMismatch")
+            }
         }
-        Ok(())
     }
 
     /// Returns the intersection of two policy scopes (the tightest shared boundary).
     pub fn intersect(&self, other: &Self) -> Self {
+        let other_repos: Vec<&RepoIdentifier> = other.repositories.iter().collect();
+        let other_envs: Vec<kernels::EnvBinding<&str>> = other
+            .environments
+            .iter()
+            .map(|env| kernels::EnvBinding {
+                key: env.name(),
+                tier: env.tier().to_kernel(),
+            })
+            .collect();
+        let shared_actions = kernels::intersect_action_masks(
+            actions_to_mask(&self.actions),
+            actions_to_mask(&other.actions),
+        );
         Self {
             repositories: self
                 .repositories
-                .intersection(&other.repositories)
+                .iter()
+                .filter(|repo| kernels::slice_contains(&other_repos, repo))
                 .cloned()
                 .collect(),
             environments: self
                 .environments
-                .intersection(&other.environments)
+                .iter()
+                .filter(|env| {
+                    kernels::env_binding_allowed(
+                        &kernels::EnvBinding {
+                            key: env.name(),
+                            tier: env.tier().to_kernel(),
+                        },
+                        &other_envs,
+                    )
+                })
                 .cloned()
                 .collect(),
-            actions: self.actions.intersection(&other.actions).copied().collect(),
+            actions: actions_from_mask(shared_actions),
         }
     }
 
@@ -445,35 +619,58 @@ impl PolicyScope {
     /// or when a deploy action targets an incompatible environment (e.g. `DeployStaging` targeting
     /// `production`, or `DeployProduction` targeting a non-production environment).
     pub fn authorizes(&self, check: &ScopeCheck) -> Result<(), PolicyError> {
-        if !self.actions.contains(&check.action) {
-            return Err(PolicyError::ActionNotAllowed(check.action));
-        }
+        let ctx = kernels::ScopeAuthorizationContext {
+            action: check.action.to_kernel(),
+            action_in_scope: self.actions.contains(&check.action),
+            has_repository: check.repository.is_some(),
+            repository_in_scope: check
+                .repository
+                .as_ref()
+                .is_some_and(|repo| self.repositories.contains(repo)),
+            environment_tier: check.environment.as_ref().map(|env| env.tier().to_kernel()),
+            environment_in_scope: check
+                .environment
+                .as_ref()
+                .is_some_and(|env| self.environments.contains(env)),
+        };
 
-        if check.action.requires_repository() && check.repository.is_none() {
-            return Err(PolicyError::MissingRepositoryTarget(check.action));
-        }
-        if let Some(ref repo) = check.repository
-            && !self.repositories.contains(repo)
-        {
-            return Err(PolicyError::RepositoryNotAllowed(repo.clone()));
-        }
-
-        if check.action.requires_environment() && check.environment.is_none() {
-            return Err(PolicyError::MissingEnvironmentTarget(check.action));
-        }
-        if let Some(ref env) = check.environment {
-            if !env.allows_action(check.action) {
-                return Err(PolicyError::ActionEnvironmentMismatch {
+        match kernels::check_scope_authorization(ctx) {
+            Ok(()) => Ok(()),
+            Err(kernels::ScopeAuthorizationError::ActionNotAllowed) => {
+                Err(PolicyError::ActionNotAllowed(check.action))
+            }
+            Err(kernels::ScopeAuthorizationError::MissingRepositoryTarget) => {
+                Err(PolicyError::MissingRepositoryTarget(check.action))
+            }
+            Err(kernels::ScopeAuthorizationError::RepositoryNotAllowed) => {
+                Err(PolicyError::RepositoryNotAllowed(
+                    check
+                        .repository
+                        .clone()
+                        .expect("RepositoryNotAllowed implies repository is Some"),
+                ))
+            }
+            Err(kernels::ScopeAuthorizationError::MissingEnvironmentTarget) => {
+                Err(PolicyError::MissingEnvironmentTarget(check.action))
+            }
+            Err(kernels::ScopeAuthorizationError::ActionEnvironmentMismatch) => {
+                Err(PolicyError::ActionEnvironmentMismatch {
                     action: check.action,
-                    environment: env.clone(),
-                });
+                    environment: check
+                        .environment
+                        .clone()
+                        .expect("ActionEnvironmentMismatch implies environment is Some"),
+                })
             }
-            if !self.environments.contains(env) {
-                return Err(PolicyError::EnvironmentNotAllowed(env.clone()));
+            Err(kernels::ScopeAuthorizationError::EnvironmentNotAllowed) => {
+                Err(PolicyError::EnvironmentNotAllowed(
+                    check
+                        .environment
+                        .clone()
+                        .expect("EnvironmentNotAllowed implies environment is Some"),
+                ))
             }
         }
-
-        Ok(())
     }
 }
 
@@ -533,19 +730,13 @@ impl ProjectScope {
 
     /// Re-validates this project scope against a product policy (e.g. after deserialization or policy edits).
     pub fn validate_against_product(&self, product: &ProductPolicy) -> Result<(), PolicyError> {
-        if self.org_id != product.org_id {
-            return Err(PolicyError::OrgMismatch {
-                expected: product.org_id.clone(),
-                actual: self.org_id.clone(),
-            });
-        }
-        if self.product_id != product.product_id {
+        if self.org_id == product.org_id && self.product_id != product.product_id {
             return Err(PolicyError::ProductMismatch {
                 expected: product.product_id.clone(),
                 actual: self.product_id.clone(),
             });
         }
-        self.scope.validate_narrowing(&product.scope)
+        validate_org_and_scope_narrowing(&self.org_id, &product.org_id, &self.scope, &product.scope)
     }
 
     pub fn org_id(&self) -> &OrgId {
@@ -677,35 +868,31 @@ impl SubtaskScope {
 
     /// Re-validates a nested subtask scope against its immediate parent [`SubtaskScope`].
     pub fn validate_against_parent(&self, parent: &SubtaskScope) -> Result<(), PolicyError> {
-        if self.org_id != parent.org_id {
-            return Err(PolicyError::OrgMismatch {
-                expected: parent.org_id.clone(),
-                actual: self.org_id.clone(),
-            });
+        if self.org_id == parent.org_id {
+            if self.product_id != parent.product_id {
+                return Err(PolicyError::ProductMismatch {
+                    expected: parent.product_id.clone(),
+                    actual: self.product_id.clone(),
+                });
+            }
+            if self.project_id != parent.project_id {
+                return Err(PolicyError::ProjectMismatch {
+                    expected: parent.project_id.clone(),
+                    actual: self.project_id.clone(),
+                });
+            }
+            let mut expected_ancestors = Vec::with_capacity(parent.ancestor_ticket_ids.len() + 1);
+            expected_ancestors.push(parent.ticket_id.clone());
+            expected_ancestors.extend(parent.ancestor_ticket_ids.iter().cloned());
+            if self.ancestor_ticket_ids != expected_ancestors {
+                return Err(PolicyError::ParentSubtaskMismatch {
+                    ticket_id: self.ticket_id.clone(),
+                    expected: Some(parent.ticket_id.clone()),
+                    actual: self.parent_ticket_id().cloned(),
+                });
+            }
         }
-        if self.product_id != parent.product_id {
-            return Err(PolicyError::ProductMismatch {
-                expected: parent.product_id.clone(),
-                actual: self.product_id.clone(),
-            });
-        }
-        if self.project_id != parent.project_id {
-            return Err(PolicyError::ProjectMismatch {
-                expected: parent.project_id.clone(),
-                actual: self.project_id.clone(),
-            });
-        }
-        let mut expected_ancestors = Vec::with_capacity(parent.ancestor_ticket_ids.len() + 1);
-        expected_ancestors.push(parent.ticket_id.clone());
-        expected_ancestors.extend(parent.ancestor_ticket_ids.iter().cloned());
-        if self.ancestor_ticket_ids != expected_ancestors {
-            return Err(PolicyError::ParentSubtaskMismatch {
-                ticket_id: self.ticket_id.clone(),
-                expected: Some(parent.ticket_id.clone()),
-                actual: self.parent_ticket_id().cloned(),
-            });
-        }
-        self.scope.validate_narrowing(&parent.scope)
+        validate_org_and_scope_narrowing(&self.org_id, &parent.org_id, &self.scope, &parent.scope)
     }
 
     /// Re-validates a direct child subtask against both its top-level parent subtask and root project.
@@ -755,25 +942,21 @@ impl SubtaskScope {
     }
 
     fn validate_project_binding(&self, project: &ProjectScope) -> Result<(), PolicyError> {
-        if self.org_id != project.org_id {
-            return Err(PolicyError::OrgMismatch {
-                expected: project.org_id.clone(),
-                actual: self.org_id.clone(),
-            });
+        if self.org_id == project.org_id {
+            if self.product_id != project.product_id {
+                return Err(PolicyError::ProductMismatch {
+                    expected: project.product_id.clone(),
+                    actual: self.product_id.clone(),
+                });
+            }
+            if self.project_id != project.project_id {
+                return Err(PolicyError::ProjectMismatch {
+                    expected: project.project_id.clone(),
+                    actual: self.project_id.clone(),
+                });
+            }
         }
-        if self.product_id != project.product_id {
-            return Err(PolicyError::ProductMismatch {
-                expected: project.product_id.clone(),
-                actual: self.product_id.clone(),
-            });
-        }
-        if self.project_id != project.project_id {
-            return Err(PolicyError::ProjectMismatch {
-                expected: project.project_id.clone(),
-                actual: self.project_id.clone(),
-            });
-        }
-        self.scope.validate_narrowing(&project.scope)
+        validate_org_and_scope_narrowing(&self.org_id, &project.org_id, &self.scope, &project.scope)
     }
 
     pub fn org_id(&self) -> &OrgId {
