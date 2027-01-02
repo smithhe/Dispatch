@@ -477,15 +477,42 @@ def is_allowed_cfg_attr_items(
 def is_allowed_ghost_block(
     tokens: list[Token], opening: int, match_close: dict[int, int]
 ) -> bool:
-    """Check outer attributes throughout the block and each top-level function prefix."""
+    """Check attributes and nested items throughout the block, then each function prefix."""
     end = match_close[opening]
+    item_keywords = {
+        "fn", "mod", "impl", "trait", "extern", "use", "macro_rules", "macro",
+        "struct", "enum", "type", "static", "const",
+        "exec", "assume_specification", "global",
+    }
     for i in range(opening + 1, end):
-        if not (is_tok(tokens, i, "PUNCT", "#") and is_tok(tokens, i + 1, "PUNCT", "[")):
+        tok = tokens[i]
+        nested = tok.brace_depth > tokens[opening].brace_depth + 1
+        if nested and (
+            tok.text in item_keywords
+            or (tok.text == "union" and tokens[i + 1].kind in ("IDENT", "RAW_IDENT"))
+        ):
+            return False
+        if tok.text != "#":
             continue
-        p, close = i + 2, match_close[i + 1]
-        if not (
+        inner = is_tok(tokens, i + 1, "PUNCT", "!")
+        bracket = i + 2 if inner else i + 1
+        if not is_tok(tokens, bracket, "PUNCT", "["):
+            continue
+        p, close = bracket + 1, match_close[bracket]
+        if inner:
+            if is_tok(tokens, p, "IDENT", "trigger") and close > p + 1:
+                continue
+            if (
+                close == p + 1
+                and tokens[p].kind == "IDENT"
+                and tokens[p].text in ("auto", "all_triggers")
+            ):
+                continue
+            return False
+        if is_tok(tokens, p, "IDENT", "trigger") and close == p + 1:
+            continue
+        if nested or not (
             (is_loop_isolation(tokens, p) and close == p + 6)
-            or (is_tok(tokens, p, "IDENT", "trigger") and close == p + 1)
             or (
                 is_tok(tokens, p, "IDENT", "allow")
                 and is_tok(tokens, p + 1, "PUNCT", "(")
@@ -495,6 +522,11 @@ def is_allowed_ghost_block(
             return False
 
     modifiers = {"open": "spec", "closed": "spec", "uninterp": "spec", "broadcast": "proof"}
+    clauses = {"requires", "ensures", "recommends", "decreases", "opens_invariants", "returns"}
+    clause_continuations = clauses | {
+        "{", ",", "else", "as", "is", "has", "matches", ".", "[", "(", "?",
+        "&", "|", "^", "=", "!", "<", ">", "+", "-", "*", "/", "%",
+    }
     p = opening + 1
     while p < end:
         while is_tok(tokens, p, "PUNCT", "#") and is_tok(tokens, p + 1, "PUNCT", "["):
@@ -520,10 +552,21 @@ def is_allowed_ghost_block(
         ):
             return False
 
-        # Skip parameter lists and other groups in the signature. Only an
-        # uninterpreted spec can end in a semicolon rather than a body.
+        # A clause can contain blocks before the actual body. The scan above
+        # checks their contents even when we skip the whole group here.
         p += 3
-        while p < end and tokens[p].text not in ("{", ";"):
+        in_clause = False
+        while p < end and tokens[p].text != ";":
+            if tokens[p].text in clauses:
+                in_clause = True
+            elif tokens[p].text == "{":
+                after = match_close[p] + 1
+                if tokens[p - 1].text in clauses or (
+                    in_clause and tokens[after].text in clause_continuations
+                ):
+                    p = after
+                    continue
+                break
             p = match_close.get(p, p) + 1
         if p == end or (tokens[p].text == ";") != (modifier == "uninterp"):
             return False
@@ -643,13 +686,21 @@ def check_file(path: str) -> list[str]:
         return [str(exc)]
 
     errors: list[str] = []
+    in_use = False
     for i, tok in enumerate(tokens):
-        if tok.text == "#":
+        if tok.kind == "IDENT" and tok.text == "use":
+            # A precise capture bound (`use<...>`) is not an import.
+            in_use = not is_tok(tokens, i + 1, "PUNCT", "<")
+        elif tok.text == ";":
+            in_use = False
+        elif tok.text == "#":
             bracket = i + 2 if is_tok(tokens, i + 1, "PUNCT", "!") else i + 1
             if is_tok(tokens, bracket, "PUNCT", "[") and has_path_attribute(
                 tokens, bracket + 1, match_close
             ):
                 errors.append(f"{path}:{tok.line}:{tok.col}: disallowed 'path' attribute")
+        elif tok.text == "include" and (in_use or is_tok(tokens, i - 1, "PUNCT", "::")):
+            errors.append(f"{path}:{tok.line}:{tok.col}: disallowed 'include' path or import")
         elif (
             tok.text == "include"
             and is_tok(tokens, i + 1, "PUNCT", "!")
