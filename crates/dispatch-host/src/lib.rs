@@ -20,23 +20,28 @@ use dispatch_server::hosts::{
     detect_machine_hostname, encode_tunnel_frame,
 };
 use dispatch_server::runtime::ensure_persistent_restricted_dir_under;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use http::header::{AUTHORIZATION, HeaderValue};
 use rand::Rng as _;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 use tokio_tungstenite::Connector;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message as WsMessage};
 use url::{Host, Url};
-use zeroize::Zeroize as _;
+use zeroize::{Zeroize as _, Zeroizing};
 
 pub use executor::{CustomHarnessFactory, HostRuntimeExecutor};
 
 const MAX_LINK_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_HOST_TURNS: usize = 32;
 const MAX_CONCURRENT_HOST_CONTROL_RPCS: usize = 64;
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+const OUTBOUND_CAPACITY: usize = 256;
+const CONTROL_CAPACITY: usize = 64;
 const MIN_HEARTBEAT_INTERVAL_SECS: u64 = 5;
 const MAX_HEARTBEAT_INTERVAL_SECS: u64 = 120;
 
@@ -380,7 +385,7 @@ pub async fn link_to_server_with_options(
     let link_url = parsed.to_string();
 
     let client = build_http_client(ca_cert_path)?;
-    let req_body = LinkHostRequest {
+    let req_body = Zeroizing::new(LinkHostRequest {
         token: pairing_token.trim().to_string(),
         name,
         hostname: detect_machine_hostname(),
@@ -388,24 +393,27 @@ pub async fn link_to_server_with_options(
         arch: Some(std::env::consts::ARCH.to_string()),
         daemon_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         installed_runtimes: executor.detect_installed_runtimes(),
-    };
+    });
 
-    let mut resp = client
-        .post(&link_url)
-        .json(&req_body)
+    let request = client.post(&link_url).json(&*req_body);
+    drop(req_body);
+    let mut resp = request
         .send()
         .await
         .with_context(|| format!("failed connecting to `{link_url}`"))?;
 
     let status = resp.status();
-    let mut body_bytes = Vec::new();
+    if !status.is_success() {
+        // An error page may echo pairing credentials or contain arbitrary proxy diagnostics.
+        bail!("host pairing failed (HTTP {status})");
+    }
+    let mut body_bytes = Zeroizing::new(Vec::with_capacity(MAX_LINK_RESPONSE_BYTES));
     while let Some(chunk) = resp
         .chunk()
         .await
         .context("failed reading link response body from dispatch-server")?
     {
         if body_bytes.len().saturating_add(chunk.len()) > MAX_LINK_RESPONSE_BYTES {
-            body_bytes.zeroize();
             bail!(
                 "link response from dispatch-server exceeded maximum allowed size ({MAX_LINK_RESPONSE_BYTES} bytes)"
             );
@@ -413,16 +421,9 @@ pub async fn link_to_server_with_options(
         body_bytes.extend_from_slice(&chunk);
     }
 
-    if !status.is_success() {
-        let preview = String::from_utf8_lossy(&body_bytes).into_owned();
-        body_bytes.zeroize();
-        bail!("host pairing failed (HTTP {status}): {preview}");
-    }
-
-    let linked_res: anyhow::Result<LinkHostResponse> = serde_json::from_slice(&body_bytes)
-        .context("failed parsing link response from dispatch-server");
-    body_bytes.zeroize();
-    let linked = linked_res?;
+    let linked: LinkHostResponse = serde_json::from_slice(&body_bytes)
+        .map_err(|_| anyhow::anyhow!("failed parsing link response from dispatch-server"))?;
+    drop(body_bytes);
 
     let creds = HostCredentials {
         host_id: linked.host_id,
@@ -513,8 +514,10 @@ pub async fn run_tunnel_loop_with_options(
             .as_str()
             .into_client_request()
             .with_context(|| format!("failed creating WS request for `{ws_url}`"))?;
-        let mut auth_val = HeaderValue::from_str(&format!("Bearer {}", creds.host_token))
-            .context("invalid host_token header value")?;
+        let bearer = Zeroizing::new(format!("Bearer {}", creds.host_token));
+        let mut auth_val =
+            HeaderValue::from_str(&bearer).context("invalid host_token header value")?;
+        drop(bearer);
         auth_val.set_sensitive(true);
         req.headers_mut().insert(AUTHORIZATION, auth_val);
 
@@ -529,8 +532,8 @@ pub async fn run_tunnel_loop_with_options(
         );
 
         let connect_res = tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
                     break;
                 }
                 continue;
@@ -580,8 +583,8 @@ pub async fn run_tunnel_loop_with_options(
         backoff_ms = (backoff_ms.saturating_mul(2)).min(MAX_BACKOFF_MS);
 
         tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
                     break;
                 }
             }
@@ -590,6 +593,84 @@ pub async fn run_tunnel_loop_with_options(
     }
 
     executor.shutdown().await;
+    Ok(())
+}
+
+// The reader must never wait on the writer. If even the dedicated control queue fills,
+// fail the connection explicitly so the server can release all pending RPCs.
+fn queue_control(tx: &mpsc::Sender<WsMessage>, frame: &TunnelFrame) -> bool {
+    match encode_tunnel_frame(frame) {
+        Ok(text) => queue_control_message(tx, WsMessage::Text(text.into())),
+        Err(err) => {
+            tracing::warn!(error = %err, "cannot encode tunnel control frame; reconnecting");
+            false
+        }
+    }
+}
+
+fn queue_control_message(tx: &mpsc::Sender<WsMessage>, message: WsMessage) -> bool {
+    if let Err(err) = tx.try_send(message) {
+        tracing::warn!(error = %err, "tunnel control queue unavailable; reconnecting");
+        return false;
+    }
+    true
+}
+
+fn encode_outbound(frame: TunnelFrame) -> Option<WsMessage> {
+    let text = match encode_tunnel_frame(&frame) {
+        Ok(text) => text,
+        Err(err) => {
+            let TunnelFrame::RpcResponse { request_id, .. } = frame else {
+                tracing::warn!(error = %err, "dropping oversized outbound host frame");
+                return None;
+            };
+            let fallback = TunnelFrame::RpcResponse {
+                request_id,
+                result: HostRpcResult::Err {
+                    code: HostRpcErrorCode::Internal,
+                    message: format!(
+                        "RPC response exceeded maximum tunnel frame size ({MAX_TUNNEL_MESSAGE_BYTES} bytes)"
+                    ),
+                    partial_text: None,
+                    retryable: false,
+                },
+            };
+            encode_tunnel_frame(&fallback).ok()?
+        }
+    };
+    Some(WsMessage::Text(text.into()))
+}
+
+async fn tunnel_writer(
+    mut sink: impl Sink<WsMessage, Error = WsError> + Unpin,
+    mut control: mpsc::Receiver<WsMessage>,
+    mut outbound: mpsc::Receiver<TunnelFrame>,
+    stop: oneshot::Receiver<()>,
+) -> anyhow::Result<()> {
+    let write = async {
+        loop {
+            let message = tokio::select! {
+                biased;
+                Some(message) = control.recv() => message,
+                Some(frame) = outbound.recv() => {
+                    let Some(message) = encode_outbound(frame) else { continue };
+                    message
+                }
+                else => return Ok(()),
+            };
+            tokio::time::timeout(WS_WRITE_TIMEOUT, sink.send(message))
+                .await
+                .context("host tunnel WebSocket write timed out")??;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = stop => {}
+        result = write => return result,
+    }
+    // Wake RPCs before attempting a close handshake, even if the socket is half-open.
+    drop(outbound);
+    let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, sink.send(WsMessage::Close(None))).await;
     Ok(())
 }
 
@@ -602,14 +683,10 @@ async fn run_single_connection<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut ws_tx, mut ws_rx) = ws_stream.split();
-    let (outbound_tx, mut outbound_rx) = mpsc::channel::<TunnelFrame>(256);
-    // Dedicated semaphores prevent full concurrency of long-running `TurnStart` RPCs from
-    // starving control RPCs (`TurnInterrupt`, `TurnSteer`, `SessionCompact`,
-    // `SessionNativeCompact`, `Auth*`, `SkillsList`, `ModelsList`).
-    let turn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_HOST_TURNS));
-    let control_rpc_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_HOST_CONTROL_RPCS));
-
+    let (ws_tx, ws_rx) = ws_stream.split();
+    let (outbound_tx, outbound_rx) = mpsc::channel(OUTBOUND_CAPACITY);
+    let (control_tx, control_rx) = mpsc::channel(CONTROL_CAPACITY);
+    let (stop_tx, stop_rx) = oneshot::channel();
     let hello = TunnelFrame::Hello {
         host_id: creds.host_id.clone(),
         hostname: detect_machine_hostname(),
@@ -619,11 +696,48 @@ where
         installed_runtimes: executor.detect_installed_runtimes(),
         supports_native_compact_rpc: true,
     };
-    if let Ok(text) = encode_tunnel_frame(&hello)
-        && ws_tx.send(WsMessage::Text(text.into())).await.is_err()
-    {
+    if !queue_control(&control_tx, &hello) {
         return false;
     }
+    // JoinSet also aborts the writer if this connection future is cancelled.
+    let mut writer = JoinSet::new();
+    writer.spawn(tunnel_writer(ws_tx, control_rx, outbound_rx, stop_rx));
+
+    let (conn_closed_tx, conn_closed_rx) = watch::channel(false);
+    let stop = tokio::select! {
+        result = writer.join_next() => {
+            conn_closed_tx.send_replace(true);
+            match result {
+                Some(Ok(Err(err))) => tracing::warn!(error = %err, "host tunnel writer failed; reconnecting"),
+                Some(Err(err)) => tracing::warn!(error = %err, "host tunnel writer task failed; reconnecting"),
+                _ => {}
+            }
+            return false;
+        }
+        stop = read_tunnel(&creds.host_id, executor, ws_rx, shutdown_rx, &outbound_tx, &control_tx, conn_closed_rx) => stop,
+    };
+    // The writer may still be blocked on a send or the close handshake. Fence all
+    // dispatched work synchronously, including tasks that have not yet been polled.
+    conn_closed_tx.send_replace(true);
+    let _ = stop_tx.send(());
+    let _ = writer.join_next().await;
+    stop
+}
+
+async fn read_tunnel(
+    host_id: &HostId,
+    executor: &HostRuntimeExecutor,
+    mut ws_rx: impl futures_util::Stream<Item = Result<WsMessage, WsError>> + Unpin,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    outbound_tx: &mpsc::Sender<TunnelFrame>,
+    control_tx: &mpsc::Sender<WsMessage>,
+    conn_closed_rx: watch::Receiver<bool>,
+) -> bool {
+    // Dedicated semaphores prevent full concurrency of long-running `TurnStart` RPCs from
+    // starving control RPCs (`TurnInterrupt`, `TurnSteer`, `SessionCompact`,
+    // `SessionNativeCompact`, `Auth*`, `SkillsList`, `ModelsList`).
+    let turn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_HOST_TURNS));
+    let control_rpc_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_HOST_CONTROL_RPCS));
 
     let mut heartbeat_secs = DEFAULT_HEARTBEAT_INTERVAL_SECS;
     let mut heartbeat = tokio::time::interval(Duration::from_secs(heartbeat_secs));
@@ -636,63 +750,22 @@ where
         let liveness_deadline = last_inbound_at + liveness_limit;
 
         tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    let _ = ws_tx.send(WsMessage::Close(None)).await;
-                    return true;
-                }
-            }
+            biased;
+            _ = shutdown_rx.wait_for(|stop| *stop) => break true,
             _ = tokio::time::sleep_until(liveness_deadline) => {
                 tracing::warn!(
-                    host_id = %creds.host_id,
+                    %host_id,
                     liveness_secs = liveness_limit.as_secs(),
                     "dispatch-server tunnel liveness timeout exceeded; reconnecting"
                 );
-                let _ = ws_tx.send(WsMessage::Close(None)).await;
-                return false;
+                break false;
             }
             _ = heartbeat.tick() => {
                 let ping = TunnelFrame::Ping {
                     ts_ms: chrono::Utc::now().timestamp_millis(),
                 };
-                if let Ok(text) = encode_tunnel_frame(&ping)
-                    && ws_tx.send(WsMessage::Text(text.into())).await.is_err()
-                {
-                    return false;
-                }
-            }
-            maybe_out = outbound_rx.recv() => {
-                let Some(frame) = maybe_out else {
-                    return false;
-                };
-                match encode_tunnel_frame(&frame) {
-                    Ok(text) => {
-                        if ws_tx.send(WsMessage::Text(text.into())).await.is_err() {
-                            return false;
-                        }
-                    }
-                    Err(err) => {
-                        if let TunnelFrame::RpcResponse { request_id, .. } = frame {
-                            let fallback = TunnelFrame::RpcResponse {
-                                request_id,
-                                result: HostRpcResult::Err {
-                                    code: HostRpcErrorCode::Internal,
-                                    message: format!(
-                                        "RPC response exceeded maximum tunnel frame size ({MAX_TUNNEL_MESSAGE_BYTES} bytes)"
-                                    ),
-                                    partial_text: None,
-                                    retryable: false,
-                                },
-                            };
-                            if let Ok(text) = encode_tunnel_frame(&fallback)
-                                && ws_tx.send(WsMessage::Text(text.into())).await.is_err()
-                            {
-                                return false;
-                            }
-                        } else {
-                            tracing::warn!(error = %err, "dropping oversized outbound host frame");
-                        }
-                    }
+                if !queue_control(control_tx, &ping) {
+                    break false;
                 }
             }
             maybe_in = ws_rx.next() => {
@@ -715,7 +788,9 @@ where
                                 );
                             }
                             Ok(TunnelFrame::Ping { ts_ms }) => {
-                                let _ = outbound_tx.try_send(TunnelFrame::Pong { ts_ms });
+                                if !queue_control(control_tx, &TunnelFrame::Pong { ts_ms }) {
+                                    break false;
+                                }
                             }
                             Ok(TunnelFrame::Pong { .. }) => {}
                             Ok(TunnelFrame::RpcRequest { request_id, payload }) => {
@@ -725,7 +800,7 @@ where
                                     Arc::clone(&control_rpc_semaphore)
                                 };
                                 let Ok(permit) = sem.try_acquire_owned() else {
-                                    let _ = outbound_tx.try_send(TunnelFrame::RpcResponse {
+                                    let unavailable = TunnelFrame::RpcResponse {
                                         request_id,
                                         result: HostRpcResult::Err {
                                             code: HostRpcErrorCode::Unavailable,
@@ -733,14 +808,17 @@ where
                                             partial_text: None,
                                             retryable: true,
                                         },
-                                    });
+                                    };
+                                    if !queue_control(control_tx, &unavailable) {
+                                        break false;
+                                    }
                                     continue;
                                 };
-                                let exec = executor.clone();
+                                let rpc = executor.clone().prepare_rpc(payload, outbound_tx.clone(), conn_closed_rx.clone());
                                 let out_tx = outbound_tx.clone();
                                 tokio::spawn(async move {
                                     let _permit = permit;
-                                    let result = exec.handle_rpc(payload, out_tx.clone()).await;
+                                    let result = rpc.await;
                                     let _ = out_tx
                                         .send(TunnelFrame::RpcResponse { request_id, result })
                                         .await;
@@ -780,17 +858,257 @@ where
                         }
                     }
                     Some(Ok(WsMessage::Ping(payload))) => {
-                        if ws_tx.send(WsMessage::Pong(payload)).await.is_err() {
-                            return false;
+                        if !queue_control_message(control_tx, WsMessage::Pong(payload)) {
+                            break false;
                         }
                     }
                     Some(Ok(WsMessage::Pong(_))) => {}
                     Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => {
-                        return false;
+                        break false;
                     }
                     Some(Ok(WsMessage::Binary(_))) | Some(Ok(WsMessage::Frame(_))) => {}
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dispatch_core::{ChatSessionId, ChatTurnId};
+    use dispatch_server::runtime::ChatTurnEvent;
+    use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+
+    #[tokio::test]
+    async fn pong_and_overload_response_precede_a_full_turn_queue() {
+        let tmp = tempfile::tempdir().unwrap();
+        let executor = HostRuntimeExecutor::new(tmp.path().into());
+        let (out_tx, out_rx) = mpsc::channel(OUTBOUND_CAPACITY);
+        let (control_tx, control_rx) = mpsc::channel(CONTROL_CAPACITY);
+        let turn_id = ChatTurnId::new("cturn_busy").unwrap();
+        for _ in 0..OUTBOUND_CAPACITY {
+            out_tx
+                .try_send(TunnelFrame::TurnEvent {
+                    turn_id: turn_id.clone(),
+                    event: ChatTurnEvent::DeltaText {
+                        delta: "busy".into(),
+                    },
+                })
+                .unwrap();
+        }
+
+        // Until the writer starts, admitted RPCs cannot enqueue their responses and
+        // therefore retain their permits. The final request must be rejected.
+        let requests = (0..=MAX_CONCURRENT_HOST_CONTROL_RPCS).map(|i| TunnelFrame::RpcRequest {
+            request_id: format!("req_{i}"),
+            payload: HostRpcRequest::TurnInterrupt {
+                session_id: ChatSessionId::new("cses_busy").unwrap(),
+                turn_id: turn_id.clone(),
+                reason: "stop".into(),
+            },
+        });
+        let frames = std::iter::once(TunnelFrame::Ping { ts_ms: 42 })
+            .chain(requests)
+            .map(|frame| Ok(WsMessage::Text(encode_tunnel_frame(&frame).unwrap().into())));
+        let (_shutdown, mut shutdown_rx) = watch::channel(false);
+        assert!(
+            !read_tunnel(
+                &HostId::new("host_busy").unwrap(),
+                &executor,
+                futures_util::stream::iter(frames),
+                &mut shutdown_rx,
+                &out_tx,
+                &control_tx,
+                watch::Sender::new(false).subscribe(),
+            )
+            .await
+        );
+        assert_eq!(out_tx.capacity(), 0);
+        let (client, server) = tokio::io::duplex(4096);
+        let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let mut peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let writer = tokio::spawn(tunnel_writer(client, control_rx, out_rx, stop_rx));
+
+        let mut replies = Vec::new();
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(2), peer.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let frame = decode_tunnel_frame(message.to_text().unwrap()).unwrap();
+            match frame {
+                TunnelFrame::TurnEvent { .. } => break,
+                TunnelFrame::Ping { .. } => {}
+                other => replies.push(other),
+            }
+        }
+        assert!(matches!(replies.as_slice(), [
+            TunnelFrame::Pong { ts_ms: 42 },
+            TunnelFrame::RpcResponse {
+                request_id,
+                result: HostRpcResult::Err { code: HostRpcErrorCode::Unavailable, retryable: true, .. },
+            },
+        ] if request_id == &format!("req_{MAX_CONCURRENT_HOST_CONTROL_RPCS}")));
+        stop_tx.send(()).unwrap();
+        writer.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_websocket_write_times_out_and_closes_outbound() {
+        let (client, _unread) = tokio::io::duplex(1);
+        let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let (out_tx, out_rx) = mpsc::channel(1);
+        let (_control_tx, control_rx) = mpsc::channel(1);
+        let (_stop_tx, stop_rx) = oneshot::channel();
+        out_tx.try_send(TunnelFrame::Ping { ts_ms: 1 }).unwrap();
+        let start = tokio::time::Instant::now();
+        let error = tunnel_writer(client, control_rx, out_rx, stop_rx)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<tokio::time::error::Elapsed>()
+                .is_some()
+        );
+        assert_eq!(start.elapsed(), WS_WRITE_TIMEOUT);
+        assert!(out_tx.is_closed());
+    }
+
+    pub(super) fn tunnel_credentials() -> HostCredentials {
+        HostCredentials {
+            host_id: HostId::new("host_shutdown").unwrap(),
+            org_id: OrgId::new("org_shutdown").unwrap(),
+            name: "shutdown".into(),
+            server_url: "http://localhost".into(),
+            host_token: String::new(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn writer_failure_ends_connection_while_reader_is_idle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let executor = HostRuntimeExecutor::new(tmp.path().into());
+        let (_shutdown, mut shutdown_rx) = watch::channel(false);
+        let (reader, _live_peer) = tokio::io::duplex(1);
+        let (writer, gone) = tokio::io::duplex(1);
+        drop(gone); // Hello hits BrokenPipe, while the reader never sees EOF.
+        let client =
+            WebSocketStream::from_raw_socket(tokio::io::join(reader, writer), Role::Client, None)
+                .await;
+        let stop = tokio::time::timeout(
+            Duration::from_secs(1),
+            run_single_connection(&tunnel_credentials(), &executor, client, &mut shutdown_rx),
+        )
+        .await
+        .expect("writer failure should preempt the liveness timeout");
+        assert!(!stop, "writer failure must request reconnect");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_control_queue_forces_reconnect_before_write_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let executor = HostRuntimeExecutor::new(tmp.path().into());
+        let (_shutdown, mut shutdown_rx) = watch::channel(false);
+        let (reader, sender) = tokio::io::duplex(16 * 1024);
+        let (writer, _unread) = tokio::io::duplex(1);
+        let client =
+            WebSocketStream::from_raw_socket(tokio::io::join(reader, writer), Role::Client, None)
+                .await;
+        let mut peer = WebSocketStream::from_raw_socket(sender, Role::Server, None).await;
+        // Keep the peer open. Hello cannot finish, so every application ping requires
+        // another queued Pong and the reader has no other reason to reconnect.
+        assert_eq!(CONTROL_CAPACITY, 64);
+        for ts_ms in 0..=CONTROL_CAPACITY as i64 {
+            let ping = encode_tunnel_frame(&TunnelFrame::Ping { ts_ms }).unwrap();
+            peer.send(WsMessage::Text(ping.into())).await.unwrap();
+        }
+        let stop = tokio::time::timeout(
+            WS_CLOSE_TIMEOUT + Duration::from_secs(1),
+            run_single_connection(&tunnel_credentials(), &executor, client, &mut shutdown_rx),
+        )
+        .await
+        .expect("full control queue must preempt a blocked writer");
+        assert!(!stop, "control queue overflow must request reconnect");
+    }
+
+    #[tokio::test]
+    async fn shutdown_sends_a_websocket_close_frame() {
+        let tmp = tempfile::tempdir().unwrap();
+        let executor = HostRuntimeExecutor::new(tmp.path().into());
+        let (shutdown, mut shutdown_rx) = watch::channel(false);
+        let (client, server) = tokio::io::duplex(4096);
+        let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let mut peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let task = tokio::spawn(async move {
+            run_single_connection(&tunnel_credentials(), &executor, client, &mut shutdown_rx).await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let hello = peer.next().await.unwrap().unwrap();
+            assert!(matches!(
+                decode_tunnel_frame(hello.to_text().unwrap()).unwrap(),
+                TunnelFrame::Hello { .. }
+            ));
+            shutdown.send(true).unwrap();
+            while !matches!(peer.next().await.unwrap().unwrap(), WsMessage::Close(_)) {}
+            assert!(task.await.unwrap());
+        })
+        .await
+        .expect("expected a close frame before EOF");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_preempts_stalled_hello_write() {
+        use tokio::io::AsyncReadExt;
+        let (client, mut peer) = tokio::io::duplex(1);
+        let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let (shutdown, mut shutdown_rx) = watch::channel(false);
+        let tmp = tempfile::tempdir().unwrap();
+        let executor = HostRuntimeExecutor::new(tmp.path().into());
+        let creds = tunnel_credentials();
+        let task = tokio::spawn(async move {
+            run_single_connection(&creds, &executor, client, &mut shutdown_rx).await
+        });
+        peer.read_u8().await.unwrap();
+        shutdown.send(true).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn pairing_error_excludes_untrusted_response_body() {
+        for (status, expected) in [
+            (
+                http::StatusCode::UNAUTHORIZED,
+                "host pairing failed (HTTP 401 Unauthorized)",
+            ),
+            (
+                http::StatusCode::OK,
+                "failed parsing link response from dispatch-server",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let executor = HostRuntimeExecutor::new(tmp.path().into());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let app = axum::Router::new().route(
+                "/api/v1/hosts/link",
+                axum::routing::post(move || async move {
+                    (status, r#"{"host_token":"echoed pairing credentials"}"#)
+                }),
+            );
+            let server = tokio::spawn(axum::serve(listener, app).into_future());
+            let error = link_to_server(&url, "test", None, tmp.path(), None, &executor)
+                .await
+                .unwrap_err();
+            server.abort();
+            assert_eq!(format!("{error:#}"), expected);
         }
     }
 }

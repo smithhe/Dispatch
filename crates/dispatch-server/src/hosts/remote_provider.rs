@@ -308,13 +308,7 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                 event_tx,
                 approval_tx,
             )
-            .map_err(|_| ChatProviderError::Unavailable {
-                reason: format!(
-                    "Assigned host `{}` disconnected before starting the turn.",
-                    self.config.host_name
-                ),
-                retryable: true,
-            })?;
+            .map_err(|err| map_registry_err_to_chat_err(&self.config.host_name, err))?;
 
         let approval_bridge = req.approval_bridge.clone();
         let registry_for_approvals = self.registry.clone();

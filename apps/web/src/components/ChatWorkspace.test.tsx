@@ -323,8 +323,20 @@ const escapeLink = () => screen.getByRole("link", { name: /^Dispatch: back to/ }
 const inboxLink = () => screen.getByRole("link", { name: /^Inbox/ });
 const primaryNav = () =>
   screen.queryByRole("navigation", { name: "Primary navigation" });
+/** The shell's top bar and sidebar, by what each holds. */
+const shellChrome = () => ({
+  search: screen.queryByLabelText("Global search"),
+  quickAdd: screen.queryByRole("button", { name: "+ Quick Add" }),
+  aiToggle: screen.queryByRole("button", { name: "AI" }),
+  primaryNav: primaryNav(),
+  apiStatus: screen.queryByText(/^API (v|offline)/),
+});
+/**
+ * The pane a narrow screen shows. The stylesheet hides the other one and jsdom applies no
+ * stylesheet, so the state it reads is the only sign of it here.
+ */
 const visiblePane = () =>
-  document.querySelector(".chat-hub-shell")?.getAttribute("data-pane");
+  document.querySelector("[data-pane]")?.getAttribute("data-pane");
 
 function expectCurrentTab(current: "Direct" | "Groups" | "Rooms") {
   for (const name of ["Direct", "Groups", "Rooms"] as const) {
@@ -345,13 +357,32 @@ describe("Full-page Chat workspace", () => {
     "hides the shell's own chrome on %s",
     async (path) => {
       renderWorkspace(path);
-      await screen.findByRole("navigation", { name: "Chat workspace sections" });
-      expect(primaryNav()).toBeNull();
-      expect(document.querySelector(".topbar")).toBeNull();
-      expect(document.querySelector(".sidebar")).toBeNull();
-      expect(document.querySelector(".app-shell")).toHaveClass("is-chat-workspace");
+      // The workspace header takes the place of the shell's, inside the page itself.
+      expect(
+        within(await screen.findByRole("main")).getByRole("navigation", {
+          name: "Chat workspace sections",
+        }),
+      ).toBeInTheDocument();
+      expect(shellChrome()).toEqual({
+        search: null,
+        quickAdd: null,
+        aiToggle: null,
+        primaryNav: null,
+        apiStatus: null,
+      });
     },
   );
+
+  it("keeps the shell's own chrome outside Chat", async () => {
+    renderWorkspace("/inbox");
+    await screen.findByRole("navigation", { name: "Primary navigation" });
+    for (const part of Object.values(shellChrome())) {
+      expect(part).toBeInTheDocument();
+    }
+    expect(
+      screen.queryByRole("navigation", { name: "Chat workspace sections" }),
+    ).toBeNull();
+  });
 
   it("closes the AI panel in the workspace and restores it afterwards", async () => {
     const user = userEvent.setup();
@@ -693,9 +724,7 @@ describe("Pending approvals", () => {
   const chatLink = () =>
     within(primaryNav()!).getByRole("link", { name: /^Chat/ });
   const roomRow = () =>
-    screen
-      .getByRole("button", { name: /^Incident review/ })
-      .closest<HTMLElement>(".chat-hub-row")!;
+    screen.getByRole("button", { name: /^Incident review/ });
 
   it("counts an active room as needing attention, but never a closed one", () => {
     const room = makeRoom("room_1", "Release sync");
@@ -731,7 +760,7 @@ describe("Pending approvals", () => {
     const shell = renderWorkspace("/comms?room=room_1");
     await shell.streamsOpen();
     await screen.findByRole("heading", { name: "Release sync" });
-    expect(roomRow()).not.toHaveClass("is-attention");
+    expect(within(roomRow()).queryByText("Needs approval")).toBeNull();
 
     shell.updateRoom({ pending_approval_count: 1 });
     shell.emitRoomApproval("approval_requested", { decision_card_id: "card_1" });
@@ -739,7 +768,6 @@ describe("Pending approvals", () => {
       expect(sectionTab("Rooms")).toHaveTextContent(/^Rooms1$/);
       expect(within(roomRow()).getByText("Needs approval")).toBeInTheDocument();
     }, live);
-    expect(roomRow()).toHaveClass("is-attention");
 
     await user.click(
       screen.getByRole("button", { name: /needs input/i }),

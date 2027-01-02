@@ -4,10 +4,10 @@ use std::time::Duration;
 use anyhow::Context;
 use chrono::Utc;
 use dispatch_core::ServerConfig;
+use dispatch_server::AppState;
 use dispatch_server::auth::{SessionStore, WorkerTokenStore};
 use dispatch_server::db;
 use dispatch_server::linear_subscriptions::build_safe_env_filter;
-use dispatch_server::{AppState, build_router};
 use tokio::net::TcpListener;
 
 const AUTH_PURGE_INTERVAL: Duration = Duration::from_secs(3600);
@@ -122,27 +122,13 @@ async fn main() -> anyhow::Result<()> {
         AppState::new(config).with_provider_setup_service(providers)
     };
 
-    let providers_for_shutdown = state.providers.clone();
-    let hosts_for_shutdown = state.hosts.clone();
-    let chat_runtime_for_shutdown = state.chat_runtime.clone();
-    let comms_runtime_for_shutdown = state.comms_runtime.clone();
-    let router = build_router(state).context("failed to initialize Dispatch HTTP router")?;
-
     let listener = TcpListener::bind(bind_addr)
         .await
         .with_context(|| format!("failed to bind {bind_addr}"))?;
 
     tracing::info!(%bind_addr, "dispatch-server listening");
 
-    let serve_result = axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("dispatch-server terminated with error");
-
-    comms_runtime_for_shutdown.shutdown();
-    chat_runtime_for_shutdown.shutdown();
-    hosts_for_shutdown.shutdown_all().await;
-    providers_for_shutdown.shutdown_all().await;
+    let serve_result = state.serve_with_shutdown(listener, shutdown_signal()).await;
 
     if let Some(handle) = purge_handle {
         handle.abort();

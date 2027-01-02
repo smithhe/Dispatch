@@ -17,7 +17,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use dispatch_core::{AgentId, ChatSessionId, ChatTurnId, DecisionCardId, OrgId, RuntimeKind};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use dispatch_server::auth::SecretToken;
 use dispatch_server::auth::crypto::generate_public_id;
@@ -72,11 +74,54 @@ struct CachedAgentAcpProvider {
 #[derive(Default)]
 struct CachedProviderState {
     entries: HashMap<AgentId, CachedAgentAcpProvider>,
+    teardown_tasks: JoinSet<()>,
     agent_epochs: HashMap<AgentId, u64>,
     acp_mode_epochs: HashMap<AgentId, u64>,
     codex_mode_epochs: HashMap<AgentId, u64>,
     shutdown_epoch: u64,
     shutting_down: bool,
+}
+
+impl CachedProviderState {
+    // Transfer ownership under the cache lock so shutdown cannot miss a removed runtime.
+    // A cancelled resolution drops only its waiter. The task still owns both resources.
+    fn track_teardown(
+        &mut self,
+        provider: Option<CachedAgentAcpProvider>,
+        supervisor: Option<Arc<ManagedCodexSupervisor>>,
+    ) -> Option<impl Future<Output = Result<(), ResolveProviderError>> + use<>> {
+        if provider.is_none() && supervisor.is_none() {
+            return None;
+        }
+        while let Some(result) = self.teardown_tasks.try_join_next() {
+            if let Err(err) = result {
+                tracing::warn!(error = %err, "provider teardown task failed");
+            }
+        }
+        let (finished, done) = oneshot::channel();
+        self.teardown_tasks.spawn(async move {
+            let acp_teardown = async move {
+                if let Some(entry) = provider {
+                    entry.provider.evict_all_sessions().await;
+                }
+            };
+            let codex_teardown = async move {
+                if let Some(sup) = supervisor {
+                    sup.shutdown().await;
+                }
+            };
+            tokio::join!(acp_teardown, codex_teardown);
+            let _ = finished.send(());
+        });
+        Some(async move {
+            done.await.map_err(|_| {
+                ResolveProviderError::retryable(
+                    HostRpcErrorCode::Unavailable,
+                    "provider teardown failed",
+                )
+            })
+        })
+    }
 }
 
 type CachedProviderMap = Arc<StdMutex<CachedProviderState>>;
@@ -85,9 +130,31 @@ const APPROVAL_REGISTER_TIMEOUT: Duration = Duration::from_secs(15);
 const APPROVAL_CANCEL_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_TURN_GRACE_WINDOW: Duration = Duration::from_secs(5);
 
+const INTERRUPT_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+const INTERRUPT_DELIVERY_TIMEOUT: Duration = Duration::from_secs(15);
+// Allow one full tunnel of turns per grace window while older deliveries complete.
+const MAX_INTERRUPT_TASKS: usize = 4 * crate::MAX_CONCURRENT_HOST_TURNS;
+const DISCONNECTED: &str = "Tunnel connection to dispatch-server was lost";
+
+fn disconnected_result() -> HostRpcResult {
+    ResolveProviderError::retryable(HostRpcErrorCode::Unavailable, DISCONNECTED).into_rpc_result()
+}
+
 struct ActiveRemoteTurn {
+    registration_id: u64,
+    conn_id: u64,
     session_id: ChatSessionId,
-    provider: Arc<dyn HarnessProvider>,
+    interrupt_requested: watch::Sender<Option<String>>,
+    state: TurnState,
+}
+
+enum TurnState {
+    Starting,
+    Running {
+        provider: Arc<dyn HarnessProvider>,
+        provider_finished: Arc<AtomicBool>,
+    },
+    Draining,
 }
 
 #[derive(Debug)]
@@ -137,8 +204,10 @@ pub struct HostRuntimeExecutor {
     active_managed_ports: Arc<StdMutex<HashMap<u16, usize>>>,
     cached_providers: CachedProviderMap,
     active_turns: Arc<StdMutex<HashMap<ChatTurnId, ActiveRemoteTurn>>>,
+    next_registration_id: Arc<AtomicU64>,
     active_turn_count: Arc<AtomicUsize>,
     turns_drained_notify: Arc<Notify>,
+    interrupt_tasks: Arc<StdMutex<Option<JoinSet<()>>>>,
     active_compaction_count: Arc<AtomicUsize>,
     compactions_drained_notify: Arc<Notify>,
     disconnect_epoch: Arc<AtomicU64>,
@@ -178,8 +247,10 @@ impl HostRuntimeExecutor {
             active_managed_ports: Arc::new(StdMutex::new(HashMap::new())),
             cached_providers: Arc::new(StdMutex::new(CachedProviderState::default())),
             active_turns: Arc::new(StdMutex::new(HashMap::new())),
+            next_registration_id: Arc::new(AtomicU64::new(0)),
             active_turn_count: Arc::new(AtomicUsize::new(0)),
             turns_drained_notify: Arc::new(Notify::new()),
+            interrupt_tasks: Arc::new(StdMutex::new(Some(JoinSet::new()))),
             active_compaction_count: Arc::new(AtomicUsize::new(0)),
             compactions_drained_notify: Arc::new(Notify::new()),
             disconnect_epoch: Arc::new(AtomicU64::new(0)),
@@ -357,29 +428,33 @@ impl HostRuntimeExecutor {
     /// when the WebSocket tunnel drops so zombie work never continues unattended on the remote
     /// host.
     pub async fn handle_tunnel_disconnect(&self) {
+        self.begin_disconnect();
+        let _ = tokio::time::timeout(SHUTDOWN_TURN_GRACE_WINDOW, self.wait_for_turns(false)).await;
+    }
+
+    fn begin_disconnect(&self) {
         self.disconnect_epoch.fetch_add(1, Ordering::SeqCst);
         self.disconnect_notify.notify_waiters();
         self.fail_pending_approvals_on_disconnect();
-        let active: Vec<(ChatTurnId, ChatSessionId, Arc<dyn HarnessProvider>)> = {
-            let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
-            map.iter()
-                .map(|(tid, entry)| {
-                    (
-                        tid.clone(),
-                        entry.session_id.clone(),
-                        Arc::clone(&entry.provider),
-                    )
-                })
-                .collect()
-        };
-        for (turn_id, session_id, provider) in active {
-            let _ = provider
-                .interrupt_turn(
-                    &session_id,
-                    &turn_id,
-                    "Tunnel connection to dispatch-server was lost",
-                )
-                .await;
+    }
+
+    async fn wait_for_turns(&self, foreground_only: bool) {
+        loop {
+            let notified = self.turns_drained_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.active_turn_count.load(Ordering::SeqCst) == 0
+                || (foreground_only
+                    && self
+                        .active_turns
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .values()
+                        .all(|turn| matches!(turn.state, TurnState::Draining)))
+            {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -398,42 +473,14 @@ impl HostRuntimeExecutor {
             cache.shutdown_epoch = cache.shutdown_epoch.saturating_add(1);
         }
         self.shutdown_notify.notify_waiters();
-        self.disconnect_epoch.fetch_add(1, Ordering::SeqCst);
-        self.disconnect_notify.notify_waiters();
-        self.fail_pending_approvals_on_disconnect();
-        let active: Vec<(ChatTurnId, ChatSessionId, Arc<dyn HarnessProvider>)> = {
-            let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
-            map.iter()
-                .map(|(tid, entry)| {
-                    (
-                        tid.clone(),
-                        entry.session_id.clone(),
-                        Arc::clone(&entry.provider),
-                    )
-                })
-                .collect()
-        };
-        for (turn_id, session_id, provider) in active {
-            let _ = provider
-                .interrupt_turn(&session_id, &turn_id, "dispatch-host shutting down")
-                .await;
-        }
-        if self.active_turn_count.load(Ordering::SeqCst) > 0 {
-            let _ = tokio::time::timeout(SHUTDOWN_TURN_GRACE_WINDOW, async {
-                loop {
-                    let notified = self.turns_drained_notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if self.active_turn_count.load(Ordering::SeqCst) == 0 {
-                        break;
-                    }
-                    notified.await;
-                }
-            })
-            .await;
-        }
+        self.begin_disconnect();
+        // The tunnel may have spent its entire grace window already. Wait only
+        // for foreground work to finish or hand off to the tracked deliveries.
+        let now = Instant::now();
+        let grace = now + SHUTDOWN_TURN_GRACE_WINDOW;
+        let _ = tokio::time::timeout_at(grace, self.wait_for_turns(true)).await;
         if self.active_compaction_count.load(Ordering::SeqCst) > 0 {
-            let _ = tokio::time::timeout(SHUTDOWN_TURN_GRACE_WINDOW, async {
+            let _ = tokio::time::timeout_at(grace, async {
                 loop {
                     let notified = self.compactions_drained_notify.notified();
                     tokio::pin!(notified);
@@ -446,6 +493,32 @@ impl HostRuntimeExecutor {
             })
             .await;
         }
+        let deadline = now + INTERRUPT_DELIVERY_TIMEOUT;
+        let deliveries = self
+            .interrupt_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(mut deliveries) = deliveries {
+            let drain = async {
+                while let Some(result) = deliveries.join_next().await {
+                    if let Err(err) = result {
+                        tracing::warn!(error = %err, "provider interrupt task failed");
+                    }
+                }
+            };
+            if tokio::time::timeout_at(deadline, drain).await.is_err() {
+                tracing::warn!("timed out draining provider interrupts");
+                deliveries.shutdown().await;
+            }
+        }
+        // RPCs that could not hand off their delivery still hold an active turn guard.
+        if tokio::time::timeout_at(deadline, self.wait_for_turns(false))
+            .await
+            .is_err()
+        {
+            tracing::warn!("timed out draining active turns");
+        }
         self.active_turns
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -453,10 +526,7 @@ impl HostRuntimeExecutor {
         // Atomically drain cached ACP providers and managed Codex supervisors under the strict
         // `cached_providers` -> `managed_codex_agents` lock order, then await async teardown
         // outside the locks.
-        let (providers, supervisors): (
-            Vec<Arc<dyn HarnessProvider>>,
-            Vec<Arc<ManagedCodexSupervisor>>,
-        ) = {
+        let (providers, supervisors, mut teardowns) = {
             let mut cache = self
                 .cached_providers
                 .lock()
@@ -465,16 +535,25 @@ impl HostRuntimeExecutor {
                 .entries
                 .drain()
                 .map(|(_, entry)| entry.provider)
-                .collect();
+                .collect::<Vec<_>>();
             let supervisors = self
                 .managed_codex_agents
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .drain()
                 .map(|(_, s)| s)
-                .collect();
-            (providers, supervisors)
+                .collect::<Vec<_>>();
+            (
+                providers,
+                supervisors,
+                std::mem::take(&mut cache.teardown_tasks),
+            )
         };
+        while let Some(result) = teardowns.join_next().await {
+            if let Err(err) = result {
+                tracing::warn!(error = %err, "provider teardown task failed");
+            }
+        }
         for provider in providers {
             provider.evict_all_sessions().await;
         }
@@ -489,6 +568,50 @@ impl HostRuntimeExecutor {
         &self,
         request: HostRpcRequest,
         outbound_tx: mpsc::Sender<TunnelFrame>,
+    ) -> HostRpcResult {
+        let (_conn_closed_tx, conn_closed_rx) = watch::channel(false);
+        self.clone()
+            .prepare_rpc(request, outbound_tx, conn_closed_rx)
+            .await
+    }
+
+    // Called synchronously by the reader, in wire order. A following interrupt can see
+    // the reservation even if its task is scheduled before the TurnStart task.
+    pub(super) fn prepare_rpc(
+        self,
+        request: HostRpcRequest,
+        outbound_tx: mpsc::Sender<TunnelFrame>,
+        conn_closed_rx: watch::Receiver<bool>,
+    ) -> impl Future<Output = HostRpcResult> + Send + 'static {
+        // The tunnel loop advances the epoch between connections, before reconnecting.
+        let conn_id = self.disconnect_epoch.load(Ordering::SeqCst);
+        let reservation = match &request {
+            HostRpcRequest::TurnStart { req }
+                if !*conn_closed_rx.borrow() && !outbound_tx.is_closed() =>
+            {
+                self.reserve_turn(req, conn_id)
+            }
+            _ => None,
+        };
+        async move {
+            if *conn_closed_rx.borrow()
+                || outbound_tx.is_closed()
+                || self.disconnect_epoch.load(Ordering::SeqCst) != conn_id
+            {
+                return disconnected_result();
+            }
+            self.execute_rpc(request, outbound_tx, conn_closed_rx, conn_id, reservation)
+                .await
+        }
+    }
+
+    async fn execute_rpc(
+        &self,
+        request: HostRpcRequest,
+        outbound_tx: mpsc::Sender<TunnelFrame>,
+        conn_closed_rx: watch::Receiver<bool>,
+        conn_id: u64,
+        reservation: Option<ActiveTurnGuard>,
     ) -> HostRpcResult {
         match request {
             HostRpcRequest::AuthProbe {
@@ -536,13 +659,23 @@ impl HostRuntimeExecutor {
                 self.handle_auth_logout(&agent_id, runtime_kind, binary_path)
                     .await
             }
-            HostRpcRequest::TurnStart { req } => self.handle_turn_start(*req, outbound_tx).await,
+            HostRpcRequest::TurnStart { req } => {
+                let Some(guard) = reservation else {
+                    return ResolveProviderError::retryable(
+                        HostRpcErrorCode::Unavailable,
+                        "turn is already registered",
+                    )
+                    .into_rpc_result();
+                };
+                self.handle_turn_start(*req, outbound_tx, conn_closed_rx, conn_id, guard)
+                    .await
+            }
             HostRpcRequest::TurnInterrupt {
                 session_id,
                 turn_id,
                 reason,
             } => {
-                self.handle_turn_interrupt(&session_id, &turn_id, &reason)
+                self.handle_turn_interrupt(conn_id, &session_id, &turn_id, &reason)
                     .await
             }
             HostRpcRequest::TurnSteer {
@@ -550,7 +683,7 @@ impl HostRuntimeExecutor {
                 turn_id,
                 guidance,
             } => {
-                self.handle_turn_steer(&session_id, &turn_id, &guidance)
+                self.handle_turn_steer(conn_id, &session_id, &turn_id, &guidance)
                     .await
             }
             HostRpcRequest::SessionCompact { org_id, session_id } => {
@@ -582,6 +715,8 @@ impl HostRuntimeExecutor {
                     existing_handle,
                     timeout_ms,
                     &outbound_tx,
+                    conn_closed_rx,
+                    conn_id,
                 )
                 .await
             }
@@ -835,7 +970,7 @@ impl HostRuntimeExecutor {
     /// any managed Codex supervisor under the strict `cached_providers` -> `managed_codex_agents`
     /// lock order, then awaits async teardown outside both locks.
     async fn evict_agent_runtime_caches(&self, agent_id: &AgentId) {
-        let (old_acp, old_codex) = {
+        let teardown = {
             let mut cache = self
                 .cached_providers
                 .lock()
@@ -848,13 +983,10 @@ impl HostRuntimeExecutor {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(agent_id);
-            (old_acp, old_codex)
+            cache.track_teardown(old_acp, old_codex)
         };
-        if let Some(entry) = old_acp {
-            entry.provider.evict_all_sessions().await;
-        }
-        if let Some(sup) = old_codex {
-            sup.shutdown().await;
+        if let Some(teardown) = teardown {
+            let _ = teardown.await;
         }
     }
 
@@ -866,7 +998,7 @@ impl HostRuntimeExecutor {
         expected_codex_mode_epoch: Option<u64>,
         evict_managed_codex: bool,
     ) -> Result<(), ResolveProviderError> {
-        let (removed, removed_codex) = {
+        let teardown = {
             let mut cache = self
                 .cached_providers
                 .lock()
@@ -897,13 +1029,10 @@ impl HostRuntimeExecutor {
             } else {
                 None
             };
-            (removed, removed_codex)
+            cache.track_teardown(removed, removed_codex)
         };
-        if let Some(entry) = removed {
-            entry.provider.evict_all_sessions().await;
-        }
-        if let Some(sup) = removed_codex {
-            sup.shutdown().await;
+        if let Some(teardown) = teardown {
+            teardown.await?;
         }
         Ok(())
     }
@@ -967,7 +1096,7 @@ impl HostRuntimeExecutor {
         expected_acp_mode_epoch: u64,
         fingerprint: &AgentAcpProviderFingerprint,
     ) -> Result<Option<Arc<dyn HarnessProvider>>, ResolveProviderError> {
-        let (matched, stale_codex) = {
+        let (matched, teardown) = {
             let mut cache = self
                 .cached_providers
                 .lock()
@@ -996,10 +1125,10 @@ impl HostRuntimeExecutor {
                 .get(agent_id)
                 .filter(|entry| &entry.fingerprint == fingerprint)
                 .map(|entry| Arc::clone(&entry.provider));
-            (matched, stale_codex)
+            (matched, cache.track_teardown(None, stale_codex))
         };
-        if let Some(sup) = stale_codex {
-            sup.shutdown().await;
+        if let Some(teardown) = teardown {
+            teardown.await?;
             let cache = self
                 .cached_providers
                 .lock()
@@ -1029,7 +1158,7 @@ impl HostRuntimeExecutor {
         fingerprint: AgentAcpProviderFingerprint,
         candidate: Arc<dyn HarnessProvider>,
     ) -> Result<Arc<dyn HarnessProvider>, ResolveProviderError> {
-        let (resolved, displaced, displaced_codex) = {
+        let (resolved, teardown) = {
             let mut cache = self
                 .cached_providers
                 .lock()
@@ -1053,10 +1182,10 @@ impl HostRuntimeExecutor {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(agent_id);
-            if let Some(existing) = cache.entries.get(agent_id)
+            let (resolved, displaced) = if let Some(existing) = cache.entries.get(agent_id)
                 && existing.fingerprint == fingerprint
             {
-                (Arc::clone(&existing.provider), None, displaced_codex)
+                (Arc::clone(&existing.provider), None)
             } else {
                 let prev = cache.entries.insert(
                     agent_id.clone(),
@@ -1065,16 +1194,12 @@ impl HostRuntimeExecutor {
                         provider: Arc::clone(&candidate),
                     },
                 );
-                (candidate, prev.map(|entry| entry.provider), displaced_codex)
-            }
+                (candidate, prev)
+            };
+            (resolved, cache.track_teardown(displaced, displaced_codex))
         };
-        if displaced.is_some() || displaced_codex.is_some() {
-            if let Some(old_provider) = displaced {
-                old_provider.evict_all_sessions().await;
-            }
-            if let Some(old_codex) = displaced_codex {
-                old_codex.shutdown().await;
-            }
+        if let Some(teardown) = teardown {
+            teardown.await?;
             let cache = self
                 .cached_providers
                 .lock()
@@ -1249,8 +1374,8 @@ impl HostRuntimeExecutor {
                     false,
                 )
                 .await?;
-                let (supervisor, prev) = {
-                    let cache = self
+                let (supervisor, teardown) = {
+                    let mut cache = self
                         .cached_providers
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
@@ -1288,11 +1413,11 @@ impl HostRuntimeExecutor {
                             .with_tracked_ports(Arc::clone(&self.active_managed_ports)),
                         );
                         let old = map.insert(req.agent_id.clone(), Arc::clone(&fresh));
-                        (fresh, old)
+                        (fresh, cache.track_teardown(None, old))
                     }
                 };
-                if let Some(old) = prev {
-                    old.shutdown().await;
+                if let Some(teardown) = teardown {
+                    teardown.await?;
                     self.ensure_provider_epochs_current(
                         &req.agent_id,
                         snap_shutdown_epoch,
@@ -1479,15 +1604,97 @@ impl HostRuntimeExecutor {
         }
     }
 
+    fn reserve_turn(&self, req: &RemoteTurnStartPayload, conn_id: u64) -> Option<ActiveTurnGuard> {
+        let turn_id = &req.turn_id;
+        let mut map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+        if map.contains_key(turn_id) {
+            return None;
+        }
+        let registration_id = self.next_registration_id.fetch_add(1, Ordering::Relaxed);
+        let (interrupt_requested, interrupt_rx) = watch::channel(None);
+        map.insert(
+            turn_id.clone(),
+            ActiveRemoteTurn {
+                registration_id,
+                conn_id,
+                session_id: req.session_id.clone(),
+                interrupt_requested,
+                state: TurnState::Starting,
+            },
+        );
+        self.active_turn_count.fetch_add(1, Ordering::SeqCst);
+        Some(ActiveTurnGuard {
+            interrupt_rx,
+            active_turns: Arc::clone(&self.active_turns),
+            active_turn_count: Arc::clone(&self.active_turn_count),
+            turns_drained_notify: Arc::clone(&self.turns_drained_notify),
+            card_to_approval: Arc::clone(&self.card_to_approval),
+            card_server_claimed: Arc::clone(&self.card_server_claimed),
+            turn_cards: Arc::new(StdMutex::new(Vec::new())),
+            turn_id: turn_id.clone(),
+            registration_id,
+        })
+    }
+
+    async fn wait_for_disconnect(
+        &self,
+        conn_id: u64,
+        outbound_tx: &mpsc::Sender<TunnelFrame>,
+        mut closed: watch::Receiver<bool>,
+    ) {
+        let notified = self.disconnect_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.disconnect_epoch.load(Ordering::SeqCst) == conn_id {
+            tokio::select! {
+                () = &mut notified => {}
+                () = outbound_tx.closed() => {}
+                _ = closed.wait_for(|stop| *stop) => {}
+            }
+        }
+    }
+
     async fn handle_turn_start(
         &self,
         req: RemoteTurnStartPayload,
         outbound_tx: mpsc::Sender<TunnelFrame>,
+        conn_closed_rx: watch::Receiver<bool>,
+        conn_id: u64,
+        mut guard: ActiveTurnGuard,
     ) -> HostRpcResult {
-        let provider = match self.resolve_provider_for_turn(&req).await {
-            Ok(p) => p,
-            Err(err) => return err.into_rpc_result(),
+        let stale = || {
+            *conn_closed_rx.borrow()
+                || self.disconnect_epoch.load(Ordering::SeqCst) != conn_id
+                || outbound_tx.is_closed()
         };
+        let disconnected = self.wait_for_disconnect(conn_id, &outbound_tx, conn_closed_rx.clone());
+        tokio::pin!(disconnected);
+        let interrupted = |reason: &str| ChatProviderError::Interrupted {
+            partial_text: None,
+            reason: if reason.trim().is_empty() {
+                "Turn interrupted before starting".into()
+            } else {
+                reason.to_owned()
+            },
+        };
+        let provider = tokio::select! {
+            biased;
+            () = &mut disconnected => return disconnected_result(),
+            reason = guard.interrupt_rx.wait_for(Option::is_some) => match reason {
+                Ok(reason) => {
+                    let reason = reason.as_deref().expect("interrupt reason present");
+                    return map_chat_err_to_rpc(interrupted(reason));
+                }
+                Err(_) => return disconnected_result(),
+            },
+            result = self.resolve_provider_for_turn(&req) => match result {
+                Ok(provider) => provider,
+                Err(err) => return err.into_rpc_result(),
+            },
+        };
+        if stale() {
+            return disconnected_result();
+        }
 
         let turn_id = req.turn_id.clone();
         let session_id = req.session_id.clone();
@@ -1517,33 +1724,6 @@ impl HostRuntimeExecutor {
                 }
             };
 
-        // RAII guard ensures `active_turns` & `active_turn_count` are always cleaned up even if
-        // this RPC task is cancelled mid-flight.
-        self.active_turn_count.fetch_add(1, Ordering::SeqCst);
-        {
-            let mut map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
-            map.insert(
-                turn_id.clone(),
-                ActiveRemoteTurn {
-                    session_id: session_id.clone(),
-                    provider: Arc::clone(&provider),
-                },
-            );
-        }
-        let turn_cards: Arc<StdMutex<Vec<DecisionCardId>>> = Arc::new(StdMutex::new(Vec::new()));
-        let _active_turn_guard = ActiveTurnGuard {
-            active_turns: Arc::clone(&self.active_turns),
-            active_turn_count: Arc::clone(&self.active_turn_count),
-            turns_drained_notify: Arc::clone(&self.turns_drained_notify),
-            card_to_approval: Arc::clone(&self.card_to_approval),
-            card_server_claimed: Arc::clone(&self.card_server_claimed),
-            turn_cards: Arc::clone(&turn_cards),
-            turn_id: turn_id.clone(),
-        };
-
-        // Re-check `shutting_down` after registering `active_turns` / `active_turn_count` so a
-        // `shutdown()` that began between `resolve_provider_for_turn` and here cannot miss this
-        // turn while draining; returning early drops `_active_turn_guard` cleanly.
         if self
             .cached_providers
             .lock()
@@ -1561,7 +1741,7 @@ impl HostRuntimeExecutor {
         let (event_tx, mut event_rx) = mpsc::channel::<ChatTurnEvent>(64);
         let fwd_tx = outbound_tx.clone();
         let fwd_turn_id = turn_id.clone();
-        let fwd_task = tokio::spawn(async move {
+        let forward_events = async move {
             while let Some(event) = event_rx.recv().await {
                 if fwd_tx
                     .send(TunnelFrame::TurnEvent {
@@ -1574,17 +1754,17 @@ impl HostRuntimeExecutor {
                     break;
                 }
             }
-        });
+        };
 
         let approval_bridge: Arc<dyn ChatApprovalBridge> = Arc::new(TunnelChatApprovalBridge {
             turn_id: turn_id.clone(),
-            outbound_tx,
+            outbound_tx: outbound_tx.clone(),
             pending_registrations: Arc::clone(&self.pending_registrations),
             pending_approvals: Arc::clone(&self.pending_approvals),
             pending_cancel_acks: Arc::clone(&self.pending_cancel_acks),
             card_to_approval: Arc::clone(&self.card_to_approval),
             card_server_claimed: Arc::clone(&self.card_server_claimed),
-            turn_cards,
+            turn_cards: Arc::clone(&guard.turn_cards),
         });
 
         let mcp_bridge = req.mcp_bridge.map(|m| {
@@ -1596,7 +1776,7 @@ impl HostRuntimeExecutor {
 
         let provider_req = ChatProviderTurnRequest {
             org_id: req.org_id,
-            session_id,
+            session_id: session_id.clone(),
             turn_id: turn_id.clone(),
             turn_seq: req.turn_seq,
             agent_id: req.agent_id,
@@ -1620,8 +1800,65 @@ impl HostRuntimeExecutor {
                 .map(|ms| Duration::from_millis(ms.max(50))),
         };
 
-        let result = provider.run_turn(provider_req, event_tx).await;
-        let _ = fwd_task.await;
+        let provider_finished = Arc::new(AtomicBool::new(false));
+        // Publish the provider only at the handoff to run_turn. A setup interrupt and
+        // promotion share the map lock, so neither can miss the other.
+        {
+            let mut map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = map
+                .get_mut(&turn_id)
+                .filter(|t| t.registration_id == guard.registration_id)
+            else {
+                return disconnected_result();
+            };
+            if let Some(reason) = guard.interrupt_rx.borrow().as_deref() {
+                return map_chat_err_to_rpc(interrupted(reason));
+            }
+            entry.state = TurnState::Running {
+                provider: Arc::clone(&provider),
+                provider_finished: Arc::clone(&provider_finished),
+            };
+        }
+        let run_provider = Arc::clone(&provider);
+        let run_turn = async move {
+            let result = run_provider.run_turn(provider_req, event_tx).await;
+            // The host can still be forwarding events after the provider exits.
+            provider_finished.store(true, Ordering::Release);
+            result
+        };
+        let mut run = Box::pin(async move { tokio::join!(run_turn, forward_events).0 });
+        let mut started = false;
+        let result = tokio::select! {
+            biased;
+            () = &mut disconnected => {
+                if started {
+                    self.interrupt_disconnected_turn(provider, session_id, guard, run).await;
+                }
+                return disconnected_result();
+            }
+            result = async {
+                if stale() {
+                    return None;
+                }
+                // An interrupt may have been acknowledged after publishing Running
+                // but before the provider registered its controls.
+                if let Some(reason) = guard.interrupt_rx.borrow().as_deref() {
+                    return Some(Err(interrupted(reason)));
+                }
+                started = true;
+                // Registration in the provider can lag behind Running. Keep polling
+                // run_turn during retries and while it processes the interrupt ack.
+                Some(tokio::select! {
+                    result = &mut run => result,
+                    () = retry_startup_interrupt(
+                        &mut guard.interrupt_rx, provider.as_ref(), &session_id, &turn_id
+                    ) => run.as_mut().await,
+                })
+            } => match result {
+                Some(result) => result,
+                None => return disconnected_result(),
+            },
+        };
 
         match result {
             Ok(output) => HostRpcResult::Ok {
@@ -1633,49 +1870,147 @@ impl HostRuntimeExecutor {
         }
     }
 
+    // Codex can only acknowledge an interrupt if run_turn keeps polling the socket.
+    // Register delivery before waiting for the reconnect deadline so even a simultaneous
+    // shutdown owns the task. The guard keeps the ID reserved until delivery ends.
+    async fn interrupt_disconnected_turn(
+        &self,
+        provider: Arc<dyn HarnessProvider>,
+        session_id: ChatSessionId,
+        guard: ActiveTurnGuard,
+        mut run: impl Future<Output: Send> + Unpin + Send + 'static,
+    ) {
+        // Both budgets start with the interrupt. Reconnecting or shutting down
+        // partway through delivery must not restart either clock.
+        let started = Instant::now();
+        let grace = started + SHUTDOWN_TURN_GRACE_WINDOW;
+        let turn_id = guard.turn_id.clone();
+        let registration_id = guard.registration_id;
+        let delivery = async move {
+            tokio::select! {
+                biased;
+                result = provider.interrupt_turn(&session_id, &guard.turn_id, DISCONNECTED) => {
+                    match result {
+                        Ok(()) => { let _ = tokio::time::timeout_at(grace, run).await; }
+                        Err(ChatProviderError::TurnNotRunning) => {}
+                        Err(err) => tracing::warn!(turn_id = %guard.turn_id, error = %err, "provider interrupt failed"),
+                    }
+                }
+                _ = &mut run => {}
+                _ = tokio::time::sleep_until(started + INTERRUPT_DELIVERY_TIMEOUT) => {
+                    tracing::warn!(turn_id = %guard.turn_id, "provider interrupt delivery timed out");
+                }
+            }
+            drop(guard);
+        };
+        let (finished, done) = oneshot::channel();
+        let overflow = {
+            let mut tasks = self
+                .interrupt_tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(tasks) = tasks.as_mut() {
+                while tasks.try_join_next().is_some() {}
+            }
+            if let Some(tasks) = tasks.as_mut()
+                && tasks.len() < MAX_INTERRUPT_TASKS
+            {
+                let mut turns = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(turn) = turns
+                    .get_mut(&turn_id)
+                    .filter(|t| t.registration_id == registration_id)
+                else {
+                    return;
+                };
+                tasks.spawn(async move {
+                    delivery.await;
+                    let _ = finished.send(());
+                });
+                turn.state = TurnState::Draining;
+                self.turns_drained_notify.notify_waiters();
+                None
+            } else {
+                Some(delivery)
+            }
+        };
+        if let Some(delivery) = overflow {
+            // At capacity or after shutdown took the set, the admitted RPC owns delivery.
+            delivery.await;
+        } else {
+            let _ = tokio::time::timeout_at(grace, done).await;
+        }
+    }
+
     async fn handle_turn_interrupt(
         &self,
+        conn_id: u64,
         session_id: &ChatSessionId,
         turn_id: &ChatTurnId,
         reason: &str,
     ) -> HostRpcResult {
-        let provider = {
+        let (provider, provider_finished, interrupt_requested) = {
             let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
-            map.get(turn_id).map(|e| Arc::clone(&e.provider))
-        };
-        let Some(provider) = provider else {
-            return HostRpcResult::Err {
-                code: HostRpcErrorCode::TurnNotRunning,
-                message: "turn is not running on this host".to_string(),
-                partial_text: None,
-                retryable: false,
+            let Some(turn) = map
+                .get(turn_id)
+                .filter(|t| t.conn_id == conn_id && &t.session_id == session_id)
+            else {
+                return map_chat_err_to_rpc(ChatProviderError::TurnNotRunning);
             };
+            match &turn.state {
+                TurnState::Starting => {
+                    turn.interrupt_requested
+                        .send_replace(Some(reason.to_owned()));
+                    return HostRpcResult::Ok {
+                        payload: HostRpcResponse::Ack,
+                    };
+                }
+                TurnState::Running {
+                    provider,
+                    provider_finished,
+                } => (
+                    Arc::clone(provider),
+                    Arc::clone(provider_finished),
+                    turn.interrupt_requested.clone(),
+                ),
+                TurnState::Draining => {
+                    return map_chat_err_to_rpc(ChatProviderError::TurnNotRunning);
+                }
+            }
         };
         match provider.interrupt_turn(session_id, turn_id, reason).await {
             Ok(()) => HostRpcResult::Ok {
                 payload: HostRpcResponse::Ack,
             },
+            Err(ChatProviderError::TurnNotRunning)
+                if !provider_finished.load(Ordering::Acquire) =>
+            {
+                // Only retry while the provider may still be registering controls.
+                interrupt_requested.send_replace(Some(reason.to_owned()));
+                HostRpcResult::Ok {
+                    payload: HostRpcResponse::Ack,
+                }
+            }
             Err(err) => map_chat_err_to_rpc(err),
         }
     }
 
     async fn handle_turn_steer(
         &self,
+        conn_id: u64,
         session_id: &ChatSessionId,
         turn_id: &ChatTurnId,
         guidance: &str,
     ) -> HostRpcResult {
         let provider = {
             let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
-            map.get(turn_id).map(|e| Arc::clone(&e.provider))
-        };
-        let Some(provider) = provider else {
-            return HostRpcResult::Err {
-                code: HostRpcErrorCode::TurnNotRunning,
-                message: "turn is not running on this host".to_string(),
-                partial_text: None,
-                retryable: false,
+            let Some(TurnState::Running { provider, .. }) = map
+                .get(turn_id)
+                .filter(|t| t.conn_id == conn_id && &t.session_id == session_id)
+                .map(|t| &t.state)
+            else {
+                return map_chat_err_to_rpc(ChatProviderError::TurnNotRunning);
             };
+            Arc::clone(provider)
         };
         match provider.steer_turn(session_id, turn_id, guidance).await {
             Ok(()) => HostRpcResult::Ok {
@@ -1724,6 +2059,8 @@ impl HostRuntimeExecutor {
         existing_handle: serde_json::Value,
         timeout_ms: u64,
         outbound_tx: &mpsc::Sender<TunnelFrame>,
+        conn_closed_rx: watch::Receiver<bool>,
+        conn_id: u64,
     ) -> HostRpcResult {
         // Register in-flight compaction BEFORE checking `shutting_down` / epochs so a concurrent
         // `shutdown()` can never miss this compaction while draining supervisors.
@@ -1733,16 +2070,20 @@ impl HostRuntimeExecutor {
             compactions_drained_notify: Arc::clone(&self.compactions_drained_notify),
         };
 
-        if outbound_tx.is_closed() {
-            return HostRpcResult::Err {
-                code: HostRpcErrorCode::Unavailable,
-                message: "Tunnel connection to dispatch-server was lost".to_string(),
-                partial_text: None,
-                retryable: true,
-            };
-        }
-
-        let snap_disconnect_epoch = self.disconnect_epoch.load(Ordering::SeqCst);
+        // Arm both signals before the epoch checks and retain them through resolution
+        // and execution. The reader may exit while the writer is still open.
+        let shutdown_notified = self.shutdown_notify.notified();
+        tokio::pin!(shutdown_notified);
+        shutdown_notified.as_mut().enable();
+        let shutting_down = || {
+            ResolveProviderError::retryable(
+                HostRpcErrorCode::Unavailable,
+                "dispatch-host is shutting down",
+            )
+            .into_rpc_result()
+        };
+        let disconnected = self.wait_for_disconnect(conn_id, outbound_tx, conn_closed_rx.clone());
+        tokio::pin!(disconnected);
         let (snap_shutdown_epoch, snap_agent_epoch, _, snap_codex_mode_epoch) =
             match self.snapshot_provider_epochs(&agent_id) {
                 Ok(epochs) => epochs,
@@ -1788,10 +2129,21 @@ impl HostRuntimeExecutor {
             timeout_ms,
             approval_timeout_ms: None,
         };
-        let provider = match self.resolve_provider_for_turn(&resolve_req).await {
-            Ok(p) => p,
-            Err(err) => return err.into_rpc_result(),
+        let provider = tokio::select! {
+            biased;
+            () = &mut shutdown_notified => return shutting_down(),
+            () = &mut disconnected => return disconnected_result(),
+            result = self.resolve_provider_for_turn(&resolve_req) => match result {
+                Ok(provider) => provider,
+                Err(err) => return err.into_rpc_result(),
+            },
         };
+        if *conn_closed_rx.borrow()
+            || outbound_tx.is_closed()
+            || self.disconnect_epoch.load(Ordering::SeqCst) != conn_id
+        {
+            return disconnected_result();
+        }
         if !provider.capabilities().supports_native_compact {
             return HostRpcResult::Err {
                 code: HostRpcErrorCode::UnsupportedCapability,
@@ -1826,15 +2178,6 @@ impl HostRuntimeExecutor {
                 }
             };
 
-        // Enable shutdown & tunnel-disconnect notifications BEFORE re-checking epochs so a racing
-        // `shutdown()`, `handle_tunnel_disconnect()`, or auth/mode mutation is never missed, and
-        // cancel promptly before supervisors are drained or orphaned work lingers.
-        let shutdown_notified = self.shutdown_notify.notified();
-        tokio::pin!(shutdown_notified);
-        shutdown_notified.as_mut().enable();
-        let disconnect_notified = self.disconnect_notify.notified();
-        tokio::pin!(disconnect_notified);
-        disconnect_notified.as_mut().enable();
         if let Err(err) = self.ensure_provider_epochs_current(
             &agent_id,
             snap_shutdown_epoch,
@@ -1843,17 +2186,6 @@ impl HostRuntimeExecutor {
         ) {
             return err.into_rpc_result();
         }
-        if self.disconnect_epoch.load(Ordering::SeqCst) != snap_disconnect_epoch
-            || outbound_tx.is_closed()
-        {
-            return HostRpcResult::Err {
-                code: HostRpcErrorCode::Unavailable,
-                message: "Tunnel connection to dispatch-server was lost".to_string(),
-                partial_text: None,
-                retryable: true,
-            };
-        }
-
         let compact_req = ChatSessionCompactRequest {
             org_id,
             session_id,
@@ -1863,30 +2195,8 @@ impl HostRuntimeExecutor {
         };
         let compact_res = tokio::select! {
             biased;
-            _ = &mut shutdown_notified => {
-                return HostRpcResult::Err {
-                    code: HostRpcErrorCode::Unavailable,
-                    message: "dispatch-host is shutting down".to_string(),
-                    partial_text: None,
-                    retryable: true,
-                };
-            }
-            _ = &mut disconnect_notified => {
-                return HostRpcResult::Err {
-                    code: HostRpcErrorCode::Unavailable,
-                    message: "Tunnel connection to dispatch-server was lost".to_string(),
-                    partial_text: None,
-                    retryable: true,
-                };
-            }
-            _ = outbound_tx.closed() => {
-                return HostRpcResult::Err {
-                    code: HostRpcErrorCode::Unavailable,
-                    message: "Tunnel connection to dispatch-server was lost".to_string(),
-                    partial_text: None,
-                    retryable: true,
-                };
-            }
+            () = &mut shutdown_notified => return shutting_down(),
+            () = &mut disconnected => return disconnected_result(),
             res = provider.compact_session(compact_req) => res,
         };
         match compact_res {
@@ -1970,7 +2280,29 @@ impl HostRuntimeExecutor {
     }
 }
 
+async fn retry_startup_interrupt(
+    requested: &mut watch::Receiver<Option<String>>,
+    provider: &dyn HarnessProvider,
+    session_id: &ChatSessionId,
+    turn_id: &ChatTurnId,
+) {
+    let reason = match requested.wait_for(Option::is_some).await {
+        Ok(value) => value.clone().expect("interrupt reason present"),
+        Err(_) => return,
+    };
+    loop {
+        tokio::time::sleep(INTERRUPT_RETRY_INTERVAL).await;
+        match provider.interrupt_turn(session_id, turn_id, &reason).await {
+            Err(ChatProviderError::TurnNotRunning) => continue,
+            Err(err) => tracing::warn!(%turn_id, error = %err, "provider interrupt failed"),
+            Ok(()) => {}
+        }
+        return;
+    }
+}
+
 struct ActiveTurnGuard {
+    interrupt_rx: watch::Receiver<Option<String>>,
     active_turns: Arc<StdMutex<HashMap<ChatTurnId, ActiveRemoteTurn>>>,
     active_turn_count: Arc<AtomicUsize>,
     turns_drained_notify: Arc<Notify>,
@@ -1978,14 +2310,20 @@ struct ActiveTurnGuard {
     card_server_claimed: CardServerClaimedMap,
     turn_cards: Arc<StdMutex<Vec<DecisionCardId>>>,
     turn_id: ChatTurnId,
+    registration_id: u64,
 }
 
 impl Drop for ActiveTurnGuard {
     fn drop(&mut self) {
-        self.active_turns
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.turn_id);
+        {
+            let mut map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            if map
+                .get(&self.turn_id)
+                .is_some_and(|turn| turn.registration_id == self.registration_id)
+            {
+                map.remove(&self.turn_id);
+            }
+        }
         let cards: Vec<DecisionCardId> = self
             .turn_cards
             .lock()
@@ -2006,9 +2344,8 @@ impl Drop for ActiveTurnGuard {
                 claimed.remove(&cid);
             }
         }
-        if self.active_turn_count.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.turns_drained_notify.notify_waiters();
-        }
+        self.active_turn_count.fetch_sub(1, Ordering::SeqCst);
+        self.turns_drained_notify.notify_waiters();
     }
 }
 
@@ -2279,6 +2616,724 @@ fn map_chat_err_to_rpc(err: ChatProviderError) -> HostRpcResult {
 mod tests {
     use super::*;
     use dispatch_core::ActionType;
+    use dispatch_server::runtime::{MockHarnessProvider, MockTurnBehavior};
+
+    fn turn_request() -> RemoteTurnStartPayload {
+        serde_json::from_value(serde_json::json!({
+            "org_id": "org_turn",
+            "session_id": "cses_turn",
+            "turn_id": "cturn_turn",
+            "turn_seq": 1,
+            "agent_id": "agent_turn",
+            "agent_name": "Test",
+            "agent_role": "Engineer",
+            "runtime_kind": RuntimeKind::Codex,
+            "mode": MODE_MANAGED_LOCAL,
+            "prompt": "test",
+            "workspace_context": "",
+            "history": [],
+            "effective_autonomy": dispatch_core::ChatAutonomyMode::PlanReadOnly,
+            "timeout_ms": 30_000,
+        }))
+        .unwrap()
+    }
+
+    fn start_rpc() -> HostRpcRequest {
+        HostRpcRequest::TurnStart {
+            req: Box::new(turn_request()),
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_during_resolution_releases_reservation() {
+        use futures_util::FutureExt;
+
+        for close_outbound in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let provider = Arc::new(MockHarnessProvider::new(
+                RuntimeKind::Codex,
+                Default::default(),
+            ));
+            let executor = HostRuntimeExecutor::new(tmp.path().into());
+            let (tx, rx) = mpsc::channel(8);
+            let receiver = StdMutex::new(Some(rx));
+            let disconnect = executor.clone();
+            let mock = provider.clone();
+            let executor = executor.with_custom_harness_factory(Arc::new(move |_| {
+                // The reservation now participates in the bounded disconnect drain.
+                if close_outbound {
+                    receiver.lock().unwrap().take();
+                } else {
+                    assert!(
+                        disconnect
+                            .handle_tunnel_disconnect()
+                            .now_or_never()
+                            .is_none()
+                    );
+                }
+                Some(mock.clone())
+            }));
+            let result = executor.handle_rpc(start_rpc(), tx).await;
+            assert!(matches!(
+                result,
+                HostRpcResult::Err {
+                    code: HostRpcErrorCode::Unavailable,
+                    retryable: true,
+                    ..
+                }
+            ));
+            assert!(provider.calls().is_empty());
+            assert!(executor.active_turns.lock().unwrap().is_empty());
+            assert_eq!(executor.active_turn_count.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_start_then_close_never_reaches_provider() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockHarnessProvider::new(
+            RuntimeKind::Codex,
+            Default::default(),
+        ));
+        let provider = mock.clone();
+        let executor = HostRuntimeExecutor::new(tmp.path().into())
+            .with_custom_harness_factory(Arc::new(move |_| Some(provider.clone())));
+        let (_shutdown, mut shutdown_rx) = watch::channel(false);
+        let (client, server) = tokio::io::duplex(4096);
+        let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let mut peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let exec = executor.clone();
+        let task = tokio::spawn(async move {
+            crate::run_single_connection(
+                &crate::tests::tunnel_credentials(),
+                &exec,
+                client,
+                &mut shutdown_rx,
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let hello = peer.next().await.unwrap().unwrap();
+            assert!(matches!(
+                crate::decode_tunnel_frame(hello.to_text().unwrap()).unwrap(),
+                TunnelFrame::Hello { .. }
+            ));
+            // Flush both frames in one write on a single-thread runtime. The dispatched
+            // task cannot be polled until the reader has processed the Close.
+            let request = TunnelFrame::RpcRequest {
+                request_id: "late".into(),
+                payload: start_rpc(),
+            };
+            peer.feed(crate::WsMessage::Text(
+                crate::encode_tunnel_frame(&request).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+            peer.send(crate::WsMessage::Close(None)).await.unwrap();
+            assert!(!task.await.unwrap());
+            assert_eq!(executor.next_registration_id.load(Ordering::SeqCst), 1);
+            while executor.active_turn_count.load(Ordering::SeqCst) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reader and dispatched RPC should both exit");
+        assert!(mock.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reader_close_fences_unpolled_and_resolving_starts_with_live_writer() {
+        for before_poll in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (tx, _rx) = mpsc::channel(8);
+            let (closed, closed_rx) = watch::channel(false);
+            let mock = Arc::new(MockHarnessProvider::new(
+                RuntimeKind::Codex,
+                Default::default(),
+            ));
+            let provider = mock.clone();
+            let close_during_resolution = closed.clone();
+            let executor = HostRuntimeExecutor::new(tmp.path().into()).with_custom_harness_factory(
+                Arc::new(move |_| {
+                    assert!(
+                        !before_poll,
+                        "closed reader must prevent provider resolution"
+                    );
+                    close_during_resolution.send_replace(true);
+                    Some(provider.clone())
+                }),
+            );
+            let rpc = executor
+                .clone()
+                .prepare_rpc(start_rpc(), tx.clone(), closed_rx);
+            if before_poll {
+                closed.send_replace(true);
+            }
+            assert!(matches!(
+                rpc.await,
+                HostRpcResult::Err {
+                    code: HostRpcErrorCode::Unavailable,
+                    ..
+                }
+            ));
+            assert!(!tx.is_closed());
+            assert!(mock.calls().is_empty());
+            assert!(executor.active_turns.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_start_cannot_replace_managed_supervisor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let executor = HostRuntimeExecutor::new(tmp.path().into());
+        let req = turn_request();
+        let _guard = executor.reserve_turn(&req, 0).unwrap();
+        let provider = executor.resolve_provider_for_turn(&req).await.unwrap();
+        let running = TurnState::Running {
+            provider,
+            provider_finished: Arc::new(AtomicBool::new(false)),
+        };
+        executor
+            .active_turns
+            .lock()
+            .unwrap()
+            .get_mut(&req.turn_id)
+            .unwrap()
+            .state = running;
+        let supervisor = || executor.managed_codex_agents.lock().unwrap()[&req.agent_id].clone();
+        let original = supervisor();
+
+        let mut duplicate = turn_request();
+        duplicate.runtime_kind = RuntimeKind::Antigravity;
+        duplicate.mode = MODE_LOCAL_ACP.into();
+        let (tx, _rx) = mpsc::channel(8);
+        let result = executor
+            .handle_rpc(
+                HostRpcRequest::TurnStart {
+                    req: Box::new(duplicate),
+                },
+                tx,
+            )
+            .await;
+        assert!(
+            matches!(result, HostRpcResult::Err { code: HostRpcErrorCode::Unavailable, message, .. } if message == "turn is already registered")
+        );
+        assert!(Arc::ptr_eq(&original, &supervisor()));
+    }
+
+    #[tokio::test]
+    async fn interrupt_during_provider_resolution_is_acknowledged_and_prevents_start() {
+        use futures_util::FutureExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let executor = HostRuntimeExecutor::new(tmp.path().into());
+        let control = executor.clone();
+        let mock = Arc::new(MockHarnessProvider::new(
+            RuntimeKind::Codex,
+            Default::default(),
+        ));
+        let provider = mock.clone();
+        let (tx, _rx) = mpsc::channel(8);
+        let control_tx = tx.clone();
+        let executor = executor.with_custom_harness_factory(Arc::new(move |req| {
+            let interrupt = HostRpcRequest::TurnInterrupt {
+                session_id: req.session_id.clone(),
+                turn_id: req.turn_id.clone(),
+                reason: "early stop".into(),
+            };
+            assert!(matches!(
+                control
+                    .handle_rpc(interrupt, control_tx.clone())
+                    .now_or_never(),
+                Some(HostRpcResult::Ok {
+                    payload: HostRpcResponse::Ack
+                })
+            ));
+            Some(provider.clone())
+        }));
+        assert!(matches!(
+            executor.handle_rpc(start_rpc(), tx).await,
+            HostRpcResult::Err {
+                code: HostRpcErrorCode::Interrupted,
+                message,
+                ..
+            } if message == "early stop"
+        ));
+        assert!(mock.calls().is_empty());
+        assert!(executor.active_turns.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reserved_start_distinguishes_interrupt_from_dropped_sender() {
+        use HostRpcErrorCode::{Interrupted, Unavailable};
+
+        for (reason, expected_code, expected_message) in [
+            (Some("stop"), Interrupted, "stop"),
+            (Some(""), Interrupted, "Turn interrupted before starting"),
+            (None, Unavailable, DISCONNECTED),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let executor = HostRuntimeExecutor::new(tmp.path().into());
+            let req = turn_request();
+            let (tx, _rx) = mpsc::channel(1);
+            let (_closed, closed_rx) = watch::channel(false);
+            let rpc = executor.clone().prepare_rpc(start_rpc(), tx, closed_rx);
+            if let Some(reason) = reason {
+                executor
+                    .handle_turn_interrupt(0, &req.session_id, &req.turn_id, reason)
+                    .await;
+            } else {
+                executor.active_turns.lock().unwrap().remove(&req.turn_id);
+            }
+            let HostRpcResult::Err { code, message, .. } = rpc.await else {
+                panic!("turn should not start");
+            };
+            assert_eq!(code, expected_code);
+            assert_eq!(message, expected_message);
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupt_after_provider_finishes_while_events_drain() {
+        use futures_util::FutureExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = Arc::new(MockHarnessProvider::new(
+            RuntimeKind::Codex,
+            dispatch_server::runtime::HarnessCapabilities {
+                supports_interrupt: true,
+                ..Default::default()
+            },
+        ));
+        let executor = HostRuntimeExecutor::new(tmp.path().into())
+            .with_custom_harness_factory(Arc::new(move |_| Some(provider.clone())));
+        // The mock returns in one poll. TurnStarted fills the tunnel, leaving
+        // forward_events blocked on DeltaText until we read the first frame.
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut start = std::pin::pin!(executor.handle_rpc(start_rpc(), tx.clone()));
+        assert!(start.as_mut().now_or_never().is_none());
+        assert_eq!(rx.len(), 1);
+
+        let req = turn_request();
+        let interrupt = HostRpcRequest::TurnInterrupt {
+            session_id: req.session_id,
+            turn_id: req.turn_id,
+            reason: "too late".into(),
+        };
+        let result = executor.handle_rpc(interrupt, tx).await;
+        assert!(
+            matches!(
+                result,
+                HostRpcResult::Err {
+                    code: HostRpcErrorCode::TurnNotRunning,
+                    ..
+                }
+            ),
+            "unexpected interrupt result {result:?}"
+        );
+        rx.try_recv().unwrap();
+        assert!(matches!(
+            start.await,
+            HostRpcResult::Ok {
+                payload: HostRpcResponse::TurnCompleted { .. }
+            }
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            TunnelFrame::TurnEvent {
+                event: ChatTurnEvent::DeltaText { .. },
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn disconnect_delivers_codex_interrupt_after_late_start_ack() {
+        exercise_codex_interrupt(false).await;
+    }
+
+    #[tokio::test]
+    async fn interrupt_during_codex_handshake_is_retried_after_registration() {
+        exercise_codex_interrupt(true).await;
+    }
+
+    async fn exercise_codex_interrupt(during_handshake: bool) {
+        use futures_util::{FutureExt, SinkExt, StreamExt};
+        use serde_json::{Value, json};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let executor =
+            HostRuntimeExecutor::new(tmp.path().into()).with_allow_insecure_local_urls(true);
+        let mut req = turn_request();
+        req.mode = MODE_EXTERNAL_WS.into();
+        req.ws_url = Some(format!("ws://{}", listener.local_addr().unwrap()));
+        let interrupt = HostRpcRequest::TurnInterrupt {
+            session_id: req.session_id.clone(),
+            turn_id: req.turn_id.clone(),
+            reason: "stop during handshake".into(),
+        };
+        let (tx, _rx) = mpsc::channel(8);
+        let (closed, closed_rx) = watch::channel(false);
+        let start = HostRpcRequest::TurnStart { req: Box::new(req) };
+        let mut rpc = tokio::spawn(executor.clone().prepare_rpc(start, tx.clone(), closed_rx));
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut shutdown = std::pin::pin!(executor.shutdown());
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            loop {
+                let frame = ws.next().await.unwrap().unwrap();
+                let msg: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                let result = match msg["method"].as_str().unwrap() {
+                    "initialize" => {
+                        if during_handshake {
+                            // Running is published, but Codex cannot register controls
+                            // until we reply to initialize and thread/start.
+                            assert!(matches!(
+                                executor.handle_rpc(interrupt.clone(), tx.clone()).await,
+                                HostRpcResult::Ok {
+                                    payload: HostRpcResponse::Ack
+                                }
+                            ));
+                        }
+                        json!({"capabilities": {}})
+                    }
+                    "initialized" => continue,
+                    "thread/start" => json!({"thread":{"id":"thread_late"}}),
+                    "turn/start" if during_handshake => json!({"turn":{"id":"turn_late"}}),
+                    "turn/start" => {
+                        closed.send_replace(true);
+                        // Withhold the remote turn ID until the entire foreground grace
+                        // window expires. Only the retained turn loop can deliver interrupt.
+                        let start = tokio::time::Instant::now();
+                        assert!(matches!(
+                            (&mut rpc).await.unwrap(),
+                            HostRpcResult::Err {
+                                code: HostRpcErrorCode::Unavailable,
+                                ..
+                            }
+                        ));
+                        assert!(start.elapsed() >= SHUTDOWN_TURN_GRACE_WINDOW);
+                        assert_eq!(executor.active_turn_count.load(Ordering::SeqCst), 1);
+                        // Shutdown must immediately join the existing delivery, without
+                        // starting another foreground wait or dropping the socket.
+                        assert!(shutdown.as_mut().now_or_never().is_none());
+                        assert!(executor.interrupt_tasks.lock().unwrap().is_none());
+                        json!({"turn":{"id":"turn_late"}})
+                    }
+                    "turn/interrupt" => {
+                        assert_eq!(msg["params"]["turnId"], "turn_late");
+                        assert_eq!(msg["params"]["threadId"], "thread_late");
+                        if during_handshake {
+                            assert_eq!(msg["params"]["reason"], "stop during handshake");
+                        } else {
+                            assert_eq!(msg["params"]["reason"], DISCONNECTED);
+                            assert!(shutdown.as_mut().now_or_never().is_none());
+                        }
+                        let ack = json!({"jsonrpc":"2.0","id":msg["id"],"result":{}});
+                        ws.send(Message::Text(ack.to_string().into()))
+                            .await
+                            .unwrap();
+                        if during_handshake {
+                            let stopped =
+                                json!({"jsonrpc":"2.0","method":"turn/interrupted","params":{}});
+                            ws.send(Message::Text(stopped.to_string().into()))
+                                .await
+                                .unwrap();
+                            assert!(matches!(
+                                (&mut rpc).await.unwrap(),
+                                HostRpcResult::Err {
+                                    code: HostRpcErrorCode::Interrupted,
+                                    ..
+                                }
+                            ));
+                        } else {
+                            shutdown.await;
+                        }
+                        break;
+                    }
+                    other => panic!("unexpected Codex method {other}"),
+                };
+                let reply = json!({"jsonrpc":"2.0","id":msg["id"],"result":result});
+                ws.send(Message::Text(reply.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(executor.active_turn_count.load(Ordering::SeqCst), 0);
+        })
+        .await
+        .expect("Codex must receive the requested interrupt");
+    }
+
+    #[derive(Default)]
+    struct UnresponsiveProvider {
+        started: Notify,
+        interrupts: AtomicUsize,
+        steers: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl HarnessProvider for UnresponsiveProvider {
+        fn runtime_kind(&self) -> RuntimeKind {
+            RuntimeKind::Codex
+        }
+
+        fn descriptor(&self) -> dispatch_server::runtime::HarnessProviderDescriptor {
+            unreachable!()
+        }
+
+        async fn run_turn(
+            &self,
+            _: ChatProviderTurnRequest,
+            _: mpsc::Sender<ChatTurnEvent>,
+        ) -> Result<dispatch_server::runtime::ChatProviderTurnOutput, ChatProviderError> {
+            self.started.notify_one();
+            std::future::pending().await
+        }
+
+        async fn steer_turn(
+            &self,
+            _: &ChatSessionId,
+            _: &ChatTurnId,
+            _: &str,
+        ) -> Result<(), ChatProviderError> {
+            self.steers.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn interrupt_turn(
+            &self,
+            _: &ChatSessionId,
+            _: &ChatTurnId,
+            _: &str,
+        ) -> Result<(), ChatProviderError> {
+            self.interrupts.fetch_add(1, Ordering::SeqCst);
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_waits_for_interrupts_in_admitted_rpcs() {
+        use futures_util::FutureExt;
+
+        for full in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let executor = HostRuntimeExecutor::new(tmp.path().into());
+            let spy = Arc::new(UnresponsiveProvider::default());
+            let req = turn_request();
+            let guard = executor.reserve_turn(&req, 0).unwrap();
+            let (finish, run) = oneshot::channel();
+            let mut rpc = std::pin::pin!(executor.interrupt_disconnected_turn(
+                spy.clone(),
+                req.session_id,
+                guard,
+                run
+            ));
+            if full {
+                // On the current-thread runtime these slots stay occupied until we yield.
+                let mut tasks = executor.interrupt_tasks.lock().unwrap();
+                for _ in 0..MAX_INTERRUPT_TASKS {
+                    tasks.as_mut().unwrap().spawn(async {});
+                }
+                drop(tasks);
+                assert!(rpc.as_mut().now_or_never().is_none());
+            }
+            let start = Instant::now();
+            let mut shutdown = std::pin::pin!(executor.shutdown());
+            assert!(
+                tokio::time::timeout(
+                    SHUTDOWN_TURN_GRACE_WINDOW + Duration::from_secs(1),
+                    shutdown.as_mut()
+                )
+                .await
+                .is_err()
+            );
+            assert!(executor.interrupt_tasks.lock().unwrap().is_none());
+            if !full {
+                // The admitted RPC only observes disconnect after shutdown took the set.
+                assert!(rpc.as_mut().now_or_never().is_none());
+            }
+            assert_eq!(spy.interrupts.load(Ordering::SeqCst), 1);
+            assert_eq!(executor.active_turn_count.load(Ordering::SeqCst), 1);
+            if full {
+                finish.send(()).unwrap();
+                rpc.await;
+                shutdown.await;
+                assert!(start.elapsed() < INTERRUPT_DELIVERY_TIMEOUT);
+            } else {
+                shutdown.await;
+                assert_eq!(start.elapsed(), INTERRUPT_DELIVERY_TIMEOUT);
+                finish.send(()).unwrap();
+                rpc.await;
+            }
+            assert_eq!(executor.active_turn_count.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_bounds_unacknowledged_interrupt_and_releases_turn() {
+        assert_shutdown_interrupt_deadline(false).await;
+        assert_shutdown_interrupt_deadline(true).await;
+    }
+
+    async fn assert_shutdown_interrupt_deadline(disconnect_first: bool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let spy = Arc::new(UnresponsiveProvider::default());
+        let provider = spy.clone();
+        let executor = HostRuntimeExecutor::new(tmp.path().into())
+            .with_custom_harness_factory(Arc::new(move |_| Some(provider.clone())));
+        let (tx, _rx) = mpsc::channel(8);
+        let (_closed, closed_rx) = watch::channel(false);
+        let rpc = tokio::spawn(executor.clone().prepare_rpc(start_rpc(), tx, closed_rx));
+        spy.started.notified().await;
+
+        let start = Instant::now();
+        if disconnect_first {
+            executor.handle_tunnel_disconnect().await;
+            assert_eq!(start.elapsed(), SHUTDOWN_TURN_GRACE_WINDOW);
+        }
+        executor.shutdown().await;
+        assert_eq!(start.elapsed(), INTERRUPT_DELIVERY_TIMEOUT);
+        assert_eq!(spy.interrupts.load(Ordering::SeqCst), 1);
+        assert_eq!(executor.active_turn_count.load(Ordering::SeqCst), 0);
+        assert!(executor.active_turns.lock().unwrap().is_empty());
+        assert!(matches!(
+            rpc.await.unwrap(),
+            HostRpcResult::Err {
+                code: HostRpcErrorCode::Unavailable,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_controls_cannot_reach_new_connection_and_ignored_interrupt_is_bounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spy = Arc::new(UnresponsiveProvider::default());
+        let provider = spy.clone();
+        let executor = HostRuntimeExecutor::new(tmp.path().into())
+            .with_custom_harness_factory(Arc::new(move |_| Some(provider.clone())));
+        let req = turn_request();
+        let old_id = executor.disconnect_epoch.load(Ordering::SeqCst);
+        executor.handle_tunnel_disconnect().await;
+        let (tx, _rx) = mpsc::channel(8);
+        let (closed, closed_rx) = watch::channel(false);
+        let task = tokio::spawn(executor.clone().prepare_rpc(start_rpc(), tx, closed_rx));
+        spy.started.notified().await;
+
+        // Simulate an old RPC that passed admission but was delayed before map lookup.
+        for result in [
+            executor
+                .handle_turn_steer(old_id, &req.session_id, &req.turn_id, "stale")
+                .await,
+            executor
+                .handle_turn_steer(
+                    executor.disconnect_epoch.load(Ordering::SeqCst),
+                    &ChatSessionId::new("cses_other").unwrap(),
+                    &req.turn_id,
+                    "wrong session",
+                )
+                .await,
+            executor
+                .handle_turn_interrupt(old_id, &req.session_id, &req.turn_id, "stale")
+                .await,
+        ] {
+            assert!(matches!(
+                result,
+                HostRpcResult::Err {
+                    code: HostRpcErrorCode::TurnNotRunning,
+                    ..
+                }
+            ));
+        }
+        assert_eq!(spy.steers.load(Ordering::SeqCst), 0);
+        assert_eq!(spy.interrupts.load(Ordering::SeqCst), 0);
+        let start = tokio::time::Instant::now();
+        closed.send_replace(true);
+        assert!(matches!(
+            task.await.unwrap(),
+            HostRpcResult::Err {
+                code: HostRpcErrorCode::Unavailable,
+                ..
+            }
+        ));
+        assert_eq!(spy.interrupts.load(Ordering::SeqCst), 1);
+        assert_eq!(start.elapsed(), SHUTDOWN_TURN_GRACE_WINDOW);
+        assert_eq!(executor.active_turn_count.load(Ordering::SeqCst), 1);
+        tokio::time::timeout(
+            INTERRUPT_DELIVERY_TIMEOUT + Duration::from_secs(1),
+            executor.turns_drained_notify.notified(),
+        )
+        .await
+        .unwrap();
+        assert!(executor.active_turns.lock().unwrap().is_empty());
+        assert_eq!(executor.active_turn_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn closed_outbound_cancels_running_turn_and_releases_registration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = Arc::new(MockHarnessProvider::new(
+            RuntimeKind::Codex,
+            dispatch_server::runtime::HarnessCapabilities {
+                supports_interrupt: true,
+                ..Default::default()
+            },
+        ));
+        provider.push_behavior(MockTurnBehavior::WaitForControl {
+            initial_events: vec![],
+            partial_text: "running".into(),
+            max_wait: Duration::from_secs(30),
+            new_handle: None,
+        });
+        let executor = HostRuntimeExecutor::new(tmp.path().into())
+            .with_custom_harness_factory(Arc::new(move |_| Some(provider.clone())));
+        let (tx, mut rx) = mpsc::channel(1);
+        let exec = executor.clone();
+        let task = tokio::spawn(async move { exec.handle_rpc(start_rpc(), tx).await });
+        assert!(matches!(
+            rx.recv().await,
+            Some(TunnelFrame::TurnEvent { .. })
+        ));
+        drop(rx);
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            result,
+            HostRpcResult::Err {
+                code: HostRpcErrorCode::Unavailable,
+                retryable: true,
+                ..
+            }
+        ));
+        assert!(executor.active_turns.lock().unwrap().is_empty());
+        assert_eq!(executor.active_turn_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn stale_turn_guard_does_not_remove_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let executor = HostRuntimeExecutor::new(tmp.path().into());
+        let req = turn_request();
+        let register = || executor.reserve_turn(&req, 0);
+        let old = register().unwrap();
+        assert!(register().is_none());
+        executor.active_turns.lock().unwrap().remove(&req.turn_id);
+        let new = register().unwrap();
+        assert!(new.registration_id > old.registration_id);
+        drop(old);
+        assert!(register().is_none());
+        assert_eq!(executor.active_turn_count.load(Ordering::SeqCst), 1);
+        drop(new);
+        assert!(executor.active_turns.lock().unwrap().is_empty());
+        assert_eq!(executor.active_turn_count.load(Ordering::SeqCst), 0);
+    }
 
     #[tokio::test]
     async fn tunnel_approval_bridge_interrupt_with_already_resolved_suppresses_duplicate_cancelled_event()
@@ -2599,6 +3654,7 @@ mod tests {
 
     struct SpyCachedProvider {
         evict_all_calls: Arc<AtomicUsize>,
+        eviction_gate: Option<Arc<Notify>>,
         on_evict_all: Option<Arc<dyn Fn() + Send + Sync>>,
     }
 
@@ -2606,6 +3662,7 @@ mod tests {
         fn new(evict_all_calls: Arc<AtomicUsize>) -> Self {
             Self {
                 evict_all_calls,
+                eviction_gate: None,
                 on_evict_all: None,
             }
         }
@@ -2655,10 +3712,157 @@ mod tests {
         }
 
         async fn evict_all_sessions(&self) {
+            if let Some(gate) = &self.eviction_gate {
+                gate.notified().await;
+            }
             self.evict_all_calls.fetch_add(1, Ordering::SeqCst);
             if let Some(ref hook) = self.on_evict_all {
                 hook();
             }
+        }
+    }
+
+    fn cache_gated_acp_provider(
+        executor: &HostRuntimeExecutor,
+        agent_id: &AgentId,
+    ) -> (Arc<Notify>, Arc<AtomicUsize>) {
+        let gate = Arc::new(Notify::new());
+        let evictions = Arc::new(AtomicUsize::new(0));
+        executor.cached_providers.lock().unwrap().entries.insert(
+            agent_id.clone(),
+            CachedAgentAcpProvider {
+                fingerprint: AgentAcpProviderFingerprint {
+                    runtime_kind: RuntimeKind::Antigravity,
+                    mode: MODE_LOCAL_ACP.into(),
+                    binary: "agy".into(),
+                },
+                provider: Arc::new(SpyCachedProvider {
+                    eviction_gate: Some(gate.clone()),
+                    ..SpyCachedProvider::new(evictions.clone())
+                }),
+            },
+        );
+        (gate, evictions)
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_agent_runtime_cache_eviction() {
+        use futures_util::FutureExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let executor = HostRuntimeExecutor::new(tmp.path().into());
+        let agent_id = turn_request().agent_id;
+        let (gate, evictions) = cache_gated_acp_provider(&executor, &agent_id);
+
+        let mut eviction = std::pin::pin!(executor.evict_agent_runtime_caches(&agent_id));
+        assert!(eviction.as_mut().now_or_never().is_none());
+        {
+            let cache = executor.cached_providers.lock().unwrap();
+            assert!(cache.entries.is_empty());
+            assert_eq!(cache.teardown_tasks.len(), 1);
+        }
+
+        let mut shutdown = std::pin::pin!(executor.shutdown());
+        assert!(shutdown.as_mut().now_or_never().is_none());
+        gate.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), shutdown)
+            .await
+            .unwrap();
+        assert_eq!(evictions.load(Ordering::SeqCst), 1);
+        assert!(eviction.now_or_never().is_some());
+    }
+
+    #[tokio::test]
+    async fn cancelled_resolution_leaves_displaced_runtimes_for_shutdown_to_drain() {
+        use dispatch_server::runtime::ManagedCodexProcess;
+        use futures_util::FutureExt;
+
+        struct TestCodex;
+        impl ManagedCodexProcess for TestCodex {
+            fn ws_url(&self) -> &str {
+                "ws://127.0.0.1:43210"
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            fn terminate(&self) {}
+        }
+        #[async_trait]
+        impl ManagedCodexTransport for TestCodex {
+            async fn spawn(
+                &self,
+                _: &ManagedCodexConfig,
+            ) -> Result<Box<dyn ManagedCodexProcess>, ChatProviderError> {
+                Ok(Box::new(TestCodex))
+            }
+        }
+
+        for compact in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut req = turn_request();
+            let executor = HostRuntimeExecutor::new(tmp.path().into())
+                .with_codex_transport(Arc::new(TestCodex));
+            executor.resolve_provider_for_turn(&req).await.unwrap();
+            let supervisor = executor.managed_codex_agents.lock().unwrap()[&req.agent_id].clone();
+            supervisor.ensure_provider().await.unwrap();
+            assert_eq!(supervisor.current_port(), Some(43210));
+
+            // Displace both entries and hold ACP eviction open across cancellation.
+            let (gate, evictions) = cache_gated_acp_provider(&executor, &req.agent_id);
+            let mock = Arc::new(MockHarnessProvider::new(
+                RuntimeKind::Codex,
+                Default::default(),
+            ));
+            let executor =
+                executor.with_custom_harness_factory(Arc::new(move |_| Some(mock.clone())));
+            req.mode = MODE_EXTERNAL_WS.into();
+            let request = if compact {
+                HostRpcRequest::SessionNativeCompact {
+                    org_id: req.org_id,
+                    session_id: req.session_id,
+                    agent_id: req.agent_id,
+                    runtime_kind: req.runtime_kind,
+                    mode: req.mode,
+                    binary_path: None,
+                    ws_url: None,
+                    api_base_url: None,
+                    api_secret: None,
+                    existing_handle: serde_json::json!({}),
+                    timeout_ms: req.timeout_ms,
+                }
+            } else {
+                HostRpcRequest::TurnStart { req: Box::new(req) }
+            };
+            let (tx, _rx) = mpsc::channel(1);
+            let (closed, closed_rx) = watch::channel(false);
+            let mut rpc = std::pin::pin!(executor.clone().prepare_rpc(request, tx, closed_rx));
+            assert!(rpc.as_mut().now_or_never().is_none());
+            assert!(executor.managed_codex_agents.lock().unwrap().is_empty());
+            closed.send_replace(true);
+            assert!(matches!(
+                rpc.now_or_never(),
+                Some(HostRpcResult::Err {
+                    code: HostRpcErrorCode::Unavailable,
+                    ..
+                })
+            ));
+
+            let mut shutdown = std::pin::pin!(executor.shutdown());
+            assert!(shutdown.as_mut().now_or_never().is_none());
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !executor.active_managed_ports.lock().unwrap().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("managed port must be released while ACP eviction is blocked");
+            gate.notify_one();
+            tokio::time::timeout(Duration::from_secs(2), shutdown)
+                .await
+                .unwrap();
+            assert_eq!(evictions.load(Ordering::SeqCst), 1);
+            assert!(supervisor.current_port().is_none());
+            assert!(executor.active_managed_ports.lock().unwrap().is_empty());
         }
     }
 
@@ -2860,6 +4064,7 @@ mod tests {
         let aid_for_race = agent_id.clone();
         let displaced_provider: Arc<dyn HarnessProvider> = Arc::new(SpyCachedProvider {
             evict_all_calls: Arc::clone(&displaced_evictions),
+            eviction_gate: None,
             on_evict_all: Some(Arc::new(move || {
                 let mut cache = cache_for_race.lock().unwrap();
                 let entry = cache.agent_epochs.entry(aid_for_race.clone()).or_insert(0);
@@ -3674,6 +4879,65 @@ mod tests {
 
     #[tokio::test]
     async fn handle_rpc_session_native_compact_cancelled_by_closed_outbound_tx() {
+        assert_admitted_compaction_cancelled(false).await;
+    }
+
+    #[tokio::test]
+    async fn reader_exit_during_resolution_prevents_native_compaction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let (closed, closed_rx) = watch::channel(false);
+        let mock = Arc::new(MockHarnessProvider::new(
+            RuntimeKind::Codex,
+            dispatch_server::runtime::HarnessCapabilities {
+                supports_native_compact: true,
+                ..Default::default()
+            },
+        ));
+        let provider = mock.clone();
+        let executor = HostRuntimeExecutor::new(tmp.path().into()).with_custom_harness_factory(
+            Arc::new(move |_| {
+                closed.send_replace(true);
+                Some(provider.clone())
+            }),
+        );
+        let req = turn_request();
+        let compact = HostRpcRequest::SessionNativeCompact {
+            org_id: req.org_id,
+            session_id: req.session_id,
+            agent_id: req.agent_id,
+            runtime_kind: req.runtime_kind,
+            mode: req.mode,
+            binary_path: None,
+            ws_url: None,
+            api_base_url: None,
+            api_secret: None,
+            existing_handle: serde_json::json!({"thread_id": "thr_reader"}),
+            timeout_ms: req.timeout_ms,
+        };
+        let result = executor
+            .clone()
+            .prepare_rpc(compact, tx.clone(), closed_rx)
+            .await;
+        assert!(matches!(
+            result,
+            HostRpcResult::Err {
+                code: HostRpcErrorCode::Unavailable,
+                retryable: true,
+                ..
+            }
+        ));
+        assert!(!tx.is_closed());
+        assert!(mock.compact_calls().is_empty());
+        assert_eq!(executor.active_compaction_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn reader_exit_cancels_admitted_native_compaction_with_live_writer() {
+        assert_admitted_compaction_cancelled(true).await;
+    }
+
+    async fn assert_admitted_compaction_cancelled(close_reader: bool) {
         use dispatch_server::runtime::{
             ChatProviderTurnOutput, ChatSessionCompactOutput, HarnessCapabilities,
             HarnessProviderDescriptor,
@@ -3818,12 +5082,14 @@ mod tests {
         );
         assert_eq!(executor.active_compaction_count.load(Ordering::SeqCst), 0);
 
-        // 2. Dropping `outbound_rx` mid-flight MUST cancel the compaction via `outbound_tx.closed()`.
+        // 2. Reader and writer exits must independently cancel an admitted compaction.
         let (out_tx, out_rx) = mpsc::channel(8);
+        let (closed, closed_rx) = watch::channel(false);
+        let writer = out_tx.clone();
         let exec_in_flight = executor.clone();
         let in_flight = tokio::spawn(async move {
             exec_in_flight
-                .handle_rpc(
+                .prepare_rpc(
                     HostRpcRequest::SessionNativeCompact {
                         org_id,
                         session_id,
@@ -3838,21 +5104,30 @@ mod tests {
                         timeout_ms: 30_000,
                     },
                     out_tx,
+                    closed_rx,
                 )
                 .await
         });
 
         tokio::time::timeout(Duration::from_secs(2), entered.notified())
             .await
-            .expect("compact_session must enter before dropping outbound_rx");
+            .expect("compact_session must enter before disconnect");
         assert_eq!(executor.active_compaction_count.load(Ordering::SeqCst), 1);
 
-        drop(out_rx);
+        if close_reader {
+            closed.send_replace(true);
+        } else {
+            drop(out_rx);
+        }
 
         let mid_res = tokio::time::timeout(Duration::from_secs(2), in_flight)
             .await
-            .expect("in-flight compaction must cancel promptly when outbound_tx closes")
+            .expect("in-flight compaction must cancel promptly on disconnect")
             .expect("task joined");
+        if close_reader {
+            assert!(!writer.is_closed());
+            assert_eq!(executor.disconnect_epoch.load(Ordering::SeqCst), 0);
+        }
         match mid_res {
             HostRpcResult::Err {
                 code: HostRpcErrorCode::Unavailable,
@@ -3866,12 +5141,12 @@ mod tests {
                 );
             }
             other => {
-                panic!("expected retryable Unavailable when outbound_tx closes, got {other:?}")
+                panic!("expected retryable Unavailable on disconnect, got {other:?}")
             }
         }
         assert!(
             dropped.load(Ordering::SeqCst),
-            "in-flight compact_session future must be dropped when outbound_tx closes"
+            "in-flight compact_session future must be dropped on disconnect"
         );
         assert_eq!(executor.active_compaction_count.load(Ordering::SeqCst), 0);
     }

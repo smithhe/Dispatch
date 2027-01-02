@@ -22,7 +22,6 @@ use utoipa::IntoParams;
 use crate::AppState;
 use crate::auth::{ErrorResponse, OwnerPrincipal, WorkerPrincipal};
 
-use super::OwnerError;
 use super::comms_types::{
     CommsParticipantItem, CommsRoomActionResponse, CommsRoomDetailResponse, CommsRoomListResponse,
     CommsStreamEvent, CreateCommsRoomRequest, InviteCommsParticipantRequest, PauseCommsRoomRequest,
@@ -32,6 +31,7 @@ use super::comms_types::{
     WorkerOpenCommsRoomResponse, WorkerReachableAgentsResponse,
 };
 use super::types::OwnerTeamItem;
+use super::{CommsRuntimeEngine, OwnerError};
 
 #[derive(Debug, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -292,17 +292,13 @@ pub async fn stream_comms_events(
 
     let permit = state.comms_runtime.try_acquire_stream_permit()?;
     let mut live_rx = state.comms_runtime.subscribe_org(&org_id);
-    let initial_rooms = state
-        .comms_runtime
-        .list_rooms(&state.owner, Some(org_id.as_str()), None, Some(100))
-        .await?
-        .rooms;
+    let backend = state.owner.backend().clone();
+    let initial_rooms =
+        CommsRuntimeEngine::room_snapshot(backend.as_ref(), &org_id, None, 100).await?;
 
     let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(64);
     let target_org = org_id.clone();
-    let lag_owner = state.owner.clone();
-    let lag_comms_runtime = state.comms_runtime.clone();
-    tokio::spawn(async move {
+    state.spawn_sse(async move {
         let _permit = permit;
         for summary in initial_rooms {
             let snapshot = CommsStreamEvent {
@@ -343,12 +339,12 @@ pub async fn stream_comms_events(
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    if let Ok(resp) = lag_comms_runtime
-                        .list_rooms(&lag_owner, Some(target_org.as_str()), None, Some(100))
-                        .await
+                    if let Ok(rooms) =
+                        CommsRuntimeEngine::room_snapshot(backend.as_ref(), &target_org, None, 100)
+                            .await
                     {
                         let mut closed = false;
-                        for summary in resp.rooms {
+                        for summary in rooms {
                             let snapshot = CommsStreamEvent {
                                 org_id: target_org.clone(),
                                 room_id: summary.id.clone(),
