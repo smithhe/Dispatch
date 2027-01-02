@@ -95,10 +95,25 @@ fn verify_provider_checkout_and_install_guards() {
             ProviderMode::ManagedCodex => actual.epochs.codex >= u64::MAX - 1,
             ProviderMode::Uncached => false,
         };
-    assert_eq!(
-        actual.select(snapshot, kind, stopped, replacing).is_some(),
-        valid && !exhausted
-    );
+    let change = actual.select(snapshot, kind, stopped, replacing);
+    assert_eq!(change.is_some(), valid && !exhausted);
+    if let Some(change) = change {
+        assert_eq!(change.remove_acp, replacing || kind != ProviderMode::Acp);
+        assert_eq!(
+            change.remove_codex,
+            replacing || kind != ProviderMode::ManagedCodex
+        );
+        // Unchecked snapshot fields may be stale. Every update starts from the live cache.
+        let live = actual.epochs;
+        let next = |epoch, bump| if bump { advance(epoch) } else { epoch };
+        assert_eq!(change.next.agent, live.agent);
+        assert_eq!(change.next.acp, next(live.acp, change.remove_acp));
+        assert_eq!(change.next.codex, next(live.codex, change.remove_codex));
+        assert_eq!(
+            change.next.pooled,
+            next(live.pooled, kind != ProviderMode::Uncached)
+        );
+    }
 }
 
 #[kani::proof]
@@ -281,18 +296,20 @@ fn verify_provider_install_then_invalidate() {
     };
     assert!(installed.allows(installed, pool, false));
     let change = if kani::any() {
-        installed.epochs.evict()
+        Some(installed.epochs.evict())
+    } else if kani::any() {
+        installed.select(installed, ProviderMode::Uncached, false, false)
+    } else if kani::any() {
+        installed.select(installed, pool, false, true)
     } else {
         let other = if pool == ProviderMode::Acp {
             ProviderMode::ManagedCodex
         } else {
             ProviderMode::Acp
         };
-        let Some(switch) = installed.select(installed, other, false, false) else {
-            return;
-        };
-        switch
+        installed.select(installed, other, false, false)
     };
+    let Some(change) = change else { return };
     assert!(if pool == ProviderMode::Acp {
         change.remove_acp
     } else {

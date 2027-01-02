@@ -41,7 +41,7 @@ cargo kani setup
 
 ## Proof Inventory
 
-All **64 production-kernel harnesses** passed in **215.69s** with `./verification/kani/check.sh -j=4`, including a `3.82s` compile. Of **38,834 CBMC property checks**, 565 were unreachable and none failed. The ten host harnesses account for **658 checks**. The table gives per-harness verification times from that run, rounded to hundredths of a second. Parallel times overlap.
+All **64 production-kernel harnesses** passed in **160.92s** with `./verification/kani/check.sh -j=4`, including a `4.30s` compile. Of **38,841 CBMC property checks**, 565 were unreachable and none failed. The ten host harnesses account for **665 checks**. The table retains per-harness verification times from the earlier `215.69s` run, rounded to hundredths of a second. Parallel times overlap.
 
 | Layer | Module | Harness | Unwind | Checks | Time (`-j=4`) |
 | --- | --- | --- | --- | ---: | ---: |
@@ -101,7 +101,7 @@ All **64 production-kernel harnesses** passed in **215.69s** with `./verificatio
 | Direct prod | `acp_policy` | `verify_acp_auto_allow_reason_guards_and_owner_approval_exhaustive` | none | 261 | `7.02s` |
 | Direct prod | `epoch_fence` | `verify_approval_generation_and_duplicate_fence` | none | 15 | `0.19s` |
 | Direct prod | `epoch_fence` | `verify_generation_progress_and_disconnect` | none | 74 | `0.72s` |
-| Direct prod | `epoch_fence` | `verify_provider_checkout_and_install_guards` | none | 27 | `0.60s` |
+| Direct prod | `epoch_fence` | `verify_provider_checkout_and_install_guards` | none | 34 | `0.60s` |
 | Direct prod | `epoch_fence` | `verify_provider_eviction_and_mode_switch` | none | 91 | `2.23s` |
 | Direct prod | `epoch_fence` | `verify_provider_install_then_invalidate` | none | 29 | `0.52s` |
 | Direct prod | `epoch_fence` | `verify_tunnel_registration_and_control_correlation` | none | 18 | `0.52s` |

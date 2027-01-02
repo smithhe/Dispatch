@@ -1070,7 +1070,7 @@ impl HostRuntimeExecutor {
         let actual = self.provider_epochs(&cache, agent_id);
         checkout.check_tunnel(actual.connection)?;
         if !actual.allows(checkout.snapshot, mode, cache.shutting_down) {
-            return Err(ResolveProviderError::stale());
+            return Err(cache.turn_rejection());
         }
         Ok(())
     }
@@ -1127,7 +1127,7 @@ impl HostRuntimeExecutor {
         checkout.check_tunnel(actual.connection)?;
         let change = actual
             .select(checkout.snapshot, mode, cache.shutting_down, replacing)
-            .ok_or_else(ResolveProviderError::stale)?;
+            .ok_or_else(|| cache.turn_rejection())?;
         checkout.snapshot.epochs = change.next;
         Ok(change)
     }
@@ -1171,7 +1171,7 @@ impl HostRuntimeExecutor {
         let actual = self.provider_epochs(&cache, agent_id);
         checkout.check_tunnel(actual.connection)?;
         if !actual.allows(checkout.snapshot, ProviderMode::Acp, cache.shutting_down) {
-            return Err(ResolveProviderError::stale());
+            return Err(cache.turn_rejection());
         }
         Ok(cache
             .entries
@@ -1518,6 +1518,12 @@ impl HostRuntimeExecutor {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let snapshot = self.provider_epochs(&cache, &req.agent_id);
+        if !current(snapshot.connection, conn_id) {
+            return Err(ResolveProviderError::retryable(
+                HostRpcErrorCode::Unavailable,
+                DISCONNECTED,
+            ));
+        }
         if !snapshot.allows(snapshot, provider_mode(req), cache.shutting_down) {
             return Err(cache.turn_rejection());
         }
@@ -1532,9 +1538,7 @@ impl HostRuntimeExecutor {
         .ok_or_else(|| {
             ResolveProviderError::retryable(
                 HostRpcErrorCode::Unavailable,
-                if !current(snapshot.connection, conn_id) {
-                    DISCONNECTED
-                } else if occupied {
+                if occupied {
                     "turn is already registered"
                 } else {
                     "turn registration unavailable"
@@ -2693,12 +2697,12 @@ mod tests {
         executor.begin_disconnect();
         executor.begin_disconnect();
         assert_eq!(executor.disconnect_epoch.load(Ordering::SeqCst), u64::MAX);
-        assert!(
-            executor
-                .reserve_turn(&turn_request(), u64::MAX - 1)
-                .is_err()
-        );
-        assert!(executor.reserve_turn(&turn_request(), u64::MAX).is_err());
+        for conn_id in [u64::MAX - 1, u64::MAX] {
+            assert!(matches!(
+                executor.reserve_turn(&turn_request(), conn_id),
+                Err(err) if err.message == DISCONNECTED
+            ));
+        }
         assert_eq!(executor.active_turn_count.load(Ordering::SeqCst), 0);
     }
 
@@ -4484,6 +4488,7 @@ mod tests {
             .err()
             .expect("sticky shutting_down must fail closed even with fresh shutdown_epoch");
         assert_eq!(post_shutdown_err.code, HostRpcErrorCode::Unavailable);
+        assert_eq!(post_shutdown_err.message, "dispatch-host is shutting down");
         assert!(post_shutdown_err.retryable);
         assert!(executor.cached_providers.lock().unwrap().entries.is_empty());
 
