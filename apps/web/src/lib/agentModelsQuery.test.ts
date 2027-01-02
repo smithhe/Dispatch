@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { QueryClient } from "@tanstack/react-query";
 import { makeAgent } from "../test/fakeClient";
 import {
@@ -41,11 +41,15 @@ describe("finding cached model lists", () => {
   const bo = agentModelsQueryKey(
     makeAgent({ id: "agent_bo", runtime: "antigravity" }),
   );
-  const client = new QueryClient();
-  client.setQueryData(ada, []);
-  client.setQueryData(bo, []);
-  client.setQueryData(["agents", "agent_ada", "codex"], []);
   // Each cached query would otherwise keep a timer of five minutes running.
+  const client = new QueryClient({
+    defaultOptions: { queries: { gcTime: Infinity } },
+  });
+  beforeAll(() => {
+    client.setQueryData(ada, []);
+    client.setQueryData(bo, []);
+    client.setQueryData(["agents", "agent_ada", "codex"], []);
+  });
   afterAll(() => client.clear());
 
   const found = (filters: Parameters<QueryClient["getQueriesData"]>[0]) =>

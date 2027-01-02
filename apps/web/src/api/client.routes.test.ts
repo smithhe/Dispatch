@@ -10,7 +10,8 @@ const BASE_URL = "https://dispatch.example.test";
 /** A request body. What it holds does not matter to the route, so it fits every method. */
 const BODY = {} as never;
 const ORG = { orgId: "org_1" };
-const STREAM = { ...ORG, onEvent: () => {} };
+/** The JSON response below ends a stream, which would otherwise keep reconnecting. */
+const STREAM = { ...ORG, maxRetries: 0, onEvent: () => {} };
 
 /** What a method requests, or the URL it returns, when it is called with these arguments. */
 type Routes = {
@@ -442,8 +443,11 @@ async function routesOf(method: string, args: unknown[]): Promise<string[]> {
   const result = client[method]!(...args);
   if (typeof result === "string") return [result];
   if ("close" in result) {
-    await vi.waitFor(() => expect(requests).not.toEqual([]));
-    result.close();
+    try {
+      await vi.waitFor(() => expect(requests).not.toEqual([]));
+    } finally {
+      result.close();
+    }
   } else {
     await result;
   }

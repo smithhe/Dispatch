@@ -992,24 +992,83 @@ describe("deriveChatRuntimeState", () => {
     expect(live.checkpointsByTurn.get("turn_1")?.checkpointRef).toBe("ref_live");
   });
 
-  it("survives any event with a payload of the wrong shape", () => {
+  it.each([
+    ["without a turn", undefined],
+    ["of a turn", "turn_bad"],
+  ])("survives any event %s with a payload of the wrong shape", (_, turnId) => {
     const types = [...new Set(TIMELINE.map((item) => item.event_type))];
     const payloads = [
       null,
       "text",
       7,
       [],
-      { delta: 1, call_id: {}, room_id: [], question_id: null, max_tokens: "x" },
+      {
+        delta: 1,
+        final_text: {},
+        partial_text: [],
+        error: 1,
+        checkpoint_ref: {},
+        call_id: {},
+        tool_name: 1,
+        succeeded: 0,
+        decision_card_id: 1,
+        action: [],
+        approved: "yes",
+        room_id: [],
+        question_id: null,
+        sub_agent_id: 1,
+        used_tokens: "5",
+        max_tokens: "5",
+      },
     ];
     const events = [...types, "turn_interrupted", "turn_failed", "unknown"]
       .flatMap((type) => payloads.map((payload) => [type, payload] as const))
-      .map(([type, payload], index) => event(index + 1, type, payload));
-    const state = deriveChatRuntimeState([], events);
-    expect(state.latestEventSeq).toBe(events.length);
-    expect(state.turnStatuses.size).toBe(0);
-    expect(state.commsRoomsOpened).toEqual([]);
-    expect(state.questionStatuses.size).toBe(0);
-    expect(state.subAgents).toEqual([]);
+      .map(([type, payload], index) => event(index + 1, type, payload, turnId));
+    const sent = (type: string) =>
+      events.filter((item) => item.event_type === type);
+    const each = (type: string, card: object) =>
+      sent(type).map(({ seq }) => ({ seq, turnId, ...card }));
+
+    const state = listed(deriveChatRuntimeState([], events));
+    expect(state).toMatchObject({
+      // Only the kind of an event moves its turn on. The last one here is a failure.
+      turnStatuses: turnId ? [[turnId, "failed"]] : [],
+      streamingTextByTurn: [],
+      finalTextByTurn: [],
+      errorByTurn: [],
+      checkpointsByTurn: [],
+      commsRoomsOpened: [],
+      commsRoomsClosed: [],
+      questionStatuses: [],
+      subAgents: [],
+      activeTurn: null,
+      latestEventSeq: events.length,
+    });
+    // What cannot be matched to a call or a decision card is listed by itself.
+    expect(state.toolCalls).toMatchObject([
+      ...each("tool_call_started", { toolName: "tool", status: "running" }),
+      ...each("tool_call_completed", { toolName: "tool", status: "succeeded" }),
+    ]);
+    expect(state.approvals).toMatchObject([
+      ...each("approval_requested", {
+        action: "action",
+        summary: "Approval required",
+        // The end of a turn expires what it still asked for.
+        status: turnId ? "rejected" : "pending",
+      }),
+      // Only a real `true` counts as an approval.
+      ...each("approval_resolved", {
+        action: "policy_gate",
+        summary: "Action blocked by safety policy.",
+        status: "rejected",
+      }),
+    ]);
+    expect(state.contextUsage).toEqual({
+      used_tokens: 0,
+      max_tokens: 200_000,
+      percent_used: 0,
+      compacted_at: sent("context_compacted").at(-1)!.created_at,
+    });
   });
 
   it("is empty for a new chat", () => {
