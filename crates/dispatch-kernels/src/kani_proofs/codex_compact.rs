@@ -961,8 +961,10 @@ fn verify_codex_compact_stale_completion_reset_never_resolves_ok() {
 /// - Pending post-ack untagged failure + cached `Ok(t1)` + `CompactionItem(t1, completed: true | false)`
 ///   MUST fail closed with the untagged error (never clearing it on `item/started(t1)`).
 /// - Cached `Ok(t1)` + `item/started(t1)` (`completed: false`) NEVER emits or exits `Ok`
-///   without a completion marker.
+///   without a completion marker, whether the item is tagged or is untagged while `t1` is active.
 /// - Pre-ack untagged failure + untagged completion marker MUST fail closed.
+/// - Pre-ack `TurnStarted(t1)` + post-ack untagged failure + untagged completion marker MUST fail
+///   closed with the untagged error.
 #[kani::proof]
 #[kani::unwind(3)]
 fn verify_codex_compact_pending_untagged_err_and_item_started_guard() {
@@ -1021,6 +1023,32 @@ fn verify_codex_compact_pending_untagged_err_and_item_started_guard() {
     );
     assert!(no_marker.resolve_on_exit(is_close) == CompactExitResolution::Fallback);
 
+    // Same guard for an untagged item/started while `t1` is the active turn.
+    let mut active_no_marker = CodexCompactMachine::<2, 1>::new();
+    assert!(active_no_marker.on_compact_ack(None).is_none());
+    assert!(
+        active_no_marker
+            .on_event(CompactEvent::TurnOutcome {
+                turn_id: Some(t1),
+                outcome: CompactTurnOutcome::Ok,
+            })
+            .is_none()
+    );
+    assert!(
+        active_no_marker
+            .on_event(CompactEvent::TurnStarted(t1))
+            .is_none()
+    );
+    assert!(
+        active_no_marker
+            .on_event(CompactEvent::CompactionItem {
+                turn_id: None,
+                completed: false,
+            })
+            .is_none()
+    );
+    assert!(active_no_marker.resolve_on_exit(is_close) == CompactExitResolution::Fallback);
+
     // 3. Pre-ack untagged failure + untagged completion marker MUST fail closed.
     let mut pre = CodexCompactMachine::<2, 1>::new();
     assert!(
@@ -1048,6 +1076,34 @@ fn verify_codex_compact_pending_untagged_err_and_item_started_guard() {
     assert!(
         pre.resolve_on_transport_error()
             == CompactTransportResolution::Failed(CompactErrorKind::ProviderFailure(err2))
+    );
+
+    // 4. Pre-ack TurnStarted(t1) + post-ack untagged Err + untagged completion marker MUST emit
+    //    the untagged error instead of pinning `t1` and dropping it.
+    let mut pre_started = CodexCompactMachine::<2, 1>::new();
+    assert!(
+        pre_started
+            .on_event(CompactEvent::TurnStarted(t1))
+            .is_none()
+    );
+    assert!(pre_started.on_compact_ack(None).is_none());
+    assert!(
+        pre_started
+            .on_event(CompactEvent::TurnOutcome {
+                turn_id: None,
+                outcome: CompactTurnOutcome::Err(err1),
+            })
+            .is_none()
+    );
+    assert!(
+        pre_started.on_event(CompactEvent::CompactionItem {
+            turn_id: None,
+            completed: true,
+        }) == Some(Err(CompactErrorKind::ProviderFailure(err1)))
+    );
+    assert!(
+        pre_started.resolve_on_exit(is_close)
+            == CompactExitResolution::Failed(CompactErrorKind::ProviderFailure(err1))
     );
 }
 
@@ -1166,7 +1222,8 @@ fn verify_codex_compact_legacy_turn_id_preservation_with_pre_ack_turn() {
 
 /// Direct production proof over `CodexCompactMachine`: `resolve_on_transport_error` preserves
 /// a pending active-turn error (when `idle_post_ack_err == None` and `legacy_turn_id == None`)
-/// while returning `TransportFallback` when the active turn has no error.
+/// while returning `TransportFallback` when the active turn has no error, and preserves an idle
+/// post-ack untagged error when no turn is active.
 #[kani::proof]
 #[kani::unwind(3)]
 fn verify_codex_compact_active_turn_transport_error_preserved() {
@@ -1217,6 +1274,21 @@ fn verify_codex_compact_active_turn_transport_error_preserved() {
         assert!(m.resolve_on_transport_error() == CompactTransportResolution::TransportFallback);
         assert!(m.resolve_on_exit(is_close) == CompactExitResolution::Fallback);
     }
+
+    // Idle post-ack untagged error (no active turn) is never hidden by a transport reset.
+    let mut idle = CodexCompactMachine::<1, 2>::new();
+    assert!(idle.on_compact_ack(None).is_none());
+    assert!(
+        idle.on_event(CompactEvent::TurnOutcome {
+            turn_id: None,
+            outcome: CompactTurnOutcome::Err(err1),
+        })
+        .is_none()
+    );
+    assert!(
+        idle.resolve_on_transport_error()
+            == CompactTransportResolution::Failed(CompactErrorKind::ProviderFailure(err1))
+    );
 }
 
 /// Direct production proof over `CodexCompactMachine`: bounded pre-ack queue overflow fails
@@ -1309,7 +1381,8 @@ fn verify_codex_compact_turn_table_overflow_fails_closed() {
 }
 
 /// Direct production proof over `CodexCompactMachine`:
-/// 1. Unreferenced telemetry-only entries are evicted so real compaction succeeds.
+/// 1. Unreferenced telemetry-only entries are evicted so real compaction succeeds, but a full
+///    table NEVER admits telemetry for an untracked, unreferenced turn.
 /// 2. State-referenced telemetry-only entries (`active_turn`) are NEVER evicted by unrelated
 ///    turns — failing closed with `TurnTableOverflow` instead.
 #[kani::proof]
@@ -1330,6 +1403,9 @@ fn verify_codex_compact_telemetry_eviction_and_referenced_guard() {
             .is_none()
     );
     assert!(evict.is_turn_tracked(TurnKey(1)));
+    // The table is full and `TurnKey(2)` is not referenced yet, so its telemetry is refused even
+    // though the slot for `TurnKey(1)` is evictable.
+    assert!(!evict.should_accept_telemetry_for(Some(TurnKey(2))));
     assert!(
         evict
             .on_event(CompactEvent::TurnStarted(TurnKey(2)))
@@ -1487,4 +1563,20 @@ fn verify_codex_compact_liveness_and_telemetry_admission_queries() {
     assert!(!unpinned.is_key_live(t2));
     assert!(!unpinned.is_error_id_live(e1));
     assert!(!unpinned.is_error_id_live(e2));
+
+    // 4. Unpinned: a key held only by the tracked-turn table (never by the state) stays live,
+    //    including after an unrelated turn becomes active.
+    let mut table_only = CodexCompactMachine::<1, 2>::new();
+    assert!(table_only.on_compact_ack(None).is_none());
+    assert!(
+        table_only
+            .on_event(CompactEvent::TurnOutcome {
+                turn_id: Some(t1),
+                outcome: any_outcome(1),
+            })
+            .is_none()
+    );
+    assert!(table_only.is_key_live(t1));
+    assert!(table_only.on_event(CompactEvent::TurnStarted(t2)).is_none());
+    assert!(table_only.is_key_live(t1));
 }
