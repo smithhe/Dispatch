@@ -1,6 +1,7 @@
 use crate::domain::execution_locks::{
     ExecutionOutcome, ExecutionTransition, OutcomeState, PersistedOutcomeError, StopScope,
-    TerminalOutcome, TransitionError, transition_outcome, validate_persisted_outcome_state,
+    TerminalOutcome, TransitionError, transition_outcome, upgrade_stop_scope,
+    validate_persisted_outcome_state,
 };
 
 fn any_terminal() -> TerminalOutcome {
@@ -24,6 +25,15 @@ fn any_opt_stop_scope() -> Option<StopScope> {
         0 => None,
         1 => Some(StopScope::Ticket),
         _ => Some(StopScope::Project),
+    }
+}
+
+/// Independent specification for stop-scope monotonicity (`None < Ticket < Project`),
+/// avoiding calling production `upgrade_stop_scope` as its own oracle.
+const fn spec_upgrade_stop_scope(current: Option<StopScope>, requested: StopScope) -> StopScope {
+    match (current, requested) {
+        (Some(StopScope::Project), _) | (_, StopScope::Project) => StopScope::Project,
+        _ => StopScope::Ticket,
     }
 }
 
@@ -124,7 +134,17 @@ fn verify_cancelling_and_unknown_hold_monotonic_multi_step_trace() {
                                 | ExecutionOutcome::Cancelling
                                 | ExecutionOutcome::UnknownHold
                         ));
+                        let expected_outcome = if prev.outcome == ExecutionOutcome::UnknownHold {
+                            ExecutionOutcome::UnknownHold
+                        } else {
+                            ExecutionOutcome::Cancelling
+                        };
+                        assert!(result.next.outcome == expected_outcome);
                         assert!(!result.release_locks);
+                        assert!(
+                            result.next.stop_requested
+                                == Some(spec_upgrade_stop_scope(prev.stop_requested, scope))
+                        );
                         assert!(
                             StopScope::rank(result.next.stop_requested)
                                 >= StopScope::rank(Some(scope))
@@ -188,6 +208,44 @@ fn verify_cancelling_and_unknown_hold_monotonic_multi_step_trace() {
     assert!(s4.holds_ownership_lock());
     assert!(s4.stop_requested == Some(StopScope::Project));
     assert!(!s4.allows_auto_replay());
+
+    // Symbolic `(Running, any_opt_stop_scope())` monotonicity check: even if a `Running`
+    // state arrives with an already-set `stop_requested`, `RequestCancel` transitions to
+    // `Cancelling` without releasing locks and monotonically upgrades `stop_requested`.
+    let running_stop_before = any_opt_stop_scope();
+    let running_cancel_scope = any_stop_scope();
+    let Ok(running_cancel_res) = transition_outcome(
+        OutcomeState {
+            outcome: ExecutionOutcome::Running,
+            stop_requested: running_stop_before,
+        },
+        ExecutionTransition::RequestCancel(running_cancel_scope),
+    ) else {
+        unreachable!()
+    };
+    assert!(running_cancel_res.next.outcome == ExecutionOutcome::Cancelling);
+    assert!(!running_cancel_res.release_locks);
+    assert!(running_cancel_res.next.holds_ownership_lock());
+    assert!(
+        upgrade_stop_scope(running_stop_before, running_cancel_scope)
+            == spec_upgrade_stop_scope(running_stop_before, running_cancel_scope)
+    );
+    assert!(
+        running_cancel_res.next.stop_requested
+            == Some(spec_upgrade_stop_scope(
+                running_stop_before,
+                running_cancel_scope
+            ))
+    );
+    assert!(
+        StopScope::rank(running_cancel_res.next.stop_requested)
+            >= StopScope::rank(running_stop_before)
+    );
+    assert!(
+        StopScope::rank(running_cancel_res.next.stop_requested)
+            >= StopScope::rank(Some(running_cancel_scope))
+    );
+    assert!(running_cancel_res.next.is_consistent());
 }
 
 /// Direct production proof over `execution_locks::transition_outcome` for `UnknownHold`

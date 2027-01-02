@@ -20,6 +20,7 @@ bytes.workspace = true
 chrono.workspace = true
 cookie.workspace = true
 dispatch-core.workspace = true
+dispatch-kernels.workspace = true
 dispatch-os-sandbox.workspace = true
 dotenvy.workspace = true
 futures-util.workspace = true
