@@ -57,11 +57,18 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
       void control; // The reset has to finish before anything loads.
       const guard = new TrafficGuard(context, [stack.webOrigin, stack.idpUrl]);
       await use(guard);
-      if (testInfo.status !== testInfo.expectedStatus) {
-        await testInfo.attach("stack.log", { body: stack.logs() });
+      let teardownFailed = false;
+      try {
+        stack.assertAlive();
+        guard.assertClean();
+      } catch (err) {
+        teardownFailed = true;
+        throw err;
+      } finally {
+        if (teardownFailed || testInfo.status !== testInfo.expectedStatus) {
+          await testInfo.attach("stack.log", { body: stack.logs() });
+        }
       }
-      stack.assertAlive();
-      guard.assertClean();
     },
     { auto: true },
   ],

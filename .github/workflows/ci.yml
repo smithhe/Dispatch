@@ -79,12 +79,9 @@ jobs:
         env:
           TEST_DATABASE_URL: postgres://dispatch:dispatch@127.0.0.1:5432/dispatch_test
           REQUIRE_POSTGRES_TESTS: "1"
-        run: >-
-          cargo test -p dispatch-server
-          --test postgres_integration
-          --test runtime_adapters_integration
-          --test behavioral_contracts_integration
-          --locked
+        run: |
+          cargo test -p dispatch-server --test postgres_integration --locked
+          cargo test -p dispatch-server --test runtime_adapters_integration --test behavioral_contracts_integration --locked postgres
 
   web:
     name: Web (typecheck, build)

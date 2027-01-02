@@ -91,14 +91,16 @@ export class TrafficGuard {
     if (status < 400) return;
     const method = response.request().method();
     const { pathname } = new URL(response.url());
-    const rule = this.expected.find(
+    const matches = this.expected.filter(
       (candidate) =>
         candidate.status === status &&
         candidate.method === method &&
         candidate.path.test(pathname),
     );
-    if (rule) {
-      rule.seen += 1;
+    if (matches.length > 0) {
+      for (const rule of matches) {
+        rule.seen += 1;
+      }
     } else {
       this.problems.push(`HTTP ${status}: ${method} ${response.url()}`);
     }

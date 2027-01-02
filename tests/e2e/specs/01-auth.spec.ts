@@ -143,6 +143,7 @@ test("logout clears the cookies and kills the session on the server", async ({
   try {
     expect((await copy.get("/api/v1/auth/me")).status()).toBe(200);
 
+    guard.expectHttpError(401, "GET", /^\/api\/v1\//);
     const logout = await api.mutate("POST", "/api/v1/auth/logout");
     expect(logout.ok()).toBe(true);
 
@@ -154,7 +155,6 @@ test("logout clears the cookies and kills the session on the server", async ({
     await copy.dispose();
   }
 
-  guard.expectHttpError(401, "GET", /^\/api\/v1\//);
   await page.reload();
   await expect(page.getByText(SIGN_IN_PROMPT)).toBeVisible();
   await expect(page.getByText("Implement streaming retry indicator")).toBeHidden();
