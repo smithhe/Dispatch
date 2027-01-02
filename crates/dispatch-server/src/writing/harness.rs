@@ -534,7 +534,10 @@ fn validate_isolated_home_dir_before_mutation(
         });
     }
 
-    let abs_home = resolve_explicit_cwd(isolated_home)?;
+    // Normalize away trailing `/` and `.` segments before suitability checks and `lstat`
+    // (`symlink_metadata`) so POSIX path resolution cannot follow a symlinked directory via
+    // `/path/link/` or `/path/link/.`.
+    let abs_home: PathBuf = resolve_explicit_cwd(isolated_home)?.components().collect();
     if is_unsuitable_isolated_home_path(&abs_home) {
         return Err(WritingHarnessError::Transport {
             message: redact_error_message(&format!(
@@ -861,6 +864,37 @@ pub(crate) fn run_acp_prompt_blocking(
                         .to_string(),
                     retryable: false,
                 });
+            }
+            if is_unsuitable_isolated_home_path(&canon_cwd) {
+                return Err(WritingHarnessError::Transport {
+                    message: redact_error_message(&format!(
+                        "refusing to grant ACP sandbox write access to unsuitable working_directory `{}`",
+                        cwd_path.display()
+                    )),
+                    retryable: false,
+                });
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let canon_meta = std::fs::symlink_metadata(&canon_cwd).map_err(|err| {
+                    WritingHarnessError::Transport {
+                        message: redact_error_message(&format!(
+                            "failed inspecting ACP working_directory `{}`: {err}",
+                            cwd_path.display()
+                        )),
+                        retryable: false,
+                    }
+                })?;
+                if canon_meta.permissions().mode() & 0o1000 != 0 {
+                    return Err(WritingHarnessError::Transport {
+                        message: redact_error_message(&format!(
+                            "refusing to grant ACP sandbox write access to sticky-bit shared working_directory `{}`",
+                            cwd_path.display()
+                        )),
+                        retryable: false,
+                    });
+                }
             }
         }
     }
@@ -1710,5 +1744,62 @@ mod tests {
                 "expected `{allowed}` to be permitted in extra_env_allowlist"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_isolated_home_normalizes_trailing_slash_and_dot_before_checks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real_home = dir.path().join("real-home");
+        std::fs::create_dir(&real_home).expect("mkdir real_home");
+        let link_home = dir.path().join("link-home");
+        std::os::unix::fs::symlink(&real_home, &link_home).expect("symlink");
+
+        // Trailing `/` and `/.` on a symlinked isolated_home_dir must still be rejected by
+        // `symlink_metadata` instead of traversing the symlink.
+        for candidate in [
+            PathBuf::from(format!("{}/", link_home.display())),
+            PathBuf::from(format!("{}/.", link_home.display())),
+            PathBuf::from(format!("{}/./", link_home.display())),
+        ] {
+            let err = validate_isolated_home_dir_before_mutation(&candidate)
+                .expect_err("symlinked isolated_home_dir with trailing slash/dot must fail");
+            assert!(
+                matches!(
+                    err,
+                    WritingHarnessError::Transport {
+                        ref message,
+                        retryable: false,
+                    } if message.contains("symlink")
+                ),
+                "expected symlink rejection for `{}`: {err:?}",
+                candidate.display()
+            );
+        }
+
+        // Trailing `/` and `/.` on unsuitable shared/system paths must also be rejected.
+        for unsuitable in ["/tmp/", "/tmp/.", "/var/", "/var/."] {
+            let err = validate_isolated_home_dir_before_mutation(Path::new(unsuitable))
+                .expect_err("unsuitable isolated_home_dir with trailing slash/dot must fail");
+            assert!(
+                matches!(
+                    err,
+                    WritingHarnessError::Transport {
+                        retryable: false,
+                        ..
+                    }
+                ),
+                "expected unsuitable-path rejection for `{unsuitable}`: {err:?}"
+            );
+        }
+
+        // Valid real directory with trailing `/` or `/.` normalizes cleanly without trailing
+        // separators.
+        let (normalized, already_exists) = validate_isolated_home_dir_before_mutation(
+            &PathBuf::from(format!("{}/.", real_home.display())),
+        )
+        .expect("real directory should validate");
+        assert!(already_exists);
+        assert_eq!(normalized, real_home);
     }
 }

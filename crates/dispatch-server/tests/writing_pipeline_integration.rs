@@ -2746,4 +2746,130 @@ async fn acp_writing_harness_validates_isolated_home_and_landlock_before_mutatin
         WritingPipelineConfig::from_map(&root_env).is_err(),
         "WritingPipelineConfig::from_map must reject `/` as isolated_home_dir"
     );
+
+    // 6. Symlinked `isolated_home_dir` with trailing `/` or `/.` must fail closed without
+    //    following the symlink, mutating target permissions, or creating subdirectories.
+    let target_home = dir.path().join("target-home-0755");
+    std::fs::create_dir(&target_home).expect("mkdir target_home");
+    std::fs::set_permissions(&target_home, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod 0o755");
+    let link_home = dir.path().join("link-home-trailing");
+    std::os::unix::fs::symlink(&target_home, &link_home).expect("symlink home");
+    for candidate in [
+        std::path::PathBuf::from(format!("{}/", link_home.display())),
+        std::path::PathBuf::from(format!("{}/.", link_home.display())),
+    ] {
+        let trailing_symlink_harness = AcpWritingHarness::new(AcpHarnessConfig {
+            binary: script_path.display().to_string(),
+            args: vec![],
+            working_directory: None,
+            inherit_user_home: false,
+            isolated_home_dir: Some(candidate.clone()),
+            extra_env_allowlist: vec![],
+            handshake_timeout: Duration::from_secs(3),
+            cancel_grace: Duration::from_millis(100),
+        });
+        let err = trailing_symlink_harness
+            .refine_stage(make_req())
+            .await
+            .expect_err("symlinked isolated_home_dir with trailing slash/dot must fail closed");
+        assert!(
+            matches!(
+                err,
+                WritingHarnessError::Transport {
+                    ref message,
+                    retryable: false,
+                } if message.contains("symlink")
+            ),
+            "expected symlink rejection for `{}`, got {err:?}",
+            candidate.display()
+        );
+    }
+    let target_mode_after = std::fs::metadata(&target_home)
+        .expect("metadata target_home")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        target_mode_after, 0o755,
+        "symlinked isolated_home_dir with trailing slash/dot must not mutate target permissions"
+    );
+    assert!(!target_home.join("config").exists());
+    assert!(!target_home.join("cache").exists());
+
+    // 7. Unsuitable `isolated_home_dir` paths with trailing `/` or `/.` (such as `/tmp/` or
+    //    `/tmp/.`) must fail closed.
+    for unsuitable_home in ["/tmp/", "/tmp/."] {
+        let unsuitable_home_harness = AcpWritingHarness::new(AcpHarnessConfig {
+            binary: script_path.display().to_string(),
+            args: vec![],
+            working_directory: None,
+            inherit_user_home: false,
+            isolated_home_dir: Some(std::path::PathBuf::from(unsuitable_home)),
+            extra_env_allowlist: vec![],
+            handshake_timeout: Duration::from_secs(3),
+            cancel_grace: Duration::from_millis(100),
+        });
+        let err = unsuitable_home_harness
+            .refine_stage(make_req())
+            .await
+            .expect_err("unsuitable isolated_home_dir with trailing slash/dot must fail closed");
+        assert!(
+            matches!(
+                err,
+                WritingHarnessError::Transport {
+                    retryable: false,
+                    ..
+                }
+            ),
+            "expected non-retryable rejection for `{unsuitable_home}`, got {err:?}"
+        );
+    }
+
+    // 8. Unsuitable or sticky-bit `working_directory` (`/tmp`, `/tmp/`, and custom `0o1777` dir)
+    //    must fail closed before Landlock preparation, permission mutation, or subprocess spawn.
+    let sticky_cwd = dir.path().join("sticky-cwd");
+    std::fs::create_dir(&sticky_cwd).expect("mkdir sticky_cwd");
+    std::fs::set_permissions(&sticky_cwd, std::fs::Permissions::from_mode(0o1777))
+        .expect("chmod 0o1777 sticky_cwd");
+    for rejected_cwd in [
+        std::path::PathBuf::from("/tmp"),
+        std::path::PathBuf::from("/tmp/"),
+        sticky_cwd,
+    ] {
+        let bad_workdir_harness = AcpWritingHarness::new(AcpHarnessConfig {
+            binary: script_path.display().to_string(),
+            args: vec![],
+            working_directory: Some(rejected_cwd.clone()),
+            inherit_user_home: false,
+            isolated_home_dir: Some(existing_home.clone()),
+            extra_env_allowlist: vec![],
+            handshake_timeout: Duration::from_secs(3),
+            cancel_grace: Duration::from_millis(100),
+        });
+        let err = bad_workdir_harness
+            .refine_stage(make_req())
+            .await
+            .expect_err("unsuitable or sticky working_directory must fail closed");
+        assert!(
+            matches!(
+                err,
+                WritingHarnessError::Transport {
+                    retryable: false,
+                    ..
+                }
+            ),
+            "expected non-retryable rejection for working_directory `{}`, got {err:?}",
+            rejected_cwd.display()
+        );
+    }
+    let existing_mode_final = std::fs::metadata(&existing_home)
+        .expect("metadata existing home")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        existing_mode_final, 0o755,
+        "rejected working_directory must fail before mutating isolated_home_dir permissions"
+    );
 }

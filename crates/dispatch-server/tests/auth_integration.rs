@@ -3258,3 +3258,74 @@ async fn real_tcp_trusted_proxy_extracts_rightmost_untrusted_xff_client_ip() {
     let _ = shutdown_tx.send(true);
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn rate_limit_throttles_auth_callback_get_and_head_per_client_ip() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::time::Duration;
+
+    use axum::extract::ConnectInfo;
+    use dispatch_server::auth::AuthRateLimiter;
+
+    let clock = TestClock::new(Utc::now());
+    let idp = MockOidcProvider::start(clock.clone()).await;
+    let burst = 2u32;
+
+    let config = Arc::new(ServerConfig::from_map(&https_env(&idp.issuer)).expect("valid config"));
+    let auth = AuthService::new(
+        Arc::clone(&config),
+        Arc::new(InMemorySessionStore::new()),
+        Arc::new(InMemoryWorkerTokenStore::new()),
+        AuthPolicy::default(),
+        clock.as_clock(),
+    )
+    .with_rate_limiter(Arc::new(AuthRateLimiter::with_config(
+        burst,
+        Duration::from_secs(60),
+        64,
+    )));
+    let app = build_router(AppState::with_auth(config, auth)).expect("valid router");
+
+    let attacker_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 44));
+    let other_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 45));
+
+    // Exhaust burst with GET /api/v1/auth/callback requests (unknown state returns 400 before
+    // rate-limit exhaustion).
+    for i in 0..burst {
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/auth/callback?code=fake&state=unknown")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(attacker_ip, 46000 + i as u16)));
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // Subsequent GET and HEAD requests to /api/v1/auth/callback from the same IP return 429.
+    for method in [Method::GET, Method::HEAD] {
+        let mut req = Request::builder()
+            .method(method)
+            .uri("/api/v1/auth/callback?code=fake&state=unknown")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(attacker_ip, 46099)));
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(res.headers().get(header::RETRY_AFTER).is_some());
+    }
+
+    // A distinct client IP is still permitted to reach the callback handler.
+    let mut other_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/auth/callback?code=fake&state=unknown")
+        .body(Body::empty())
+        .unwrap();
+    other_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::new(other_ip, 46100)));
+    let other_res = app.oneshot(other_req).await.unwrap();
+    assert_eq!(other_res.status(), StatusCode::BAD_REQUEST);
+}

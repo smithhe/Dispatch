@@ -98,13 +98,24 @@ struct BucketState {
     last_refill: Instant,
 }
 
+#[derive(Debug, Default)]
+struct RateLimiterState {
+    buckets: HashMap<RateLimitClientKey, BucketState>,
+    /// Earliest monotonic instant at which at least one tracked bucket is expected to fully
+    /// refill and become prunable. Cached when `prune_idle` leaves `buckets` at capacity so
+    /// unknown clients fail closed in O(1) without rescanning every bucket on each request.
+    next_prune_at: Option<Instant>,
+    #[cfg(test)]
+    prune_scans: usize,
+}
+
 /// Bounded in-memory token-bucket rate limiter keyed by [`RateLimitClientKey`].
 #[derive(Debug)]
 pub struct AuthRateLimiter {
     burst: u32,
     refill_interval: Duration,
     max_tracked_clients: usize,
-    buckets: Mutex<HashMap<RateLimitClientKey, BucketState>>,
+    state: Mutex<RateLimiterState>,
 }
 
 impl Default for AuthRateLimiter {
@@ -136,7 +147,7 @@ impl AuthRateLimiter {
             burst,
             refill_interval,
             max_tracked_clients,
-            buckets: Mutex::new(HashMap::new()),
+            state: Mutex::new(RateLimiterState::default()),
         }
     }
 
@@ -149,16 +160,35 @@ impl AuthRateLimiter {
 
     pub(crate) fn check_at(&self, key: RateLimitClientKey, now: Instant) -> Result<(), u64> {
         let key = key.normalized();
-        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
 
-        if !buckets.contains_key(&key) && buckets.len() >= self.max_tracked_clients {
-            self.prune_idle(&mut buckets, now);
-            if buckets.len() >= self.max_tracked_clients {
-                return Err(self.soonest_full_refill_secs(&buckets, now));
+        if !state.buckets.contains_key(&key) && state.buckets.len() >= self.max_tracked_clients {
+            if let Some(next_prune_at) = state.next_prune_at {
+                if now < next_prune_at {
+                    return Err(ceil_secs_at_least_one(
+                        next_prune_at.saturating_duration_since(now),
+                    ));
+                }
+                state.next_prune_at = None;
+            }
+
+            let before = state.buckets.len();
+            #[cfg(test)]
+            {
+                state.prune_scans += 1;
+            }
+            self.prune_idle(&mut state.buckets, now);
+            if state.buckets.len() < before {
+                state.next_prune_at = None;
+            }
+            if state.buckets.len() >= self.max_tracked_clients {
+                let (next_prune_at, retry_after) = self.soonest_full_refill(&state.buckets, now);
+                state.next_prune_at = next_prune_at;
+                return Err(retry_after);
             }
         }
 
-        let entry = buckets.entry(key).or_insert(BucketState {
+        let entry = state.buckets.entry(key).or_insert(BucketState {
             tokens: self.burst,
             last_refill: now,
         });
@@ -186,8 +216,7 @@ impl AuthRateLimiter {
         } else {
             let since_refill = now.saturating_duration_since(entry.last_refill);
             let remaining = self.refill_interval.saturating_sub(since_refill);
-            let retry_after = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
-            Err(retry_after.max(1))
+            Err(ceil_secs_at_least_one(remaining))
         }
     }
 
@@ -200,20 +229,20 @@ impl AuthRateLimiter {
         });
     }
 
-    fn soonest_full_refill_secs(
+    fn soonest_full_refill(
         &self,
         buckets: &HashMap<RateLimitClientKey, BucketState>,
         now: Instant,
-    ) -> u64 {
+    ) -> (Option<Instant>, u64) {
         let interval_nanos = self.refill_interval.as_nanos();
-        let mut soonest = self.refill_interval.saturating_mul(self.burst);
+        let mut soonest: Option<Duration> = None;
         for state in buckets.values() {
             let elapsed = now.saturating_duration_since(state.last_refill);
             let refilled = (elapsed.as_nanos() / interval_nanos).min(u128::from(self.burst)) as u32;
             let current_tokens = state.tokens.saturating_add(refilled).min(self.burst);
             let missing = self.burst.saturating_sub(current_tokens);
             if missing == 0 {
-                return 1;
+                return (None, 1);
             }
             let advance = self.refill_interval.saturating_mul(refilled);
             let logical_last_refill = state
@@ -226,25 +255,62 @@ impl AuthRateLimiter {
                 .refill_interval
                 .saturating_mul(missing)
                 .saturating_sub(since_tick);
-            if wait_for_full < soonest {
-                soonest = wait_for_full;
-            }
+            soonest = Some(match soonest {
+                Some(cur) => cur.min(wait_for_full),
+                None => wait_for_full,
+            });
         }
-        let secs = soonest.as_secs() + u64::from(soonest.subsec_nanos() > 0);
-        secs.max(1)
+        let Some(wait) = soonest else {
+            return (None, 1);
+        };
+        let next_prune_at = if wait.is_zero() {
+            None
+        } else {
+            now.checked_add(wait)
+        };
+        (next_prune_at, ceil_secs_at_least_one(wait))
     }
 
     #[cfg(test)]
     pub(crate) fn tracked_clients(&self) -> usize {
-        self.buckets.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .buckets
+            .len()
     }
+
+    #[cfg(test)]
+    pub(crate) fn prune_scans(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prune_scans
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_next_prune_at(&self) -> Option<Instant> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .next_prune_at
+    }
+}
+
+fn ceil_secs_at_least_one(duration: Duration) -> u64 {
+    let secs = duration
+        .as_secs()
+        .saturating_add(u64::from(duration.subsec_nanos() > 0));
+    secs.max(1)
 }
 
 pub(crate) fn is_rate_limited_auth_endpoint(method: &Method, path: &str) -> bool {
     match path {
         // Axum serves `HEAD` through `GET` handlers, so throttle both to prevent bypassing
-        // `/api/v1/auth/login` limits with `HEAD` requests.
-        "/api/v1/auth/login" => matches!(*method, Method::GET | Method::HEAD),
+        // `/api/v1/auth/login` or `/api/v1/auth/callback` limits with `HEAD` requests.
+        "/api/v1/auth/login" | "/api/v1/auth/callback" => {
+            matches!(*method, Method::GET | Method::HEAD)
+        }
         "/api/v1/auth/desktop/start" | "/api/v1/auth/desktop/exchange" | "/api/v1/hosts/link" => {
             *method == Method::POST
         }
@@ -451,6 +517,97 @@ mod tests {
         // Once all tracked entries refill completely, idle entries are pruned cleanly.
         assert_eq!(limiter.check_at(ip_4, t0 + Duration::from_secs(10)), Ok(()));
         assert_eq!(limiter.tracked_clients(), 1);
+    }
+
+    #[test]
+    fn capacity_cap_caches_next_prune_at_for_o1_unknown_rejections_and_recovers() {
+        let limiter = AuthRateLimiter::with_config(2, Duration::from_secs(3), 2);
+        let t0 = Instant::now();
+        let ip_1 = RateLimitClientKey::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)));
+        let ip_2 = RateLimitClientKey::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)));
+
+        // Fill capacity: `ip_1` needs 6s to fully refill (t0 + 6s); `ip_2` needs 3s (t0 + 3.5s).
+        assert_eq!(limiter.check_at(ip_1, t0), Ok(()));
+        assert_eq!(limiter.check_at(ip_1, t0), Ok(()));
+        assert_eq!(
+            limiter.check_at(ip_2, t0 + Duration::from_millis(500)),
+            Ok(())
+        );
+        assert_eq!(limiter.tracked_clients(), 2);
+        assert_eq!(limiter.prune_scans(), 0);
+        assert_eq!(limiter.cached_next_prune_at(), None);
+
+        // First unknown IP at t0 + 1.0s performs one prune scan, stays at capacity, and caches
+        // `next_prune_at = t0 + 3.5s` (retry_after = ceil(2.5s) = 3).
+        let first_unknown = RateLimitClientKey::Ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)));
+        assert_eq!(
+            limiter.check_at(first_unknown, t0 + Duration::from_secs(1)),
+            Err(3)
+        );
+        assert_eq!(limiter.prune_scans(), 1);
+        assert_eq!(
+            limiter.cached_next_prune_at(),
+            Some(t0 + Duration::from_millis(3500))
+        );
+
+        // Flood of distinct unknown IPs before `next_prune_at` hits the O(1) cached fast path
+        // without performing any additional O(N) prune scans, while Retry-After counts down.
+        for octet in 2..=64u8 {
+            let unknown = RateLimitClientKey::Ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, octet)));
+            assert_eq!(
+                limiter.check_at(unknown, t0 + Duration::from_secs(2)),
+                Err(2)
+            );
+        }
+        assert_eq!(
+            limiter.check_at(
+                RateLimitClientKey::Ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99))),
+                t0 + Duration::from_secs(3),
+            ),
+            Err(1)
+        );
+        assert_eq!(
+            limiter.prune_scans(),
+            1,
+            "unknown clients before next_prune_at must not trigger O(N) prune scans"
+        );
+
+        // If the soonest bucket (`ip_2`) incurs more debt before `next_prune_at`, the first
+        // unknown request at `t0 + 3.5s` runs one scan, stays at capacity, and re-caches the new
+        // soonest full-refill instant (`ip_1` at `t0 + 6.0s`).
+        assert_eq!(limiter.check_at(ip_2, t0 + Duration::from_secs(2)), Ok(()));
+        let probe_at_old_deadline =
+            RateLimitClientKey::Ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 120)));
+        assert_eq!(
+            limiter.check_at(probe_at_old_deadline, t0 + Duration::from_millis(3500)),
+            Err(3)
+        );
+        assert_eq!(limiter.prune_scans(), 2);
+        assert_eq!(
+            limiter.cached_next_prune_at(),
+            Some(t0 + Duration::from_secs(6))
+        );
+
+        // Fast path again until `t0 + 6.0s`.
+        assert_eq!(
+            limiter.check_at(
+                RateLimitClientKey::Ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 121))),
+                t0 + Duration::from_secs(5),
+            ),
+            Err(1)
+        );
+        assert_eq!(limiter.prune_scans(), 2);
+
+        // Once `next_prune_at` (`t0 + 6.0s`) elapses, `ip_1` is pruned, the cache clears, and the
+        // unknown client is admitted cleanly.
+        let recovered = RateLimitClientKey::Ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 200)));
+        assert_eq!(
+            limiter.check_at(recovered, t0 + Duration::from_secs(6)),
+            Ok(())
+        );
+        assert_eq!(limiter.prune_scans(), 3);
+        assert_eq!(limiter.cached_next_prune_at(), None);
+        assert_eq!(limiter.tracked_clients(), 2);
     }
 
     #[test]
@@ -756,6 +913,14 @@ mod tests {
             "/api/v1/auth/login"
         ));
         assert!(is_rate_limited_auth_endpoint(
+            &Method::GET,
+            "/api/v1/auth/callback"
+        ));
+        assert!(is_rate_limited_auth_endpoint(
+            &Method::HEAD,
+            "/api/v1/auth/callback"
+        ));
+        assert!(is_rate_limited_auth_endpoint(
             &Method::POST,
             "/api/v1/auth/desktop/start"
         ));
@@ -768,6 +933,10 @@ mod tests {
             "/api/v1/hosts/link"
         ));
 
+        assert!(!is_rate_limited_auth_endpoint(
+            &Method::POST,
+            "/api/v1/auth/callback"
+        ));
         assert!(!is_rate_limited_auth_endpoint(
             &Method::OPTIONS,
             "/api/v1/auth/desktop/start"
