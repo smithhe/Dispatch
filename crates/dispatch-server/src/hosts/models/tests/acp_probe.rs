@@ -24,12 +24,12 @@ async fn probe_acp_available_models_reads_session_new_and_exits_cleanly() {
     let script = r#"#!/bin/sh
 while IFS= read -r line; do
   case "$line" in
-*'"method":"initialize"'*)
-  printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
-  ;;
-*'"method":"session/new"'*)
-  printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","models":{"currentModelId":"gemini-2.5-pro","availableModels":[{"modelId":"gemini-2.5-pro","name":"Gemini 2.5 Pro"},{"modelId":"gemini-2.5-flash","name":"Gemini 2.5 Flash"}]}}}\n'
-  ;;
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","models":{"currentModelId":"gemini-2.5-pro","availableModels":[{"modelId":"gemini-2.5-pro","name":"Gemini 2.5 Pro"},{"modelId":"gemini-2.5-flash","name":"Gemini 2.5 Flash"}]}}}\n'
+      ;;
   esac
 done
 "#;
@@ -186,23 +186,23 @@ async fn probe_acp_available_models_cursor_authenticates_with_cursor_login_befor
 authed=0
 while IFS= read -r line; do
   case "$line" in
-*'"method":"initialize"'*)
-  printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"cursor_login","name":"Cursor Login"}]}}\n'
-  ;;
-*'"method":"authenticate"'*'"methodId":"cursor_login"'*)
-  authed=1
-  printf '{"jsonrpc":"2.0","id":2,"result":{"authenticated":true}}\n'
-  ;;
-*'"method":"cursor/list_available_models"'*)
-  printf '{"jsonrpc":"2.0","id":3,"error":{"code":-32601,"message":"Method not found"}}\n'
-  ;;
-*'"method":"session/new"'*)
-  if [ "$authed" -eq 1 ]; then
-    printf '{"jsonrpc":"2.0","id":4,"result":{"sessionId":"s_cur","models":{"currentModelId":"claude-4-sonnet","availableModels":[{"modelId":"claude-4-sonnet","name":"Claude 4 Sonnet"},{"modelId":"gpt-5","name":"GPT-5"}]}}}\n'
-  else
-    printf '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required. Call authenticate(cursor_login) first."}}\n'
-  fi
-  ;;
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"cursor_login","name":"Cursor Login"}]}}\n'
+      ;;
+    *'"method":"authenticate"'*'"methodId":"cursor_login"'*)
+      authed=1
+      printf '{"jsonrpc":"2.0","id":2,"result":{"authenticated":true}}\n'
+      ;;
+    *'"method":"cursor/list_available_models"'*)
+      printf '{"jsonrpc":"2.0","id":3,"error":{"code":-32601,"message":"Method not found"}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      if [ "$authed" -eq 1 ]; then
+        printf '{"jsonrpc":"2.0","id":4,"result":{"sessionId":"s_cur","models":{"currentModelId":"claude-4-sonnet","availableModels":[{"modelId":"claude-4-sonnet","name":"Claude 4 Sonnet"},{"modelId":"gpt-5","name":"GPT-5"}]}}}\n'
+      else
+        printf '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required. Call authenticate(cursor_login) first."}}\n'
+      fi
+      ;;
   esac
 done
 "#;
@@ -236,18 +236,18 @@ async fn probe_acp_available_models_cursor_uses_parameterized_model_picker_and_l
 saw_picker=0
 while IFS= read -r line; do
   case "$line" in
-*'"method":"initialize"'*'"parameterizedModelPicker":true'*)
-  saw_picker=1
-  printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"cursor_login"}]}}\n'
-  ;;
-*'"method":"authenticate"'*'"methodId":"cursor_login"'*)
-  printf '{"jsonrpc":"2.0","id":2,"result":{"authenticated":true}}\n'
-  ;;
-*'"method":"cursor/list_available_models"'*)
-  if [ "$saw_picker" -eq 1 ]; then
-    printf '{"jsonrpc":"2.0","id":3,"result":{"models":[{"value":"grok-4.7","name":"Grok 4.7","configOptions":[{"id":"reasoning_effort","name":"Effort","category":"thought_level","type":"select","currentValue":"high","options":[{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]},{"id":"fast","name":"Fast","category":"model_config","type":"select","currentValue":"true","options":[{"value":"false","name":"Off"},{"value":"true","name":"Fast\u200b"}]}]}]}}\n'
-  fi
-  ;;
+    *'"method":"initialize"'*'"parameterizedModelPicker":true'*)
+      saw_picker=1
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"cursor_login"}]}}\n'
+      ;;
+    *'"method":"authenticate"'*'"methodId":"cursor_login"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"authenticated":true}}\n'
+      ;;
+    *'"method":"cursor/list_available_models"'*)
+      if [ "$saw_picker" -eq 1 ]; then
+        printf '{"jsonrpc":"2.0","id":3,"result":{"models":[{"value":"grok-4.7","name":"Grok 4.7","configOptions":[{"id":"reasoning_effort","name":"Effort","category":"thought_level","type":"select","currentValue":"high","options":[{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]},{"id":"fast","name":"Fast","category":"model_config","type":"select","currentValue":"true","options":[{"value":"false","name":"Off"},{"value":"true","name":"Fast\u200b"}]}]}]}}\n'
+      fi
+      ;;
   esac
 done
 "#;

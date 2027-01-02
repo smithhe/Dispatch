@@ -1,3 +1,5 @@
+//! Local Antigravity model discovery via `agy models` with bounded ACP stdio probe fallback.
+
 use std::collections::BTreeMap;
 
 use dispatch_core::RuntimeKind;

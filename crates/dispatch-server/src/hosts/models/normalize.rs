@@ -1,3 +1,5 @@
+//! Deduplication, field sanitization, and bounding for discovered models and capability options.
+
 use std::collections::HashSet;
 
 use crate::hosts::protocol::{

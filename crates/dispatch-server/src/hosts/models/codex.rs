@@ -1,3 +1,5 @@
+//! Live Codex model discovery over managed local supervisors and DNS-pinned external WebSockets.
+
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;

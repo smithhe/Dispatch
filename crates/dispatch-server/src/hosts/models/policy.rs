@@ -1,3 +1,5 @@
+//! Parameterized model ID parsing, parameter validation, and allowlist policy filtering.
+
 use std::collections::HashSet;
 
 use crate::hosts::protocol::{

@@ -1,3 +1,5 @@
+//! Cursor model discovery via local ACP/`--list-models` and DNS-pinned Cloud API `/v0/models`.
+
 use std::collections::BTreeMap;
 
 use dispatch_core::RuntimeKind;

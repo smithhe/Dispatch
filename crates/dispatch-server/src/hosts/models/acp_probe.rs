@@ -1,3 +1,5 @@
+//! Bounded one-shot ACP stdio subprocess probing with RAII process-group cancellation guards.
+
 use std::io::{BufRead, BufReader as StdBufReader, Read as _, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};

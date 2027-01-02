@@ -1,3 +1,5 @@
+//! Discovery execution context, deadline budgeting, binary allowlisting, and isolated-home helpers.
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};

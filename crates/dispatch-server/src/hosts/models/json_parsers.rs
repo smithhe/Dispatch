@@ -1,3 +1,5 @@
+//! Structured JSON model parsers for Cursor ACP, generic ACP `session/new`, Codex, and cloud APIs.
+
 use serde_json::Value;
 
 use crate::hosts::protocol::{

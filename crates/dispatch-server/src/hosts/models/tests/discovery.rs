@@ -498,18 +498,18 @@ async fn discover_cursor_local_prefers_acp_models_and_falls_back_to_list_models(
         r#"#!/bin/sh
 while IFS= read -r line; do
   case "$line" in
-*'"method":"initialize"'*)
-  printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"cursor_login"}]}}\n'
-  ;;
-*'"method":"authenticate"'*)
-  printf '{"jsonrpc":"2.0","id":2,"result":{"authenticated":true}}\n'
-  ;;
-*'"method":"cursor/list_available_models"'*)
-  printf '{"jsonrpc":"2.0","id":3,"error":{"code":-32601,"message":"Method not found"}}\n'
-  ;;
-*'"method":"session/new"'*)
-  printf '{"jsonrpc":"2.0","id":4,"result":{"sessionId":"s1","models":{"currentModelId":"grok-4.6[effort=high,fast=true]","availableModels":[{"modelId":"grok-4.6[effort=high,fast=true]","name":"grok-4.6"}]}}}\n'
-  ;;
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"cursor_login"}]}}\n'
+      ;;
+    *'"method":"authenticate"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"authenticated":true}}\n'
+      ;;
+    *'"method":"cursor/list_available_models"'*)
+      printf '{"jsonrpc":"2.0","id":3,"error":{"code":-32601,"message":"Method not found"}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":4,"result":{"sessionId":"s1","models":{"currentModelId":"grok-4.6[effort=high,fast=true]","availableModels":[{"modelId":"grok-4.6[effort=high,fast=true]","name":"grok-4.6"}]}}}\n'
+      ;;
   esac
 done
 "#,
@@ -642,12 +642,12 @@ async fn discover_cursor_local_returns_auth_required_without_falling_back_to_lis
         r#"#!/bin/sh
 while IFS= read -r line; do
   case "$line" in
-*'"method":"initialize"'*)
-  printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"cursor_login"}]}}\n'
-  ;;
-*'"method":"authenticate"'*)
-  printf '{"jsonrpc":"2.0","id":2,"error":{"code":-32001,"message":"Authentication required: please log in"}}\n'
-  ;;
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"cursor_login"}]}}\n'
+      ;;
+    *'"method":"authenticate"'*)
+      printf '{"jsonrpc":"2.0","id":2,"error":{"code":-32001,"message":"Authentication required: please log in"}}\n'
+      ;;
   esac
 done
 "#,

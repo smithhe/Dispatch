@@ -1,3 +1,5 @@
+//! Shared model discovery limits, text sanitization, auth-error detection, and secret scrubbing.
+
 use std::time::Duration;
 
 use crate::runtime::redact_secrets;

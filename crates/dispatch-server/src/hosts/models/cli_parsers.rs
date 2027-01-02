@@ -1,3 +1,5 @@
+//! ANSI stripping and human-readable CLI model output parsers for Cursor and Antigravity.
+
 use serde_json::Value;
 
 use crate::hosts::protocol::AgentModelOption;
