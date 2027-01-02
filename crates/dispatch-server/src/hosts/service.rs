@@ -467,6 +467,20 @@ impl HostService {
         &self.registry
     }
 
+    /// Only a successful lookup may select the unlimited scheduler default.
+    pub(crate) async fn execution_limit(
+        &self,
+        owner: &OwnerService,
+        org_id: &OrgId,
+        host_id: &HostId,
+    ) -> Result<Option<u32>, OwnerError> {
+        Ok(owner
+            .backend()
+            .get_linked_host(org_id, host_id)
+            .await?
+            .and_then(|host| host.max_concurrent_runs))
+    }
+
     pub fn scheduler(&self) -> &HostConcurrencyScheduler {
         &self.scheduler
     }
@@ -2821,13 +2835,19 @@ impl HostService {
         };
         let runtime_kind = agent.runtime();
         let host_id = effective_agent_host_id(agent);
-        let auth_rec = owner
+        let auth_rec = match owner
             .backend()
             .get_agent_harness_auth(org_id, agent.id())
             .await
-            .ok()
-            .flatten()
-            .filter(|r| r.runtime_kind == runtime_kind);
+        {
+            Ok(record) => record.filter(|r| r.runtime_kind == runtime_kind),
+            Err(err) => {
+                tracing::warn!(agent_id = %agent.id(), error = ?err, "failed to load harness credentials");
+                return ResolvedAgentHarness::AuthRequired(
+                    "Unable to verify agent harness configuration. Retry this turn.".into(),
+                );
+            }
+        };
         let cfg = auth_rec
             .as_ref()
             .and_then(|r| {
@@ -2851,14 +2871,17 @@ impl HostService {
                 cache_epochs.1,
             )
             .await;
-            let host_name = owner
-                .backend()
-                .get_linked_host(org_id, &host_id)
-                .await
-                .ok()
-                .flatten()
-                .map(|h| h.name)
-                .unwrap_or_else(|| host_id.as_str().to_string());
+            let host_name = match owner.backend().get_linked_host(org_id, &host_id).await {
+                Ok(record) => record
+                    .map(|h| h.name)
+                    .unwrap_or_else(|| host_id.as_str().to_string()),
+                Err(err) => {
+                    tracing::warn!(%host_id, error = ?err, "failed to load assigned host");
+                    return ResolvedAgentHarness::AuthRequired(
+                        "Unable to verify assigned host. Retry this turn.".into(),
+                    );
+                }
+            };
             let api_secret = if matches!(mode.as_str(), MODE_CLOUD_API | MODE_EXTERNAL_WS) {
                 decrypted_secret.map(|s| s.expose().to_string())
             } else {
@@ -4398,6 +4421,37 @@ mod tests {
             "switching harness must reset stale model pin to None, got {:?}",
             switched.model
         );
+    }
+
+    #[tokio::test]
+    async fn lookup_errors_do_not_select_unlimited_capacity_or_legacy_credentials() {
+        let (seed, _, hosts, org, id) = seeded_local_agent().await;
+        let agent = seed.backend().get_agent(&org, &id).await.unwrap().unwrap();
+        let backend = Arc::new(InMemoryOwnerBackend::new());
+        let owner = OwnerService::new(
+            backend.clone(),
+            Arc::new(ServerConfig::from_map(&HashMap::new()).unwrap()),
+        );
+        let host = HostId::local();
+        assert_eq!(
+            hosts.execution_limit(&owner, &org, &host).await.unwrap(),
+            None
+        );
+        backend.fail_after("get_linked_host", 0);
+        assert!(hosts.execution_limit(&owner, &org, &host).await.is_err());
+        assert!(matches!(
+            hosts
+                .resolve_harness_provider_for_agent(&owner, &org, &agent)
+                .await,
+            ResolvedAgentHarness::LegacyFallback
+        ));
+        backend.fail_after("get_agent_harness_auth", 0);
+        assert!(matches!(
+            hosts
+                .resolve_harness_provider_for_agent(&owner, &org, &agent)
+                .await,
+            ResolvedAgentHarness::AuthRequired(_)
+        ));
     }
 
     #[tokio::test]

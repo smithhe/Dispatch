@@ -718,9 +718,33 @@ pub trait OwnerBackend: Send + Sync {
         session_id: &ChatSessionId,
     ) -> Result<ClaimNextChatTurnResult, OwnerError>;
 
+    /// Both operations compare the original claim timestamp so a stale worker cannot
+    /// mutate a later claim of the same queued turn.
+    async fn renew_chat_turn_lease(&self, claim: &AgentChatTurnRecord) -> Result<bool, OwnerError>;
+    async fn requeue_claimed_chat_turn(
+        &self,
+        claim: &AgentChatTurnRecord,
+    ) -> Result<bool, OwnerError>;
+
     async fn complete_chat_turn(
         &self,
         input: &CompleteChatTurnInput,
+    ) -> Result<
+        (
+            AgentChatSessionRecord,
+            AgentChatTurnRecord,
+            Option<AgentChatMessageRecord>,
+        ),
+        OwnerError,
+    > {
+        self.complete_chat_turn_checked(input, false).await
+    }
+
+    /// Recovery checks running status and lease ownership under the turn lock.
+    async fn complete_chat_turn_checked(
+        &self,
+        input: &CompleteChatTurnInput,
+        only_if_orphaned: bool,
     ) -> Result<
         (
             AgentChatSessionRecord,
@@ -1015,12 +1039,35 @@ pub trait OwnerBackend: Send + Sync {
         &self,
         org_id: &OrgId,
         room_id: &RoomId,
+    ) -> Result<ClaimNextCommsTurnResult, OwnerError> {
+        self.claim_next_queued_comms_turn_with_lease(org_id, room_id, None)
+            .await
+    }
+
+    async fn claim_next_queued_comms_turn_with_lease(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        lease: Option<ChronoDuration>,
     ) -> Result<ClaimNextCommsTurnResult, OwnerError>;
 
     async fn complete_comms_turn(
         &self,
         input: &CompleteCommsTurnInput,
-    ) -> Result<Option<CommsTurnRecord>, OwnerError>;
+    ) -> Result<Option<CommsTurnRecord>, OwnerError> {
+        Ok(self
+            .transition_comms_turn(input, false)
+            .await?
+            .map(|(turn, _)| turn))
+    }
+
+    /// Returns the stored turn and whether this call won the terminal transition.
+    /// Startup recovery also checks lease expiry or loss of the owning session.
+    async fn transition_comms_turn(
+        &self,
+        input: &CompleteCommsTurnInput,
+        only_if_orphaned: bool,
+    ) -> Result<Option<(CommsTurnRecord, bool)>, OwnerError>;
 
     /// Extends `leased_until` on a currently `running` room turn so multi-replica lease expiry
     /// does not reclaim a turn while it is actively paused waiting on owner approval.
@@ -1927,6 +1974,9 @@ pub struct AgentChatMessageRecord {
     pub created_at: DateTime<Utc>,
 }
 
+pub(super) const CHAT_TURN_FINALIZED: &str = "chat turn is already finalized";
+pub(super) const CHAT_LEASE: ChronoDuration = ChronoDuration::seconds(90);
+
 /// Persisted durable chat turn row in `agent_chat_turns`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentChatTurnRecord {
@@ -1942,6 +1992,7 @@ pub struct AgentChatTurnRecord {
     pub error_summary: Option<String>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
+    pub leased_until: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
 }
 
