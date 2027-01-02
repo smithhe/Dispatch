@@ -987,6 +987,76 @@ impl Drop for ProviderAuthManager {
     }
 }
 
+enum AuthSpawnHandoff {
+    Pending,
+    Completed(Result<Box<dyn ProviderAuthProcess>, ProviderAuthError>),
+    Taken,
+    Cancelled,
+}
+
+/// RAII guard cleaning up an active `Starting` session entry (and terminating any login process
+/// spawned before cancellation) if `start_login_scoped` fails, panics, or is dropped before the
+/// background TTL watcher takes ownership.
+struct StartingAuthGuard {
+    sessions: Arc<StdMutex<HashMap<(String, RuntimeKind), AuthSessionEntry>>>,
+    key: (String, RuntimeKind),
+    session_id: String,
+    spawn_handoff: Option<Arc<StdMutex<AuthSpawnHandoff>>>,
+    armed: bool,
+}
+
+impl StartingAuthGuard {
+    fn attach_spawn_handoff(&mut self, handoff: Arc<StdMutex<AuthSpawnHandoff>>) {
+        self.spawn_handoff = Some(handoff);
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StartingAuthGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+
+        let entry_killer = {
+            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if map.get(&self.key).is_some_and(|e| {
+                e.snapshot.session_id == self.session_id && e.snapshot.status.is_active()
+            }) {
+                map.remove(&self.key).and_then(|e| e.killer)
+            } else {
+                None
+            }
+        };
+
+        let mut handoff_killer: Option<Arc<dyn ProviderAuthKiller>> = None;
+        if let Some(handoff) = self.spawn_handoff.take() {
+            let mut h = handoff.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = std::mem::replace(&mut *h, AuthSpawnHandoff::Cancelled);
+            if let AuthSpawnHandoff::Completed(Ok(proc_handle)) = prev {
+                handoff_killer = Some(proc_handle.killer());
+            }
+        }
+
+        if entry_killer.is_some() || handoff_killer.is_some() {
+            let _ = std::thread::Builder::new()
+                .name("dispatch-auth-start-cancel".to_string())
+                .spawn(move || {
+                    if let Some(k) = entry_killer {
+                        k.terminate();
+                    }
+                    if let Some(k) = handoff_killer {
+                        k.terminate();
+                    }
+                });
+        }
+    }
+}
+
 impl ProviderAuthManager {
     /// Creates a new manager backed by [`StdProviderCliTransport`] and [`DEFAULT_AUTH_SESSION_TTL`].
     pub fn new() -> Self {
@@ -1124,21 +1194,53 @@ impl ProviderAuthManager {
             )
             .and_then(|old| old.killer)
         };
+        // Guard the `Starting` reservation across every `.await` until the TTL watcher is spawned
+        // so cancelling or failing mid-start never leaks a permanently stuck `Starting` entry.
+        let mut starting_guard = StartingAuthGuard {
+            sessions: Arc::clone(&self.sessions),
+            key: key.clone(),
+            session_id: session_id.clone(),
+            spawn_handoff: None,
+            armed: true,
+        };
         if let Some(old_killer) = replaced_killer {
             let _ = tokio::task::spawn_blocking(move || old_killer.terminate()).await;
         }
 
-        let mut proc_handle = match self.transport.spawn_login(spec).await {
-            Ok(h) => h,
-            Err(err) => {
-                let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-                if map
-                    .get(&key)
-                    .is_some_and(|e| e.snapshot.session_id == session_id)
-                {
-                    map.remove(&key);
+        let handoff = Arc::new(StdMutex::new(AuthSpawnHandoff::Pending));
+        starting_guard.attach_spawn_handoff(Arc::clone(&handoff));
+        let transport = Arc::clone(&self.transport);
+        let handoff_for_spawn = Arc::clone(&handoff);
+        let spawn_task = tokio::spawn(async move {
+            let res = transport.spawn_login(spec).await;
+            let cancelled_killer = {
+                let mut h = handoff_for_spawn.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(*h, AuthSpawnHandoff::Cancelled) {
+                    res.ok().map(|proc_handle| proc_handle.killer())
+                } else {
+                    *h = AuthSpawnHandoff::Completed(res);
+                    None
                 }
-                return Err(err);
+            };
+            if let Some(killer) = cancelled_killer {
+                let _ = tokio::task::spawn_blocking(move || killer.terminate()).await;
+            }
+        });
+
+        if let Err(err) = spawn_task.await {
+            return Err(ProviderAuthError::CommandFailed(format!(
+                "auth login spawn task failed: {err}"
+            )));
+        }
+        let mut proc_handle = {
+            let mut h = handoff.lock().unwrap_or_else(|e| e.into_inner());
+            match std::mem::replace(&mut *h, AuthSpawnHandoff::Taken) {
+                AuthSpawnHandoff::Completed(res) => res?,
+                _ => {
+                    return Err(ProviderAuthError::CommandFailed(
+                        "auth login spawn handoff did not complete".to_string(),
+                    ));
+                }
             }
         };
 
@@ -1162,6 +1264,7 @@ impl ProviderAuthManager {
             }
         };
         if cancelled_during_spawn {
+            starting_guard.disarm();
             let _ = tokio::task::spawn_blocking(move || killer.terminate()).await;
             return Err(ProviderAuthError::NoActiveSession);
         }
@@ -1351,6 +1454,7 @@ impl ProviderAuthManager {
                 }
             }
         });
+        starting_guard.disarm();
 
         // Give the login CLI a brief head start (up to 400ms) so the initial response often
         // already includes the sign-in URL and device code without waiting for the first poll.
@@ -1806,5 +1910,157 @@ mod tests {
             extract_account_hint(RuntimeKind::CursorCloud, &unauth_out),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn cancelling_start_login_cleans_up_starting_entry_and_terminates_orphaned_process() {
+        use std::sync::atomic::AtomicUsize;
+
+        use tokio::sync::Notify;
+
+        struct CountingKiller {
+            terminations: Arc<AtomicUsize>,
+            terminated_notify: Arc<Notify>,
+        }
+
+        impl ProviderAuthKiller for CountingKiller {
+            fn terminate(&self) {
+                self.terminations.fetch_add(1, Ordering::SeqCst);
+                self.terminated_notify.notify_one();
+            }
+        }
+
+        struct DummyAuthProcess {
+            killer: Arc<dyn ProviderAuthKiller>,
+            _out_tx: mpsc::Sender<String>,
+            _exit_tx: oneshot::Sender<Option<i32>>,
+            output_rx: Option<mpsc::Receiver<String>>,
+            exit_rx: Option<oneshot::Receiver<Option<i32>>>,
+        }
+
+        impl ProviderAuthProcess for DummyAuthProcess {
+            fn write_stdin_secret(
+                &mut self,
+                _secret: &SecretToken,
+            ) -> Result<(), ProviderAuthError> {
+                Ok(())
+            }
+
+            fn take_output_rx(&mut self) -> Option<mpsc::Receiver<String>> {
+                self.output_rx.take()
+            }
+
+            fn take_exit_rx(&mut self) -> Option<oneshot::Receiver<Option<i32>>> {
+                self.exit_rx.take()
+            }
+
+            fn killer(&self) -> Arc<dyn ProviderAuthKiller> {
+                Arc::clone(&self.killer)
+            }
+        }
+
+        struct GatedAuthTransport {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+            terminations: Arc<AtomicUsize>,
+            terminated_notify: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl ProviderCliTransport for GatedAuthTransport {
+            fn binary_exists(&self, _binary: &str) -> bool {
+                true
+            }
+
+            async fn run_command(
+                &self,
+                _spec: CliCommandSpec,
+            ) -> Result<CliCommandOutput, ProviderAuthError> {
+                Ok(CliCommandOutput {
+                    exit_code: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+
+            async fn spawn_login(
+                &self,
+                _spec: CliLoginSpec,
+            ) -> Result<Box<dyn ProviderAuthProcess>, ProviderAuthError> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                let (out_tx, out_rx) = mpsc::channel(4);
+                let (exit_tx, exit_rx) = oneshot::channel();
+                Ok(Box::new(DummyAuthProcess {
+                    killer: Arc::new(CountingKiller {
+                        terminations: Arc::clone(&self.terminations),
+                        terminated_notify: Arc::clone(&self.terminated_notify),
+                    }),
+                    _out_tx: out_tx,
+                    _exit_tx: exit_tx,
+                    output_rx: Some(out_rx),
+                    exit_rx: Some(exit_rx),
+                }))
+            }
+        }
+
+        let transport = Arc::new(GatedAuthTransport {
+            entered: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+            terminations: Arc::new(AtomicUsize::new(0)),
+            terminated_notify: Arc::new(Notify::new()),
+        });
+        let manager = Arc::new(ProviderAuthManager::with_transport(
+            Arc::clone(&transport) as Arc<dyn ProviderCliTransport>,
+            Duration::from_secs(30),
+        ));
+        let org_id = OrgId::new("org_auth_cancel").unwrap();
+        let spec = build_official_login_spec(RuntimeKind::Codex, "codex".to_string(), None);
+
+        let mgr_task = Arc::clone(&manager);
+        let org_task = org_id.clone();
+        let spec_task = spec.clone();
+        let handle =
+            tokio::spawn(async move { mgr_task.start_login(org_task, spec_task, None).await });
+        transport.entered.notified().await;
+
+        assert_eq!(
+            manager
+                .get_status(&org_id, RuntimeKind::Codex)
+                .map(|s| s.status),
+            Some(ProviderAuthSessionState::Starting)
+        );
+
+        // Cancel `start_login` before `spawn_login` completes or the TTL watcher spawns.
+        handle.abort();
+        let _ = handle.await;
+
+        // `StartingAuthGuard` MUST remove the stuck `Starting` entry immediately.
+        assert_eq!(manager.get_status(&org_id, RuntimeKind::Codex), None);
+
+        // When the cancelled `spawn_login` later completes, its process MUST be terminated.
+        transport.release.notify_one();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            transport.terminated_notify.notified(),
+        )
+        .await
+        .expect("cancelled start_login must terminate newly spawned process");
+        assert_eq!(transport.terminations.load(Ordering::SeqCst), 1);
+
+        // A subsequent `start_login` MUST NOT be blocked by `SessionAlreadyActive`.
+        let mgr_next = Arc::clone(&manager);
+        let org_next = org_id.clone();
+        let next_handle =
+            tokio::spawn(async move { mgr_next.start_login(org_next, spec, None).await });
+        transport.entered.notified().await;
+        transport.release.notify_one();
+        let snap = tokio::time::timeout(Duration::from_secs(2), next_handle)
+            .await
+            .expect("subsequent start_login completes")
+            .unwrap()
+            .expect("subsequent start_login must succeed after cancelled start");
+        assert!(snap.status.is_active());
+        manager.shutdown_all().await;
     }
 }

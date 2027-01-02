@@ -375,30 +375,56 @@ fn resolve_abs_dir(path: PathBuf) -> PathBuf {
     }
 }
 
-/// Snapshot of concurrency-sensitive fields captured before unlocked probes or auth callbacks so
-/// writeback never resurrects credentials after a concurrent `DELETE /credentials` or `PUT`.
+/// Structural snapshot of concurrency-sensitive provider configuration fields captured before
+/// unlocked probes, deletes, or auth callbacks.
+///
+/// Compares only structural fields (`mode`, `enabled`, `config_json` ignoring volatile
+/// `account_hint`, and encrypted secret fields) — NOT `updated_at` — so benign status refreshes
+/// (`POST /test`) or double-click disconnects never trigger spurious `409 Conflict` errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProviderRecordVersion {
-    updated_at: DateTime<Utc>,
     mode: String,
     enabled: bool,
+    config_json: Value,
     encrypted_secret_blob: Option<Vec<u8>>,
     secret_nonce: Option<Vec<u8>>,
 }
 
 impl ProviderRecordVersion {
+    fn normalize_config_json(mut value: Value) -> Value {
+        if let Some(obj) = value.as_object_mut() {
+            obj.remove("account_hint");
+            obj.retain(|_, v| !v.is_null());
+        }
+        value
+    }
+
     fn from_record(rec: &RuntimeProviderConfigRecord) -> Self {
         Self {
-            updated_at: rec.updated_at,
             mode: rec.mode.clone(),
             enabled: rec.enabled,
+            config_json: Self::normalize_config_json(rec.config_json.clone()),
             encrypted_secret_blob: rec.encrypted_secret_blob.clone(),
             secret_nonce: rec.secret_nonce.clone(),
+        }
+    }
+
+    fn effective_for(runtime_kind: RuntimeKind, rec: Option<&RuntimeProviderConfigRecord>) -> Self {
+        match rec {
+            Some(record) => Self::from_record(record),
+            None => Self {
+                mode: default_mode_for(runtime_kind).to_string(),
+                enabled: true,
+                config_json: json!({}),
+                encrypted_secret_blob: None,
+                secret_nonce: None,
+            },
         }
     }
 }
 
 type ProviderOpLockMap = Arc<StdMutex<HashMap<(OrgId, RuntimeKind), Arc<AsyncMutex<()>>>>>;
+type ProviderDeleteEpochMap = Arc<StdMutex<HashMap<(OrgId, RuntimeKind), u64>>>;
 
 /// Optional env-configured external provider credentials captured from process environment so
 /// `POST /api/v1/providers/{runtime_kind}/test` can execute live connectivity probes even when
@@ -438,6 +464,9 @@ pub struct ProviderSetupService {
     managed_codex: Arc<StdMutex<HashMap<OrgId, Arc<ManagedCodexSupervisor>>>>,
     active_managed_ports: Arc<StdMutex<HashMap<u16, usize>>>,
     op_locks: ProviderOpLockMap,
+    delete_epochs: ProviderDeleteEpochMap,
+    #[cfg(test)]
+    forced_hot_reload_error: Arc<StdMutex<Option<String>>>,
 }
 
 impl fmt::Debug for ProviderSetupService {
@@ -521,6 +550,9 @@ impl ProviderSetupService {
             managed_codex: Arc::new(StdMutex::new(HashMap::new())),
             active_managed_ports: Arc::new(StdMutex::new(HashMap::new())),
             op_locks: Arc::new(StdMutex::new(HashMap::new())),
+            delete_epochs: Arc::new(StdMutex::new(HashMap::new())),
+            #[cfg(test)]
+            forced_hot_reload_error: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -682,6 +714,21 @@ impl ProviderSetupService {
             map.entry((org_id.clone(), runtime_kind))
                 .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
         )
+    }
+
+    fn delete_epoch(&self, org_id: &OrgId, runtime_kind: RuntimeKind) -> u64 {
+        self.delete_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(org_id.clone(), runtime_kind))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn bump_delete_epoch(&self, org_id: &OrgId, runtime_kind: RuntimeKind) {
+        let mut map = self.delete_epochs.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry((org_id.clone(), runtime_kind)).or_insert(0);
+        *entry = entry.wrapping_add(1);
     }
 
     fn active_managed_codex_ports(&self) -> Vec<u16> {
@@ -1150,7 +1197,8 @@ impl ProviderSetupService {
         let svc = self.clone();
         let owner_clone = owner.clone();
         let runtime_clone = chat_runtime.clone();
-        let pre_version = existing.as_ref().map(ProviderRecordVersion::from_record);
+        let pre_version = ProviderRecordVersion::effective_for(runtime_kind, existing.as_ref());
+        let pre_delete_epoch = self.delete_epoch(&org_id, runtime_kind);
         let on_completed: OnAuthCompletedCallback = Arc::new(move |done_org, done_kind| {
             let svc = svc.clone();
             let owner_clone = owner_clone.clone();
@@ -1163,6 +1211,7 @@ impl ProviderSetupService {
                     &done_org,
                     done_kind,
                     expected_version,
+                    pre_delete_epoch,
                 )
                 .await
             })
@@ -1326,7 +1375,8 @@ impl ProviderSetupService {
             }
         }
 
-        let pre_version = existing.as_ref().map(ProviderRecordVersion::from_record);
+        let pre_version = ProviderRecordVersion::effective_for(runtime_kind, existing.as_ref());
+        let pre_delete_epoch = self.delete_epoch(&org_id, runtime_kind);
         let mode = existing
             .as_ref()
             .map(|r| r.mode.clone())
@@ -1490,12 +1540,13 @@ impl ProviderSetupService {
             .backend()
             .get_runtime_provider_config(&org_id, runtime_kind)
             .await?;
-        let current_version = current.as_ref().map(ProviderRecordVersion::from_record);
-        if current_version != pre_version {
+        let current_version = ProviderRecordVersion::effective_for(runtime_kind, current.as_ref());
+        let current_delete_epoch = self.delete_epoch(&org_id, runtime_kind);
+        if current_version != pre_version || current_delete_epoch != pre_delete_epoch {
             tracing::debug!(
                 org_id = %org_id,
                 runtime_kind = ?runtime_kind,
-                "skipping stale provider test writeback because config changed concurrently"
+                "skipping stale provider test writeback because config or credentials changed concurrently"
             );
             return Ok(self.build_provider_item(
                 &org_id,
@@ -1589,11 +1640,13 @@ impl ProviderSetupService {
 
         // Only invoke CLI `logout` when using a Dispatch-owned isolated directory (`isolated_home`
         // is `Some(...)`) AND the persisted config still satisfies current server security policy.
-        // When `inherit_user_home` is `true`, disconnect Dispatch's own state without mutating
-        // the operator's host `$HOME` CLI session; when persisted binary/path violates current
-        // policy, skip executing the untrusted binary while still clearing secrets and uninstalling.
-        let mut logout_error: Option<String> = None;
-        if mode_supports_browser_auth(runtime_kind, &mode_snapshot) {
+        // Non-browser-auth modes (`external_ws`, `cloud_api`), inherited-home configs, disallowed
+        // configs, and missing binaries skip unlocked CLI I/O entirely and proceed directly into
+        // the per-(org_id, runtime_kind) lock with zero stale-read conflict window.
+        let logout_plan: Option<(String, PathBuf)> = if mode_supports_browser_auth(
+            runtime_kind,
+            &mode_snapshot,
+        ) {
             if let Err(err) = self.validate_persisted_policy(&org_id, runtime_kind, &cfg_snapshot) {
                 tracing::warn!(
                     org_id = %org_id,
@@ -1601,71 +1654,86 @@ impl ProviderSetupService {
                     error = %err,
                     "skipping CLI logout during delete_credentials because persisted provider config violates current server policy"
                 );
+                None
             } else if let Ok(Some(isolated_dir)) =
                 self.effective_isolated_home(&org_id, runtime_kind, &cfg_snapshot)
                 && ensure_persistent_restricted_dir_under(&self.data_dir, &isolated_dir).is_ok()
             {
                 let binary = self.effective_binary(runtime_kind, &cfg_snapshot);
                 if self.cli_transport().binary_exists(&binary) {
-                    let spec = build_official_logout_spec(
+                    Some((binary, isolated_dir))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let pre_version = logout_plan.as_ref().map(|_| {
+            ProviderRecordVersion::effective_for(runtime_kind, existing_snapshot.as_ref())
+        });
+
+        let mut logout_error: Option<String> = None;
+        let mut logged_out_dir: Option<PathBuf> = None;
+        if let Some((binary, isolated_dir)) = logout_plan {
+            let spec = build_official_logout_spec(
+                runtime_kind,
+                binary.clone(),
+                Some(isolated_dir.clone()),
+            );
+            match self.cli_transport().run_command(spec).await {
+                Ok(out) if out.success() => {}
+                Ok(out) => {
+                    // Some CLIs (e.g. `agy logout` on headless Linux without D-Bus
+                    // `org.freedesktop.secrets`) remove the file-backed token cleanly yet
+                    // exit non-zero on a secondary keyring cleanup error. Run a follow-up
+                    // status probe against the same isolated directory and treat logout as
+                    // succeeded when the CLI itself confirms credentials are gone.
+                    let status_spec = build_official_status_spec(
                         runtime_kind,
-                        binary.clone(),
+                        binary,
                         Some(isolated_dir.clone()),
                     );
-                    match self.cli_transport().run_command(spec).await {
-                        Ok(out) if out.success() => {}
-                        Ok(out) => {
-                            // Some CLIs (e.g. `agy logout` on headless Linux without D-Bus
-                            // `org.freedesktop.secrets`) remove the file-backed token cleanly yet
-                            // exit non-zero on a secondary keyring cleanup error. Run a follow-up
-                            // status probe against the same isolated directory and treat logout as
-                            // succeeded when the CLI itself confirms credentials are gone.
-                            let status_spec = build_official_status_spec(
-                                runtime_kind,
-                                binary,
-                                Some(isolated_dir),
-                            );
-                            let confirmed_signed_out = matches!(
-                                self.cli_transport().run_command(status_spec).await,
-                                Ok(status_out) if is_cli_explicitly_signed_out(runtime_kind, &status_out)
-                            );
-                            if confirmed_signed_out {
-                                tracing::debug!(
-                                    org_id = %org_id,
-                                    runtime_kind = ?runtime_kind,
-                                    exit_code = ?out.exit_code,
-                                    "CLI logout exited non-zero, but follow-up status probe confirmed credentials are removed"
-                                );
-                            } else {
-                                let detail = if !out.stderr.trim().is_empty() {
-                                    out.stderr.trim()
-                                } else if !out.stdout.trim().is_empty() {
-                                    out.stdout.trim()
-                                } else {
-                                    "logout command returned non-zero exit status"
-                                };
-                                logout_error = Some(sanitize_error(
-                                    &format!(
-                                        "CLI logout failed (exit {}): {detail}",
-                                        out.exit_code
-                                            .map(|c| c.to_string())
-                                            .unwrap_or_else(|| "terminated".to_string())
-                                    ),
-                                    &[],
-                                ));
-                            }
-                        }
-                        Err(err) => {
-                            logout_error =
-                                Some(sanitize_error(&format!("CLI logout failed: {err}"), &[]));
-                        }
+                    let confirmed_signed_out = matches!(
+                        self.cli_transport().run_command(status_spec).await,
+                        Ok(status_out) if is_cli_explicitly_signed_out(runtime_kind, &status_out)
+                    );
+                    if confirmed_signed_out {
+                        tracing::debug!(
+                            org_id = %org_id,
+                            runtime_kind = ?runtime_kind,
+                            exit_code = ?out.exit_code,
+                            "CLI logout exited non-zero, but follow-up status probe confirmed credentials are removed"
+                        );
+                    } else {
+                        let detail = if !out.stderr.trim().is_empty() {
+                            out.stderr.trim()
+                        } else if !out.stdout.trim().is_empty() {
+                            out.stdout.trim()
+                        } else {
+                            "logout command returned non-zero exit status"
+                        };
+                        logout_error = Some(sanitize_error(
+                            &format!(
+                                "CLI logout failed (exit {}): {detail}",
+                                out.exit_code
+                                    .map(|c| c.to_string())
+                                    .unwrap_or_else(|| "terminated".to_string())
+                            ),
+                            &[],
+                        ));
                     }
                 }
+                Err(err) => {
+                    logout_error = Some(sanitize_error(&format!("CLI logout failed: {err}"), &[]));
+                }
             }
-        }
-
-        if runtime_kind == RuntimeKind::Codex {
-            self.shutdown_managed_codex(&org_id).await;
+            if logout_error.is_none() {
+                logged_out_dir = Some(isolated_dir);
+            }
         }
 
         let lock = self.lock_for(&org_id, runtime_kind);
@@ -1675,6 +1743,69 @@ impl ProviderSetupService {
             .backend()
             .get_runtime_provider_config(&org_id, runtime_kind)
             .await?;
+        if let Some(ref expected) = pre_version {
+            let current_version =
+                ProviderRecordVersion::effective_for(runtime_kind, existing.as_ref());
+            if current_version != *expected {
+                // Reconcile half-finished logout: if our unlocked CLI `logout` already wiped
+                // credentials in `logged_out_dir` (`logout_error.is_none()`) AND the concurrently
+                // updated row still points browser auth at that exact same isolated directory
+                // while claiming `connected`, mark it `auth_required` (preserving all new
+                // structural fields) and hot-reload before returning `Conflict`. When CLI logout
+                // failed, or when the concurrent update switched modes or moved to a different
+                // isolated directory, leave its DB row, `delete_epoch`, and any live
+                // `ManagedCodexSupervisor` completely untouched.
+                if let (Some(wiped_dir), Some(mut current_rec)) = (logged_out_dir, existing)
+                    && mode_supports_browser_auth(runtime_kind, &current_rec.mode)
+                    && current_rec.last_status.as_deref()
+                        == Some(RuntimeProviderStatus::Connected.as_str())
+                {
+                    let current_cfg = serde_json::from_value::<StoredProviderConfigJson>(
+                        current_rec.config_json.clone(),
+                    )
+                    .unwrap_or_default();
+                    if self
+                        .effective_isolated_home(&org_id, runtime_kind, &current_cfg)
+                        .ok()
+                        .flatten()
+                        .as_ref()
+                        == Some(&wiped_dir)
+                    {
+                        let mut reconciled_cfg = current_cfg;
+                        reconciled_cfg.account_hint = None;
+                        if let Ok(cfg_val) = serde_json::to_value(&reconciled_cfg) {
+                            let now = Utc::now();
+                            current_rec.config_json = cfg_val;
+                            current_rec.last_verified_at = Some(now);
+                            current_rec.last_status =
+                                Some(RuntimeProviderStatus::AuthRequired.as_str().to_string());
+                            current_rec.last_error = None;
+                            current_rec.updated_at = now;
+                            if let Ok(saved_rec) = owner
+                                .backend()
+                                .upsert_runtime_provider_config(&current_rec)
+                                .await
+                            {
+                                self.bump_delete_epoch(&org_id, runtime_kind);
+                                if runtime_kind == RuntimeKind::Codex {
+                                    self.shutdown_managed_codex(&org_id).await;
+                                }
+                                let _ = self.hot_reload_from_record(&saved_rec, chat_runtime).await;
+                            }
+                        }
+                    }
+                }
+                tracing::debug!(
+                    org_id = %org_id,
+                    runtime_kind = ?runtime_kind,
+                    "aborting stale provider credential deletion because config changed concurrently"
+                );
+                return Err(OwnerError::Conflict(
+                    "provider configuration changed concurrently during credential deletion; please retry",
+                ));
+            }
+        }
+
         let mode = existing
             .as_ref()
             .map(|r| r.mode.clone())
@@ -1703,7 +1834,7 @@ impl ProviderSetupService {
 
         let now = Utc::now();
         let config_json = serde_json::to_value(&cfg).map_err(|_| OwnerError::Internal)?;
-        let record = RuntimeProviderConfigRecord {
+        let mut record = RuntimeProviderConfigRecord {
             org_id: org_id.clone(),
             runtime_kind,
             mode,
@@ -1717,11 +1848,34 @@ impl ProviderSetupService {
             created_at: existing.as_ref().map(|r| r.created_at).unwrap_or(now),
             updated_at: now,
         };
-        let saved = owner
+        let mut saved = owner
             .backend()
             .upsert_runtime_provider_config(&record)
             .await?;
-        let _ = self.hot_reload_from_record(&saved, chat_runtime).await;
+        self.bump_delete_epoch(&org_id, runtime_kind);
+        // Tear down any managed local Codex supervisor ONLY after DB persistence succeeds so a
+        // transient DB failure never leaves live runtime state diverged from persisted config.
+        if runtime_kind == RuntimeKind::Codex {
+            self.shutdown_managed_codex(&org_id).await;
+        }
+        if let Err(err_msg) = self.hot_reload_from_record(&saved, chat_runtime).await {
+            tracing::warn!(
+                org_id = %org_id,
+                runtime_kind = ?runtime_kind,
+                error = %err_msg,
+                "runtime provider hot-reload failed after credential deletion"
+            );
+            record.last_status = Some(RuntimeProviderStatus::Error.as_str().to_string());
+            record.last_error = Some(match record.last_error.take() {
+                Some(existing_err) => format!("{existing_err}; hot-reload failed: {err_msg}"),
+                None => err_msg,
+            });
+            record.updated_at = Utc::now();
+            saved = owner
+                .backend()
+                .upsert_runtime_provider_config(&record)
+                .await?;
+        }
 
         Ok(self.build_provider_item(&org_id, runtime_kind, Some(&saved), chat_runtime))
     }
@@ -1732,7 +1886,8 @@ impl ProviderSetupService {
         chat_runtime: &ChatRuntimeEngine,
         org_id: &OrgId,
         runtime_kind: RuntimeKind,
-        expected_version: Option<ProviderRecordVersion>,
+        expected_version: ProviderRecordVersion,
+        expected_delete_epoch: u64,
     ) -> Result<(), String> {
         let existing = owner
             .backend()
@@ -1769,8 +1924,9 @@ impl ProviderSetupService {
             .get_runtime_provider_config(org_id, runtime_kind)
             .await
             .map_err(|e| format!("failed re-reading provider config: {e}"))?;
-        let current_version = current.as_ref().map(ProviderRecordVersion::from_record);
-        if current_version != expected_version {
+        let current_version = ProviderRecordVersion::effective_for(runtime_kind, current.as_ref());
+        let current_delete_epoch = self.delete_epoch(org_id, runtime_kind);
+        if current_version != expected_version || current_delete_epoch != expected_delete_epoch {
             // Config was concurrently modified or disconnected while browser login was completing;
             // skip stale writeback so we never resurrect disconnected credentials.
             return Err(
@@ -1843,6 +1999,15 @@ impl ProviderSetupService {
         record: &RuntimeProviderConfigRecord,
         chat_runtime: &ChatRuntimeEngine,
     ) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(forced) = self
+            .forced_hot_reload_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            return Err(forced);
+        }
         let cfg = serde_json::from_value::<StoredProviderConfigJson>(record.config_json.clone())
             .unwrap_or_default();
         let decrypted = match self.decrypt_record_secret(
@@ -3458,6 +3623,712 @@ mod tests {
         assert!(
             !capabilities_for_mode(RuntimeKind::CursorCloud, MODE_CLOUD_API)
                 .supports_native_compact
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_credentials_rejects_stale_concurrent_update_and_surfaces_hot_reload_errors() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use async_trait::async_trait;
+        use tokio::sync::Notify;
+
+        use crate::runtime::{
+            ChatProviderError, CliCommandOutput, CliCommandSpec, CliLoginSpec, ManagedCodexProcess,
+            ProviderAuthProcess,
+        };
+
+        struct GatedLogoutCliTransport {
+            gate_next_logout: Arc<AtomicBool>,
+            logout_entered: Arc<Notify>,
+            logout_release: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl ProviderCliTransport for GatedLogoutCliTransport {
+            fn binary_exists(&self, _binary: &str) -> bool {
+                true
+            }
+
+            async fn run_command(
+                &self,
+                spec: CliCommandSpec,
+            ) -> Result<CliCommandOutput, ProviderAuthError> {
+                if spec.args.first().map(String::as_str) == Some("logout") {
+                    if self.gate_next_logout.swap(false, Ordering::SeqCst) {
+                        self.logout_entered.notify_one();
+                        self.logout_release.notified().await;
+                    }
+                    return Ok(CliCommandOutput {
+                        exit_code: Some(0),
+                        stdout: "Logged out".to_string(),
+                        stderr: String::new(),
+                    });
+                }
+                Ok(CliCommandOutput {
+                    exit_code: Some(0),
+                    stdout: "Logged in as dev@example.com".to_string(),
+                    stderr: String::new(),
+                })
+            }
+
+            async fn spawn_login(
+                &self,
+                _spec: CliLoginSpec,
+            ) -> Result<Box<dyn ProviderAuthProcess>, ProviderAuthError> {
+                Err(ProviderAuthError::CommandFailed("unused".to_string()))
+            }
+        }
+
+        struct MockLiveCodexProcess {
+            ws_url: String,
+            alive: Arc<AtomicBool>,
+            terminations: Arc<AtomicUsize>,
+        }
+
+        impl ManagedCodexProcess for MockLiveCodexProcess {
+            fn ws_url(&self) -> &str {
+                &self.ws_url
+            }
+
+            fn is_alive(&self) -> bool {
+                self.alive.load(Ordering::SeqCst)
+            }
+
+            fn terminate(&self) {
+                self.alive.store(false, Ordering::SeqCst);
+                self.terminations.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct MockManagedCodexTransport {
+            next_port: AtomicUsize,
+            spawned: StdMutex<Vec<(Arc<AtomicBool>, Arc<AtomicUsize>)>>,
+        }
+
+        impl MockManagedCodexTransport {
+            fn new() -> Self {
+                Self {
+                    next_port: AtomicUsize::new(45_900),
+                    spawned: StdMutex::new(Vec::new()),
+                }
+            }
+
+            fn latest_process(&self) -> (Arc<AtomicBool>, Arc<AtomicUsize>) {
+                self.spawned
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .cloned()
+                    .expect("expected at least one spawned mock codex process")
+            }
+        }
+
+        #[async_trait]
+        impl ManagedCodexTransport for MockManagedCodexTransport {
+            async fn spawn(
+                &self,
+                _config: &ManagedCodexConfig,
+            ) -> Result<Box<dyn ManagedCodexProcess>, ChatProviderError> {
+                let port = self.next_port.fetch_add(1, Ordering::SeqCst);
+                let alive = Arc::new(AtomicBool::new(true));
+                let terminations = Arc::new(AtomicUsize::new(0));
+                self.spawned
+                    .lock()
+                    .unwrap()
+                    .push((Arc::clone(&alive), Arc::clone(&terminations)));
+                Ok(Box::new(MockLiveCodexProcess {
+                    ws_url: format!("ws://127.0.0.1:{port}"),
+                    alive,
+                    terminations,
+                }))
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("temp data dir");
+        let backend = Arc::new(crate::InMemoryOwnerBackend::new());
+        let org_id = OrgId::new("org_delete_conflict_test").unwrap();
+        backend
+            .seed_organization(
+                dispatch_core::Organization::new(
+                    org_id.clone(),
+                    "Delete Conflict Org",
+                    "delete-conflict",
+                )
+                .unwrap(),
+            )
+            .await
+            .expect("seed org");
+        let server_cfg = Arc::new(dispatch_core::ServerConfig::from_map(&HashMap::new()).unwrap());
+        let owner = OwnerService::new(backend, server_cfg);
+        let chat_runtime = ChatRuntimeEngine::from_env_map(&HashMap::new());
+
+        let gate_next_logout = Arc::new(AtomicBool::new(false));
+        let logout_entered = Arc::new(Notify::new());
+        let logout_release = Arc::new(Notify::new());
+        let cli_transport = Arc::new(GatedLogoutCliTransport {
+            gate_next_logout: Arc::clone(&gate_next_logout),
+            logout_entered: Arc::clone(&logout_entered),
+            logout_release: Arc::clone(&logout_release),
+        });
+        let codex_transport = Arc::new(MockManagedCodexTransport::new());
+        let svc = ProviderSetupService::in_memory_default()
+            .with_data_dir(tmp.path().to_path_buf())
+            .with_allow_insecure_local_urls(true)
+            .with_allow_local_external_ws(true)
+            .with_codex_transport(Arc::clone(&codex_transport) as Arc<dyn ManagedCodexTransport>)
+            .with_auth_manager(Arc::new(ProviderAuthManager::with_transport(
+                cli_transport,
+                Duration::from_secs(30),
+            )));
+
+        // 1) Seed Codex `managed_local`, connect it via `test_provider`, and start its live
+        //    `ManagedCodexSupervisor`. A concurrent `POST /test` (which only updates `updated_at`
+        //    and `account_hint`) or double-click `delete_credentials` MUST NOT trigger spurious
+        //    409 Conflicts.
+        let _ = svc
+            .update_provider(
+                &owner,
+                &chat_runtime,
+                Some(org_id.as_str()),
+                RuntimeKind::Codex,
+                UpdateRuntimeProviderRequest {
+                    mode: Some(MODE_MANAGED_LOCAL.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("seed managed_local codex");
+        let tested = svc
+            .test_provider(
+                &owner,
+                &chat_runtime,
+                Some(org_id.as_str()),
+                RuntimeKind::Codex,
+            )
+            .await
+            .expect("connect managed_local codex");
+        assert_eq!(tested.status, RuntimeProviderStatus::Connected);
+
+        gate_next_logout.store(true, Ordering::SeqCst);
+        let svc_del_test = svc.clone();
+        let owner_del_test = owner.clone();
+        let runtime_del_test = chat_runtime.clone();
+        let org_del_test = org_id.as_str().to_string();
+        let del_during_test = tokio::spawn(async move {
+            svc_del_test
+                .delete_credentials(
+                    &owner_del_test,
+                    &runtime_del_test,
+                    Some(&org_del_test),
+                    RuntimeKind::Codex,
+                )
+                .await
+        });
+        logout_entered.notified().await;
+
+        // Run a concurrent status probe updating `updated_at` / `account_hint` while delete is
+        // in flight, then also run a double-click delete. Neither may cause a spurious 409.
+        let _ = svc
+            .test_provider(
+                &owner,
+                &chat_runtime,
+                Some(org_id.as_str()),
+                RuntimeKind::Codex,
+            )
+            .await
+            .expect("concurrent test_provider succeeds");
+        let _ = svc
+            .delete_credentials(
+                &owner,
+                &chat_runtime,
+                Some(org_id.as_str()),
+                RuntimeKind::Codex,
+            )
+            .await
+            .expect("double-click delete_credentials succeeds");
+        logout_release.notify_one();
+        let first_del = del_during_test.await.unwrap().expect(
+            "delete_credentials must NOT return spurious Conflict after POST /test or double-click",
+        );
+        assert_eq!(first_del.status, RuntimeProviderStatus::AuthRequired);
+
+        // 2) True structural conflict with a live `ManagedCodexSupervisor`: start delete on the
+        //    default isolated directory, concurrently move Codex `managed_local` to a fresh
+        //    `app_data_dir` and start its live `ManagedCodexSupervisor`. The stale delete MUST
+        //    return `Conflict` AND leave the live supervisor running untouched!
+        let _ = svc
+            .test_provider(
+                &owner,
+                &chat_runtime,
+                Some(org_id.as_str()),
+                RuntimeKind::Codex,
+            )
+            .await
+            .expect("re-connect managed_local codex");
+
+        gate_next_logout.store(true, Ordering::SeqCst);
+        let svc_del_sup = svc.clone();
+        let owner_del_sup = owner.clone();
+        let runtime_del_sup = chat_runtime.clone();
+        let org_del_sup = org_id.as_str().to_string();
+        let del_sup_task = tokio::spawn(async move {
+            svc_del_sup
+                .delete_credentials(
+                    &owner_del_sup,
+                    &runtime_del_sup,
+                    Some(&org_del_sup),
+                    RuntimeKind::Codex,
+                )
+                .await
+        });
+        logout_entered.notified().await;
+
+        let new_app_dir = svc
+            .default_isolated_dir(&org_id, RuntimeKind::Codex)
+            .unwrap()
+            .join("isolated-v2");
+        let _ = svc
+            .update_provider(
+                &owner,
+                &chat_runtime,
+                Some(org_id.as_str()),
+                RuntimeKind::Codex,
+                UpdateRuntimeProviderRequest {
+                    mode: Some(MODE_MANAGED_LOCAL.to_string()),
+                    app_data_dir: Some(new_app_dir.display().to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("concurrent update to new isolated dir succeeds");
+        let reconnected = svc
+            .test_provider(
+                &owner,
+                &chat_runtime,
+                Some(org_id.as_str()),
+                RuntimeKind::Codex,
+            )
+            .await
+            .expect("connect new managed_local supervisor");
+        assert_eq!(reconnected.status, RuntimeProviderStatus::Connected);
+
+        let live_sup = svc
+            .managed_codex
+            .lock()
+            .unwrap()
+            .get(&org_id)
+            .cloned()
+            .expect("live ManagedCodexSupervisor must be registered");
+        let _ = live_sup
+            .ensure_provider()
+            .await
+            .expect("start mock live codex process");
+        let (proc_alive, proc_terminations) = codex_transport.latest_process();
+        assert!(proc_alive.load(Ordering::SeqCst));
+        assert_eq!(proc_terminations.load(Ordering::SeqCst), 0);
+
+        logout_release.notify_one();
+        let sup_conflict = del_sup_task
+            .await
+            .unwrap()
+            .expect_err("stale delete_credentials must abort with Conflict");
+        assert!(
+            matches!(sup_conflict, OwnerError::Conflict(_)),
+            "expected OwnerError::Conflict on concurrent dir update, got: {sup_conflict:?}"
+        );
+        assert!(
+            svc.managed_codex.lock().unwrap().contains_key(&org_id),
+            "stale Conflict delete must NOT remove live ManagedCodexSupervisor"
+        );
+        assert!(
+            proc_alive.load(Ordering::SeqCst),
+            "stale Conflict delete must leave live ManagedCodexSupervisor process running"
+        );
+        assert_eq!(
+            proc_terminations.load(Ordering::SeqCst),
+            0,
+            "stale Conflict delete must NOT terminate live ManagedCodexSupervisor"
+        );
+
+        // 3) True structural conflict switching `managed_local` -> `external_ws` with a fresh
+        //    secret: stale delete MUST return `Conflict` and preserve the saved secret.
+        gate_next_logout.store(true, Ordering::SeqCst);
+        let svc_del = svc.clone();
+        let owner_del = owner.clone();
+        let runtime_del = chat_runtime.clone();
+        let org_del = org_id.as_str().to_string();
+        let del_task = tokio::spawn(async move {
+            svc_del
+                .delete_credentials(&owner_del, &runtime_del, Some(&org_del), RuntimeKind::Codex)
+                .await
+        });
+        logout_entered.notified().await;
+
+        let updated = svc
+            .update_provider(
+                &owner,
+                &chat_runtime,
+                Some(org_id.as_str()),
+                RuntimeKind::Codex,
+                UpdateRuntimeProviderRequest {
+                    mode: Some(MODE_EXTERNAL_WS.to_string()),
+                    ws_url: Some("ws://127.0.0.1:4555".to_string()),
+                    secret: Some("fresh_secret_token".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("concurrent update succeeds");
+        assert!(updated.has_saved_secret);
+
+        logout_release.notify_one();
+        let del_err = del_task
+            .await
+            .unwrap()
+            .expect_err("stale delete_credentials must abort with Conflict");
+        assert!(
+            matches!(del_err, OwnerError::Conflict(_)),
+            "expected OwnerError::Conflict on version mismatch, got: {del_err:?}"
+        );
+        let stored_after = owner
+            .backend()
+            .get_runtime_provider_config(&org_id, RuntimeKind::Codex)
+            .await
+            .unwrap()
+            .expect("config row preserved");
+        assert_eq!(stored_after.mode, MODE_EXTERNAL_WS);
+        assert!(
+            stored_after.encrypted_secret_blob.is_some(),
+            "concurrently saved secret must not be wiped by stale delete"
+        );
+
+        // 4) Verify `delete_credentials` surfaces hot-reload failures instead of discarding them.
+        *svc.forced_hot_reload_error.lock().unwrap() =
+            Some("simulated hot-reload failure".to_string());
+        let item = svc
+            .delete_credentials(
+                &owner,
+                &chat_runtime,
+                Some(org_id.as_str()),
+                RuntimeKind::Codex,
+            )
+            .await
+            .expect("delete_credentials returns provider item with surfaced hot-reload error");
+        assert_eq!(item.status, RuntimeProviderStatus::Error);
+        assert_eq!(
+            item.last_error.as_deref(),
+            Some("simulated hot-reload failure")
+        );
+        let persisted = owner
+            .backend()
+            .get_runtime_provider_config(&org_id, RuntimeKind::Codex)
+            .await
+            .unwrap()
+            .expect("persisted row present");
+        assert_eq!(persisted.last_status.as_deref(), Some("error"));
+        assert_eq!(
+            persisted.last_error.as_deref(),
+            Some("simulated hot-reload failure")
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_credentials_failed_logout_conflict_preserves_connected_status_and_live_supervisor()
+     {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use async_trait::async_trait;
+        use tokio::sync::Notify;
+
+        use crate::runtime::{
+            ChatProviderError, CliCommandOutput, CliCommandSpec, CliLoginSpec, ManagedCodexProcess,
+            ProviderAuthProcess,
+        };
+
+        struct GatedFailingLogoutCliTransport {
+            gate_next_logout: Arc<AtomicBool>,
+            logout_entered: Arc<Notify>,
+            logout_release: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl ProviderCliTransport for GatedFailingLogoutCliTransport {
+            fn binary_exists(&self, _binary: &str) -> bool {
+                true
+            }
+
+            async fn run_command(
+                &self,
+                spec: CliCommandSpec,
+            ) -> Result<CliCommandOutput, ProviderAuthError> {
+                if spec.args.first().map(String::as_str) == Some("logout") {
+                    if self.gate_next_logout.swap(false, Ordering::SeqCst) {
+                        self.logout_entered.notify_one();
+                        self.logout_release.notified().await;
+                    }
+                    return Ok(CliCommandOutput {
+                        exit_code: Some(1),
+                        stdout: String::new(),
+                        stderr: "keyring unavailable; logout failed".to_string(),
+                    });
+                }
+                Ok(CliCommandOutput {
+                    exit_code: Some(0),
+                    stdout: "Logged in as dev@example.com".to_string(),
+                    stderr: String::new(),
+                })
+            }
+
+            async fn spawn_login(
+                &self,
+                _spec: CliLoginSpec,
+            ) -> Result<Box<dyn ProviderAuthProcess>, ProviderAuthError> {
+                Err(ProviderAuthError::CommandFailed("unused".to_string()))
+            }
+        }
+
+        struct MockLiveCodexProcess {
+            ws_url: String,
+            alive: Arc<AtomicBool>,
+            terminations: Arc<AtomicUsize>,
+        }
+
+        impl ManagedCodexProcess for MockLiveCodexProcess {
+            fn ws_url(&self) -> &str {
+                &self.ws_url
+            }
+
+            fn is_alive(&self) -> bool {
+                self.alive.load(Ordering::SeqCst)
+            }
+
+            fn terminate(&self) {
+                self.alive.store(false, Ordering::SeqCst);
+                self.terminations.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct MockManagedCodexTransport {
+            next_port: AtomicUsize,
+            spawned: StdMutex<Vec<(Arc<AtomicBool>, Arc<AtomicUsize>)>>,
+        }
+
+        impl MockManagedCodexTransport {
+            fn new() -> Self {
+                Self {
+                    next_port: AtomicUsize::new(46_100),
+                    spawned: StdMutex::new(Vec::new()),
+                }
+            }
+
+            fn latest_process(&self) -> (Arc<AtomicBool>, Arc<AtomicUsize>) {
+                self.spawned
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .cloned()
+                    .expect("expected at least one spawned mock codex process")
+            }
+        }
+
+        #[async_trait]
+        impl ManagedCodexTransport for MockManagedCodexTransport {
+            async fn spawn(
+                &self,
+                _config: &ManagedCodexConfig,
+            ) -> Result<Box<dyn ManagedCodexProcess>, ChatProviderError> {
+                let port = self.next_port.fetch_add(1, Ordering::SeqCst);
+                let alive = Arc::new(AtomicBool::new(true));
+                let terminations = Arc::new(AtomicUsize::new(0));
+                self.spawned
+                    .lock()
+                    .unwrap()
+                    .push((Arc::clone(&alive), Arc::clone(&terminations)));
+                Ok(Box::new(MockLiveCodexProcess {
+                    ws_url: format!("ws://127.0.0.1:{port}"),
+                    alive,
+                    terminations,
+                }))
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("temp data dir");
+        let backend = Arc::new(crate::InMemoryOwnerBackend::new());
+        let org_id = OrgId::new("org_failed_logout_conflict").unwrap();
+        backend
+            .seed_organization(
+                dispatch_core::Organization::new(
+                    org_id.clone(),
+                    "Failed Logout Conflict Org",
+                    "failed-logout-conflict",
+                )
+                .unwrap(),
+            )
+            .await
+            .expect("seed org");
+        let server_cfg = Arc::new(dispatch_core::ServerConfig::from_map(&HashMap::new()).unwrap());
+        let owner = OwnerService::new(backend, server_cfg);
+        let chat_runtime = ChatRuntimeEngine::from_env_map(&HashMap::new());
+
+        let gate_next_logout = Arc::new(AtomicBool::new(false));
+        let logout_entered = Arc::new(Notify::new());
+        let logout_release = Arc::new(Notify::new());
+        let cli_transport = Arc::new(GatedFailingLogoutCliTransport {
+            gate_next_logout: Arc::clone(&gate_next_logout),
+            logout_entered: Arc::clone(&logout_entered),
+            logout_release: Arc::clone(&logout_release),
+        });
+        let codex_transport = Arc::new(MockManagedCodexTransport::new());
+        let svc = ProviderSetupService::in_memory_default()
+            .with_data_dir(tmp.path().to_path_buf())
+            .with_allow_insecure_local_urls(true)
+            .with_codex_transport(Arc::clone(&codex_transport) as Arc<dyn ManagedCodexTransport>)
+            .with_auth_manager(Arc::new(ProviderAuthManager::with_transport(
+                cli_transport,
+                Duration::from_secs(30),
+            )));
+
+        let _ = svc
+            .update_provider(
+                &owner,
+                &chat_runtime,
+                Some(org_id.as_str()),
+                RuntimeKind::Codex,
+                UpdateRuntimeProviderRequest {
+                    mode: Some(MODE_MANAGED_LOCAL.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("seed managed_local codex");
+        let tested = svc
+            .test_provider(
+                &owner,
+                &chat_runtime,
+                Some(org_id.as_str()),
+                RuntimeKind::Codex,
+            )
+            .await
+            .expect("connect managed_local codex");
+        assert_eq!(tested.status, RuntimeProviderStatus::Connected);
+
+        // Start a delete whose CLI logout will fail (and whose follow-up status probe still shows
+        // signed-in credentials), pausing while logout is in flight.
+        gate_next_logout.store(true, Ordering::SeqCst);
+        let svc_del = svc.clone();
+        let owner_del = owner.clone();
+        let runtime_del = chat_runtime.clone();
+        let org_del = org_id.as_str().to_string();
+        let del_task = tokio::spawn(async move {
+            svc_del
+                .delete_credentials(&owner_del, &runtime_del, Some(&org_del), RuntimeKind::Codex)
+                .await
+        });
+        logout_entered.notified().await;
+
+        // Perform a concurrent structural update targeting the EXACT SAME isolated directory
+        // (changing `config_json` by explicitly setting `app_data_dir` to the default isolated
+        // dir), then reconnect and start a live `ManagedCodexSupervisor`.
+        let same_isolated_dir = svc
+            .default_isolated_dir(&org_id, RuntimeKind::Codex)
+            .expect("default isolated dir");
+        let _ = svc
+            .update_provider(
+                &owner,
+                &chat_runtime,
+                Some(org_id.as_str()),
+                RuntimeKind::Codex,
+                UpdateRuntimeProviderRequest {
+                    mode: Some(MODE_MANAGED_LOCAL.to_string()),
+                    app_data_dir: Some(same_isolated_dir.display().to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("concurrent structural update targeting same isolated dir succeeds");
+        let reconnected = svc
+            .test_provider(
+                &owner,
+                &chat_runtime,
+                Some(org_id.as_str()),
+                RuntimeKind::Codex,
+            )
+            .await
+            .expect("reconnect updated provider");
+        assert_eq!(reconnected.status, RuntimeProviderStatus::Connected);
+        assert_eq!(
+            reconnected.account_hint.as_deref(),
+            Some("Logged in as dev@example.com")
+        );
+
+        let live_sup = svc
+            .managed_codex
+            .lock()
+            .unwrap()
+            .get(&org_id)
+            .cloned()
+            .expect("live ManagedCodexSupervisor must be registered");
+        let _ = live_sup
+            .ensure_provider()
+            .await
+            .expect("start live mock codex process");
+        let (proc_alive, proc_terminations) = codex_transport.latest_process();
+        assert!(proc_alive.load(Ordering::SeqCst));
+        assert_eq!(proc_terminations.load(Ordering::SeqCst), 0);
+        let delete_epoch_before = svc.delete_epoch(&org_id, RuntimeKind::Codex);
+
+        // Release the failed logout: delete MUST return Conflict WITHOUT clobbering status,
+        // clearing `account_hint`, bumping `delete_epoch`, or shutting down the live supervisor.
+        logout_release.notify_one();
+        let err = del_task
+            .await
+            .unwrap()
+            .expect_err("stale delete_credentials must return Conflict");
+        assert!(
+            matches!(err, OwnerError::Conflict(_)),
+            "expected OwnerError::Conflict on failed logout race, got: {err:?}"
+        );
+
+        let persisted = owner
+            .backend()
+            .get_runtime_provider_config(&org_id, RuntimeKind::Codex)
+            .await
+            .unwrap()
+            .expect("provider config row preserved");
+        assert_eq!(
+            persisted.last_status.as_deref(),
+            Some(RuntimeProviderStatus::Connected.as_str()),
+            "failed logout conflict must NOT overwrite connected status"
+        );
+        assert_eq!(
+            persisted.last_error, None,
+            "failed logout conflict must NOT inject logout error onto updated row"
+        );
+        let stored_cfg: StoredProviderConfigJson =
+            serde_json::from_value(persisted.config_json).expect("decode stored config");
+        assert_eq!(
+            stored_cfg.account_hint.as_deref(),
+            Some("Logged in as dev@example.com"),
+            "failed logout conflict must NOT clear account_hint"
+        );
+        assert_eq!(
+            svc.delete_epoch(&org_id, RuntimeKind::Codex),
+            delete_epoch_before,
+            "failed logout conflict must NOT bump delete_epoch"
+        );
+        assert!(
+            svc.managed_codex.lock().unwrap().contains_key(&org_id),
+            "failed logout conflict must NOT remove live ManagedCodexSupervisor"
+        );
+        assert!(
+            proc_alive.load(Ordering::SeqCst),
+            "failed logout conflict must leave live ManagedCodexSupervisor running"
+        );
+        assert_eq!(
+            proc_terminations.load(Ordering::SeqCst),
+            0,
+            "failed logout conflict must NOT terminate live ManagedCodexSupervisor"
         );
     }
 }

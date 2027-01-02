@@ -320,6 +320,136 @@ fn run_git(
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+const MAX_GIT_STDERR_CAPTURE_BYTES: usize = 4096;
+
+fn drain_bounded<R: Read>(mut reader: R, max_capture_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let mut captured = Vec::with_capacity(max_capture_bytes.min(4096));
+    let mut scratch = [0u8; 4096];
+    loop {
+        match reader.read(&mut scratch) {
+            Ok(0) => break,
+            Ok(n) => {
+                if captured.len() < max_capture_bytes {
+                    let take = n.min(max_capture_bytes - captured.len());
+                    captured.extend_from_slice(&scratch[..take]);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(captured)
+}
+
+/// Runs `cmd` while draining stdout (capped at `max_stdout_bytes`) and stderr (bounded capture,
+/// drained to EOF) concurrently so full OS pipe buffers can never deadlock `wait()`.
+fn run_command_bounded(
+    mut cmd: Command,
+    cmd_label: &str,
+    max_stdout_bytes: usize,
+) -> Result<(String, bool), WorktreeError> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| WorktreeError::GitCommandFailed(format!("failed to spawn git: {err}")))?;
+    let stdout = match child.stdout.take() {
+        Some(pipe) => pipe,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(WorktreeError::GitCommandFailed(
+                "failed to capture git stdout".into(),
+            ));
+        }
+    };
+    let stderr = match child.stderr.take() {
+        Some(pipe) => pipe,
+        None => {
+            drop(stdout);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(WorktreeError::GitCommandFailed(
+                "failed to capture git stderr".into(),
+            ));
+        }
+    };
+
+    let stderr_handle = match std::thread::Builder::new()
+        .name("dispatch-git-stderr".to_string())
+        .spawn(move || drain_bounded(stderr, MAX_GIT_STDERR_CAPTURE_BYTES))
+    {
+        Ok(handle) => handle,
+        Err(err) => {
+            drop(stdout);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(WorktreeError::GitCommandFailed(format!(
+                "failed to spawn git stderr reader thread: {err}"
+            )));
+        }
+    };
+
+    let cap = max_stdout_bytes.saturating_add(1);
+    let mut buf = Vec::with_capacity(cap.min(64 * 1024));
+    let mut limited = stdout.take(cap as u64);
+    if let Err(err) = limited.read_to_end(&mut buf) {
+        drop(limited);
+        let _ = child.kill();
+        let _ = child.wait();
+        // Stderr is discarded on stdout read error; detach the reader thread instead of blocking
+        // indefinitely if a descendant process still holds the stderr pipe open.
+        drop(stderr_handle);
+        return Err(WorktreeError::GitCommandFailed(format!(
+            "failed reading git stdout: {err}"
+        )));
+    }
+    drop(limited);
+
+    let exceeded = buf.len() > max_stdout_bytes;
+    if exceeded {
+        buf.truncate(max_stdout_bytes);
+        let _ = child.kill();
+        let _ = child.wait();
+        // Stderr is discarded on bounded truncation; detach the reader thread so descendant
+        // helpers holding stderr open can never hang truncated diff responses.
+        drop(stderr_handle);
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        return Ok((text, true));
+    }
+
+    let stderr_buf = match stderr_handle.join() {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(WorktreeError::GitCommandFailed(format!(
+                "failed reading git stderr: {err}"
+            )));
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(WorktreeError::GitCommandFailed(
+                "git stderr reader thread panicked".into(),
+            ));
+        }
+    };
+
+    let status = child
+        .wait()
+        .map_err(|err| WorktreeError::GitCommandFailed(format!("failed waiting on git: {err}")))?;
+    if !status.success() {
+        let err_str = String::from_utf8_lossy(&stderr_buf);
+        let snippet: String = err_str.trim().chars().take(256).collect();
+        return Err(WorktreeError::GitCommandFailed(format!(
+            "git {cmd_label} exited with {status}: {snippet}",
+        )));
+    }
+    Ok((String::from_utf8_lossy(&buf).into_owned(), false))
+}
+
 /// Runs `git` while streaming stdout up to `max_stdout_bytes`, terminating the child early if the
 /// output exceeds the cap so large diffs never buffer unboundedly in memory.
 fn run_git_bounded(
@@ -331,53 +461,8 @@ fn run_git_bounded(
     cmd.arg("-C")
         .arg(repo_dir)
         .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| WorktreeError::GitCommandFailed(format!("failed to spawn git: {err}")))?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| WorktreeError::GitCommandFailed("failed to capture git stdout".into()))?;
-    let mut stderr = child.stderr.take();
-
-    let cap = max_stdout_bytes.saturating_add(1);
-    let mut buf = Vec::with_capacity(cap.min(64 * 1024));
-    let mut limited = stdout.by_ref().take(cap as u64);
-    limited.read_to_end(&mut buf).map_err(|err| {
-        let _ = child.kill();
-        let _ = child.wait();
-        WorktreeError::GitCommandFailed(format!("failed reading git stdout: {err}"))
-    })?;
-
-    let exceeded = buf.len() > max_stdout_bytes;
-    if exceeded {
-        buf.truncate(max_stdout_bytes);
-        let _ = child.kill();
-        let _ = child.wait();
-        let text = String::from_utf8_lossy(&buf).into_owned();
-        return Ok((text, true));
-    }
-
-    let mut stderr_buf = Vec::new();
-    if let Some(ref mut err_pipe) = stderr {
-        let _ = err_pipe.take(4096).read_to_end(&mut stderr_buf);
-    }
-    let status = child
-        .wait()
-        .map_err(|err| WorktreeError::GitCommandFailed(format!("failed waiting on git: {err}")))?;
-    if !status.success() {
-        let err_str = String::from_utf8_lossy(&stderr_buf);
-        let snippet: String = err_str.trim().chars().take(256).collect();
-        return Err(WorktreeError::GitCommandFailed(format!(
-            "git {} exited with {status}: {snippet}",
-            args.first().copied().unwrap_or("")
-        )));
-    }
-    Ok((String::from_utf8_lossy(&buf).into_owned(), false))
+        .env("GIT_TERMINAL_PROMPT", "0");
+    run_command_bounded(cmd, args.first().copied().unwrap_or(""), max_stdout_bytes)
 }
 
 /// Truncates `input` cleanly on a UTF-8 character boundary to at most `max_bytes`.
@@ -548,6 +633,8 @@ impl ChatWorktreeManager for GitChatWorktreeManager {
                 &verified_wt,
                 &[
                     "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
                     "--no-color",
                     "--shortstat",
                     &parent_sha,
@@ -619,6 +706,8 @@ impl ChatWorktreeManager for GitChatWorktreeManager {
                 &verified_wt,
                 &[
                     "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
                     "--no-color",
                     "--stat",
                     &actual_parent_sha,
@@ -629,7 +718,15 @@ impl ChatWorktreeManager for GitChatWorktreeManager {
             )?;
             let (raw_diff, exceeded_read_cap) = run_git_bounded(
                 &verified_wt,
-                &["diff", "--no-color", &actual_parent_sha, &cp_ref, "--"],
+                &[
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    &actual_parent_sha,
+                    &cp_ref,
+                    "--",
+                ],
                 read_limit,
             )?;
             Ok(CheckpointDiff {
@@ -747,5 +844,182 @@ mod tests {
         );
         assert!(wt.join("notes.txt").exists());
         assert!(!wt.join("extra.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_bounded_drains_large_stdout_and_stderr_concurrently_without_deadlock() {
+        // 1) Child writes >128 KiB to stderr AND >128 KiB to stdout simultaneously within cap.
+        let (out, truncated) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(|| {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args([
+                    "-c",
+                    "(dd if=/dev/zero bs=1024 count=192 2>/dev/null | tr '\\0' 'E' >&2) & \
+                     dd if=/dev/zero bs=1024 count=192 2>/dev/null | tr '\\0' 'O'; \
+                     wait",
+                ]);
+                run_command_bounded(cmd, "diff", 256 * 1024)
+            }),
+        )
+        .await
+        .expect("bounded subprocess with >128 KiB stderr+stdout must not deadlock")
+        .expect("blocking task panicked")
+        .expect("command should succeed");
+
+        assert!(!truncated);
+        assert_eq!(out.len(), 192 * 1024);
+        assert!(out.bytes().all(|b| b == b'O'));
+
+        // 2) Same concurrent >128 KiB stderr+stdout flood when stdout exceeds cap: terminates
+        //    cleanly with truncated output and no pipe deadlock.
+        let (trunc_out, was_truncated) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(|| {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args([
+                    "-c",
+                    "(dd if=/dev/zero bs=1024 count=192 2>/dev/null | tr '\\0' 'E' >&2) & \
+                     dd if=/dev/zero bs=1024 count=192 2>/dev/null | tr '\\0' 'O'; \
+                     wait",
+                ]);
+                run_command_bounded(cmd, "diff", 4096)
+            }),
+        )
+        .await
+        .expect("truncated subprocess with >128 KiB stderr+stdout must not deadlock")
+        .expect("blocking task panicked")
+        .expect("truncated command should return bounded output");
+
+        assert!(was_truncated);
+        assert_eq!(trunc_out.len(), 4096);
+        assert!(trunc_out.bytes().all(|b| b == b'O'));
+
+        // 3) Failing subprocess writing >128 KiB to stderr after closing stdout must still drain
+        //    stderr to EOF without blocking `wait()` and surface a bounded error snippet.
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(|| {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args([
+                    "-c",
+                    "exec >&-; \
+                     printf 'boom-prefix: ' >&2; \
+                     dd if=/dev/zero bs=1024 count=192 2>/dev/null | tr '\\0' 'X' >&2; \
+                     exit 2",
+                ]);
+                run_command_bounded(cmd, "diff", 64 * 1024)
+            }),
+        )
+        .await
+        .expect("failing subprocess with >128 KiB stderr must not deadlock")
+        .expect("blocking task panicked")
+        .expect_err("non-zero exit must return error");
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("boom-prefix:"),
+            "error should retain bounded stderr prefix, got: {msg}"
+        );
+
+        // 4) Truncated stdout when a surviving descendant still holds stderr open MUST return
+        //    promptly without blocking indefinitely in `stderr_handle.join()`.
+        let pid_dir = tempfile::tempdir().expect("temp pid dir");
+        let pid_file = pid_dir.path().join("descendant.pid");
+        let pid_file_for_cmd = pid_file.clone();
+        let (helper_out, helper_truncated) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.env("PID_FILE", &pid_file_for_cmd).args([
+                    "-c",
+                    "(sleep 30 </dev/null >/dev/null & echo $! > \"$PID_FILE\") ; \
+                     dd if=/dev/zero bs=1024 count=64 2>/dev/null | tr '\\0' 'Z'",
+                ]);
+                run_command_bounded(cmd, "diff", 1024)
+            }),
+        )
+        .await
+        .expect("bounded truncation must not block on descendant holding stderr open")
+        .expect("blocking task panicked")
+        .expect("truncated command should succeed");
+        let raw_pid = std::fs::read_to_string(&pid_file).expect("descendant pid file written");
+        let desc_pid: u32 = raw_pid
+            .trim()
+            .parse()
+            .expect("descendant pid file must contain background sleep PID");
+        let kill_output = Command::new("/bin/sh")
+            .args(["-c", "kill -KILL \"$1\"", "_", &desc_pid.to_string()])
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .output()
+            .expect("invoke kill -KILL for descendant PID");
+        let kill_stderr = String::from_utf8_lossy(&kill_output.stderr);
+        let kill_already_dead = kill_output.status.code() == Some(1)
+            && kill_stderr.to_ascii_lowercase().contains("no such process");
+        assert!(
+            kill_output.status.success() || kill_already_dead,
+            "failed to kill descendant PID {desc_pid}: status={:?}, stderr={kill_stderr}",
+            kill_output.status
+        );
+        let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let probe = Command::new("/bin/sh")
+                .args(["-c", "kill -0 \"$1\"", "_", &desc_pid.to_string()])
+                .env("LC_ALL", "C")
+                .env("LANG", "C")
+                .output()
+                .expect("invoke kill -0 for descendant PID");
+            let probe_stderr = String::from_utf8_lossy(&probe.stderr);
+            if probe.status.code() == Some(1)
+                && probe_stderr
+                    .to_ascii_lowercase()
+                    .contains("no such process")
+            {
+                break;
+            }
+            assert!(
+                probe.status.success(),
+                "unexpected kill -0 failure for descendant PID {desc_pid}: status={:?}, stderr={probe_stderr}",
+                probe.status
+            );
+            assert!(
+                std::time::Instant::now() < exit_deadline,
+                "timed out waiting for descendant PID {desc_pid} to exit after SIGKILL"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(helper_truncated);
+        assert_eq!(helper_out.len(), 1024);
+        assert!(helper_out.bytes().all(|b| b == b'Z'));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn diff_checkpoint_ignores_repo_ext_diff_and_textconv_helpers() {
+        let source = init_temp_git_repo();
+        let root = tempfile::tempdir().expect("root dir");
+        let repo_id = RepoIdentifier::parse("acme/extdiff").unwrap();
+        let cfg = ChatWorktreeConfig::new(root.path().to_path_buf())
+            .with_repo_source(&repo_id, source.path().to_path_buf());
+        let mgr = GitChatWorktreeManager::new(cfg);
+
+        let sid = ChatSessionId::new("chat_extdiff_1").unwrap();
+        let wt = mgr.ensure_worktree(&sid, &repo_id, "main").await.unwrap();
+
+        // Configure failing external diff and textconv helpers in the repo config; `--no-ext-diff`
+        // and `--no-textconv` MUST bypass them cleanly.
+        run_git(&wt, &["config", "diff.external", "/bin/false"], &[]).unwrap();
+        run_git(&wt, &["config", "diff.custom.textconv", "/bin/false"], &[]).unwrap();
+        std::fs::write(wt.join(".gitattributes"), "*.txt diff=custom\n").unwrap();
+        std::fs::write(wt.join("sample.txt"), "safe diff content\n").unwrap();
+
+        let cp = mgr.create_checkpoint(&wt, &sid, 1, None).await.unwrap();
+        let diff = mgr
+            .diff_checkpoint(&wt, &cp.checkpoint_ref, None)
+            .await
+            .expect("diff_checkpoint must bypass diff.external and textconv");
+        assert!(diff.unified_diff.contains("safe diff content"));
     }
 }
