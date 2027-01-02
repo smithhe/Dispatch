@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::storage::Redactor;
 
 use super::super::redact_secrets;
-use super::{ChatProviderTurnRequest, ChatTurnEvent};
+use super::types::{ChatProviderTurnRequest, ChatTurnEvent};
 
 pub(super) fn build_harness_prompt(req: &ChatProviderTurnRequest) -> String {
     let mut prompt = String::new();
