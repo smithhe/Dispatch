@@ -1,0 +1,12 @@
+mod acp;
+mod acp_pool;
+mod acp_steer;
+mod approval_bridge;
+mod codex;
+mod codex_compact;
+mod cursor;
+mod helpers;
+mod normalization;
+mod permissions;
+mod permissions_mcp;
+mod permissions_read_only;
