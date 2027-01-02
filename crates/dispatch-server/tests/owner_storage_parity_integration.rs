@@ -2310,10 +2310,8 @@ async fn comms_leases_and_event_replay(db: Store) -> Result<()> {
         .append_comms_message_and_enqueue_turns(&msg, &turns)
         .await?;
     let turn_id = &turns[0].id;
-    assert!(
-        !db.renew_comms_turn_lease(org, id, turn_id, timestamp())
-            .await?
-    );
+    let grace = TimeDelta::seconds(10);
+    assert!(!db.renew_comms_turn_lease(org, id, turn_id, grace).await?);
     let ClaimNextCommsTurnResult::Claimed { turn, .. } =
         db.claim_next_queued_comms_turn(org, id).await?
     else {
@@ -2322,29 +2320,27 @@ async fn comms_leases_and_event_replay(db: Store) -> Result<()> {
     assert_eq!(&turn.id, turn_id);
     assert!(turn.leased_until.is_none());
     let start = turn.started_at.unwrap();
-    let grace = TimeDelta::seconds(10);
     let expire = |at| {
         db.fail_stale_running_comms_turn_if_expired(org, id, turn_id, at, grace, "Lease expired")
     };
     let before_grace = start + grace - TimeDelta::microseconds(1);
     assert!(!expire(before_grace).await?);
     assert!(
-        db.renew_comms_turn_lease(org, id, turn_id, before_grace)
+        db.renew_comms_turn_lease(org, id, turn_id, grace / 2)
             .await?
     );
     assert!(
         !expire(before_grace).await?,
         "a short lease cannot shorten the initial grace period"
     );
-    let first = start + TimeDelta::seconds(20);
-    let extended = first + TimeDelta::seconds(10);
-    for until in [first, extended, first] {
-        assert!(db.renew_comms_turn_lease(org, id, turn_id, until).await?);
+    let first = TimeDelta::seconds(20);
+    let longer = TimeDelta::seconds(30);
+    for lease in [first, longer, first] {
+        assert!(db.renew_comms_turn_lease(org, id, turn_id, lease).await?);
     }
-    assert_eq!(
-        db.list_comms_turns(org, id).await?[0].leased_until,
-        Some(extended)
-    );
+    // Renewals are relative to the backend clock, not the claim time.
+    let extended = db.list_comms_turns(org, id).await?[0].leased_until.unwrap();
+    assert!(extended >= start + longer);
 
     let mut events = posted.persisted_events;
     for (seq, kind) in [(2, "turn_started"), (3, "delta_text"), (4, "tool_call")] {
@@ -2381,15 +2377,28 @@ async fn comms_leases_and_event_replay(db: Store) -> Result<()> {
     assert!(db.list_comms_events(&other_org(), id, 0).await?.is_empty());
 
     assert!(!expire(extended - TimeDelta::microseconds(1)).await?);
+    if let Fixtures::Postgres(repos) = &db.fixtures {
+        // PostgreSQL checks its own clock. Move both deadlines into the past.
+        sqlx::query(
+            "UPDATE agent_comms_turns SET started_at = $1, leased_until = $2
+             WHERE org_id = $3 AND id = $4",
+        )
+        .bind(start - grace)
+        .bind(start)
+        .bind(org.as_str())
+        .bind(turn_id.as_str())
+        .execute(repos.pool())
+        .await?;
+    }
     assert!(expire(extended).await?);
     assert!(!expire(extended).await?);
-    assert!(
-        !db.renew_comms_turn_lease(org, id, turn_id, extended + grace)
-            .await?
-    );
+    assert!(!db.renew_comms_turn_lease(org, id, turn_id, grace).await?);
     let failed = &db.list_comms_turns(org, id).await?[0];
     assert_eq!(failed.status, CommsTurnStatus::Failed);
-    assert_eq!(failed.completed_at, Some(extended));
+    match &db.fixtures {
+        Fixtures::Memory(_) => assert_eq!(failed.completed_at, Some(extended)),
+        Fixtures::Postgres(_) => assert!(failed.completed_at.unwrap() >= start),
+    }
     assert_eq!(failed.error_message.as_deref(), Some("Lease expired"));
     assert_eq!(
         db.list_comms_events_filtered(org, id, 1, true, 10).await?,
