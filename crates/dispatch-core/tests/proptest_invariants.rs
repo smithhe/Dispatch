@@ -566,8 +566,9 @@ proptest! {
                             model.execs.get_mut(&exec_id).unwrap().outcome = new_outcome;
                             let rank = stop_rank(rec.stop_requested());
                             let entry = model.max_stop_rank.entry(exec_id).or_insert(0);
-                            prop_assert!(rank >= *entry);
-                            *entry = (*entry).max(rank);
+                            let expected_rank = (*entry).max(stop_rank(Some(scope)));
+                            prop_assert_eq!(rank, expected_rank);
+                            *entry = expected_rank;
                         }
                         Err(err) => {
                             prop_assert!(!expect_ok, "expected Ok request_cancel, got {err:?}");
@@ -703,8 +704,9 @@ proptest! {
                         prop_assert_eq!(rec.stop_requested(), Some(StopScope::Project));
                         let rank = stop_rank(rec.stop_requested());
                         let entry = model.max_stop_rank.entry(id.clone()).or_insert(0);
-                        prop_assert!(rank >= *entry);
-                        *entry = (*entry).max(rank);
+                        let expected_rank = (*entry).max(stop_rank(Some(StopScope::Project)));
+                        prop_assert_eq!(rank, expected_rank);
+                        *entry = expected_rank;
                     }
                 }
                 ExecOp::ResumeProject { project_idx } => {
@@ -768,8 +770,9 @@ proptest! {
                         prop_assert!(rec.stop_requested().is_some());
                         let rank = stop_rank(rec.stop_requested());
                         let entry = model.max_stop_rank.entry(id.clone()).or_insert(0);
-                        prop_assert!(rank >= *entry);
-                        *entry = (*entry).max(rank);
+                        let expected_rank = (*entry).max(stop_rank(Some(StopScope::Ticket)));
+                        prop_assert_eq!(rank, expected_rank);
+                        *entry = expected_rank;
                     }
                 }
                 ExecOp::ResumeTicket { ticket_idx } => {
@@ -1132,15 +1135,21 @@ enum ReviewOp {
         out_of_order_seq: bool,
         verdict: ReviewVerdict,
     },
+    DismissReview {
+        review_idx: SampleIndex,
+        missing_id: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
 struct OracleReview {
+    review_id: ReviewId,
     reviewer_norm: String,
     commit_sha: GitCommitSha,
     head_generation: i64,
     submitted_seq: i64,
     verdict: ReviewVerdict,
+    dismissed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1157,9 +1166,30 @@ fn oracle_review_standings(
     head_history: &[GitCommitSha],
     reviews: &[OracleReview],
 ) -> BTreeMap<String, OracleStanding> {
+    let mut max_dismissed_seq: BTreeMap<&str, i64> = BTreeMap::new();
+    for r in reviews {
+        if r.dismissed {
+            max_dismissed_seq
+                .entry(r.reviewer_norm.as_str())
+                .and_modify(|max_seq| {
+                    if r.submitted_seq > *max_seq {
+                        *max_seq = r.submitted_seq;
+                    }
+                })
+                .or_insert(r.submitted_seq);
+        }
+    }
+
     let mut by_reviewer: BTreeMap<&str, Vec<&OracleReview>> = BTreeMap::new();
     for r in reviews {
-        if r.reviewer_norm == author_norm || r.verdict == ReviewVerdict::Comment {
+        if r.dismissed || r.reviewer_norm == author_norm || r.verdict == ReviewVerdict::Comment {
+            continue;
+        }
+        if r.verdict == ReviewVerdict::Approve
+            && max_dismissed_seq
+                .get(r.reviewer_norm.as_str())
+                .is_some_and(|&dismissed_seq| r.submitted_seq <= dismissed_seq)
+        {
             continue;
         }
         by_reviewer
@@ -1246,6 +1276,12 @@ fn arb_review_op() -> impl Strategy<Value = ReviewOp> {
                     verdict,
                 }
             }
+        ),
+        2 => (any::<SampleIndex>(), prop::bool::weighted(0.15)).prop_map(
+            |(review_idx, missing_id)| ReviewOp::DismissReview {
+                review_idx,
+                missing_id,
+            },
         ),
     ]
 }
@@ -1348,7 +1384,7 @@ proptest! {
                     let reviewer_raw = reviewer_variants[reviewer_idx][case_variant];
                     let reviewer_norm = reviewer_variants[reviewer_idx][0].to_string();
                     let record = ReviewRecord::new(
-                        review_id,
+                        review_id.clone(),
                         pr.clone(),
                         reviewer_raw,
                         commit_sha.clone(),
@@ -1366,11 +1402,13 @@ proptest! {
                             );
                             used_seqs[reviewer_idx].insert(seq);
                             oracle_reviews.push(OracleReview {
+                                review_id,
                                 reviewer_norm,
                                 commit_sha,
                                 head_generation: target_gen,
                                 submitted_seq: seq,
                                 verdict,
+                                dismissed: false,
                             });
                         }
                         Err(err) => {
@@ -1392,6 +1430,30 @@ proptest! {
                                 prop_assert!(false, "unexpected SubmitReview error: {err:?}");
                             }
                         }
+                    }
+                }
+                ReviewOp::DismissReview {
+                    review_idx,
+                    missing_id,
+                } => {
+                    if missing_id || oracle_reviews.is_empty() {
+                        let missing = ReviewId::new("rev_missing").unwrap();
+                        prop_assert_eq!(
+                            gate.dismiss_review(&missing),
+                            Err(ReviewGateError::ReviewNotFound(missing))
+                        );
+                        prop_assert_eq!(&gate, &before);
+                    } else {
+                        let idx = review_idx.index(oracle_reviews.len());
+                        let target_id = oracle_reviews[idx].review_id.clone();
+                        let was_dismissed = oracle_reviews[idx].dismissed;
+                        let transitioned = gate.dismiss_review(&target_id).unwrap();
+                        prop_assert_eq!(transitioned, !was_dismissed);
+                        if was_dismissed {
+                            prop_assert_eq!(&gate, &before);
+                        }
+                        oracle_reviews[idx].dismissed = true;
+                        prop_assert!(gate.reviews()[idx].is_dismissed());
                     }
                 }
             }

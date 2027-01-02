@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use dispatch_kernels::domain::org_delegation as kernels;
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
 use thiserror::Error;
 
@@ -282,6 +283,24 @@ pub enum AgentStatus {
     Active,
     Paused,
     Disabled,
+}
+
+impl AgentStatus {
+    pub(crate) const fn to_kernel(self) -> kernels::AgentStatus {
+        match self {
+            Self::Active => kernels::AgentStatus::Active,
+            Self::Paused => kernels::AgentStatus::Paused,
+            Self::Disabled => kernels::AgentStatus::Disabled,
+        }
+    }
+
+    pub(crate) const fn from_kernel(value: kernels::AgentStatus) -> Self {
+        match value {
+            kernels::AgentStatus::Active => Self::Active,
+            kernels::AgentStatus::Paused => Self::Paused,
+            kernels::AgentStatus::Disabled => Self::Disabled,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -964,7 +983,7 @@ impl OrgRoster {
         required_credentials: &BTreeSet<CredentialId>,
         required_actions: &BTreeSet<ActionType>,
     ) -> Result<(), RosterError> {
-        let req_agent = self
+        let _ = self
             .agents
             .get(requester)
             .ok_or_else(|| RosterError::AgentNotFound(requester.clone()))?;
@@ -973,81 +992,101 @@ impl OrgRoster {
             .get(assignee)
             .ok_or_else(|| RosterError::AgentNotFound(assignee.clone()))?;
 
-        if requester == assignee {
-            return Err(RosterError::SelfDelegation(requester.clone()));
-        }
-        if req_agent.org_id != target_agent.org_id {
-            return Err(RosterError::CrossOrgDelegation {
-                requester: requester.clone(),
-                assignee: assignee.clone(),
-            });
-        }
-        if req_agent.status != AgentStatus::Active {
-            return Err(RosterError::AgentNotActive {
-                agent_id: req_agent.id.clone(),
-                status: req_agent.status,
-            });
-        }
-        if target_agent.status != AgentStatus::Active {
-            return Err(RosterError::AgentNotActive {
-                agent_id: target_agent.id.clone(),
-                status: target_agent.status,
-            });
-        }
-        if required_actions.is_empty() {
-            return Err(RosterError::EmptyDelegationActions);
-        }
+        let agent_ids: Vec<&AgentId> = self.agents.keys().collect();
+        let req_idx = agent_ids
+            .binary_search(&requester)
+            .map_err(|_| RosterError::AgentNotFound(requester.clone()))?;
+        let asg_idx = agent_ids
+            .binary_search(&assignee)
+            .map_err(|_| RosterError::AgentNotFound(assignee.clone()))?;
 
-        if self.is_manager_of(assignee, requester)? {
-            return Err(RosterError::UpwardDelegation {
-                requester: requester.clone(),
-                assignee: assignee.clone(),
-            });
-        }
-        let is_manager = self.is_manager_of(requester, assignee)?;
-        let is_same_team_peer = req_agent.team_id == target_agent.team_id
-            && req_agent.reports_to.is_some()
-            && req_agent.reports_to == target_agent.reports_to;
-        if !is_manager && !is_same_team_peer {
-            return Err(RosterError::UnauthorizedDelegation {
-                requester: requester.clone(),
-                assignee: assignee.clone(),
-            });
-        }
+        let kernel_agents: Vec<kernels::DelegationAgent<&OrgId, &TeamId>> = self
+            .agents
+            .values()
+            .map(|agent| {
+                let mut perms_mask = 0u16;
+                for &action in &agent.execution_permissions {
+                    perms_mask |= action.to_kernel().bit();
+                }
+                let reports_to = agent
+                    .reports_to
+                    .as_ref()
+                    .and_then(|mgr_id| agent_ids.binary_search(&mgr_id).ok());
+                kernels::DelegationAgent {
+                    org_id: &agent.org_id,
+                    team_id: &agent.team_id,
+                    reports_to,
+                    status: agent.status.to_kernel(),
+                    perms_mask,
+                }
+            })
+            .collect();
 
-        let can_supervise = is_manager
-            && req_agent
-                .execution_permissions
-                .contains(&ActionType::ManageTickets);
+        let req_creds: Vec<&CredentialId> = required_credentials.iter().collect();
+        let asg_creds: Vec<&CredentialId> = target_agent.credential_grants.iter().collect();
+        let mut req_actions_mask = 0u16;
         for &action in required_actions {
-            let requester_allowed = req_agent.execution_permissions.contains(&action)
-                || (can_supervise && !action.is_privileged());
-            if !requester_allowed {
-                return Err(RosterError::DelegationPrivilegeEscalation {
+            req_actions_mask |= action.to_kernel().bit();
+        }
+
+        kernels::authorize_delegation_kernel(
+            &kernel_agents,
+            req_idx,
+            asg_idx,
+            &req_creds,
+            &asg_creds,
+            req_actions_mask,
+        )
+        .map_err(|err| match err {
+            kernels::DelegationError::AgentNotFound => {
+                RosterError::AgentNotFound(requester.clone())
+            }
+            kernels::DelegationError::SelfDelegation => {
+                RosterError::SelfDelegation(requester.clone())
+            }
+            kernels::DelegationError::CrossOrgDelegation => RosterError::CrossOrgDelegation {
+                requester: requester.clone(),
+                assignee: assignee.clone(),
+            },
+            kernels::DelegationError::RequesterNotActive(status) => RosterError::AgentNotActive {
+                agent_id: requester.clone(),
+                status: AgentStatus::from_kernel(status),
+            },
+            kernels::DelegationError::AssigneeNotActive(status) => RosterError::AgentNotActive {
+                agent_id: assignee.clone(),
+                status: AgentStatus::from_kernel(status),
+            },
+            kernels::DelegationError::EmptyDelegationActions => RosterError::EmptyDelegationActions,
+            kernels::DelegationError::UpwardDelegation => RosterError::UpwardDelegation {
+                requester: requester.clone(),
+                assignee: assignee.clone(),
+            },
+            kernels::DelegationError::UnauthorizedDelegation => {
+                RosterError::UnauthorizedDelegation {
                     requester: requester.clone(),
                     assignee: assignee.clone(),
-                    action,
-                });
+                }
             }
-        }
-
-        for credential in required_credentials {
-            if !target_agent.credential_grants.contains(credential) {
-                return Err(RosterError::CredentialNotGranted {
-                    agent_id: target_agent.id.clone(),
-                    credential_id: credential.clone(),
-                });
+            kernels::DelegationError::DelegationPrivilegeEscalation(action) => {
+                RosterError::DelegationPrivilegeEscalation {
+                    requester: requester.clone(),
+                    assignee: assignee.clone(),
+                    action: ActionType::from_kernel(action),
+                }
             }
-        }
-        for &action in required_actions {
-            if !target_agent.execution_permissions.contains(&action) {
-                return Err(RosterError::PermissionNotGranted {
-                    agent_id: target_agent.id.clone(),
-                    action,
-                });
+            kernels::DelegationError::CredentialNotGranted { missing_index } => {
+                RosterError::CredentialNotGranted {
+                    agent_id: assignee.clone(),
+                    credential_id: req_creds[missing_index].clone(),
+                }
             }
-        }
-        Ok(())
+            kernels::DelegationError::PermissionNotGranted(action) => {
+                RosterError::PermissionNotGranted {
+                    agent_id: assignee.clone(),
+                    action: ActionType::from_kernel(action),
+                }
+            }
+        })
     }
 
     // -----------------------------------------------------------------------

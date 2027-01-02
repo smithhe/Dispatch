@@ -1,3 +1,6 @@
+use dispatch_kernels::domain::{
+    execution_locks as exec_kernels, policy_scope as policy_kernels, review_gate as review_kernels,
+};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -32,18 +35,22 @@ impl RuntimeKind {
         ChatAutonomyMode::FullAccess,
     ];
 
-    pub const fn as_str(self) -> &'static str {
+    pub(crate) const fn to_kernel(self) -> exec_kernels::RuntimeKind {
         match self {
-            Self::Codex => "codex",
-            Self::CursorCloud => "cursor_cloud",
-            Self::Antigravity => "antigravity",
+            Self::Codex => exec_kernels::RuntimeKind::Codex,
+            Self::CursorCloud => exec_kernels::RuntimeKind::CursorCloud,
+            Self::Antigravity => exec_kernels::RuntimeKind::Antigravity,
         }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        self.to_kernel().as_str()
     }
 
     /// Returns `true` when the runtime harness natively supports workspace-scoped `AutoApprove`
     /// execution without prompts (currently Codex only).
     pub const fn supports_auto_approve(self) -> bool {
-        matches!(self, Self::Codex)
+        self.to_kernel().supports_auto_approve()
     }
 
     /// Returns the ordered chat autonomy modes supported by this runtime harness.
@@ -66,6 +73,16 @@ pub enum ReviewVerdict {
     RequestChanges,
 }
 
+impl ReviewVerdict {
+    pub(crate) const fn to_kernel(self) -> review_kernels::ReviewVerdict {
+        match self {
+            Self::Approve => review_kernels::ReviewVerdict::Approve,
+            Self::Comment => review_kernels::ReviewVerdict::Comment,
+            Self::RequestChanges => review_kernels::ReviewVerdict::RequestChanges,
+        }
+    }
+}
+
 /// Scope of an operator stop request.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ToSchema,
@@ -74,6 +91,22 @@ pub enum ReviewVerdict {
 pub enum StopScope {
     Project,
     Ticket,
+}
+
+impl StopScope {
+    pub(crate) const fn to_kernel(self) -> exec_kernels::StopScope {
+        match self {
+            Self::Project => exec_kernels::StopScope::Project,
+            Self::Ticket => exec_kernels::StopScope::Ticket,
+        }
+    }
+
+    pub(crate) const fn from_kernel(value: exec_kernels::StopScope) -> Self {
+        match value {
+            exec_kernels::StopScope::Project => Self::Project,
+            exec_kernels::StopScope::Ticket => Self::Ticket,
+        }
+    }
 }
 
 /// Canonical action types governed by product policy scopes and agent permissions.
@@ -110,55 +143,65 @@ impl ActionType {
         Self::ManageTickets,
     ];
 
+    pub(crate) const fn to_kernel(self) -> policy_kernels::ActionType {
+        match self {
+            Self::ReadRepo => policy_kernels::ActionType::ReadRepo,
+            Self::CreateBranch => policy_kernels::ActionType::CreateBranch,
+            Self::PushCode => policy_kernels::ActionType::PushCode,
+            Self::OpenPullRequest => policy_kernels::ActionType::OpenPullRequest,
+            Self::CommentPullRequest => policy_kernels::ActionType::CommentPullRequest,
+            Self::MergePullRequest => policy_kernels::ActionType::MergePullRequest,
+            Self::RunTests => policy_kernels::ActionType::RunTests,
+            Self::DeployStaging => policy_kernels::ActionType::DeployStaging,
+            Self::DeployProduction => policy_kernels::ActionType::DeployProduction,
+            Self::ModifyInfrastructure => policy_kernels::ActionType::ModifyInfrastructure,
+            Self::ManageTickets => policy_kernels::ActionType::ManageTickets,
+        }
+    }
+
+    pub(crate) const fn from_kernel(value: policy_kernels::ActionType) -> Self {
+        match value {
+            policy_kernels::ActionType::ReadRepo => Self::ReadRepo,
+            policy_kernels::ActionType::CreateBranch => Self::CreateBranch,
+            policy_kernels::ActionType::PushCode => Self::PushCode,
+            policy_kernels::ActionType::OpenPullRequest => Self::OpenPullRequest,
+            policy_kernels::ActionType::CommentPullRequest => Self::CommentPullRequest,
+            policy_kernels::ActionType::MergePullRequest => Self::MergePullRequest,
+            policy_kernels::ActionType::RunTests => Self::RunTests,
+            policy_kernels::ActionType::DeployStaging => Self::DeployStaging,
+            policy_kernels::ActionType::DeployProduction => Self::DeployProduction,
+            policy_kernels::ActionType::ModifyInfrastructure => Self::ModifyInfrastructure,
+            policy_kernels::ActionType::ManageTickets => Self::ManageTickets,
+        }
+    }
+
     /// Returns true when this action mutates infrastructure and requires exact-plan SHA approval.
     pub const fn requires_exact_plan_approval(self) -> bool {
-        matches!(self, Self::ModifyInfrastructure)
+        self.to_kernel().requires_exact_plan_approval()
     }
 
     /// Returns true when this action targets a repository and therefore requires an explicit
     /// [`crate::RepoIdentifier`] during policy authorization.
     pub const fn requires_repository(self) -> bool {
-        matches!(
-            self,
-            Self::ReadRepo
-                | Self::CreateBranch
-                | Self::PushCode
-                | Self::OpenPullRequest
-                | Self::CommentPullRequest
-                | Self::MergePullRequest
-                | Self::RunTests
-        )
+        self.to_kernel().requires_repository()
     }
 
     /// Returns true when this action targets a deployment or infrastructure environment and
     /// therefore requires an explicit [`crate::TargetEnvironment`] during policy authorization.
     pub const fn requires_environment(self) -> bool {
-        matches!(
-            self,
-            Self::DeployStaging | Self::DeployProduction | Self::ModifyInfrastructure
-        )
+        self.to_kernel().requires_environment()
     }
 
     /// Returns true when this action mutates code, infrastructure, or deployment state.
     pub const fn is_mutating(self) -> bool {
-        !matches!(self, Self::ReadRepo | Self::RunTests)
+        self.to_kernel().is_mutating()
     }
 
     /// Returns true when this action is high-impact (`MergePullRequest`, `DeployProduction`, or
     /// `ModifyInfrastructure`) and therefore cannot be delegated purely via supervisory
     /// [`ActionType::ManageTickets`] permission without the delegator also holding the action.
     pub const fn is_privileged(self) -> bool {
-        match self {
-            Self::MergePullRequest | Self::DeployProduction | Self::ModifyInfrastructure => true,
-            Self::ReadRepo
-            | Self::CreateBranch
-            | Self::PushCode
-            | Self::OpenPullRequest
-            | Self::CommentPullRequest
-            | Self::RunTests
-            | Self::DeployStaging
-            | Self::ManageTickets => false,
-        }
+        self.to_kernel().is_privileged()
     }
 }
 
@@ -173,13 +216,19 @@ pub enum TerminalOutcome {
     Cancelled,
 }
 
+impl TerminalOutcome {
+    pub(crate) const fn to_kernel(self) -> exec_kernels::TerminalOutcome {
+        match self {
+            Self::Completed => exec_kernels::TerminalOutcome::Completed,
+            Self::Failed => exec_kernels::TerminalOutcome::Failed,
+            Self::Cancelled => exec_kernels::TerminalOutcome::Cancelled,
+        }
+    }
+}
+
 impl From<TerminalOutcome> for ExecutionOutcome {
     fn from(value: TerminalOutcome) -> Self {
-        match value {
-            TerminalOutcome::Completed => Self::Completed,
-            TerminalOutcome::Failed => Self::Failed,
-            TerminalOutcome::Cancelled => Self::Cancelled,
-        }
+        Self::from_kernel(exec_kernels::ExecutionOutcome::from(value.to_kernel()))
     }
 }
 
@@ -208,20 +257,42 @@ impl ExecutionOutcome {
         Self::UnknownHold,
     ];
 
+    pub(crate) const fn to_kernel(self) -> exec_kernels::ExecutionOutcome {
+        match self {
+            Self::Running => exec_kernels::ExecutionOutcome::Running,
+            Self::Cancelling => exec_kernels::ExecutionOutcome::Cancelling,
+            Self::Completed => exec_kernels::ExecutionOutcome::Completed,
+            Self::Failed => exec_kernels::ExecutionOutcome::Failed,
+            Self::Cancelled => exec_kernels::ExecutionOutcome::Cancelled,
+            Self::UnknownHold => exec_kernels::ExecutionOutcome::UnknownHold,
+        }
+    }
+
+    pub(crate) const fn from_kernel(value: exec_kernels::ExecutionOutcome) -> Self {
+        match value {
+            exec_kernels::ExecutionOutcome::Running => Self::Running,
+            exec_kernels::ExecutionOutcome::Cancelling => Self::Cancelling,
+            exec_kernels::ExecutionOutcome::Completed => Self::Completed,
+            exec_kernels::ExecutionOutcome::Failed => Self::Failed,
+            exec_kernels::ExecutionOutcome::Cancelled => Self::Cancelled,
+            exec_kernels::ExecutionOutcome::UnknownHold => Self::UnknownHold,
+        }
+    }
+
     /// Returns true when Dispatch may safely release the agent's active execution slot
     /// and ticket ownership lock.
     pub const fn allows_slot_release(self) -> bool {
-        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+        self.to_kernel().allows_slot_release()
     }
 
     /// Returns true when the execution still holds its agent and ticket ownership locks.
     pub const fn holds_ownership_lock(self) -> bool {
-        !self.allows_slot_release()
+        self.to_kernel().holds_ownership_lock()
     }
 
     /// Returns true when the execution has reached a confirmed terminal state.
     pub const fn is_terminal(self) -> bool {
-        self.allows_slot_release()
+        self.to_kernel().is_terminal()
     }
 
     /// Returns true when Dispatch may automatically replay this execution.
@@ -232,12 +303,12 @@ impl ExecutionOutcome {
     /// while remote state is unconfirmed; retrying after a confirmed `Failed` run requires
     /// scheduling a distinct execution attempt.
     pub const fn allows_auto_replay(self) -> bool {
-        false
+        self.to_kernel().allows_auto_replay()
     }
 
     /// Returns true when explicit reconciliation is required before releasing locks.
     pub const fn requires_reconciliation(self) -> bool {
-        matches!(self, Self::UnknownHold)
+        self.to_kernel().requires_reconciliation()
     }
 }
 

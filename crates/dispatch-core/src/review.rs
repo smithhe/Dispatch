@@ -1,5 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use dispatch_kernels::domain::review_gate as kernels;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -165,13 +166,23 @@ impl ReviewPolicy {
         required_approvals: i32,
         block_on_request_changes: bool,
     ) -> Result<Self, ReviewGateError> {
-        if required_approvals < 1 {
-            return Err(ReviewGateError::InvalidRequiredApprovals);
-        }
+        let validated =
+            kernels::validate_review_policy(required_approvals, block_on_request_changes).map_err(
+                |err| match err {
+                    kernels::ReviewPolicyError::InvalidRequiredApprovals => {
+                        ReviewGateError::InvalidRequiredApprovals
+                    }
+                },
+            )?;
         Ok(Self {
-            required_approvals,
-            block_on_request_changes,
+            required_approvals: validated.required_approvals(),
+            block_on_request_changes: validated.block_on_request_changes(),
         })
+    }
+
+    pub(crate) fn to_kernel(self) -> kernels::ReviewPolicyKernel {
+        kernels::validate_review_policy(self.required_approvals, self.block_on_request_changes)
+            .expect("ReviewPolicy maintains required_approvals >= 1")
     }
 
     pub const fn required_approvals(self) -> i32 {
@@ -428,7 +439,7 @@ impl TryFrom<RawReviewGate> for ReviewGate {
             if recorded.head_generation < 0 || recorded.head_generation > gate.head_generation {
                 return Err(ReviewGateError::InvalidHeadGeneration);
             }
-            gate.validate_review(&recorded.review)?;
+            gate.validate_review_at_generation(&recorded.review, recorded.head_generation)?;
             gate.reviews.push(recorded);
         }
         Ok(gate)
@@ -483,14 +494,34 @@ impl ReviewGate {
         &self.reviews
     }
 
+    fn kernel_entry(recorded: &RecordedReview) -> kernels::ReviewEntry<&str, &GitCommitSha> {
+        kernels::ReviewEntry {
+            reviewer: recorded.review.reviewer.as_str(),
+            commit_sha: &recorded.review.commit_sha,
+            head_generation: recorded.head_generation,
+            submitted_seq: recorded.review.submitted_seq,
+            verdict: recorded.review.verdict.to_kernel(),
+            dismissed: recorded.dismissed,
+        }
+    }
+
+    fn kernel_entries(&self) -> Vec<kernels::ReviewEntry<&str, &GitCommitSha>> {
+        self.reviews.iter().map(Self::kernel_entry).collect()
+    }
+
+    fn kernel_head_history(&self) -> Vec<&GitCommitSha> {
+        self.head_history.iter().collect()
+    }
+
     /// Returns whether `recorded` belongs to `self.pr` and targeted the active PR head SHA at its
     /// submission generation.
     pub fn targeted_active_head(&self, recorded: &RecordedReview) -> bool {
-        recorded.review.pr == self.pr
-            && usize::try_from(recorded.head_generation)
-                .ok()
-                .and_then(|idx| self.head_history.get(idx))
-                == Some(&recorded.review.commit_sha)
+        if recorded.review.pr != self.pr {
+            return false;
+        }
+        let history = self.kernel_head_history();
+        let entry = Self::kernel_entry(recorded);
+        kernels::targeted_active_head_kernel(&history, &entry)
     }
 
     /// Updates the pull request's head commit SHA, increments `head_generation`, and appends the
@@ -499,50 +530,85 @@ impl ReviewGate {
     /// `Ok(false)` on a no-op repeat of `self.head_sha`, or `Err(HeadGenerationOverflow)` without
     /// mutating state if `head_generation` would overflow `i64::MAX`.
     pub fn advance_head(&mut self, new_head_sha: GitCommitSha) -> Result<bool, ReviewGateError> {
-        if self.head_sha == new_head_sha {
-            return Ok(false);
+        match kernels::advance_head_kernel(&self.head_sha, self.head_generation, &new_head_sha) {
+            Ok(kernels::AdvanceHeadOutcome::Unchanged { .. }) => Ok(false),
+            Ok(kernels::AdvanceHeadOutcome::Advanced { next_generation }) => {
+                self.head_sha = new_head_sha.clone();
+                self.head_generation = next_generation;
+                self.head_history.push(new_head_sha);
+                Ok(true)
+            }
+            Err(kernels::AdvanceHeadError::HeadGenerationOverflow) => {
+                Err(ReviewGateError::HeadGenerationOverflow)
+            }
         }
-        let next_generation = self
-            .head_generation
-            .checked_add(1)
-            .ok_or(ReviewGateError::HeadGenerationOverflow)?;
-        self.head_sha = new_head_sha.clone();
-        self.head_generation = next_generation;
-        self.head_history.push(new_head_sha);
-        Ok(true)
     }
 
-    fn validate_review(&self, review: &ReviewRecord) -> Result<(), ReviewGateError> {
-        if review.pr != self.pr {
-            return Err(ReviewGateError::PullRequestMismatch {
-                review_id: review.id.clone(),
-                expected: self.pr.clone(),
-                actual: review.pr.clone(),
-            });
-        }
-        if review.reviewer == self.author && review.verdict != ReviewVerdict::Comment {
-            return Err(ReviewGateError::AuthorCannotReviewOwnPr {
-                author: self.author.clone(),
-                verdict: review.verdict,
-            });
-        }
-        if self
+    fn validate_review_at_generation(
+        &self,
+        review: &ReviewRecord,
+        submitted_head_generation: i64,
+    ) -> Result<(), ReviewGateError> {
+        let existing = self.kernel_entries();
+        let candidate = kernels::ReviewEntry {
+            reviewer: review.reviewer.as_str(),
+            commit_sha: &review.commit_sha,
+            head_generation: submitted_head_generation,
+            submitted_seq: review.submitted_seq,
+            verdict: review.verdict.to_kernel(),
+            dismissed: false,
+        };
+        let pr_matches = review.pr == self.pr;
+        let duplicate_review_id = self
             .reviews
             .iter()
-            .any(|existing| existing.review.id == review.id)
-        {
-            return Err(ReviewGateError::DuplicateReviewId(review.id.clone()));
-        }
-        if self.reviews.iter().any(|existing| {
-            existing.review.reviewer == review.reviewer
-                && existing.review.submitted_seq == review.submitted_seq
-        }) {
-            return Err(ReviewGateError::DuplicateSubmissionSequence {
-                reviewer: review.reviewer.clone(),
-                submitted_seq: review.submitted_seq,
-            });
-        }
-        Ok(())
+            .any(|existing_rev| existing_rev.review.id == review.id);
+
+        kernels::check_record_review_kernel(
+            &self.author.as_str(),
+            self.head_generation,
+            &existing,
+            &candidate,
+            pr_matches,
+            duplicate_review_id,
+        )
+        .map_err(|err| match err {
+            kernels::RecordReviewError::InvalidHeadGeneration => {
+                ReviewGateError::InvalidHeadGeneration
+            }
+            kernels::RecordReviewError::FutureHeadGeneration {
+                review_generation,
+                current_generation,
+            } => ReviewGateError::FutureHeadGeneration {
+                review_generation,
+                current_generation,
+            },
+            kernels::RecordReviewError::InvalidSubmissionSequence => {
+                ReviewGateError::InvalidSubmissionSequence
+            }
+            kernels::RecordReviewError::PullRequestMismatch => {
+                ReviewGateError::PullRequestMismatch {
+                    review_id: review.id.clone(),
+                    expected: self.pr.clone(),
+                    actual: review.pr.clone(),
+                }
+            }
+            kernels::RecordReviewError::AuthorCannotReviewOwnPr => {
+                ReviewGateError::AuthorCannotReviewOwnPr {
+                    author: self.author.clone(),
+                    verdict: review.verdict,
+                }
+            }
+            kernels::RecordReviewError::DuplicateReviewId => {
+                ReviewGateError::DuplicateReviewId(review.id.clone())
+            }
+            kernels::RecordReviewError::DuplicateSubmissionSequence => {
+                ReviewGateError::DuplicateSubmissionSequence {
+                    reviewer: review.reviewer.clone(),
+                    submitted_seq: review.submitted_seq,
+                }
+            }
+        })
     }
 
     /// Appends a review verdict bound to `self.pr`, its exact commit SHA, and its authoritative
@@ -560,16 +626,7 @@ impl ReviewGate {
         review: ReviewRecord,
         submitted_head_generation: i64,
     ) -> Result<(), ReviewGateError> {
-        if submitted_head_generation < 0 {
-            return Err(ReviewGateError::InvalidHeadGeneration);
-        }
-        if submitted_head_generation > self.head_generation {
-            return Err(ReviewGateError::FutureHeadGeneration {
-                review_generation: submitted_head_generation,
-                current_generation: self.head_generation,
-            });
-        }
-        self.validate_review(&review)?;
+        self.validate_review_at_generation(&review, submitted_head_generation)?;
         self.reviews.push(RecordedReview {
             review,
             head_generation: submitted_head_generation,
@@ -593,11 +650,7 @@ impl ReviewGate {
         else {
             return Err(ReviewGateError::ReviewNotFound(review_id.clone()));
         };
-        if recorded.dismissed {
-            return Ok(false);
-        }
-        recorded.dismissed = true;
-        Ok(true)
+        Ok(kernels::dismiss_review_flag(&mut recorded.dismissed))
     }
 
     /// Convenience wrapper for strictly in-order review ingestion at the current
@@ -641,54 +694,53 @@ impl ReviewGate {
     /// Evaluates whether merge is currently unlocked for `self.head_sha` under an explicit
     /// authoritative [`ReviewPolicy`].
     pub fn evaluate_with_policy(&self, policy: ReviewPolicy) -> ReviewGateDecision {
-        let standings = self.reviewer_standings();
+        let entries = self.kernel_entries();
+        let history = self.kernel_head_history();
+        let eval = kernels::evaluate_review_gate_kernel(
+            &self.author.as_str(),
+            &&self.head_sha,
+            self.head_generation,
+            &history,
+            policy.to_kernel(),
+            &entries,
+        );
 
-        let mut approvals: i32 = 0;
-        let mut stale_approvals: i32 = 0;
-        let mut change_requesters = Vec::new();
-
-        for (reviewer, standing) in standings {
-            match standing {
-                ReviewerStanding::ApprovedOnHead => {
-                    approvals = approvals.saturating_add(1);
-                }
-                ReviewerStanding::StaleApproval(_) => {
-                    stale_approvals = stale_approvals.saturating_add(1);
-                }
-                ReviewerStanding::ChangesRequested => {
-                    change_requesters.push(reviewer.to_string());
-                }
-            }
+        if eval.unlocked {
+            return ReviewGateDecision::Unlocked {
+                head_sha: self.head_sha.clone(),
+                valid_approvals: eval.valid_approvals,
+            };
         }
 
         let mut reasons = Vec::new();
-        if policy.block_on_request_changes && !change_requesters.is_empty() {
+        if (eval.block_mask & kernels::BLOCK_CHANGES_REQUESTED) != 0 {
+            let change_requesters: Vec<String> = self
+                .reviewer_standings()
+                .into_iter()
+                .filter_map(|(reviewer, standing)| {
+                    matches!(standing, ReviewerStanding::ChangesRequested)
+                        .then_some(reviewer.to_string())
+                })
+                .collect();
             reasons.push(ReviewGateBlockReason::ChangesRequested {
                 reviewers: change_requesters,
             });
         }
-        if approvals < policy.required_approvals {
+        if (eval.block_mask & kernels::BLOCK_INSUFFICIENT_APPROVALS) != 0 {
             reasons.push(ReviewGateBlockReason::InsufficientApprovals {
-                current: approvals,
+                current: eval.valid_approvals,
                 required: policy.required_approvals,
             });
-            if approvals == 0 && stale_approvals > 0 {
-                reasons.push(ReviewGateBlockReason::StaleApprovalsOnly {
-                    stale_count: stale_approvals,
-                });
-            }
+        }
+        if (eval.block_mask & kernels::BLOCK_STALE_APPROVALS_ONLY) != 0 {
+            reasons.push(ReviewGateBlockReason::StaleApprovalsOnly {
+                stale_count: eval.stale_approvals,
+            });
         }
 
-        if reasons.is_empty() {
-            ReviewGateDecision::Unlocked {
-                head_sha: self.head_sha.clone(),
-                valid_approvals: approvals,
-            }
-        } else {
-            ReviewGateDecision::Locked {
-                head_sha: self.head_sha.clone(),
-                reasons,
-            }
+        ReviewGateDecision::Locked {
+            head_sha: self.head_sha.clone(),
+            reasons,
         }
     }
 
@@ -719,104 +771,40 @@ impl ReviewGate {
         }
     }
 
-    fn is_active_head_approval(&self, recorded: &RecordedReview) -> bool {
-        recorded.review.verdict == ReviewVerdict::Approve
-            && recorded.head_generation == self.head_generation
-            && recorded.review.commit_sha == self.head_sha
-            && self.targeted_active_head(recorded)
-    }
-
-    fn approval_clears_request_changes(
-        &self,
-        approve: &RecordedReview,
-        rc: &RecordedReview,
-    ) -> bool {
-        self.targeted_active_head(approve)
-            && approve.head_generation >= rc.head_generation
-            && approve.review.submitted_seq > rc.review.submitted_seq
-    }
-
     fn reviewer_standings(&self) -> BTreeMap<&str, ReviewerStanding<'_>> {
-        let mut max_dismissed_seq: BTreeMap<&str, i64> = BTreeMap::new();
-        for recorded in &self.reviews {
-            if recorded.dismissed {
-                max_dismissed_seq
-                    .entry(recorded.review.reviewer.as_str())
-                    .and_modify(|max_seq| {
-                        if recorded.review.submitted_seq > *max_seq {
-                            *max_seq = recorded.review.submitted_seq;
-                        }
-                    })
-                    .or_insert(recorded.review.submitted_seq);
-            }
-        }
-
-        let mut by_reviewer: BTreeMap<&str, Vec<&RecordedReview>> = BTreeMap::new();
-        for recorded in &self.reviews {
-            if recorded.dismissed
-                || recorded.review.reviewer == self.author
-                || recorded.review.verdict == ReviewVerdict::Comment
-            {
-                continue;
-            }
-            if recorded.review.verdict == ReviewVerdict::Approve
-                && max_dismissed_seq
-                    .get(recorded.review.reviewer.as_str())
-                    .is_some_and(|&dismissed_seq| recorded.review.submitted_seq <= dismissed_seq)
-            {
-                continue;
-            }
-            by_reviewer
-                .entry(recorded.review.reviewer.as_str())
-                .or_default()
-                .push(recorded);
-        }
+        let entries = self.kernel_entries();
+        let history = self.kernel_head_history();
+        let reviewers: BTreeSet<&str> = self
+            .reviews
+            .iter()
+            .map(|r| r.review.reviewer.as_str())
+            .collect();
 
         let mut standings = BTreeMap::new();
-        for (reviewer, records) in by_reviewer {
-            let rcs: Vec<&RecordedReview> = records
-                .iter()
-                .copied()
-                .filter(|r| r.review.verdict == ReviewVerdict::RequestChanges)
-                .collect();
-
-            if !rcs.is_empty() {
-                let has_clearing_head_approve = records.iter().any(|r| {
-                    self.is_active_head_approval(r)
-                        && rcs
-                            .iter()
-                            .all(|rc| self.approval_clears_request_changes(r, rc))
-                });
-                if has_clearing_head_approve {
+        for reviewer in reviewers {
+            match kernels::reviewer_standing_kernel(
+                &self.author.as_str(),
+                &&self.head_sha,
+                self.head_generation,
+                &history,
+                &entries,
+                &reviewer,
+            ) {
+                kernels::ReviewerStanding::ApprovedOnHead => {
                     standings.insert(reviewer, ReviewerStanding::ApprovedOnHead);
-                } else if let Some(cleared_stale) = records
-                    .iter()
-                    .filter(|r| {
-                        r.review.verdict == ReviewVerdict::Approve
-                            && !self.is_active_head_approval(r)
-                            && rcs
-                                .iter()
-                                .all(|rc| self.approval_clears_request_changes(r, rc))
-                    })
-                    .max_by_key(|r| r.review.submitted_seq)
-                    .copied()
-                {
+                }
+                kernels::ReviewerStanding::StaleApproval {
+                    latest_review_index,
+                } => {
                     standings.insert(
                         reviewer,
-                        ReviewerStanding::StaleApproval(&cleared_stale.review),
+                        ReviewerStanding::StaleApproval(&self.reviews[latest_review_index].review),
                     );
-                } else {
+                }
+                kernels::ReviewerStanding::ChangesRequested => {
                     standings.insert(reviewer, ReviewerStanding::ChangesRequested);
                 }
-            } else if records.iter().any(|r| self.is_active_head_approval(r)) {
-                standings.insert(reviewer, ReviewerStanding::ApprovedOnHead);
-            } else if let Some(stale) = records
-                .iter()
-                .filter(|r| r.review.verdict == ReviewVerdict::Approve)
-                .max_by_key(|r| r.review.submitted_seq)
-                .copied()
-            {
-                standings.insert(reviewer, ReviewerStanding::StaleApproval(&stale.review));
+                kernels::ReviewerStanding::None => {}
             }
         }
         standings
