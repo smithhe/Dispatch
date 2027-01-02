@@ -416,14 +416,65 @@ impl DispatchWorkerClient {
         {
             out = out.replace(secret, "[REDACTED]");
         }
-        // Scrub every accidental `dsp_wrk_` token occurrence in the text.
-        while let Some(idx) = out.find("dsp_wrk_") {
-            let end = out[idx..]
-                .find(|c: char| !c.is_ascii_graphic())
-                .map_or(out.len(), |offset| idx + offset);
-            out.replace_range(idx..end, "[REDACTED]");
+        // Scrub every accidental Dispatch token occurrence in a single O(n) forward pass.
+        scrub_dispatch_tokens(&out)
+    }
+}
+
+fn is_dispatch_token_byte(b: u8) -> bool {
+    b.is_ascii_graphic()
+        && !matches!(
+            b,
+            b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}' | b'>' | b'<'
+        )
+}
+
+fn scrub_dispatch_tokens(input: &str) -> String {
+    const DISPATCH_TOKEN_PREFIXES: &[&str] = &[
+        "dsp_wrk_",
+        "dsp_sess_",
+        "dsp_own_",
+        "dsp_csrf_",
+        "dsp_tx_",
+        "dsp_fv_",
+        "dhost_",
+        "dpair_",
+    ];
+
+    let bytes = input.as_bytes();
+    let mut scrubbed: Option<String> = None;
+    let mut copy_from = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'd' {
+            let rest = &bytes[i..];
+            if let Some(prefix_len) = DISPATCH_TOKEN_PREFIXES
+                .iter()
+                .find(|prefix| rest.starts_with(prefix.as_bytes()))
+                .map(|prefix| prefix.len())
+            {
+                let mut end = i + prefix_len;
+                while end < bytes.len() && is_dispatch_token_byte(bytes[end]) {
+                    end += 1;
+                }
+                let out = scrubbed.get_or_insert_with(|| String::with_capacity(input.len()));
+                out.push_str(&input[copy_from..i]);
+                out.push_str("[REDACTED]");
+                i = end;
+                copy_from = end;
+                continue;
+            }
         }
-        out
+        i += 1;
+    }
+
+    match scrubbed {
+        Some(mut out) => {
+            out.push_str(&input[copy_from..]);
+            out
+        }
+        None => input.to_string(),
     }
 }
 
@@ -497,6 +548,52 @@ mod tests {
         assert!(!scrubbed.contains("one_123"));
         assert!(!scrubbed.contains("two_456"));
         assert!(!scrubbed.contains("primary_secret"));
+    }
+
+    #[test]
+    fn redact_secret_scrubs_all_dispatch_token_prefixes_in_linear_time() {
+        let cfg = McpConfig::new("http://127.0.0.1:8080", "dsp_wrk_primary_secret").unwrap();
+        let client = DispatchWorkerClient::from_config(&cfg).unwrap();
+        let raw = r#"{"host":"dhost_0123456789abcdef","pair":"dpair_fedcba9876543210","sess":"dsp_sess_web_secret_1","own":"dsp_own_native_secret_2","wrk":"dsp_wrk_worker_secret_3","csrf":"dsp_csrf_csrf_secret_4","tx":"dsp_tx_tx_secret_5","fv":"dsp_fv_fv_secret_6"}"#;
+        let scrubbed = client.redact_secret(raw);
+        for forbidden in [
+            "dhost_",
+            "dpair_",
+            "dsp_sess_",
+            "dsp_own_",
+            "dsp_wrk_",
+            "dsp_csrf_",
+            "dsp_tx_",
+            "dsp_fv_",
+            "0123456789abcdef",
+            "fedcba9876543210",
+            "web_secret_1",
+            "native_secret_2",
+            "worker_secret_3",
+            "csrf_secret_4",
+            "tx_secret_5",
+            "fv_secret_6",
+        ] {
+            assert!(
+                !scrubbed.contains(forbidden),
+                "MCP client scrubber leaked `{forbidden}`: {scrubbed}"
+            );
+        }
+        assert_eq!(
+            scrubbed,
+            r#"{"host":"[REDACTED]","pair":"[REDACTED]","sess":"[REDACTED]","own":"[REDACTED]","wrk":"[REDACTED]","csrf":"[REDACTED]","tx":"[REDACTED]","fv":"[REDACTED]"}"#
+        );
+
+        // Verify adjacent `d`, non-ASCII boundaries, and large repeated-prefix payloads.
+        assert_eq!(
+            client.redact_secret("ddpair_abc123\u{00e9}tail tok_dsp_fv_xyz987"),
+            "d[REDACTED]\u{00e9}tail tok_[REDACTED]"
+        );
+
+        let repeated = "dhost_a ".repeat(20_000);
+        let scrubbed_many = client.redact_secret(&repeated);
+        assert!(!scrubbed_many.contains("dhost_"));
+        assert_eq!(scrubbed_many.matches("[REDACTED]").count(), 20_000);
     }
 
     #[test]

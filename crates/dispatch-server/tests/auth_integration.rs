@@ -2592,3 +2592,740 @@ async fn oidc_discovery_failure_backoff_and_backward_clock_jump_recovery() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn per_ip_rate_limit_blocks_single_ip_flood_without_exhausting_pending_flows_for_others() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    use axum::extract::ConnectInfo;
+    use dispatch_server::auth::DEFAULT_AUTH_RATE_LIMIT_BURST;
+
+    let clock = TestClock::new(Utc::now());
+    let idp = MockOidcProvider::start(clock.clone()).await;
+    let (app, _state) = build_test_app(https_env(&idp.issuer), &clock, AuthPolicy::default());
+
+    let attacker_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 41000);
+    let victim_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)), 42000);
+
+    // Flood 512 requests from a single attacker IP (matching `MAX_PENDING_FLOWS`):
+    // only the burst allowance succeeds; all subsequent requests return 429 immediately.
+    let mut allowed_count = 0u32;
+    let mut throttled_count = 0u32;
+    for i in 0..512u32 {
+        let mut req = Request::builder()
+            .uri("/api/v1/auth/login")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+            attacker_ip.ip(),
+            attacker_ip.port().wrapping_add(i as u16),
+        )));
+        let res = app.clone().oneshot(req).await.unwrap();
+        match res.status() {
+            StatusCode::FOUND => allowed_count += 1,
+            StatusCode::TOO_MANY_REQUESTS => {
+                assert!(res.headers().get(header::RETRY_AFTER).is_some());
+                throttled_count += 1;
+            }
+            other => panic!("unexpected status during flood at iter {i}: {other}"),
+        }
+    }
+
+    assert_eq!(allowed_count, DEFAULT_AUTH_RATE_LIMIT_BURST);
+    assert_eq!(throttled_count, 512 - DEFAULT_AUTH_RATE_LIMIT_BURST);
+
+    // Legitimate user from another IP is NOT throttled and PendingFlowStore is NOT exhausted.
+    let mut victim_req = Request::builder()
+        .uri("/api/v1/auth/login")
+        .body(Body::empty())
+        .unwrap();
+    victim_req.extensions_mut().insert(ConnectInfo(victim_ip));
+    let victim_res = app.clone().oneshot(victim_req).await.unwrap();
+    assert_eq!(victim_res.status(), StatusCode::FOUND);
+
+    // Desktop start + exchange endpoints are also rate-limited cleanly even without ConnectInfo.
+    for _ in 0..DEFAULT_AUTH_RATE_LIMIT_BURST {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/auth/desktop/start")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    let throttled_desktop_start = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/desktop/start")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        throttled_desktop_start.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    let throttled_desktop_exchange = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/desktop/exchange")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "code": "c",
+                        "state": "s",
+                        "flow_verifier": "v"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        throttled_desktop_exchange.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[tokio::test]
+async fn real_tcp_connect_info_separates_rate_limit_buckets_by_peer_ip() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::time::Duration;
+
+    use dispatch_server::auth::AuthRateLimiter;
+    use tokio::net::TcpListener;
+    use tokio::sync::watch;
+
+    let clock = TestClock::new(Utc::now());
+    let idp = MockOidcProvider::start(clock.clone()).await;
+
+    let config = Arc::new(ServerConfig::from_map(&https_env(&idp.issuer)).expect("valid config"));
+    let burst = 3u32;
+    let auth = AuthService::new(
+        Arc::clone(&config),
+        Arc::new(InMemorySessionStore::new()),
+        Arc::new(InMemoryWorkerTokenStore::new()),
+        AuthPolicy::default(),
+        clock.as_clock(),
+    )
+    .with_rate_limiter(Arc::new(AuthRateLimiter::with_config(
+        burst,
+        Duration::from_secs(60),
+        64,
+    )));
+    let state = AppState::with_auth(config, auth);
+    let app = build_router(state).expect("valid router");
+
+    let listener_v4 = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind 127.0.0.1:0");
+    let addr_v4 = listener_v4.local_addr().expect("local_addr");
+    let url_a = format!("http://{addr_v4}/api/v1/auth/login");
+
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let app_for_v4 = app.clone();
+    let server_v4 = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener_v4,
+            app_for_v4.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            while !*shutdown_rx.borrow() {
+                if shutdown_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+    });
+
+    let client_a = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .local_address(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)))
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("build client_a");
+
+    // Prefer a second IPv4 loopback address (`127.0.0.2`) against the exact same listener; if the
+    // OS does not route `127.0.0.2` (e.g. macOS without a `lo0` alias), serve the same router on
+    // `[::1]` so client B still connects from a distinct real TCP peer IP.
+    let can_bind_127_0_0_2 = tokio::net::TcpSocket::new_v4()
+        .and_then(|sock| sock.bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 0)))
+        .is_ok();
+
+    let (client_b, url_b, server_v6) = if can_bind_127_0_0_2 {
+        let client_b = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .local_address(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("build client_b");
+        (client_b, url_a.clone(), None)
+    } else {
+        let listener_v6 = TcpListener::bind("[::1]:0").await.expect("bind [::1]:0");
+        let addr_v6 = listener_v6.local_addr().expect("v6 local_addr");
+        let mut shutdown_rx_v6 = shutdown_tx.subscribe();
+        let app_for_v6 = app.clone();
+        let server_v6 = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener_v6,
+                app_for_v6.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                while !*shutdown_rx_v6.borrow() {
+                    if shutdown_rx_v6.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+        });
+        let client_b = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("build v6 client_b");
+        (
+            client_b,
+            format!("http://{addr_v6}/api/v1/auth/login"),
+            Some(server_v6),
+        )
+    };
+
+    // Exhaust client A's bucket over real TCP.
+    for i in 0..burst {
+        let res = client_a.get(&url_a).send().await.expect("client_a request");
+        assert_eq!(
+            res.status(),
+            reqwest::StatusCode::FOUND,
+            "client_a request {i} should succeed"
+        );
+    }
+    let throttled_a = client_a
+        .get(&url_a)
+        .send()
+        .await
+        .expect("client_a throttled request");
+    assert_eq!(throttled_a.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    assert!(throttled_a.headers().get(header::RETRY_AFTER).is_some());
+
+    // Client B (distinct real TCP peer IP) must still have its full independent burst.
+    for i in 0..burst {
+        let res = client_b.get(&url_b).send().await.expect("client_b request");
+        assert_eq!(
+            res.status(),
+            reqwest::StatusCode::FOUND,
+            "client_b request {i} must not share client_a or Fallback bucket"
+        );
+    }
+    let throttled_b = client_b
+        .get(&url_b)
+        .send()
+        .await
+        .expect("client_b throttled request");
+    assert_eq!(throttled_b.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    assert!(throttled_b.headers().get(header::RETRY_AFTER).is_some());
+
+    // In-process request without ConnectInfo uses `Fallback`, proving live TCP requests used peer
+    // IPs rather than sharing `Fallback`.
+    let fallback_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/login")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fallback_res.status(), StatusCode::FOUND);
+
+    let _ = shutdown_tx.send(true);
+    let _ = server_v4.await;
+    if let Some(handle) = server_v6 {
+        let _ = handle.await;
+    }
+}
+
+#[tokio::test]
+async fn rate_limit_default_config_and_untrusted_peer_ignore_spoofed_xff() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::time::Duration;
+
+    use axum::extract::ConnectInfo;
+    use dispatch_server::auth::AuthRateLimiter;
+
+    let clock = TestClock::new(Utc::now());
+    let idp = MockOidcProvider::start(clock.clone()).await;
+    let burst = 3u32;
+
+    // 1. Default config (DISPATCH_TRUSTED_PROXY_IPS unset -> empty): spoofed X-Forwarded-For
+    // headers must be completely ignored and all requests share the peer IP bucket.
+    let default_config =
+        Arc::new(ServerConfig::from_map(&https_env(&idp.issuer)).expect("valid default config"));
+    assert!(default_config.trusted_proxy_ips.is_empty());
+    let default_auth = AuthService::new(
+        Arc::clone(&default_config),
+        Arc::new(InMemorySessionStore::new()),
+        Arc::new(InMemoryWorkerTokenStore::new()),
+        AuthPolicy::default(),
+        clock.as_clock(),
+    )
+    .with_rate_limiter(Arc::new(AuthRateLimiter::with_config(
+        burst,
+        Duration::from_secs(60),
+        64,
+    )));
+    let default_app =
+        build_router(AppState::with_auth(default_config, default_auth)).expect("valid router");
+
+    for i in 0..burst {
+        let mut req = Request::builder()
+            .uri("/api/v1/auth/login")
+            .header("x-forwarded-for", format!("203.0.113.{}", i + 1))
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            41000 + i as u16,
+        )));
+        let res = default_app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FOUND);
+    }
+
+    let mut throttled_default = Request::builder()
+        .uri("/api/v1/auth/login")
+        .header("x-forwarded-for", "203.0.113.99")
+        .body(Body::empty())
+        .unwrap();
+    throttled_default
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            41099,
+        )));
+    let res = default_app.oneshot(throttled_default).await.unwrap();
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // 2. Non-empty trusted proxy allowlist, but peer IP is NOT trusted: spoofed X-Forwarded-For
+    // (even attempting to include the trusted proxy IP) is completely ignored.
+    let mut env = https_env(&idp.issuer);
+    env.insert("DISPATCH_TRUSTED_PROXY_IPS".into(), "10.0.0.1".into());
+    let config = Arc::new(ServerConfig::from_map(&env).expect("valid trusted proxy config"));
+    let auth = AuthService::new(
+        Arc::clone(&config),
+        Arc::new(InMemorySessionStore::new()),
+        Arc::new(InMemoryWorkerTokenStore::new()),
+        AuthPolicy::default(),
+        clock.as_clock(),
+    )
+    .with_rate_limiter(Arc::new(AuthRateLimiter::with_config(
+        burst,
+        Duration::from_secs(60),
+        64,
+    )));
+    let app = build_router(AppState::with_auth(config, auth)).expect("valid router");
+
+    let untrusted_peer = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77));
+    for i in 0..burst {
+        let mut req = Request::builder()
+            .uri("/api/v1/auth/login")
+            .header("x-forwarded-for", format!("203.0.113.{}, 10.0.0.1", i + 10))
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+            untrusted_peer,
+            42000 + i as u16,
+        )));
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FOUND);
+    }
+
+    let mut throttled_untrusted = Request::builder()
+        .uri("/api/v1/auth/login")
+        .header("x-forwarded-for", "203.0.113.200, 10.0.0.1")
+        .body(Body::empty())
+        .unwrap();
+    throttled_untrusted
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::new(untrusted_peer, 42099)));
+    let res = app.oneshot(throttled_untrusted).await.unwrap();
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn rate_limit_trusted_proxy_single_and_multi_hop_xff_isolates_clients_and_blocks_spoofing() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::time::Duration;
+
+    use axum::extract::ConnectInfo;
+    use dispatch_server::auth::AuthRateLimiter;
+
+    let clock = TestClock::new(Utc::now());
+    let idp = MockOidcProvider::start(clock.clone()).await;
+    let burst = 3u32;
+
+    let mut env = https_env(&idp.issuer);
+    env.insert(
+        "DISPATCH_TRUSTED_PROXY_IPS".into(),
+        "10.0.0.1, ::ffff:10.0.0.2".into(),
+    );
+    let config = Arc::new(ServerConfig::from_map(&env).expect("valid trusted proxy config"));
+    let auth = AuthService::new(
+        Arc::clone(&config),
+        Arc::new(InMemorySessionStore::new()),
+        Arc::new(InMemoryWorkerTokenStore::new()),
+        AuthPolicy::default(),
+        clock.as_clock(),
+    )
+    .with_rate_limiter(Arc::new(AuthRateLimiter::with_config(
+        burst,
+        Duration::from_secs(60),
+        64,
+    )));
+    let app = build_router(AppState::with_auth(config, auth)).expect("valid router");
+
+    let proxy_1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    let proxy_2_dual_stack: IpAddr = "::ffff:10.0.0.2".parse().unwrap();
+
+    // 1. Single-hop trusted proxy: client A cannot evade its bucket by spoofing leftmost XFF IPs.
+    for i in 0..burst {
+        let mut req = Request::builder()
+            .uri("/api/v1/auth/login")
+            .header(
+                "x-forwarded-for",
+                format!("198.51.100.{}, 203.0.113.10", i + 1),
+            )
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(proxy_1, 43000 + i as u16)));
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FOUND);
+    }
+
+    let mut client_a_throttled = Request::builder()
+        .uri("/api/v1/auth/login")
+        .header("x-forwarded-for", "198.51.100.250, 203.0.113.10")
+        .body(Body::empty())
+        .unwrap();
+    client_a_throttled
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::new(proxy_1, 43099)));
+    assert_eq!(
+        app.clone()
+            .oneshot(client_a_throttled)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // Distinct client B behind the exact same trusted proxy keeps its full independent burst.
+    for i in 0..burst {
+        let mut req = Request::builder()
+            .uri("/api/v1/auth/login")
+            .header("x-forwarded-for", "203.0.113.20")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(proxy_1, 43100 + i as u16)));
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FOUND);
+    }
+    let mut client_b_throttled = Request::builder()
+        .uri("/api/v1/auth/login")
+        .header("x-forwarded-for", "203.0.113.20")
+        .body(Body::empty())
+        .unwrap();
+    client_b_throttled
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::new(proxy_1, 43199)));
+    assert_eq!(
+        app.clone()
+            .oneshot(client_b_throttled)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // 2. Multi-hop trusted proxy chain (10.0.0.1 -> ::ffff:10.0.0.2): mixing comma-separated and
+    // multiple X-Forwarded-For headers resolves the right-most untrusted client IP consistently
+    // while ignoring client-prepended spoofed leftmost IPs.
+    for i in 0..burst {
+        let mut builder = Request::builder().uri("/api/v1/auth/login");
+        if i % 2 == 0 {
+            builder = builder.header(
+                "x-forwarded-for",
+                format!("198.51.100.{}, 203.0.113.30, 10.0.0.1", i + 50),
+            );
+        } else {
+            builder = builder
+                .header(
+                    "x-forwarded-for",
+                    format!("198.51.100.{}, 203.0.113.30", i + 50),
+                )
+                .header("x-forwarded-for", "::ffff:10.0.0.1");
+        }
+        let mut req = builder.body(Body::empty()).unwrap();
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+            proxy_2_dual_stack,
+            44000 + i as u16,
+        )));
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FOUND);
+    }
+
+    let mut client_c_throttled = Request::builder()
+        .uri("/api/v1/auth/login")
+        .header("x-forwarded-for", "198.51.100.254, 203.0.113.30")
+        .header("x-forwarded-for", "10.0.0.1")
+        .body(Body::empty())
+        .unwrap();
+    client_c_throttled
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::new(proxy_2_dual_stack, 44099)));
+    assert_eq!(
+        app.clone()
+            .oneshot(client_c_throttled)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // Distinct client D behind the same multi-hop proxy chain is unaffected.
+    let mut client_d = Request::builder()
+        .uri("/api/v1/auth/login")
+        .header("x-forwarded-for", "203.0.113.40, 10.0.0.1")
+        .body(Body::empty())
+        .unwrap();
+    client_d
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::new(proxy_2_dual_stack, 44100)));
+    assert_eq!(
+        app.clone().oneshot(client_d).await.unwrap().status(),
+        StatusCode::FOUND
+    );
+
+    // 3. IPv6 clients behind a trusted proxy share a /64 bucket across IIDs while other /64s
+    // remain isolated.
+    for i in 0..burst {
+        let mut req = Request::builder()
+            .uri("/api/v1/auth/login")
+            .header("x-forwarded-for", format!("2001:db8:cafe:1::{:x}", i + 1))
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(proxy_1, 45000 + i as u16)));
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::FOUND
+        );
+    }
+    let mut v6_same_64_throttled = Request::builder()
+        .uri("/api/v1/auth/login")
+        .header("x-forwarded-for", "2001:db8:cafe:1:dead:beef::9")
+        .body(Body::empty())
+        .unwrap();
+    v6_same_64_throttled
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::new(proxy_1, 45099)));
+    assert_eq!(
+        app.clone()
+            .oneshot(v6_same_64_throttled)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    let mut v6_other_64 = Request::builder()
+        .uri("/api/v1/auth/login")
+        .header("x-forwarded-for", "2001:db8:cafe:2::1")
+        .body(Body::empty())
+        .unwrap();
+    v6_other_64
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::new(proxy_1, 45100)));
+    assert_eq!(
+        app.oneshot(v6_other_64).await.unwrap().status(),
+        StatusCode::FOUND
+    );
+}
+
+#[tokio::test]
+async fn real_tcp_trusted_proxy_extracts_rightmost_untrusted_xff_client_ip() {
+    use std::net::SocketAddr;
+    use std::time::Duration;
+
+    use dispatch_server::auth::AuthRateLimiter;
+    use tokio::net::TcpListener;
+    use tokio::sync::watch;
+
+    let clock = TestClock::new(Utc::now());
+    let idp = MockOidcProvider::start(clock.clone()).await;
+    let burst = 2u32;
+
+    let mut env = https_env(&idp.issuer);
+    env.insert("DISPATCH_TRUSTED_PROXY_IPS".into(), "127.0.0.1".into());
+    let config = Arc::new(ServerConfig::from_map(&env).expect("valid config"));
+    let auth = AuthService::new(
+        Arc::clone(&config),
+        Arc::new(InMemorySessionStore::new()),
+        Arc::new(InMemoryWorkerTokenStore::new()),
+        AuthPolicy::default(),
+        clock.as_clock(),
+    )
+    .with_rate_limiter(Arc::new(AuthRateLimiter::with_config(
+        burst,
+        Duration::from_secs(60),
+        64,
+    )));
+    let app = build_router(AppState::with_auth(config, auth)).expect("valid router");
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind 127.0.0.1:0");
+    let addr = listener.local_addr().expect("local_addr");
+    let url = format!("http://{addr}/api/v1/auth/login");
+
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            while !*shutdown_rx.borrow() {
+                if shutdown_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+    });
+
+    let proxy_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("build proxy_client");
+
+    // Exhaust client 203.0.113.50 over real TCP from trusted proxy 127.0.0.1 while rotating
+    // client-spoofed leftmost X-Forwarded-For entries.
+    for i in 0..burst {
+        let res = proxy_client
+            .get(&url)
+            .header(
+                "x-forwarded-for",
+                format!("198.51.100.{}, 203.0.113.50", i + 1),
+            )
+            .send()
+            .await
+            .expect("proxied client request");
+        assert_eq!(res.status(), reqwest::StatusCode::FOUND);
+    }
+
+    let throttled = proxy_client
+        .get(&url)
+        .header("x-forwarded-for", "198.51.100.99, 203.0.113.50")
+        .send()
+        .await
+        .expect("throttled proxied request");
+    assert_eq!(throttled.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+    // Distinct forwarded client over the same trusted proxy TCP peer succeeds immediately.
+    let other_client = proxy_client
+        .get(&url)
+        .header("x-forwarded-for", "203.0.113.51")
+        .send()
+        .await
+        .expect("other client proxied request");
+    assert_eq!(other_client.status(), reqwest::StatusCode::FOUND);
+
+    let _ = shutdown_tx.send(true);
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn rate_limit_throttles_auth_callback_get_and_head_per_client_ip() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::time::Duration;
+
+    use axum::extract::ConnectInfo;
+    use dispatch_server::auth::AuthRateLimiter;
+
+    let clock = TestClock::new(Utc::now());
+    let idp = MockOidcProvider::start(clock.clone()).await;
+    let burst = 2u32;
+
+    let config = Arc::new(ServerConfig::from_map(&https_env(&idp.issuer)).expect("valid config"));
+    let auth = AuthService::new(
+        Arc::clone(&config),
+        Arc::new(InMemorySessionStore::new()),
+        Arc::new(InMemoryWorkerTokenStore::new()),
+        AuthPolicy::default(),
+        clock.as_clock(),
+    )
+    .with_rate_limiter(Arc::new(AuthRateLimiter::with_config(
+        burst,
+        Duration::from_secs(60),
+        64,
+    )));
+    let app = build_router(AppState::with_auth(config, auth)).expect("valid router");
+
+    let attacker_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 44));
+    let other_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 45));
+
+    // Exhaust burst with GET /api/v1/auth/callback requests (unknown state returns 400 before
+    // rate-limit exhaustion).
+    for i in 0..burst {
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/auth/callback?code=fake&state=unknown")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(attacker_ip, 46000 + i as u16)));
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // Subsequent GET and HEAD requests to /api/v1/auth/callback from the same IP return 429.
+    for method in [Method::GET, Method::HEAD] {
+        let mut req = Request::builder()
+            .method(method)
+            .uri("/api/v1/auth/callback?code=fake&state=unknown")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(attacker_ip, 46099)));
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(res.headers().get(header::RETRY_AFTER).is_some());
+    }
+
+    // A distinct client IP is still permitted to reach the callback handler.
+    let mut other_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/auth/callback?code=fake&state=unknown")
+        .body(Body::empty())
+        .unwrap();
+    other_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::new(other_ip, 46100)));
+    let other_res = app.oneshot(other_req).await.unwrap();
+    assert_eq!(other_res.status(), StatusCode::BAD_REQUEST);
+}

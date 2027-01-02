@@ -3994,3 +3994,178 @@ async fn redaction_prevents_dos_and_closes_camelcase_auth_cookie_url_and_downloa
         );
     }
 }
+
+#[test]
+fn redacts_host_pairing_and_bearer_tokens_json_keys_and_cli_commands() {
+    let redactor = Redactor::new();
+
+    // Real-length host pairing (`dpair_` + 48 hex) and host bearer (`dhost_` + 64 hex) tokens.
+    let pairing_token = "dpair_0123456789abcdef0123456789abcdef0123456789abcdef";
+    let host_token = "dhost_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    // 1. JSON with host_token (dhost_...), pairing_token, worker_token, bearer_token.
+    let json_payload = json!({
+        "host_id": "host_1",
+        "host_token": host_token,
+        "pairing_token": pairing_token,
+        "worker_token": "opaque_worker_secret_val",
+        "bearer_token": "opaque_bearer_secret_val",
+        "command": format!("dispatch-host link --server https://dispatch.example.org --token {pairing_token} --name 'Node A'"),
+        "alt_command": format!("dispatch-host link --server https://dispatch.example.org --token={pairing_token}"),
+    })
+    .to_string();
+
+    let json_out = redactor.redact_json_str(&json_payload);
+    let json_text = json_out.redacted_str().unwrap();
+    assert!(
+        json_out
+            .redacted_categories
+            .contains(&RedactionCategory::DispatchToken)
+    );
+    assert!(
+        json_out
+            .redacted_categories
+            .contains(&RedactionCategory::CloudCredential)
+    );
+    for secret in [
+        pairing_token,
+        host_token,
+        "dpair_",
+        "dhost_",
+        "opaque_worker_secret_val",
+        "opaque_bearer_secret_val",
+    ] {
+        assert!(
+            !json_text.contains(secret),
+            "redact_json_str leaked `{secret}`: {json_text}"
+        );
+    }
+    assert!(
+        json_text.contains(r#""host_id":"host_1""#),
+        "non-secret host_id must be preserved: {json_text}"
+    );
+    assert!(
+        json_text.contains(
+            "dispatch-host link --server https://dispatch.example.org --token [REDACTED]"
+        ),
+        "CLI command structure should remain readable after token redaction: {json_text}"
+    );
+
+    // 2. Plain text `redact_str` covers the same JSON payload, non-prefixed keys, and CLI lines.
+    let str_out = redactor.redact_str(&json_payload);
+    let str_text = str_out.redacted_str().unwrap();
+    assert!(
+        str_out
+            .redacted_categories
+            .contains(&RedactionCategory::DispatchToken)
+    );
+    assert!(
+        str_out
+            .redacted_categories
+            .contains(&RedactionCategory::CloudCredential)
+    );
+    for secret in [
+        pairing_token,
+        host_token,
+        "dpair_",
+        "dhost_",
+        "opaque_worker_secret_val",
+        "opaque_bearer_secret_val",
+    ] {
+        assert!(
+            !str_text.contains(secret),
+            "redact_str leaked `{secret}`: {str_text}"
+        );
+    }
+    assert!(str_text.contains(r#""host_id":"host_1""#));
+
+    // 3. Standalone CLI command and opaque host_token JSON key without known prefix.
+    let cli_line = format!(
+        "running: dispatch-host link --server https://dispatch.example.org --token {pairing_token} && auth={host_token}"
+    );
+    let cli_out = redactor.redact_str(&cli_line);
+    let cli_text = cli_out.redacted_str().unwrap();
+    assert!(!cli_text.contains("dpair_"));
+    assert!(!cli_text.contains("dhost_"));
+    assert_eq!(cli_out.redaction_count, 2);
+
+    let opaque_json = r#"{"host_id":"host_1","host_token":"opaque_non_prefixed_host_secret","pairing_token":"opaque_non_prefixed_pairing_secret"}"#;
+    let opaque_json_out = redactor.redact_json_str(opaque_json);
+    let opaque_json_text = opaque_json_out.redacted_str().unwrap();
+    assert!(!opaque_json_text.contains("opaque_non_prefixed_host_secret"));
+    assert!(!opaque_json_text.contains("opaque_non_prefixed_pairing_secret"));
+    assert!(opaque_json_text.contains(r#""host_id":"host_1""#));
+    assert!(opaque_json_text.contains(r#""host_token":"[REDACTED]""#));
+    assert!(opaque_json_text.contains(r#""pairing_token":"[REDACTED]""#));
+
+    // 4. Boundary contexts where Dispatch tokens immediately follow alphanumeric/underscore chars:
+    //    ANSI color codes, percent-encoding, unicode escapes, and underscore-joined identifiers.
+    let session_token = "dsp_sess_boundarySessionSecret0123456789";
+    let worker_token = "dsp_wrk_boundaryWorkerSecret0123456789";
+    let boundary_cases = [
+        (
+            "ansi_color",
+            format!(
+                "\x1b[32m{pairing_token}\x1b[0m \x1b[31m{host_token}\x1b[0m \x1b[33m{session_token}\x1b[0m"
+            ),
+        ),
+        (
+            "percent_encoded",
+            format!(
+                "https://dispatch.example.org/link?token%3D{pairing_token}%26auth%3D{host_token}%26w%3D{worker_token}"
+            ),
+        ),
+        (
+            "unicode_escape",
+            format!(r"\u003d{pairing_token} \u003d{host_token} \u003d{session_token}"),
+        ),
+        (
+            "underscore_prefix",
+            format!("tok_{host_token} pair_{pairing_token} wrk_{worker_token}"),
+        ),
+    ];
+    for (label, raw_case) in &boundary_cases {
+        let out = redactor.redact_str(raw_case);
+        let text = out.redacted_str().unwrap();
+        assert!(
+            out.redacted_categories
+                .contains(&RedactionCategory::DispatchToken),
+            "case `{label}` missing DispatchToken category: {text}"
+        );
+        for leaked in [
+            pairing_token,
+            host_token,
+            session_token,
+            worker_token,
+            "dpair_",
+            "dhost_",
+            "dsp_sess_",
+            "dsp_wrk_",
+        ] {
+            assert!(
+                !text.contains(leaked),
+                "case `{label}` leaked `{leaked}`: {text}"
+            );
+        }
+    }
+
+    let boundary_json = json!({
+        "ansi": format!("\x1b[32m{pairing_token}\x1b[0m"),
+        "percent": format!("token%3D{pairing_token}"),
+        "unicode": format!(r"\u003d{host_token}"),
+        "underscore": format!("tok_{host_token}"),
+    })
+    .to_string();
+    let boundary_json_out = redactor.redact_json_str(&boundary_json);
+    let boundary_json_text = boundary_json_out.redacted_str().unwrap();
+    for leaked in [pairing_token, host_token, "dpair_", "dhost_"] {
+        assert!(
+            !boundary_json_text.contains(leaked),
+            "redact_json_str boundary case leaked `{leaked}`: {boundary_json_text}"
+        );
+    }
+
+    // 5. Re-redaction must be idempotent.
+    let second_pass = redactor.redact_json_str(json_text);
+    assert_eq!(second_pass.redaction_count, 0);
+}

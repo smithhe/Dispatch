@@ -36,7 +36,7 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 use utoipa::ToSchema;
 
-use crate::auth::{AuthPolicy, AuthService, CSRF_HEADER_NAME, system_clock};
+use crate::auth::{AuthPolicy, AuthService, CSRF_HEADER_NAME, CookieSecurityPolicy, system_clock};
 use crate::db::{PostgresSessionStore, PostgresWorkerTokenStore, Repositories};
 use crate::hosts::HostService;
 use crate::owner::{
@@ -196,11 +196,14 @@ impl AppState {
                 },
             ));
         let mut shutdown = self.shutdown_tx.subscribe();
-        let server = axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
-                let _ = shutdown.wait_for(|stop| *stop).await;
-            })
-            .into_future();
+        let server = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = shutdown.wait_for(|stop| *stop).await;
+        })
+        .into_future();
         let result = self.drain_server(server, signal, cancel_http).await;
         self.hosts.shutdown_all().await;
         self.providers.shutdown_all().await;
@@ -1008,6 +1011,21 @@ define_api_routes!(
     ),
 );
 
+/// Appends baseline defensive HTTP security headers to every API response.
+async fn security_headers_middleware(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    response
+}
+
 /// Builds the Axum router, failing closed if any configured CORS web origin is invalid.
 pub fn build_router(state: AppState) -> Result<Router, ConfigError> {
     if state.config.web_origins.is_empty() {
@@ -1017,6 +1035,7 @@ pub fn build_router(state: AppState) -> Result<Router, ConfigError> {
         });
     }
 
+    let cookie_security = state.auth.cookie_security();
     let mut allowed_origins = Vec::with_capacity(state.config.web_origins.len());
     for origin in &state.config.web_origins {
         let canonical =
@@ -1028,7 +1047,22 @@ pub fn build_router(state: AppState) -> Result<Router, ConfigError> {
             key: "DISPATCH_WEB_ORIGIN",
             value: origin.clone(),
         })?;
-        allowed_origins.push(header);
+        let permitted = match cookie_security {
+            // Mirror `AuthService::allowed_csrf_origins()`: fail closed to an empty CORS
+            // allowlist on non-loopback plaintext HTTP deployments.
+            CookieSecurityPolicy::InsecureNonLoopbackHttp => false,
+            // Strip ordinary plaintext `http://` web origins under `Secure` deployments, while
+            // preserving Tauri's desktop custom-protocol origin `http://tauri.localhost` (used by
+            // packaged Windows/Android Tauri v2 builds with Bearer auth) alongside `https://` and
+            // `tauri://` origins.
+            CookieSecurityPolicy::Secure => {
+                !canonical.starts_with("http://") || canonical == "http://tauri.localhost"
+            }
+            CookieSecurityPolicy::LocalDevHttp => true,
+        };
+        if permitted && !allowed_origins.contains(&header) {
+            allowed_origins.push(header);
+        }
     }
 
     let cors = CorsLayer::new()
@@ -1057,9 +1091,21 @@ pub fn build_router(state: AppState) -> Result<Router, ConfigError> {
         )
     });
 
+    let auth_rate_limit_state = auth::rate_limit::AuthRateLimitState {
+        limiter: Arc::clone(state.auth.rate_limiter()),
+        trusted_proxies: Arc::new(auth::rate_limit::TrustedProxySet::new(
+            state.config.trusted_proxy_ips.iter().copied(),
+        )),
+    };
+
     Ok(mount_api_routes(Router::new())
+        .layer(axum::middleware::from_fn_with_state(
+            auth_rate_limit_state,
+            auth::rate_limit::auth_rate_limit_middleware,
+        ))
         .layer(trace_layer)
         .layer(cors)
+        .layer(axum::middleware::from_fn(security_headers_middleware))
         .with_state(state))
 }
 
@@ -1306,5 +1352,202 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn global_security_headers_are_set_on_all_responses() {
+        let app = test_router();
+        for uri in ["/healthz", "/api/v1/meta", "/api/v1/does-not-exist"] {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff"),
+                "missing nosniff header on {uri}"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::X_FRAME_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("DENY"),
+                "missing DENY X-Frame-Options header on {uri}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cors_strips_plaintext_http_origins_while_preserving_tauri_under_secure_policy() {
+        let mut env = HashMap::new();
+        env.insert("OBJECT_STORE_BACKEND".into(), "memory".into());
+        env.insert(
+            "DISPATCH_PUBLIC_URL".into(),
+            "https://dispatch.example.org".into(),
+        );
+        env.insert(
+            "OIDC_REDIRECT_URI".into(),
+            "https://dispatch.example.org/api/v1/auth/callback".into(),
+        );
+        env.insert(
+            "DISPATCH_WEB_ORIGIN".into(),
+            "http://localhost:5173,http://tauri.localhost:8080,http://tauri.localhost,https://app.example.org,tauri://localhost".into(),
+        );
+
+        let config = ServerConfig::from_map(&env).expect("valid secure config");
+        let state = AppState::new(config);
+        assert_eq!(state.auth.cookie_security(), CookieSecurityPolicy::Secure);
+        let app = build_router(state).expect("valid router");
+
+        // Ordinary plaintext http:// web origins must be stripped under Secure cookie policy.
+        for stripped in ["http://localhost:5173", "http://tauri.localhost:8080"] {
+            let http_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/meta")
+                        .header(header::ORIGIN, stripped)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                http_res
+                    .headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .is_none(),
+                "plaintext http:// origin `{stripped}` must not receive CORS allow-origin under Secure policy"
+            );
+        }
+
+        // HTTPS, tauri://, and packaged Tauri v2 `http://tauri.localhost` origins remain permitted.
+        for allowed in [
+            "http://tauri.localhost",
+            "https://app.example.org",
+            "tauri://localhost",
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/meta")
+                        .header(header::ORIGIN, allowed)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res.headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .and_then(|v| v.to_str().ok()),
+                Some(allowed)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cors_fails_closed_under_insecure_non_loopback_http_policy() {
+        let mut env = HashMap::new();
+        env.insert("OBJECT_STORE_BACKEND".into(), "memory".into());
+        env.insert(
+            "DISPATCH_PUBLIC_URL".into(),
+            "http://dispatch.internal:8080".into(),
+        );
+        env.insert(
+            "OIDC_REDIRECT_URI".into(),
+            "https://dispatch.example.org/api/v1/auth/callback".into(),
+        );
+        env.insert(
+            "DISPATCH_WEB_ORIGIN".into(),
+            "http://dispatch.internal:8080,http://tauri.localhost,https://app.example.org,tauri://localhost".into(),
+        );
+
+        let config = ServerConfig::from_map(&env).expect("valid config");
+        let state = AppState::new(config);
+        assert_eq!(
+            state.auth.cookie_security(),
+            CookieSecurityPolicy::InsecureNonLoopbackHttp
+        );
+        let app = build_router(state).expect("valid router");
+
+        for origin in [
+            "http://dispatch.internal:8080",
+            "http://tauri.localhost",
+            "https://app.example.org",
+            "tauri://localhost",
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/meta")
+                        .header(header::ORIGIN, origin)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                res.headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .is_none(),
+                "origin `{origin}` must be rejected under InsecureNonLoopbackHttp policy"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn hosts_link_endpoint_is_rate_limited_on_flood() {
+        let app = test_router();
+        for _ in 0..crate::auth::DEFAULT_AUTH_RATE_LIMIT_BURST {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/v1/hosts/link")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"token":"dpair_invalid"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        let throttled = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/hosts/link")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"token":"dpair_invalid"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(throttled.headers().get(header::RETRY_AFTER).is_some());
+        assert_eq!(
+            throttled
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            throttled
+                .headers()
+                .get(header::X_FRAME_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
     }
 }

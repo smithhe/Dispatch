@@ -553,3 +553,253 @@ async fn dispatch_host_binary_link_run_sigterm_reconnect_and_revoke() {
         let _ = server_task.await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dispatch_host_link_supports_token_file_stdin_env_and_rejects_symlink_token_file() {
+    use std::io::Write as _;
+
+    let bin = env!("CARGO_BIN_EXE_dispatch-host");
+    let temp_dir = TempDir::new().expect("tempdir");
+    let server_data_dir = temp_dir.path().join("server-data");
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback server");
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+    let mut env = HashMap::new();
+    env.insert("OBJECT_STORE_BACKEND".into(), "memory".into());
+    env.insert("DISPATCH_PUBLIC_URL".into(), base_url.clone());
+    env.insert("DISPATCH_WEB_ORIGIN".into(), base_url.clone());
+    let cfg = Arc::new(ServerConfig::from_map(&env).expect("valid server config"));
+
+    let now = Utc::now();
+    let owner_token = format!("{NATIVE_OWNER_TOKEN_PREFIX}host_tok_sources_001");
+    let sessions = Arc::new(InMemorySessionStore::new());
+    sessions
+        .create(OwnerSession::new(
+            "sess_host_tok_sources".to_string(),
+            hash_native_owner_token(&owner_token),
+            SessionKind::NativeBearer,
+            "owner-sub-tok-sources".to_string(),
+            Some("owner@example.org".to_string()),
+            Some("Owner".to_string()),
+            None,
+            now,
+            now + ChronoDuration::hours(4),
+        ))
+        .await
+        .expect("create owner session");
+
+    let auth = AuthService::new(
+        Arc::clone(&cfg),
+        sessions,
+        Arc::new(InMemoryWorkerTokenStore::new()),
+        AuthPolicy::default(),
+        system_clock(),
+    );
+
+    let backend = Arc::new(InMemoryOwnerBackend::new());
+    let org_id = OrgId::new("org_tok_src").unwrap();
+    let team_id = TeamId::new("team_tok_src").unwrap();
+    backend
+        .seed_organization(Organization::new(org_id.clone(), "Tok Src Org", "tok-src").unwrap())
+        .await
+        .unwrap();
+    backend
+        .seed_team(Team::new(team_id, org_id, "Ops", "OPS").unwrap())
+        .await
+        .unwrap();
+
+    let providers = ProviderSetupService::in_memory_default().with_data_dir(server_data_dir);
+    let state = AppState::with_auth(cfg, auth)
+        .with_owner_backend(Arc::clone(&backend) as Arc<dyn OwnerBackend>)
+        .with_provider_setup_service(providers);
+
+    let router = build_router(state.clone()).expect("build router");
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let mut server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                while !*shutdown_rx.borrow() {
+                    if shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+    });
+
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+
+    let mint_token = |label: &'static str| {
+        let http = http.clone();
+        let base_url = base_url.clone();
+        let owner_token = owner_token.clone();
+        async move {
+            let resp: Value = http
+                .post(format!("{base_url}/api/v1/hosts/pairing-tokens"))
+                .bearer_auth(&owner_token)
+                .json(&json!({ "label": label }))
+                .send()
+                .await
+                .expect("mint pairing token")
+                .json()
+                .await
+                .expect("parse pairing token");
+            resp["token"].as_str().expect("token").to_string()
+        }
+    };
+
+    // 1. `--token-file` succeeds on a regular file (and warns on Unix when group/world-readable).
+    let file_token = mint_token("From File").await;
+    let token_file = temp_dir.path().join("pairing.token");
+    fs::write(&token_file, format!("{file_token}\n")).expect("write token file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&token_file, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+    }
+    let data_file_dir = temp_dir.path().join("host-file");
+    let mut file_proc = ChildGuard::spawn(
+        bin,
+        &[
+            "link",
+            "--server",
+            &base_url,
+            "--token-file",
+            token_file.to_str().unwrap(),
+            "--data-dir",
+            data_file_dir.to_str().unwrap(),
+            "--no-run",
+        ],
+        "dispatch-host link --token-file",
+    );
+    let file_out = file_proc
+        .wait_with_timeout(Duration::from_secs(15), "dispatch-host link --token-file")
+        .await;
+    assert!(
+        file_out.status.success(),
+        "--token-file failed:\n{}",
+        file_out.combined_output()
+    );
+    #[cfg(unix)]
+    assert!(
+        file_out.combined_output().contains("chmod 0600"),
+        "expected permissive --token-file warning, got:\n{}",
+        file_out.combined_output()
+    );
+    assert!(data_file_dir.join("host.json").exists());
+
+    // 2. `--token-file` pointing to a symlink is rejected before contacting the server.
+    #[cfg(unix)]
+    {
+        let symlink_token = mint_token("Symlink Reject").await;
+        let real_tok = temp_dir.path().join("real.token");
+        let link_tok = temp_dir.path().join("link.token");
+        fs::write(&real_tok, &symlink_token).expect("write real token");
+        std::os::unix::fs::symlink(&real_tok, &link_tok).expect("create symlink");
+        let sym_data_dir = temp_dir.path().join("host-symlink");
+        let mut sym_proc = ChildGuard::spawn(
+            bin,
+            &[
+                "link",
+                "--server",
+                &base_url,
+                "--token-file",
+                link_tok.to_str().unwrap(),
+                "--data-dir",
+                sym_data_dir.to_str().unwrap(),
+                "--no-run",
+            ],
+            "dispatch-host link --token-file symlink",
+        );
+        let sym_out = sym_proc
+            .wait_with_timeout(Duration::from_secs(15), "dispatch-host symlink reject")
+            .await;
+        assert!(
+            !sym_out.status.success(),
+            "symlinked --token-file must fail"
+        );
+        assert!(
+            sym_out.combined_output().contains("symlink"),
+            "expected symlink error, got:\n{}",
+            sym_out.combined_output()
+        );
+        assert!(!sym_data_dir.join("host.json").exists());
+    }
+
+    // 3. `DISPATCH_HOST_PAIRING_TOKEN` env var links cleanly.
+    let env_token = mint_token("From Env").await;
+    let env_data_dir = temp_dir.path().join("host-env");
+    let env_out = Command::new(bin)
+        .args([
+            "link",
+            "--server",
+            &base_url,
+            "--data-dir",
+            env_data_dir.to_str().unwrap(),
+            "--no-run",
+        ])
+        .env("DISPATCH_HOST_PAIRING_TOKEN", &env_token)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run link with env var");
+    assert!(
+        env_out.status.success(),
+        "DISPATCH_HOST_PAIRING_TOKEN link failed: stderr={}",
+        String::from_utf8_lossy(&env_out.stderr)
+    );
+    assert!(env_data_dir.join("host.json").exists());
+
+    // 4. `--token-stdin` links cleanly.
+    let stdin_token = mint_token("From Stdin").await;
+    let stdin_data_dir = temp_dir.path().join("host-stdin");
+    let mut stdin_child = Command::new(bin)
+        .args([
+            "link",
+            "--server",
+            &base_url,
+            "--token-stdin",
+            "--data-dir",
+            stdin_data_dir.to_str().unwrap(),
+            "--no-run",
+        ])
+        .env_remove("DISPATCH_HOST_PAIRING_TOKEN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn link --token-stdin");
+    stdin_child
+        .stdin
+        .take()
+        .expect("stdin pipe")
+        .write_all(format!("{stdin_token}\n").as_bytes())
+        .expect("write token to stdin");
+    let stdin_out = stdin_child
+        .wait_with_output()
+        .expect("wait link --token-stdin");
+    assert!(
+        stdin_out.status.success(),
+        "--token-stdin link failed: stderr={}",
+        String::from_utf8_lossy(&stdin_out.stderr)
+    );
+    assert!(stdin_data_dir.join("host.json").exists());
+
+    let _ = shutdown_tx.send(true);
+    state.comms_runtime.shutdown();
+    state.chat_runtime.shutdown();
+    state.hosts.shutdown_all().await;
+    state.providers.shutdown_all().await;
+    if tokio::time::timeout(Duration::from_secs(5), &mut server_task)
+        .await
+        .is_err()
+    {
+        server_task.abort();
+        let _ = server_task.await;
+    }
+}
