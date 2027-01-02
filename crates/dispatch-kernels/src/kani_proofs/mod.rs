@@ -1,8 +1,8 @@
 //! Direct production Kani formal-verification proof harnesses for `crates/dispatch-kernels`.
 //!
-//! Every harness in this module directly verifies the exact `pub fn` decision kernels in
-//! [`crate::domain`] invoked by `dispatch-core` in production — zero shadow or mirror
-//! state machines exist anywhere in this module.
+//! All decision rules execute directly in the production `pub fn` kernels in [`crate::domain`]
+//! invoked by `dispatch-core` — zero mirrored decision logic exists in these harnesses
+//! (bounded fixed-capacity harness containers hold symbolic state for CBMC where needed).
 
 mod org_delegation;
 mod outcome_hold;

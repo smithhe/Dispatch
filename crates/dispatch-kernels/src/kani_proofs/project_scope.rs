@@ -10,7 +10,8 @@ use crate::domain::guardrails::{
 use crate::domain::policy_scope::{
     ActionType, EnvBinding, EnvironmentTier, ScopeAuthorizationContext, ScopeAuthorizationError,
     ScopeNarrowingError, check_policy_scope_narrowing, check_scope_authorization,
-    check_scope_narrowing, env_binding_allowed, intersect_action_masks, slice_contains,
+    check_scope_narrowing, check_unique_env_tiers, env_binding_allowed, intersect_action_masks,
+    slice_contains,
 };
 
 fn any_tier() -> EnvironmentTier {
@@ -52,6 +53,8 @@ fn verify_action_type_classification_invariants() {
             | ActionType::ModifyInfrastructure
     );
     assert!(action.is_privileged() == expected_privileged);
+    assert!(((ActionType::PRIVILEGED_MASK & action.bit()) != 0) == action.is_privileged());
+    assert!((ActionType::PRIVILEGED_MASK & !ActionType::ALL_MASK) == 0);
     if action.is_privileged() {
         assert!(action.is_mutating());
     }
@@ -86,10 +89,11 @@ fn verify_target_environment_action_tier_matrix() {
     let action = any_action();
 
     let allowed = tier.allows_action(action);
-    match action {
+    let expected_tier_allows = match action {
         ActionType::DeployProduction => {
             assert!(allowed == (tier == EnvironmentTier::Production));
             assert!(allowed == tier.is_production());
+            tier == EnvironmentTier::Production
         }
         ActionType::DeployStaging => {
             assert!(
@@ -100,25 +104,87 @@ fn verify_target_environment_action_tier_matrix() {
                     )
             );
             assert!(allowed == !tier.is_production());
+            matches!(
+                tier,
+                EnvironmentTier::Development | EnvironmentTier::Staging
+            )
         }
         _ => {
             assert!(allowed);
+            true
         }
-    }
+    };
+
+    let action_in_scope: bool = kani::any();
+    let has_repository: bool = kani::any();
+    let repository_in_scope: bool = kani::any();
+    let has_environment: bool = kani::any();
+    let environment_in_scope: bool = kani::any();
+    let environment_tier = has_environment.then_some(tier);
 
     let auth = check_scope_authorization(ScopeAuthorizationContext {
         action,
-        action_in_scope: true,
-        has_repository: action.requires_repository(),
-        repository_in_scope: true,
-        environment_tier: action.requires_environment().then_some(tier),
-        environment_in_scope: true,
+        action_in_scope,
+        has_repository,
+        repository_in_scope,
+        environment_tier,
+        environment_in_scope,
     });
-    if action.requires_environment() && !allowed {
-        assert!(auth == Err(ScopeAuthorizationError::ActionEnvironmentMismatch));
+    let expected_auth = if !action_in_scope {
+        Err(ScopeAuthorizationError::ActionNotAllowed)
+    } else if action.requires_repository() && !has_repository {
+        Err(ScopeAuthorizationError::MissingRepositoryTarget)
+    } else if has_repository && !repository_in_scope {
+        Err(ScopeAuthorizationError::RepositoryNotAllowed)
+    } else if action.requires_environment() && !has_environment {
+        Err(ScopeAuthorizationError::MissingEnvironmentTarget)
+    } else if has_environment && !expected_tier_allows {
+        Err(ScopeAuthorizationError::ActionEnvironmentMismatch)
+    } else if has_environment && !environment_in_scope {
+        Err(ScopeAuthorizationError::EnvironmentNotAllowed)
     } else {
-        assert!(auth.is_ok());
-    }
+        Ok(())
+    };
+    assert!(auth == expected_auth);
+}
+
+/// Direct production proof over `policy_scope::check_unique_env_tiers`:
+/// detects the lexicographically first conflicting `(i, j)` pair sharing a key with
+/// differing [`EnvironmentTier`]s and accepts duplicate identical `(key, tier)` entries.
+#[kani::proof]
+#[kani::unwind(5)]
+fn verify_check_unique_env_tiers_conflict_detection() {
+    let envs = [
+        EnvBinding {
+            key: kani::any::<u8>() & 0b11,
+            tier: any_tier(),
+        },
+        EnvBinding {
+            key: kani::any::<u8>() & 0b11,
+            tier: any_tier(),
+        },
+        EnvBinding {
+            key: kani::any::<u8>() & 0b11,
+            tier: any_tier(),
+        },
+    ];
+    let len: usize = kani::any();
+    kani::assume(len <= envs.len());
+    let slice = &envs[..len];
+
+    let c01 = len > 1 && envs[0].key == envs[1].key && envs[0].tier != envs[1].tier;
+    let c02 = len > 2 && envs[0].key == envs[2].key && envs[0].tier != envs[2].tier;
+    let c12 = len > 2 && envs[1].key == envs[2].key && envs[1].tier != envs[2].tier;
+    let expected = if c01 {
+        Err((0, 1))
+    } else if c02 {
+        Err((0, 2))
+    } else if c12 {
+        Err((1, 2))
+    } else {
+        Ok(())
+    };
+    assert!(check_unique_env_tiers(slice) == expected);
 }
 
 /// Direct production proof over `guardrails::{validate_execution_guardrails, evaluate_execution_guardrails}`
@@ -231,12 +297,15 @@ struct FixedScopeInput {
 }
 
 fn any_fixed_scope() -> FixedScopeInput {
+    let key0 = kani::any::<u8>() & 0b11;
+    let key1 = kani::any::<u8>() & 0b11;
+    kani::assume(key0 != key1);
     let env0 = EnvBinding {
-        key: 0,
+        key: key0,
         tier: any_tier(),
     };
     let env1 = EnvBinding {
-        key: 1,
+        key: key1,
         tier: any_tier(),
     };
     FixedScopeInput {
@@ -247,9 +316,30 @@ fn any_fixed_scope() -> FixedScopeInput {
     }
 }
 
+fn spec_repo_in_slice(repo: u8, parent_repos: &[u8; 2]) -> bool {
+    parent_repos[0] == repo || parent_repos[1] == repo
+}
+
+fn spec_all_repos_subset(child_repos: &[u8; 2], parent_repos: &[u8; 2]) -> bool {
+    spec_repo_in_slice(child_repos[0], parent_repos)
+        && spec_repo_in_slice(child_repos[1], parent_repos)
+}
+
+fn spec_env_in_slice(env: EnvBinding<u8>, parent_envs: &[EnvBinding<u8>; 2]) -> bool {
+    (parent_envs[0].key == env.key && parent_envs[0].tier == env.tier)
+        || (parent_envs[1].key == env.key && parent_envs[1].tier == env.tier)
+}
+
+fn spec_all_envs_subset(
+    child_envs: &[EnvBinding<u8>; 2],
+    parent_envs: &[EnvBinding<u8>; 2],
+) -> bool {
+    spec_env_in_slice(child_envs[0], parent_envs) && spec_env_in_slice(child_envs[1], parent_envs)
+}
+
 /// Direct production proof over `execution_locks::{check_acquire_slot, check_execution_request_eligibility}`
 /// and `policy_scope::check_scope_narrowing`: stopping a project blocks ALL child dispatches,
-/// even same-org narrowed ones.
+/// even same-org narrowed ones, and inactive or cross-org requests are rejected fail-closed.
 #[kani::proof]
 #[kani::unwind(4)]
 fn verify_stop_project_blocks_all_child_dispatches() {
@@ -261,8 +351,18 @@ fn verify_stop_project_blocks_all_child_dispatches() {
     let mut i = 0usize;
     while i < 3 {
         let child = any_fixed_scope();
-        let req_ok =
-            check_execution_request_eligibility(child.org_id == project.org_id, true).is_ok();
+        let same_org = child.org_id == project.org_id;
+        let agent_active: bool = kani::any();
+        let req_res = check_execution_request_eligibility(same_org, agent_active);
+        let expected_req = if !same_org {
+            Err(ExecutionRequestEligibilityError::CrossOrgDispatch)
+        } else if !agent_active {
+            Err(ExecutionRequestEligibilityError::AgentNotActive)
+        } else {
+            Ok(())
+        };
+        assert!(req_res == expected_req);
+        let req_ok = req_res.is_ok();
         let scope_ok = check_scope_narrowing(
             &child.org_id,
             &project.org_id,
@@ -291,9 +391,16 @@ fn verify_stop_project_blocks_all_child_dispatches() {
     assert!(started == 0);
 
     // Non-vacuity witness: a same-org narrowed child under an active project passes all
-    // production gates; stopping the project immediately blocks it; cross-org fails even active.
+    // production gates iff `agent_active == true`; inactive agents and cross-org requests
+    // fail closed even when the project is active.
     let narrowed_actions = intersect_action_masks(project.actions, kani::any::<u16>());
-    assert!(check_execution_request_eligibility(true, true).is_ok());
+    let witness_active: bool = kani::any();
+    let witness_elig = check_execution_request_eligibility(true, witness_active);
+    if witness_active {
+        assert!(witness_elig.is_ok());
+    } else {
+        assert!(witness_elig == Err(ExecutionRequestEligibilityError::AgentNotActive));
+    }
     assert!(
         check_scope_narrowing(
             &project.org_id,
@@ -320,8 +427,9 @@ fn verify_stop_project_blocks_all_child_dispatches() {
     );
 
     let other_org = (project.org_id + 1) & 0b11;
+    let cross_org_active: bool = kani::any();
     assert!(
-        check_execution_request_eligibility(other_org == project.org_id, true)
+        check_execution_request_eligibility(other_org == project.org_id, cross_org_active)
             == Err(ExecutionRequestEligibilityError::CrossOrgDispatch)
     );
     assert!(
@@ -339,8 +447,8 @@ fn verify_stop_project_blocks_all_child_dispatches() {
 }
 
 /// Direct production proof over `policy_scope::{check_scope_narrowing, check_policy_scope_narrowing,
-/// intersect_action_masks}` verifying clamping safety, org isolation, tier-spoofing rejection,
-/// and 4-level narrowing transitivity.
+/// intersect_action_masks}` verifying clamping safety, org isolation, independent repo & env
+/// membership checks, tier-spoofing rejection, and 4-level narrowing transitivity.
 #[kani::proof]
 #[kani::unwind(3)]
 fn verify_three_axis_scope_narrowing_org_and_tier_invariants() {
@@ -373,9 +481,11 @@ fn verify_three_axis_scope_narrowing_org_and_tier_invariants() {
         )
         .is_ok()
     );
-    if slice_contains(&project_req.repos, &product.repos[0])
-        && env_binding_allowed(&product.envs[0], &project_req.envs)
-    {
+    let repo0_in_project = spec_repo_in_slice(product.repos[0], &project_req.repos);
+    let env0_in_project = spec_env_in_slice(product.envs[0], &project_req.envs);
+    assert!(slice_contains(&project_req.repos, &product.repos[0]) == repo0_in_project);
+    assert!(env_binding_allowed(&product.envs[0], &project_req.envs) == env0_in_project);
+    if repo0_in_project && env0_in_project {
         assert!(
             check_policy_scope_narrowing(
                 &[product.repos[0]],
@@ -400,7 +510,12 @@ fn verify_three_axis_scope_narrowing_org_and_tier_invariants() {
         );
     }
 
-    // 2. Org mismatch or widening ANY axis is rejected fail-closed.
+    // 2. Org mismatch or widening ANY axis is rejected fail-closed, verified independently
+    //    element-by-element across repositories, environments (keys & tiers), and actions.
+    let expected_unauth_repos = !spec_all_repos_subset(&project_req.repos, &product.repos);
+    let expected_unauth_envs = !spec_all_envs_subset(&project_req.envs, &product.envs);
+    let expected_unauth_actions = project_req.actions & !product.actions;
+
     let res = check_scope_narrowing(
         &project_req.org_id,
         &product.org_id,
@@ -414,7 +529,9 @@ fn verify_three_axis_scope_narrowing_org_and_tier_invariants() {
     match res {
         Ok(()) => {
             assert!(project_req.org_id == product.org_id);
-            assert!((project_req.actions & !product.actions) == 0);
+            assert!(!expected_unauth_repos);
+            assert!(!expected_unauth_envs);
+            assert!(expected_unauth_actions == 0);
         }
         Err(ScopeNarrowingError::OrgMismatch) => {
             assert!(project_req.org_id != product.org_id);
@@ -425,10 +542,12 @@ fn verify_three_axis_scope_narrowing_org_and_tier_invariants() {
             unauthorized_actions_mask,
         }) => {
             assert!(project_req.org_id == product.org_id);
+            assert!(has_unauthorized_repos == expected_unauth_repos);
+            assert!(has_unauthorized_envs == expected_unauth_envs);
+            assert!(unauthorized_actions_mask == expected_unauth_actions);
             assert!(
                 has_unauthorized_repos || has_unauthorized_envs || unauthorized_actions_mask != 0
             );
-            assert!(unauthorized_actions_mask == (project_req.actions & !product.actions));
         }
     }
 
@@ -440,7 +559,7 @@ fn verify_three_axis_scope_narrowing_org_and_tier_invariants() {
         EnvironmentTier::Staging => EnvironmentTier::Production,
         EnvironmentTier::Production => EnvironmentTier::Staging,
     };
-    assert!(matches!(
+    assert!(
         check_scope_narrowing(
             &product.org_id,
             &product.org_id,
@@ -450,12 +569,12 @@ fn verify_three_axis_scope_narrowing_org_and_tier_invariants() {
             &product.envs,
             product.actions,
             product.actions,
-        ),
-        Err(ScopeNarrowingError::ScopeWidened {
+        ) == Err(ScopeNarrowingError::ScopeWidened {
+            has_unauthorized_repos: false,
             has_unauthorized_envs: true,
-            ..
+            unauthorized_actions_mask: 0,
         })
-    ));
+    );
 
     // 4. Transitivity across Product -> Project -> ParentSubtask -> ChildSubtask.
     let e1 = check_scope_narrowing(
@@ -490,6 +609,9 @@ fn verify_three_axis_scope_narrowing_org_and_tier_invariants() {
     );
     if e1.is_ok() && e2.is_ok() && e3.is_ok() {
         assert!(child_sub_req.org_id == product.org_id);
+        assert!(spec_all_repos_subset(&child_sub_req.repos, &product.repos));
+        assert!(spec_all_envs_subset(&child_sub_req.envs, &product.envs));
+        assert!((child_sub_req.actions & !product.actions) == 0);
         assert!(
             check_scope_narrowing(
                 &child_sub_req.org_id,

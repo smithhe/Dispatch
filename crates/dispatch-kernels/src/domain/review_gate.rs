@@ -174,20 +174,6 @@ pub fn targeted_active_head_kernel<R, S: PartialEq>(
     head_history[gen_u64 as usize] == entry.commit_sha
 }
 
-/// Returns `true` iff `entry` is a fresh `Approve` bound to the current `(head_sha, head_generation)`
-/// and backed by `head_history`.
-pub fn is_active_head_approval_kernel<R, S: PartialEq>(
-    head_sha: &S,
-    head_generation: i64,
-    head_history: &[S],
-    entry: &ReviewEntry<R, S>,
-) -> bool {
-    entry.verdict == ReviewVerdict::Approve
-        && entry.head_generation == head_generation
-        && &entry.commit_sha == head_sha
-        && targeted_active_head_kernel(head_history, entry)
-}
-
 /// Effective decisive standing of a single reviewer for a PR review gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewerStanding {

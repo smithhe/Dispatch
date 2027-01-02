@@ -375,13 +375,15 @@ impl TicketWorkflow {
         owner: impl Into<String>,
         next_action: impl Into<String>,
     ) -> Result<(), WorkflowError> {
+        let mut machine = self.stage_machine();
+        machine.can_block().map_err(map_workflow_kernel_error)?;
+
         let reason = reason.into();
         let owner = owner.into();
         let next_action = next_action.into();
         let metadata_complete =
             !reason.trim().is_empty() && !owner.trim().is_empty() && !next_action.trim().is_empty();
 
-        let mut machine = self.stage_machine();
         let prior = machine
             .block(metadata_complete)
             .map_err(map_workflow_kernel_error)?;
@@ -826,5 +828,31 @@ mod tests {
             );
             assert_eq!(wf.stage(), stage);
         }
+    }
+
+    #[test]
+    fn block_prechecks_stage_before_evaluating_into_string_conversions() {
+        struct PanicIntoString;
+        impl From<PanicIntoString> for String {
+            fn from(_: PanicIntoString) -> Self {
+                panic!("block() must reject Done/Blocked before converting Into<String> arguments");
+            }
+        }
+
+        let mut done = TicketWorkflow::restore(TicketStage::Done, TicketKind::Code, None)
+            .expect("restore done");
+        assert_eq!(
+            done.block(PanicIntoString, PanicIntoString, PanicIntoString),
+            Err(WorkflowError::CannotBlockDone)
+        );
+
+        let mut blocked = TicketWorkflow::new(TicketStage::Ready).expect("ready");
+        blocked
+            .block("waiting", "owner", "unblock")
+            .expect("block ready");
+        assert_eq!(
+            blocked.block(PanicIntoString, PanicIntoString, PanicIntoString),
+            Err(WorkflowError::AlreadyBlocked)
+        );
     }
 }

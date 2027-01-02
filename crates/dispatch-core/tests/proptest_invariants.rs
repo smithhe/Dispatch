@@ -381,12 +381,15 @@ fn assert_execution_lock_invariants(
             .expect("every known exec_id exists in ExecutionModel");
         assert_eq!(rec.outcome(), model_rec.outcome);
         assert!(!locks.can_auto_replay(exec_id));
-        if let Some(&prev_rank) = model.max_stop_rank.get(exec_id) {
-            assert!(
-                stop_rank(rec.stop_requested()) >= prev_rank,
-                "stop_requested regressed for {exec_id}"
-            );
-        }
+        let expected_rank = *model
+            .max_stop_rank
+            .get(exec_id)
+            .expect("every known exec_id exists in model.max_stop_rank");
+        assert_eq!(
+            stop_rank(rec.stop_requested()),
+            expected_rank,
+            "stop_requested rank mismatch for {exec_id}"
+        );
         if rec.outcome().holds_ownership_lock() {
             assert!(
                 active_by_agent
@@ -417,6 +420,12 @@ fn assert_execution_lock_invariants(
             active_by_ticket.get(ticket_id)
         );
     }
+}
+
+fn oracle_scope_is_subset(child: &PolicyScope, parent: &PolicyScope) -> bool {
+    child.repositories().is_subset(parent.repositories())
+        && child.environments().is_subset(parent.environments())
+        && child.actions().is_subset(parent.actions())
 }
 
 fn oracle_is_manager_of(parent: &[Option<usize>; 6], mgr: usize, sub: usize) -> bool {
@@ -814,21 +823,27 @@ proptest! {
         let product = ProductPolicy::new(org_a.clone(), prod_id.clone(), prod_scope.clone());
         let other_org_product = ProductPolicy::new(org_b.clone(), prod_id, prod_scope.clone());
 
-        // Intersection (clamping) is always a valid subset of both operands.
+        // Intersection (clamping) is always a valid subset of both operands (checked against an
+        // independent BTreeSet::is_subset oracle, not solely PolicyScope::is_subset_of).
         let clamped_project = prod_scope.intersect(&project_req);
+        prop_assert!(oracle_scope_is_subset(&clamped_project, &prod_scope));
+        prop_assert!(oracle_scope_is_subset(&clamped_project, &project_req));
         prop_assert!(clamped_project.is_subset_of(&prod_scope));
         prop_assert!(clamped_project.is_subset_of(&project_req));
         prop_assert!(clamped_project.validate_narrowing(&prod_scope).is_ok());
 
-        // Direct narrowing check agrees with is_subset_of and reports exact unauthorized items.
+        // Direct narrowing check agrees with independent BTreeSet::is_subset oracle and reports
+        // exact unauthorized items.
+        let expected_subset = oracle_scope_is_subset(&project_req, &prod_scope);
+        prop_assert_eq!(project_req.is_subset_of(&prod_scope), expected_subset);
         match project_req.validate_narrowing(&prod_scope) {
-            Ok(()) => prop_assert!(project_req.is_subset_of(&prod_scope)),
+            Ok(()) => prop_assert!(expected_subset),
             Err(PolicyError::ScopeWidened {
                 unauthorized_repositories,
                 unauthorized_environments,
                 unauthorized_actions,
             }) => {
-                prop_assert!(!project_req.is_subset_of(&prod_scope));
+                prop_assert!(!expected_subset);
                 prop_assert_eq!(
                     unauthorized_repositories,
                     project_req.repositories().difference(prod_scope.repositories()).cloned().collect()
@@ -845,6 +860,27 @@ proptest! {
             Err(other) => prop_assert!(false, "unexpected error: {other:?}"),
         }
 
+        // Repository-only widening (identical environments and actions) must always fail closed.
+        let extra_repo = RepoIdentifier::parse("acme/extra-unlisted").unwrap();
+        let mut widened_repos = prod_scope.repositories().clone();
+        widened_repos.insert(extra_repo.clone());
+        let repo_widened = PolicyScope::new(
+            widened_repos,
+            prod_scope.environments().clone(),
+            prod_scope.actions().clone(),
+        )
+        .unwrap();
+        prop_assert!(!oracle_scope_is_subset(&repo_widened, &prod_scope));
+        prop_assert!(!repo_widened.is_subset_of(&prod_scope));
+        prop_assert_eq!(
+            repo_widened.validate_narrowing(&prod_scope),
+            Err(PolicyError::ScopeWidened {
+                unauthorized_repositories: BTreeSet::from([extra_repo]),
+                unauthorized_environments: BTreeSet::new(),
+                unauthorized_actions: BTreeSet::new(),
+            })
+        );
+
         // Valid multi-level derivation preserves org_id, narrowing transitivity, and serde round-trip.
         let project = ProjectScope::derive(ProjectId::new("proj_1").unwrap(), &product, clamped_project).unwrap();
         let clamped_sub = project.scope().intersect(&sub_req);
@@ -855,6 +891,8 @@ proptest! {
         prop_assert_eq!(project.org_id(), &org_a);
         prop_assert_eq!(parent.org_id(), &org_a);
         prop_assert_eq!(child.org_id(), &org_a);
+        prop_assert!(oracle_scope_is_subset(child.scope(), project.scope()));
+        prop_assert!(oracle_scope_is_subset(child.scope(), &product.scope));
         prop_assert!(child.scope().is_subset_of(project.scope()));
         prop_assert!(child.scope().is_subset_of(&product.scope));
         prop_assert!(project.validate_against_product(&product).is_ok());

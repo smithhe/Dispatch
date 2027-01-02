@@ -173,25 +173,33 @@ impl OutcomeState {
 pub enum PersistedOutcomeError {
     UnexpectedStopRequested,
     MissingStopRequested,
+    EmptyHoldReason,
     MissingHoldReason,
     UnexpectedHoldReason,
+    EmptyReconciliationNote,
     UnexpectedReconciliationNote,
     InconsistentHoldReconciliation,
 }
 
 /// Validates persisted execution outcome, stop-scope, hold-reason, and reconciliation-note
-/// consistency before hydrating an execution record.
+/// consistency (including blankness checks in exact precedence order) before hydrating an
+/// execution record.
 pub const fn validate_persisted_outcome_state(
     outcome: ExecutionOutcome,
     stop_requested: Option<StopScope>,
     has_hold_reason: bool,
+    hold_reason_blank: bool,
     has_reconciliation_note: bool,
+    reconciliation_note_blank: bool,
 ) -> Result<(), PersistedOutcomeError> {
     if matches!(outcome, ExecutionOutcome::Running) && stop_requested.is_some() {
         return Err(PersistedOutcomeError::UnexpectedStopRequested);
     }
     if matches!(outcome, ExecutionOutcome::Cancelling) && stop_requested.is_none() {
         return Err(PersistedOutcomeError::MissingStopRequested);
+    }
+    if has_hold_reason && hold_reason_blank {
+        return Err(PersistedOutcomeError::EmptyHoldReason);
     }
     if matches!(outcome, ExecutionOutcome::UnknownHold) && !has_hold_reason {
         return Err(PersistedOutcomeError::MissingHoldReason);
@@ -202,6 +210,9 @@ pub const fn validate_persisted_outcome_state(
     ) && has_hold_reason
     {
         return Err(PersistedOutcomeError::UnexpectedHoldReason);
+    }
+    if has_reconciliation_note && reconciliation_note_blank {
+        return Err(PersistedOutcomeError::EmptyReconciliationNote);
     }
     if !outcome.is_terminal() && has_reconciliation_note {
         return Err(PersistedOutcomeError::UnexpectedReconciliationNote);

@@ -3,7 +3,7 @@ use crate::domain::review_gate::{
     BLOCK_STALE_APPROVALS_ONLY, RecordReviewError, ReviewEntry, ReviewPolicyError,
     ReviewPolicyKernel, ReviewVerdict, ReviewerStanding, advance_head_kernel,
     check_record_review_kernel, dismiss_review_flag, evaluate_review_gate_kernel,
-    reviewer_standing_kernel, targeted_active_head_kernel, validate_review_policy,
+    reviewer_standing_kernel, validate_review_policy,
 };
 
 fn ok_policy(req: i32, block_on_rc: bool) -> ReviewPolicyKernel {
@@ -434,8 +434,12 @@ fn spec_standing_class(
             && !(has_dismissed && r.submitted_seq <= max_dismissed_seq)
         {
             has_any_approve = true;
-            let targeted = targeted_active_head_kernel(history, &r);
-            let active = targeted && r.head_generation == head_gen && r.commit_sha == head_sha;
+            // Independent inline checks (never delegating to production `targeted_active_head_kernel`)
+            // so mutating SHA or generation checks in production is caught by Kani.
+            let targeted = r.head_generation >= 0
+                && (r.head_generation as u64) < (history.len() as u64)
+                && history[r.head_generation as usize] == r.commit_sha;
+            let active = r.commit_sha == head_sha && r.head_generation == head_gen;
             if active {
                 has_active_approve = true;
             }
@@ -543,6 +547,8 @@ fn verify_symbolic_sticky_rc_clearing_and_policy_equivalence() {
 
     let history_slice = &history[..history_len];
     let reviews_slice = &reviews[..len];
+    assert!(head_gen >= 0 && (head_gen as usize) < history_slice.len());
+    assert!(history_slice[head_gen as usize] == head_sha);
 
     // Universally verify `reviewer_standing_kernel == spec_standing_class` for any reviewer in 0..4.
     let probe_reviewer: u8 = kani::any::<u8>() & 0b11;

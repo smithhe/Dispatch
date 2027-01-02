@@ -36,10 +36,18 @@ impl ActionType {
     pub const ALL_MASK: u16 = 0x07FF;
 
     /// Bitmask covering all privileged [`ActionType`] variants (`MergePullRequest`,
-    /// `DeployProduction`, `ModifyInfrastructure`).
-    pub const PRIVILEGED_MASK: u16 = Self::MergePullRequest.bit()
-        | Self::DeployProduction.bit()
-        | Self::ModifyInfrastructure.bit();
+    /// `DeployProduction`, `ModifyInfrastructure`), derived directly from [`Self::is_privileged`].
+    pub const PRIVILEGED_MASK: u16 = {
+        let mut mask = 0u16;
+        let mut i = 0;
+        while i < Self::ALL.len() {
+            if Self::ALL[i].is_privileged() {
+                mask |= Self::ALL[i].bit();
+            }
+            i += 1;
+        }
+        mask
+    };
 
     /// Returns the first canonical [`ActionType`] whose bit is set in `mask` (lowest bit first,
     /// matching [`Self::ALL`] and `Ord` ordering), or `None` if no valid action bit is set.

@@ -92,13 +92,22 @@ fn has_seen_exec(seen: &[Option<u8>; 4], exec_id: u8) -> bool {
     false
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HarnessAcquireError {
+    Kernel(SlotAcquireRejection),
+    CapacityFull,
+}
+
 /// Thin fixed-array driver delegating the entire acquisition decision to production
 /// `execution_locks::check_acquire_slot`.
+///
+/// Fails closed with `HarnessAcquireError::CapacityFull` (without mutating either table)
+/// if the bounded harness tables have no free entry.
 fn acquire_via_kernel(
     slots: &mut [Option<SlotRecord>; 3],
     seen: &mut [Option<u8>; 4],
     req: SlotRecord,
-) -> Result<(), SlotAcquireRejection> {
+) -> Result<(), HarnessAcquireError> {
     check_acquire_slot(SlotAcquireContext {
         duplicate_exec_id: has_seen_exec(seen, req.exec_id),
         project_stopped: false,
@@ -106,30 +115,40 @@ fn acquire_via_kernel(
         ancestor_ticket_stopped: false,
         ticket_slot_occupied: count_ticket(slots, req.ticket_id) > 0,
         agent_slot_occupied: count_agent(slots, req.agent_id) > 0,
-    })?;
+    })
+    .map_err(HarnessAcquireError::Kernel)?;
 
+    let mut seen_idx = None;
     let mut s = 0;
     while s < 4 {
         if seen[s].is_none() {
-            seen[s] = Some(req.exec_id);
+            seen_idx = Some(s);
             break;
         }
         s += 1;
     }
+    let mut slot_idx = None;
     let mut i = 0;
     while i < 3 {
         if slots[i].is_none() {
-            slots[i] = Some(req);
+            slot_idx = Some(i);
             break;
         }
         i += 1;
     }
-    Ok(())
+    match (seen_idx, slot_idx) {
+        (Some(si), Some(li)) => {
+            seen[si] = Some(req.exec_id);
+            slots[li] = Some(req);
+            Ok(())
+        }
+        _ => Err(HarnessAcquireError::CapacityFull),
+    }
 }
 
-/// Thin fixed-array driver delegating the entire keyed-release decision to production
+/// Thin fixed-array driver delegating agent-keyed release to production
 /// `execution_locks::should_release_slot_key`.
-fn release_via_kernel(
+fn release_agent_via_kernel(
     slots: &mut [Option<SlotRecord>; 3],
     target_agent: u8,
     target_exec: u8,
@@ -142,6 +161,33 @@ fn release_via_kernel(
                 &s.agent_id,
                 &s.exec_id,
                 &target_agent,
+                &target_exec,
+                outcome,
+            )
+        {
+            slots[i] = None;
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Thin fixed-array driver delegating ticket-keyed release to production
+/// `execution_locks::should_release_slot_key`.
+fn release_ticket_via_kernel(
+    slots: &mut [Option<SlotRecord>; 3],
+    target_ticket: u8,
+    target_exec: u8,
+    outcome: ExecutionOutcome,
+) -> bool {
+    let mut i = 0;
+    while i < 3 {
+        if let Some(s) = slots[i]
+            && should_release_slot_key(
+                &s.ticket_id,
+                &s.exec_id,
+                &target_ticket,
                 &target_exec,
                 outcome,
             )
@@ -225,7 +271,9 @@ fn verify_three_runtime_slot_ownership_and_optional_host() {
                 _host_id: Some(host_a),
                 exec_id: e2,
             },
-        ) == Err(SlotAcquireRejection::TicketSlotOccupied)
+        ) == Err(HarnessAcquireError::Kernel(
+            SlotAcquireRejection::TicketSlotOccupied
+        ))
     );
 
     // Same agent on a different ticket MUST fail closed.
@@ -240,7 +288,9 @@ fn verify_three_runtime_slot_ownership_and_optional_host() {
                 _host_id: None,
                 exec_id: e2,
             },
-        ) == Err(SlotAcquireRejection::AgentSlotOccupied)
+        ) == Err(HarnessAcquireError::Kernel(
+            SlotAcquireRejection::AgentSlotOccupied
+        ))
     );
 
     // Distinct agent on distinct ticket MAY share the same optional host_id concurrently.
@@ -291,34 +341,74 @@ fn verify_three_runtime_slot_ownership_and_optional_host() {
                 _host_id: None,
                 exec_id: e1,
             },
-        ) == Err(SlotAcquireRejection::DuplicateExecutionId)
+        ) == Err(HarnessAcquireError::Kernel(
+            SlotAcquireRejection::DuplicateExecutionId
+        ))
     );
 
-    // Non-terminal outcomes NEVER release the slot.
-    assert!(!release_via_kernel(
+    // Attempting a 4th active slot when the bounded 3-slot harness table is full fails closed
+    // with `CapacityFull` without mutating `slots` or `seen`.
+    assert!(
+        acquire_via_kernel(
+            &mut slots,
+            &mut seen,
+            SlotRecord {
+                agent_id: 4,
+                ticket_id: 13,
+                _runtime: rt1,
+                _host_id: None,
+                exec_id: e4,
+            },
+        ) == Err(HarnessAcquireError::CapacityFull)
+    );
+    assert!(!has_seen_exec(&seen, e4));
+
+    // Non-terminal outcomes NEVER release the slot (under either agent-keyed or ticket-keyed check).
+    assert!(!release_agent_via_kernel(
         &mut slots,
         1,
         e1,
         ExecutionOutcome::UnknownHold
     ));
-    assert!(!release_via_kernel(
+    assert!(!release_agent_via_kernel(
         &mut slots,
         1,
+        e1,
+        ExecutionOutcome::Cancelling
+    ));
+    assert!(!release_ticket_via_kernel(
+        &mut slots,
+        10,
+        e1,
+        ExecutionOutcome::UnknownHold
+    ));
+    assert!(!release_ticket_via_kernel(
+        &mut slots,
+        10,
         e1,
         ExecutionOutcome::Cancelling
     ));
     assert!(count_agent(&slots, 1) == 1);
 
     // Confirmed terminal release frees agent 1 and ticket 10 without touching slot 2 on host_a.
-    assert!(release_via_kernel(
+    let mut ticket_slots = slots;
+    assert!(release_agent_via_kernel(
         &mut slots,
         1,
+        e1,
+        ExecutionOutcome::from(term)
+    ));
+    assert!(release_ticket_via_kernel(
+        &mut ticket_slots,
+        10,
         e1,
         ExecutionOutcome::from(term)
     ));
     assert!(count_agent(&slots, 1) == 0);
     assert!(count_ticket(&slots, 10) == 0);
     assert!(count_agent(&slots, 2) == 1);
+    assert!(count_ticket(&ticket_slots, 10) == 0);
+    assert!(count_ticket(&ticket_slots, 11) == 1);
     assert!(
         acquire_via_kernel(
             &mut slots,
@@ -388,11 +478,23 @@ fn verify_busy_agent_ticket_and_exec_id_rejected() {
     let res = acquire_via_kernel(&mut slots, &mut seen, second);
 
     if second.exec_id == first.exec_id {
-        assert!(res == Err(SlotAcquireRejection::DuplicateExecutionId));
+        assert!(
+            res == Err(HarnessAcquireError::Kernel(
+                SlotAcquireRejection::DuplicateExecutionId
+            ))
+        );
     } else if second.ticket_id == first.ticket_id {
-        assert!(res == Err(SlotAcquireRejection::TicketSlotOccupied));
+        assert!(
+            res == Err(HarnessAcquireError::Kernel(
+                SlotAcquireRejection::TicketSlotOccupied
+            ))
+        );
     } else if second.agent_id == first.agent_id {
-        assert!(res == Err(SlotAcquireRejection::AgentSlotOccupied));
+        assert!(
+            res == Err(HarnessAcquireError::Kernel(
+                SlotAcquireRejection::AgentSlotOccupied
+            ))
+        );
     } else {
         assert!(res.is_ok());
     }
@@ -440,11 +542,16 @@ fn verify_keyed_release_isolation() {
         .is_ok()
     );
 
+    let mut ticket_slots = slots;
+    let mut ticket_seen = seen;
+
     let rel_agent: u8 = kani::any();
+    let rel_ticket: u8 = kani::any();
     let rel_exec: u8 = kani::any();
     let rel_outcome = any_outcome();
 
-    let released = release_via_kernel(&mut slots, rel_agent, rel_exec, rel_outcome);
+    // 1. Agent-keyed release via `should_release_slot_key`.
+    let released = release_agent_via_kernel(&mut slots, rel_agent, rel_exec, rel_outcome);
     let key_matched = (rel_agent == 1 && rel_exec == 100) || (rel_agent == 2 && rel_exec == 200);
     assert!(released == (rel_outcome.allows_slot_release() && key_matched));
 
@@ -466,7 +573,7 @@ fn verify_keyed_release_isolation() {
         assert!(count_agent(&slots, rel_agent) == 0);
         assert!(count_ticket(&slots, freed_ticket) == 0);
         assert!(!has_active_exec(&slots, rel_exec));
-        assert!(!release_via_kernel(
+        assert!(!release_agent_via_kernel(
             &mut slots,
             rel_agent,
             rel_exec,
@@ -485,7 +592,9 @@ fn verify_keyed_release_isolation() {
                     _host_id: None,
                     exec_id: rel_exec,
                 },
-            ) == Err(SlotAcquireRejection::DuplicateExecutionId)
+            ) == Err(HarnessAcquireError::Kernel(
+                SlotAcquireRejection::DuplicateExecutionId
+            ))
         );
         // Re-acquiring the freed slot with a fresh `exec_id` succeeds.
         assert!(
@@ -498,6 +607,66 @@ fn verify_keyed_release_isolation() {
                     _runtime: RuntimeKind::CursorCloud,
                     _host_id: Some(1),
                     exec_id: 250,
+                },
+            )
+            .is_ok()
+        );
+    }
+
+    // 2. Ticket-keyed release via `should_release_slot_key`.
+    let ticket_released =
+        release_ticket_via_kernel(&mut ticket_slots, rel_ticket, rel_exec, rel_outcome);
+    let ticket_key_matched =
+        (rel_ticket == 10 && rel_exec == 100) || (rel_ticket == 20 && rel_exec == 200);
+    assert!(ticket_released == (rel_outcome.allows_slot_release() && ticket_key_matched));
+
+    if !(rel_outcome.allows_slot_release() && rel_ticket == 20 && rel_exec == 200) {
+        assert!(count_agent(&ticket_slots, 2) == 1);
+        assert!(count_ticket(&ticket_slots, 20) == 1);
+        assert!(has_active_exec(&ticket_slots, 200));
+    }
+    if !(rel_outcome.allows_slot_release() && rel_ticket == 10 && rel_exec == 100) {
+        assert!(count_agent(&ticket_slots, 1) == 1);
+        assert!(count_ticket(&ticket_slots, 10) == 1);
+        assert!(has_active_exec(&ticket_slots, 100));
+    }
+
+    if ticket_released {
+        let freed_agent = if rel_ticket == 10 { 1 } else { 2 };
+        assert!(count_ticket(&ticket_slots, rel_ticket) == 0);
+        assert!(count_agent(&ticket_slots, freed_agent) == 0);
+        assert!(!has_active_exec(&ticket_slots, rel_exec));
+        assert!(!release_ticket_via_kernel(
+            &mut ticket_slots,
+            rel_ticket,
+            rel_exec,
+            rel_outcome
+        ));
+        assert!(
+            acquire_via_kernel(
+                &mut ticket_slots,
+                &mut ticket_seen,
+                SlotRecord {
+                    agent_id: freed_agent,
+                    ticket_id: rel_ticket,
+                    _runtime: RuntimeKind::Codex,
+                    _host_id: Some(1),
+                    exec_id: rel_exec,
+                },
+            ) == Err(HarnessAcquireError::Kernel(
+                SlotAcquireRejection::DuplicateExecutionId
+            ))
+        );
+        assert!(
+            acquire_via_kernel(
+                &mut ticket_slots,
+                &mut ticket_seen,
+                SlotRecord {
+                    agent_id: freed_agent,
+                    ticket_id: rel_ticket,
+                    _runtime: RuntimeKind::Codex,
+                    _host_id: Some(1),
+                    exec_id: 251,
                 },
             )
             .is_ok()

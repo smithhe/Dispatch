@@ -154,9 +154,8 @@ fn verify_cancelling_and_unknown_hold_monotonic_multi_step_trace() {
     assert!(!s4.allows_auto_replay());
 }
 
-/// Direct production proof over `execution_locks::transition_outcome` and
-/// `validate_persisted_outcome_state` for `UnknownHold` direct cancellation and explicit
-/// reconciliation.
+/// Direct production proof over `execution_locks::transition_outcome` for `UnknownHold`
+/// direct cancellation and explicit reconciliation.
 #[kani::proof]
 fn verify_unknown_hold_direct_cancel_and_explicit_reconciliation() {
     let stop_before = any_opt_stop_scope();
@@ -221,18 +220,58 @@ fn verify_unknown_hold_direct_cancel_and_explicit_reconciliation() {
     assert!(direct_hold.next.outcome == ExecutionOutcome::UnknownHold);
     assert!(direct_hold.next.stop_requested.is_none());
     assert!(!direct_hold.release_locks);
+}
 
-    // Persisted validation enforces hold-reason & reconciliation-note invariants.
-    assert!(
-        validate_persisted_outcome_state(ExecutionOutcome::UnknownHold, stop_before, false, false)
-            == Err(PersistedOutcomeError::MissingHoldReason)
+/// Direct production proof over `execution_locks::validate_persisted_outcome_state` across ALL
+/// symbolic `ExecutionOutcome` variants, `Option<StopScope>` values, and blankness flags,
+/// verifying exact fail-closed error precedence.
+#[kani::proof]
+fn verify_persisted_outcome_state_validation_exhaustive() {
+    let idx: u8 = kani::any();
+    kani::assume((idx as usize) < ExecutionOutcome::ALL.len());
+    let outcome = ExecutionOutcome::ALL[idx as usize];
+    let stop_requested = any_opt_stop_scope();
+    let has_hold_reason: bool = kani::any();
+    let hold_reason_blank: bool = kani::any();
+    let has_reconciliation_note: bool = kani::any();
+    let reconciliation_note_blank: bool = kani::any();
+
+    let actual = validate_persisted_outcome_state(
+        outcome,
+        stop_requested,
+        has_hold_reason,
+        hold_reason_blank,
+        has_reconciliation_note,
+        reconciliation_note_blank,
     );
-    assert!(
-        validate_persisted_outcome_state(ExecutionOutcome::UnknownHold, stop_before, true, true)
-            == Err(PersistedOutcomeError::UnexpectedReconciliationNote)
+
+    let is_terminal = matches!(
+        outcome,
+        ExecutionOutcome::Completed | ExecutionOutcome::Failed | ExecutionOutcome::Cancelled
     );
-    assert!(
-        validate_persisted_outcome_state(ExecutionOutcome::UnknownHold, stop_before, true, false)
-            .is_ok()
-    );
+    let expected = if outcome == ExecutionOutcome::Running && stop_requested.is_some() {
+        Err(PersistedOutcomeError::UnexpectedStopRequested)
+    } else if outcome == ExecutionOutcome::Cancelling && stop_requested.is_none() {
+        Err(PersistedOutcomeError::MissingStopRequested)
+    } else if has_hold_reason && hold_reason_blank {
+        Err(PersistedOutcomeError::EmptyHoldReason)
+    } else if outcome == ExecutionOutcome::UnknownHold && !has_hold_reason {
+        Err(PersistedOutcomeError::MissingHoldReason)
+    } else if matches!(
+        outcome,
+        ExecutionOutcome::Running | ExecutionOutcome::Cancelling
+    ) && has_hold_reason
+    {
+        Err(PersistedOutcomeError::UnexpectedHoldReason)
+    } else if has_reconciliation_note && reconciliation_note_blank {
+        Err(PersistedOutcomeError::EmptyReconciliationNote)
+    } else if !is_terminal && has_reconciliation_note {
+        Err(PersistedOutcomeError::UnexpectedReconciliationNote)
+    } else if is_terminal && has_hold_reason != has_reconciliation_note {
+        Err(PersistedOutcomeError::InconsistentHoldReconciliation)
+    } else {
+        Ok(())
+    };
+
+    assert!(actual == expected);
 }

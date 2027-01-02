@@ -278,3 +278,77 @@ fn verify_ticket_workflow_transitions_and_completion_gates() {
         Err(_) => unreachable!(),
     }
 }
+
+/// Direct production proof over `ticket_workflow::TicketStageMachine::{transition_from, can_block}`
+/// across ALL valid persisted states (including `Blocked` and `Done`) and ALL symbolic
+/// `(expected_from, target, blocker_metadata_complete)` inputs.
+#[kani::proof]
+fn verify_ticket_workflow_transition_from_and_can_block() {
+    let initial = any_stage();
+    let kind = any_kind();
+    let prior = any_opt_stage();
+    let metadata_complete: bool = kani::any();
+
+    let Ok(wf) = TicketStageMachine::from_persisted(initial, kind, prior, metadata_complete) else {
+        return;
+    };
+
+    // 1. `can_block()` exact stage precondition matches `block()` error precedence.
+    let expected_can_block = match initial {
+        TicketStage::Blocked => Err(WorkflowKernelError::AlreadyBlocked),
+        TicketStage::Done => Err(WorkflowKernelError::CannotBlockDone),
+        _ => Ok(()),
+    };
+    let can_block_res = wf.can_block();
+    assert!(can_block_res == expected_can_block);
+
+    let block_meta_ok: bool = kani::any();
+    let mut wf_block = wf;
+    if let Err(expected_err) = expected_can_block {
+        assert!(wf_block.block(block_meta_ok) == Err(expected_err));
+        assert!(wf_block == wf);
+    }
+
+    // 2. `transition_from(expected_from, target)` exact precedence across all 6 stages.
+    let expected_from = any_stage();
+    let target = any_stage();
+    let canonical_edge = matches!(
+        (initial, target),
+        (TicketStage::Backlog, TicketStage::Ready)
+            | (TicketStage::Ready, TicketStage::Backlog)
+            | (TicketStage::Ready, TicketStage::InProgress)
+            | (TicketStage::InProgress, TicketStage::Ready)
+            | (TicketStage::InProgress, TicketStage::InReview)
+            | (TicketStage::InReview, TicketStage::InProgress)
+    );
+
+    let mut wf_move = wf;
+    let res = wf_move.transition_from(expected_from, target);
+    let expected = if initial == TicketStage::Blocked {
+        Err(WorkflowKernelError::MustUnblockFirst)
+    } else if initial != expected_from {
+        Err(WorkflowKernelError::InvalidTransition {
+            from: initial,
+            to: target,
+        })
+    } else if target == TicketStage::Blocked {
+        Err(WorkflowKernelError::BlockedRequiresMetadata)
+    } else if target == TicketStage::Done {
+        Err(WorkflowKernelError::UseCompleteForDone)
+    } else if canonical_edge {
+        Ok(())
+    } else {
+        Err(WorkflowKernelError::InvalidTransition {
+            from: initial,
+            to: target,
+        })
+    };
+
+    assert!(res == expected);
+    if res.is_ok() {
+        assert!(wf_move.stage() == target);
+        assert!(wf_move.prior_stage().is_none());
+    } else {
+        assert!(wf_move == wf);
+    }
+}

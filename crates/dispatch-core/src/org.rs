@@ -870,6 +870,37 @@ impl OrgRoster {
             .collect())
     }
 
+    fn delegation_kernel_projection(
+        &self,
+    ) -> (
+        Vec<&AgentId>,
+        Vec<kernels::DelegationAgent<&OrgId, &TeamId>>,
+    ) {
+        let agent_ids: Vec<&AgentId> = self.agents.keys().collect();
+        let kernel_agents = self
+            .agents
+            .values()
+            .map(|agent| {
+                let mut perms_mask = 0u16;
+                for &action in &agent.execution_permissions {
+                    perms_mask |= action.to_kernel().bit();
+                }
+                let reports_to = agent
+                    .reports_to
+                    .as_ref()
+                    .and_then(|mgr_id| agent_ids.binary_search(&mgr_id).ok());
+                kernels::DelegationAgent {
+                    org_id: &agent.org_id,
+                    team_id: &agent.team_id,
+                    reports_to,
+                    status: agent.status.to_kernel(),
+                    perms_mask,
+                }
+            })
+            .collect();
+        (agent_ids, kernel_agents)
+    }
+
     /// Returns true if `manager_id` is a direct or transitive manager of `subordinate_id`.
     pub fn is_manager_of(
         &self,
@@ -879,8 +910,21 @@ impl OrgRoster {
         if !self.agents.contains_key(manager_id) {
             return Err(RosterError::AgentNotFound(manager_id.clone()));
         }
-        let chain = self.reporting_chain(subordinate_id)?;
-        Ok(chain.iter().any(|ancestor| &ancestor.id == manager_id))
+        if !self.agents.contains_key(subordinate_id) {
+            return Err(RosterError::AgentNotFound(subordinate_id.clone()));
+        }
+        let (agent_ids, kernel_agents) = self.delegation_kernel_projection();
+        let mgr_idx = agent_ids
+            .binary_search(&manager_id)
+            .map_err(|_| RosterError::AgentNotFound(manager_id.clone()))?;
+        let sub_idx = agent_ids
+            .binary_search(&subordinate_id)
+            .map_err(|_| RosterError::AgentNotFound(subordinate_id.clone()))?;
+        Ok(kernels::is_manager_of_kernel(
+            &kernel_agents,
+            mgr_idx,
+            sub_idx,
+        ))
     }
 
     /// Returns the **only** credentials usable by `agent_id`.
@@ -992,35 +1036,13 @@ impl OrgRoster {
             .get(assignee)
             .ok_or_else(|| RosterError::AgentNotFound(assignee.clone()))?;
 
-        let agent_ids: Vec<&AgentId> = self.agents.keys().collect();
+        let (agent_ids, kernel_agents) = self.delegation_kernel_projection();
         let req_idx = agent_ids
             .binary_search(&requester)
             .map_err(|_| RosterError::AgentNotFound(requester.clone()))?;
         let asg_idx = agent_ids
             .binary_search(&assignee)
             .map_err(|_| RosterError::AgentNotFound(assignee.clone()))?;
-
-        let kernel_agents: Vec<kernels::DelegationAgent<&OrgId, &TeamId>> = self
-            .agents
-            .values()
-            .map(|agent| {
-                let mut perms_mask = 0u16;
-                for &action in &agent.execution_permissions {
-                    perms_mask |= action.to_kernel().bit();
-                }
-                let reports_to = agent
-                    .reports_to
-                    .as_ref()
-                    .and_then(|mgr_id| agent_ids.binary_search(&mgr_id).ok());
-                kernels::DelegationAgent {
-                    org_id: &agent.org_id,
-                    team_id: &agent.team_id,
-                    reports_to,
-                    status: agent.status.to_kernel(),
-                    perms_mask,
-                }
-            })
-            .collect();
 
         let req_creds: Vec<&CredentialId> = required_credentials.iter().collect();
         let asg_creds: Vec<&CredentialId> = target_agent.credential_grants.iter().collect();

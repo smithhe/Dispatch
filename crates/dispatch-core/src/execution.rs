@@ -359,25 +359,17 @@ impl TryFrom<RawExecutionRecord> for ExecutionRecord {
                 return Err(ExecutionError::InvalidAncestorChain(raw.ticket_id));
             }
         }
-        if let Some(ref reason) = raw.hold_reason
-            && reason.trim().is_empty()
-        {
-            return Err(ExecutionError::EmptyReason {
-                field: "hold reason",
-            });
-        }
-        if let Some(ref note) = raw.reconciliation_note
-            && note.trim().is_empty()
-        {
-            return Err(ExecutionError::EmptyReason {
-                field: "reconciliation note",
-            });
-        }
         kernels::validate_persisted_outcome_state(
             raw.outcome.to_kernel(),
             raw.stop_requested.map(StopScope::to_kernel),
             raw.hold_reason.is_some(),
+            raw.hold_reason
+                .as_deref()
+                .is_some_and(|reason| reason.trim().is_empty()),
             raw.reconciliation_note.is_some(),
+            raw.reconciliation_note
+                .as_deref()
+                .is_some_and(|note| note.trim().is_empty()),
         )
         .map_err(|err| match err {
             kernels::PersistedOutcomeError::UnexpectedStopRequested => {
@@ -386,9 +378,17 @@ impl TryFrom<RawExecutionRecord> for ExecutionRecord {
             kernels::PersistedOutcomeError::MissingStopRequested => {
                 ExecutionError::MissingStopRequested
             }
+            kernels::PersistedOutcomeError::EmptyHoldReason => ExecutionError::EmptyReason {
+                field: "hold reason",
+            },
             kernels::PersistedOutcomeError::MissingHoldReason => ExecutionError::MissingHoldReason,
             kernels::PersistedOutcomeError::UnexpectedHoldReason => {
                 ExecutionError::UnexpectedHoldReason
+            }
+            kernels::PersistedOutcomeError::EmptyReconciliationNote => {
+                ExecutionError::EmptyReason {
+                    field: "reconciliation note",
+                }
             }
             kernels::PersistedOutcomeError::UnexpectedReconciliationNote => {
                 ExecutionError::UnexpectedReconciliationNote
@@ -5436,5 +5436,78 @@ mod tests {
         .expect("cancelling execution under stopped parent must restore cleanly");
         assert!(restored_cancelling.is_ticket_stopped(&t_child));
         assert!(restored_cancelling.is_agent_locked(&agent_a));
+    }
+
+    #[test]
+    fn from_persisted_error_precedence_matches_exhaustive_162_combinations() {
+        let stop_choices = [None, Some(StopScope::Ticket), Some(StopScope::Project)];
+        let hold_choices: [Option<&str>; 3] = [None, Some("   "), Some("transport lost")];
+        let note_choices: [Option<&str>; 3] = [None, Some("\t "), Some("verified complete")];
+
+        let mut cases = 0usize;
+        for outcome in ExecutionOutcome::ALL {
+            for stop_requested in stop_choices {
+                for hold_reason in hold_choices {
+                    for reconciliation_note in note_choices {
+                        cases += 1;
+                        let actual = ExecutionRecord::from_persisted(
+                            ExecutionId::new("exec_prec").unwrap(),
+                            OrgId::new("org_1").unwrap(),
+                            ProjectId::new("proj_1").unwrap(),
+                            TicketId::new("ticket_1").unwrap(),
+                            Vec::new(),
+                            AgentId::new("agent_1").unwrap(),
+                            None,
+                            outcome,
+                            stop_requested,
+                            hold_reason.map(str::to_string),
+                            reconciliation_note.map(str::to_string),
+                        )
+                        .map(|_| ());
+
+                        let expected = if outcome == ExecutionOutcome::Running
+                            && stop_requested.is_some()
+                        {
+                            Err(ExecutionError::UnexpectedStopRequested)
+                        } else if outcome == ExecutionOutcome::Cancelling
+                            && stop_requested.is_none()
+                        {
+                            Err(ExecutionError::MissingStopRequested)
+                        } else if hold_reason.is_some_and(|s| s.trim().is_empty()) {
+                            Err(ExecutionError::EmptyReason {
+                                field: "hold reason",
+                            })
+                        } else if outcome == ExecutionOutcome::UnknownHold && hold_reason.is_none()
+                        {
+                            Err(ExecutionError::MissingHoldReason)
+                        } else if matches!(
+                            outcome,
+                            ExecutionOutcome::Running | ExecutionOutcome::Cancelling
+                        ) && hold_reason.is_some()
+                        {
+                            Err(ExecutionError::UnexpectedHoldReason)
+                        } else if reconciliation_note.is_some_and(|s| s.trim().is_empty()) {
+                            Err(ExecutionError::EmptyReason {
+                                field: "reconciliation note",
+                            })
+                        } else if !outcome.is_terminal() && reconciliation_note.is_some() {
+                            Err(ExecutionError::UnexpectedReconciliationNote)
+                        } else if outcome.is_terminal()
+                            && hold_reason.is_some() != reconciliation_note.is_some()
+                        {
+                            Err(ExecutionError::InconsistentHoldReconciliation)
+                        } else {
+                            Ok(())
+                        };
+
+                        assert_eq!(
+                            actual, expected,
+                            "mismatch for outcome={outcome:?} stop={stop_requested:?} hold={hold_reason:?} note={reconciliation_note:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 162);
     }
 }

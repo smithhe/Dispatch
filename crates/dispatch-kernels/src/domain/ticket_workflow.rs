@@ -209,15 +209,23 @@ impl TicketStageMachine {
         self.transition_to(target)
     }
 
+    /// Checks whether the current stage is eligible to enter `Blocked` before evaluating
+    /// or allocating blocker metadata.
+    pub const fn can_block(self) -> Result<(), WorkflowKernelError> {
+        match self.stage {
+            TicketStage::Blocked => Err(WorkflowKernelError::AlreadyBlocked),
+            TicketStage::Done => Err(WorkflowKernelError::CannotBlockDone),
+            _ => Ok(()),
+        }
+    }
+
     /// Moves an active ticket into `Blocked`, remembering its prior stage for restoration.
     pub const fn block(
         &mut self,
         blocker_metadata_complete: bool,
     ) -> Result<TicketStage, WorkflowKernelError> {
-        match self.stage {
-            TicketStage::Blocked => return Err(WorkflowKernelError::AlreadyBlocked),
-            TicketStage::Done => return Err(WorkflowKernelError::CannotBlockDone),
-            _ => {}
+        if let Err(err) = self.can_block() {
+            return Err(err);
         }
         if !blocker_metadata_complete {
             return Err(WorkflowKernelError::IncompleteBlockerMetadata);
