@@ -105,7 +105,7 @@ impl HostSlotState {
 
 /// RAII permit representing one active execution slot on `(OrgId, HostId)`.
 ///
-/// Dropping the permit decrements `active_count` and immediately pumps FIFO waiters.
+/// Dropping the permit releases its slot in [`HostSlots`] and immediately pumps FIFO waiters.
 pub struct HostSlotPermit {
     inner: Arc<StdMutex<HashMap<(OrgId, HostId), HostSlotState>>>,
     key: (OrgId, HostId),

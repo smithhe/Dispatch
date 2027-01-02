@@ -88,9 +88,16 @@ fn verify_provider_checkout_and_install_guards() {
         && actual.epochs.agent == snapshot.epochs.agent
         && snapshot.epochs.agent != u64::MAX;
     assert_eq!(actual.allows(snapshot, kind, stopped), valid);
+    let replacing: bool = kani::any();
+    let exhausted = replacing
+        && match kind {
+            ProviderMode::Acp => actual.epochs.acp >= u64::MAX - 1,
+            ProviderMode::ManagedCodex => actual.epochs.codex >= u64::MAX - 1,
+            ProviderMode::Uncached => false,
+        };
     assert_eq!(
-        actual.select(snapshot, kind, stopped, false).is_some(),
-        valid
+        actual.select(snapshot, kind, stopped, replacing).is_some(),
+        valid && !exhausted
     );
 }
 
@@ -99,7 +106,13 @@ fn verify_provider_eviction_and_mode_switch() {
     let before = epochs();
     let eviction = before.epochs.evict();
     assert!(eviction.remove_acp && eviction.remove_codex);
-    assert_eq!(eviction.next.agent, advance(before.epochs.agent));
+    assert_eq!(
+        eviction.next,
+        AgentEpochs {
+            agent: advance(before.epochs.agent),
+            ..before.epochs
+        }
+    );
     let evicted = ProviderEpochs {
         epochs: eviction.next,
         ..before
@@ -221,10 +234,17 @@ fn verify_turn_duplicate_retirement_and_teardown() {
         assert!(!old.release(&mut active, Some(replacement)));
         assert_eq!(active, initial + 1);
         assert!(new.release(&mut active, Some(replacement)));
+        assert!(!new.release(&mut active, Some(replacement)));
     } else {
         assert!(!old.release(&mut active, None));
     }
     assert_eq!(active, initial);
+
+    // Even if the count was reset, the owner must still remove its route.
+    let mut lease = TurnLease::acquire(first, &mut active).unwrap();
+    active = 0;
+    assert!(lease.release(&mut active, Some(first)));
+    assert_eq!(active, 0);
 }
 
 #[kani::proof]

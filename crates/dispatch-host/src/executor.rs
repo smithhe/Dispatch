@@ -85,6 +85,17 @@ struct CachedProviderState {
 }
 
 impl CachedProviderState {
+    fn turn_rejection(&self) -> ResolveProviderError {
+        if self.shutting_down {
+            ResolveProviderError::retryable(
+                HostRpcErrorCode::Unavailable,
+                "dispatch-host is shutting down",
+            )
+        } else {
+            ResolveProviderError::stale()
+        }
+    }
+
     // Transfer ownership under the cache lock so shutdown cannot miss a removed runtime.
     // A cancelled resolution drops only its waiter. The task still owns both resources.
     fn track_teardown(
@@ -1158,6 +1169,7 @@ impl HostRuntimeExecutor {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let actual = self.provider_epochs(&cache, agent_id);
+        checkout.check_tunnel(actual.connection)?;
         if !actual.allows(checkout.snapshot, ProviderMode::Acp, cache.shutting_down) {
             return Err(ResolveProviderError::stale());
         }
@@ -1507,14 +1519,7 @@ impl HostRuntimeExecutor {
             .unwrap_or_else(|e| e.into_inner());
         let snapshot = self.provider_epochs(&cache, &req.agent_id);
         if !snapshot.allows(snapshot, provider_mode(req), cache.shutting_down) {
-            return Err(if cache.shutting_down {
-                ResolveProviderError::retryable(
-                    HostRpcErrorCode::Unavailable,
-                    "dispatch-host is shutting down",
-                )
-            } else {
-                ResolveProviderError::stale()
-            });
+            return Err(cache.turn_rejection());
         }
         let mut map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
         let occupied = map.contains_key(turn_id);
@@ -1527,7 +1532,9 @@ impl HostRuntimeExecutor {
         .ok_or_else(|| {
             ResolveProviderError::retryable(
                 HostRpcErrorCode::Unavailable,
-                if occupied {
+                if !current(snapshot.connection, conn_id) {
+                    DISCONNECTED
+                } else if occupied {
                     "turn is already registered"
                 } else {
                     "turn registration unavailable"
@@ -1727,8 +1734,11 @@ impl HostRuntimeExecutor {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let actual = self.provider_epochs(&cache, &provider_req.agent_id);
+            if let Err(err) = checkout.check_tunnel(actual.connection) {
+                return err.into_rpc_result();
+            }
             if !actual.allows(checkout.snapshot, mode, cache.shutting_down) {
-                return ResolveProviderError::stale().into_rpc_result();
+                return cache.turn_rejection().into_rpc_result();
             }
             let mut map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
             let Some(entry) = map
@@ -2826,6 +2836,12 @@ mod tests {
             matches!(result, HostRpcResult::Err { code: HostRpcErrorCode::Unavailable, message, .. } if message == "turn is already registered")
         );
         assert!(Arc::ptr_eq(&original, &supervisor()));
+
+        executor.begin_disconnect();
+        assert!(matches!(
+            executor.reserve_turn(&req, 0),
+            Err(err) if err.message == DISCONNECTED
+        ));
     }
 
     #[tokio::test]

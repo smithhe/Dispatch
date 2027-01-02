@@ -8,6 +8,8 @@ fn verify_host_slot_admission_and_capacity_changes() {
     let changed: bool = kani::any();
     let active: usize = kani::any();
     slots.active = active;
+    let mut unhydrated = slots;
+    assert!(!unhydrated.reserve(&mut None, kani::any(), false));
     slots.hydrate(initial);
     if changed {
         slots.update_limit(update);

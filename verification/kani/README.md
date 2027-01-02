@@ -1,12 +1,12 @@
 # Kani Formal Verification for `dispatch-kernels`
 
-This directory documents and runs the **Kani** (`model-checking/kani`) Rust-native bounded model-checking suite against [`crates/dispatch-kernels`](../../crates/dispatch-kernels), the zero-dependency, `#![no_std]`-compatible, allocation-free domain and runtime decision kernel crate invoked directly by `crates/dispatch-core` and `crates/dispatch-server` in production.
+This directory documents and runs the **Kani** (`model-checking/kani`) Rust-native bounded model-checking suite against [`crates/dispatch-kernels`](../../crates/dispatch-kernels), the zero-dependency, `#![no_std]`-compatible, allocation-free domain and runtime decision kernel crate invoked directly by `crates/dispatch-core`, `crates/dispatch-host`, and `crates/dispatch-server` in production.
 
 All proof harnesses live inside [`crates/dispatch-kernels/src/kani_proofs/`](../../crates/dispatch-kernels/src/kani_proofs/) gated behind `#[cfg(kani)]` (with `unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }` in the workspace [`Cargo.toml`](../../Cargo.toml)), so normal `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test`, and `cargo doc` require neither Kani nor a nightly toolchain.
 
 ## Two-Layer Verification Strategy & Scope
 
-1. **Kani (`crates/dispatch-kernels/src/kani_proofs/`):** Bounded symbolic model checking where **all decision rules execute directly in production `crates/dispatch-kernels/src/{domain,runtime}/`** (`domain::{execution_locks, policy_scope, review_gate, org_delegation, guardrails, ticket_workflow}` and `runtime::{codex_compact, acp_policy, epoch_fence, host_scheduler}`) — **zero mirrored decision logic**. Where stateful multi-step traces are exercised (e.g., `slot_mutex` and `review_gate`), thin bounded fixed-capacity harness containers hold symbolic state for CBMC while delegating every admission, transition, release, and evaluation decision to production `dispatch-kernels` (and failing closed with `CapacityFull` if a fixed harness table fills); for `codex_compact`, the production `CodexCompactMachine<PRE_ACK_CAP, MAX_TURNS>` itself is a pure `Copy`, fixed-capacity state machine verified directly by CBMC using small proof-only const-generic capacities (`<0, 1>`, `<1, 1>`, `<0, 2>`, `<1, 2>`, `<2, 1>`, `<2, 2>`, `<3, 1>`, `<3, 2>`) over bounded 2-turn symbolic traces (up to 3 symbolic events per trace). Because `dispatch-kernels` has zero external dependencies and performs zero heap allocation (`Copy` values, bitmasks, fixed-capacity arrays, and slices only), CBMC verifies all 64 harnesses directly against production kernels without `BTreeMap`/`HashMap`/`Vec`/`String` drop-glue explosion.
+1. **Kani (`crates/dispatch-kernels/src/kani_proofs/`):** Bounded symbolic model checking where **all decision rules execute directly in production `crates/dispatch-kernels/src/{domain,runtime}/`** (`domain::{execution_locks, policy_scope, review_gate, org_delegation, guardrails, ticket_workflow}` and `runtime::{codex_compact, acp_policy, epoch_fence, host_scheduler}`) — **zero mirrored decision logic**. Where stateful multi-step traces are exercised (e.g., `slot_mutex` and `review_gate`), thin bounded fixed-capacity harness containers hold symbolic state for CBMC while delegating every admission, transition, release, and evaluation decision to production `dispatch-kernels` (and failing closed with `CapacityFull` if a fixed harness table fills); for `codex_compact`, the production `CodexCompactMachine<PRE_ACK_CAP, MAX_TURNS>` itself is a pure `Copy`, fixed-capacity state machine verified directly by CBMC using small proof-only const-generic capacities (`<0, 1>`, `<1, 1>`, `<0, 2>`, `<1, 2>`, `<2, 1>`, `<2, 2>`, `<3, 1>`, `<3, 2>`) over bounded 2-turn symbolic traces (up to 3 symbolic events per trace). Because `dispatch-kernels` has zero external dependencies and performs zero heap allocation (fixed-size values, bitmasks, arrays, and slices only), CBMC verifies all 64 harnesses directly against production kernels without `BTreeMap`/`HashMap`/`Vec`/`String` drop-glue explosion.
 2. **Unit, integration & `proptest` suites (`dispatch-core`, `dispatch-host`, and `dispatch-server`):**
    - `crates/dispatch-core/tests/proptest_invariants.rs`: Fast, deterministic-seed-reproducible randomized state-machine and property tests exercising the full `dispatch-core` public APIs (`BTreeMap` / `BTreeSet` / `String` / `serde_json` / `utoipa` adapters wired directly into `dispatch-kernels`) across `ExecutionLocks`, `PolicyScope` / `ProjectScope` / `SubtaskScope`, `OrgRoster`, and `ReviewGate` (including `DismissReview`, independent `BTreeSet::is_subset` / repository-only & environment-only widening checks, and exact `==` `stop_requested` rank invariants after every operation).
    - `crates/dispatch-server/src/runtime/chat_provider.rs` and `crates/dispatch-server/tests/provider_public_contracts_integration.rs`: Unit and end-to-end WebSocket/transport tests covering outer adapter responsibilities outside the `no_std` kernels — including JSON-RPC parsing, `RoomId` validation of `DISPATCH_COMMS_ROOM_ID`, bounded-probe `TurnKey`/`CompactErrorId` outer-map allocation and wrap avoidance, and async grace-window/timeout wiring.
@@ -41,74 +41,74 @@ cargo kani setup
 
 ## Proof Inventory
 
-All **64 production-kernel harnesses** passed **38,780 CBMC property checks** in **181.26s** with `./verification/kani/check.sh -j=4`, including a `3.49s` compile. The ten host harnesses account for **604 checks**. The table gives per-harness verification times from that run, rounded to hundredths of a second. Parallel times overlap.
+All **64 production-kernel harnesses** passed in **215.69s** with `./verification/kani/check.sh -j=4`, including a `3.82s` compile. Of **38,834 CBMC property checks**, 565 were unreachable and none failed. The ten host harnesses account for **658 checks**. The table gives per-harness verification times from that run, rounded to hundredths of a second. Parallel times overlap.
 
 | Layer | Module | Harness | Unwind | Checks | Time (`-j=4`) |
 | --- | --- | --- | --- | ---: | ---: |
-| Direct prod | `outcome_hold` | `verify_execution_outcome_predicates_exhaustive` | none | 22 | `0.11s` |
-| Direct prod | `outcome_hold` | `verify_terminal_outcome_conversion_releases_slot` | none | 8 | `0.08s` |
-| Direct prod | `outcome_hold` | `verify_cancelling_and_unknown_hold_monotonic_multi_step_trace` | `5` | 132 | `4.30s` |
-| Direct prod | `outcome_hold` | `verify_unknown_hold_direct_cancel_and_explicit_reconciliation` | none | 235 | `0.56s` |
-| Direct prod | `outcome_hold` | `verify_persisted_outcome_state_validation_exhaustive` | none | 94 | `0.17s` |
-| Direct prod | `slot_mutex` | `verify_runtime_kind_all_variants_exhaustive` | none | 21 | `0.07s` |
-| Direct prod | `slot_mutex` | `verify_three_runtime_slot_ownership_and_optional_host` | `5` | 315 | `7.26s` |
-| Direct prod | `slot_mutex` | `verify_busy_agent_ticket_and_exec_id_rejected` | `5` | 265 | `1.04s` |
-| Direct prod | `slot_mutex` | `verify_keyed_release_isolation` | `5` | 328 | `3.84s` |
-| Direct prod | `project_scope` | `verify_action_type_classification_invariants` | none | 67 | `0.51s` |
-| Direct prod | `project_scope` | `verify_environment_tier_predicates_exhaustive` | `16` | 35 | `0.18s` |
-| Direct prod | `project_scope` | `verify_target_environment_action_tier_matrix` | none | 104 | `0.19s` |
-| Direct prod | `project_scope` | `verify_check_unique_env_tiers_conflict_detection` | `5` | 136 | `1.01s` |
-| Direct prod | `project_scope` | `verify_execution_guardrails_symbolic_i64` | none | 13 | `0.81s` |
-| Direct prod | `project_scope` | `verify_project_guardrails_symbolic_i64_i32` | none | 12 | `0.18s` |
-| Direct prod | `project_scope` | `verify_stop_project_blocks_all_child_dispatches` | `4` | 355 | `1.94s` |
-| Direct prod | `project_scope` | `verify_three_axis_scope_narrowing_org_and_tier_invariants` | `3` | 319 | `3.98s` |
-| Direct prod | `org_delegation` | `verify_delegation_eligibility_and_non_transfer` | `5` | 249 | `4.93s` |
-| Direct prod | `org_delegation` | `verify_delegation_confused_deputy_and_privileged_guard` | `5` | 487 | `5.74s` |
-| Direct prod | `review_gate` | `verify_review_policy_rejects_non_positive_approvals` | none | 7 | `0.08s` |
-| Direct prod | `review_gate` | `verify_missing_stale_comment_and_sticky_rc_lock_gate` | `3` | 282 | `0.92s` |
-| Direct prod | `review_gate` | `verify_per_reviewer_quorum_deduplication` | `4` | 219 | `1.18s` |
-| Direct prod | `review_gate` | `verify_same_sha_revert_stays_locked` | `4` | 227 | `1.05s` |
-| Direct prod | `review_gate` | `verify_rc_on_b_revert_to_a_recovers_without_deadlock` | `3` | 332 | `1.07s` |
-| Direct prod | `review_gate` | `verify_symbolic_sticky_rc_clearing_and_policy_equivalence` | `4` | 505 | `9.47s` |
-| Direct prod | `review_gate` | `verify_dismissed_review_never_resurrects_superseded_approval` | `4` | 377 | `1.48s` |
-| Direct prod | `workflow` | `verify_ticket_workflow_restore_without_blocker` | none | 264 | `3.17s` |
-| Direct prod | `workflow` | `verify_ticket_workflow_transitions_and_completion_gates` | none | 273 | `2.86s` |
-| Direct prod | `workflow` | `verify_ticket_workflow_transition_from_and_can_block` | none | 283 | `0.88s` |
-| Direct prod | `codex_compact` | `verify_codex_compact_pinned_isolation_and_terminal_once` | `3` | 1,977 | `5.73s` |
-| Direct prod | `codex_compact` | `verify_codex_compact_pre_ack_pinned_untagged_filtering_and_usage` | `3` | 1,812 | `29.42s` |
-| Direct prod | `codex_compact` | `verify_codex_compact_pre_ack_replay_preserves_arrival_order` | `4` | 1,461 | `2.41s` |
-| Direct prod | `codex_compact` | `verify_codex_compact_zero_fail_open_pre_ack_to_pinned` | `3` | 1,678 | `56.07s` |
-| Direct prod | `codex_compact` | `verify_codex_compact_zero_fail_open_pre_ack_to_unpinned` | `3` | 2,459 | `99.87s` |
-| Direct prod | `codex_compact` | `verify_codex_compact_zero_fail_open_post_ack_pinned` | `3` | 1,655 | `7.04s` |
-| Direct prod | `codex_compact` | `verify_codex_compact_zero_fail_open_post_ack_unpinned` | `3` | 2,436 | `48.17s` |
-| Direct prod | `codex_compact` | `verify_codex_compact_sticky_turn_error` | `2` | 1,468 | `5.96s` |
-| Direct prod | `codex_compact` | `verify_codex_compact_stale_completion_reset_never_resolves_ok` | `4` | 1,461 | `3.42s` |
-| Direct prod | `codex_compact` | `verify_codex_compact_pending_untagged_err_and_item_started_guard` | `3` | 1,571 | `19.58s` |
-| Direct prod | `codex_compact` | `verify_codex_compact_legacy_turn_id_preservation_direct` | `3` | 1,496 | `8.39s` |
-| Direct prod | `codex_compact` | `verify_codex_compact_legacy_turn_id_preservation_with_pre_ack_turn` | `4` | 1,682 | `11.07s` |
-| Direct prod | `codex_compact` | `verify_codex_compact_active_turn_transport_error_preserved` | `3` | 1,712 | `4.76s` |
-| Direct prod | `codex_compact` | `verify_codex_compact_pre_ack_overflow_never_fails_open` | `2` | 1,911 | `22.02s` |
-| Direct prod | `codex_compact` | `verify_codex_compact_pre_ack_telemetry_burst_eviction_order` | `3` | 1,591 | `57.41s` |
-| Direct prod | `codex_compact` | `verify_codex_compact_turn_table_overflow_fails_closed` | `2` | 1,856 | `14.45s` |
-| Direct prod | `codex_compact` | `verify_codex_compact_telemetry_eviction_and_referenced_guard` | `2` | 1,574 | `10.25s` |
-| Direct prod | `codex_compact` | `verify_codex_compact_liveness_and_telemetry_admission_queries` | `3` | 1,675 | `8.06s` |
-| Direct prod | `acp_policy` | `verify_acp_os_sandbox_and_session_mode_exhaustive` | none | 85 | `0.23s` |
-| Direct prod | `acp_policy` | `verify_acp_select_permission_option_never_escalates_allow_once` | none | 25 | `0.16s` |
-| Direct prod | `acp_policy` | `verify_acp_plan_read_only_never_auto_allows_writes_or_privileged_ops` | none | 83 | `0.74s` |
-| Direct prod | `acp_policy` | `verify_acp_no_silent_escalation_to_allow_always_exhaustive` | none | 62 | `0.68s` |
-| Direct prod | `acp_policy` | `verify_acp_fail_closed_gates_exhaustive` | none | 166 | `0.83s` |
-| Direct prod | `acp_policy` | `verify_acp_privileged_and_unconfined_writes_never_auto_allow` | none | 53 | `0.55s` |
-| Direct prod | `acp_policy` | `verify_acp_auto_allow_reason_guards_and_owner_approval_exhaustive` | none | 261 | `4.90s` |
-| Direct prod | `epoch_fence` | `verify_approval_generation_and_duplicate_fence` | none | 15 | `0.09s` |
-| Direct prod | `epoch_fence` | `verify_generation_progress_and_disconnect` | none | 74 | `0.52s` |
-| Direct prod | `epoch_fence` | `verify_provider_checkout_and_install_guards` | none | 25 | `0.39s` |
-| Direct prod | `epoch_fence` | `verify_provider_eviction_and_mode_switch` | none | 43 | `1.18s` |
-| Direct prod | `epoch_fence` | `verify_provider_install_then_invalidate` | none | 29 | `0.36s` |
-| Direct prod | `epoch_fence` | `verify_tunnel_registration_and_control_correlation` | none | 18 | `0.25s` |
-| Direct prod | `epoch_fence` | `verify_turn_duplicate_retirement_and_teardown` | none | 86 | `0.70s` |
-| Direct prod | `host_scheduler` | `verify_host_slot_admission_and_capacity_changes` | none | 121 | `0.73s` |
-| Direct prod | `host_scheduler` | `verify_host_slot_keyed_release_and_underflow` | none | 60 | `0.27s` |
-| Direct prod | `host_scheduler` | `verify_host_slot_shrink_drain_and_reuse` | none | 133 | `0.73s` |
+| Direct prod | `outcome_hold` | `verify_execution_outcome_predicates_exhaustive` | none | 22 | `0.22s` |
+| Direct prod | `outcome_hold` | `verify_terminal_outcome_conversion_releases_slot` | none | 8 | `0.15s` |
+| Direct prod | `outcome_hold` | `verify_cancelling_and_unknown_hold_monotonic_multi_step_trace` | `5` | 132 | `6.88s` |
+| Direct prod | `outcome_hold` | `verify_unknown_hold_direct_cancel_and_explicit_reconciliation` | none | 235 | `0.78s` |
+| Direct prod | `outcome_hold` | `verify_persisted_outcome_state_validation_exhaustive` | none | 94 | `0.44s` |
+| Direct prod | `slot_mutex` | `verify_runtime_kind_all_variants_exhaustive` | none | 21 | `0.17s` |
+| Direct prod | `slot_mutex` | `verify_three_runtime_slot_ownership_and_optional_host` | `5` | 315 | `11.40s` |
+| Direct prod | `slot_mutex` | `verify_busy_agent_ticket_and_exec_id_rejected` | `5` | 265 | `1.62s` |
+| Direct prod | `slot_mutex` | `verify_keyed_release_isolation` | `5` | 328 | `5.68s` |
+| Direct prod | `project_scope` | `verify_action_type_classification_invariants` | none | 67 | `0.62s` |
+| Direct prod | `project_scope` | `verify_environment_tier_predicates_exhaustive` | `16` | 35 | `0.22s` |
+| Direct prod | `project_scope` | `verify_target_environment_action_tier_matrix` | none | 104 | `0.35s` |
+| Direct prod | `project_scope` | `verify_check_unique_env_tiers_conflict_detection` | `5` | 136 | `1.26s` |
+| Direct prod | `project_scope` | `verify_execution_guardrails_symbolic_i64` | none | 13 | `1.34s` |
+| Direct prod | `project_scope` | `verify_project_guardrails_symbolic_i64_i32` | none | 12 | `0.37s` |
+| Direct prod | `project_scope` | `verify_stop_project_blocks_all_child_dispatches` | `4` | 355 | `4.06s` |
+| Direct prod | `project_scope` | `verify_three_axis_scope_narrowing_org_and_tier_invariants` | `3` | 319 | `7.15s` |
+| Direct prod | `org_delegation` | `verify_delegation_eligibility_and_non_transfer` | `5` | 249 | `8.39s` |
+| Direct prod | `org_delegation` | `verify_delegation_confused_deputy_and_privileged_guard` | `5` | 487 | `7.63s` |
+| Direct prod | `review_gate` | `verify_review_policy_rejects_non_positive_approvals` | none | 7 | `0.10s` |
+| Direct prod | `review_gate` | `verify_missing_stale_comment_and_sticky_rc_lock_gate` | `3` | 282 | `1.79s` |
+| Direct prod | `review_gate` | `verify_per_reviewer_quorum_deduplication` | `4` | 219 | `1.73s` |
+| Direct prod | `review_gate` | `verify_same_sha_revert_stays_locked` | `4` | 227 | `1.75s` |
+| Direct prod | `review_gate` | `verify_rc_on_b_revert_to_a_recovers_without_deadlock` | `3` | 332 | `1.54s` |
+| Direct prod | `review_gate` | `verify_symbolic_sticky_rc_clearing_and_policy_equivalence` | `4` | 505 | `15.10s` |
+| Direct prod | `review_gate` | `verify_dismissed_review_never_resurrects_superseded_approval` | `4` | 377 | `1.70s` |
+| Direct prod | `workflow` | `verify_ticket_workflow_restore_without_blocker` | none | 264 | `5.42s` |
+| Direct prod | `workflow` | `verify_ticket_workflow_transitions_and_completion_gates` | none | 273 | `5.07s` |
+| Direct prod | `workflow` | `verify_ticket_workflow_transition_from_and_can_block` | none | 283 | `1.22s` |
+| Direct prod | `codex_compact` | `verify_codex_compact_pinned_isolation_and_terminal_once` | `3` | 1,977 | `8.25s` |
+| Direct prod | `codex_compact` | `verify_codex_compact_pre_ack_pinned_untagged_filtering_and_usage` | `3` | 1,812 | `45.84s` |
+| Direct prod | `codex_compact` | `verify_codex_compact_pre_ack_replay_preserves_arrival_order` | `4` | 1,461 | `3.69s` |
+| Direct prod | `codex_compact` | `verify_codex_compact_zero_fail_open_pre_ack_to_pinned` | `3` | 1,678 | `61.28s` |
+| Direct prod | `codex_compact` | `verify_codex_compact_zero_fail_open_pre_ack_to_unpinned` | `3` | 2,459 | `100.55s` |
+| Direct prod | `codex_compact` | `verify_codex_compact_zero_fail_open_post_ack_pinned` | `3` | 1,655 | `6.52s` |
+| Direct prod | `codex_compact` | `verify_codex_compact_zero_fail_open_post_ack_unpinned` | `3` | 2,436 | `61.53s` |
+| Direct prod | `codex_compact` | `verify_codex_compact_sticky_turn_error` | `2` | 1,468 | `8.48s` |
+| Direct prod | `codex_compact` | `verify_codex_compact_stale_completion_reset_never_resolves_ok` | `4` | 1,461 | `6.94s` |
+| Direct prod | `codex_compact` | `verify_codex_compact_pending_untagged_err_and_item_started_guard` | `3` | 1,571 | `17.24s` |
+| Direct prod | `codex_compact` | `verify_codex_compact_legacy_turn_id_preservation_direct` | `3` | 1,496 | `9.25s` |
+| Direct prod | `codex_compact` | `verify_codex_compact_legacy_turn_id_preservation_with_pre_ack_turn` | `4` | 1,682 | `10.54s` |
+| Direct prod | `codex_compact` | `verify_codex_compact_active_turn_transport_error_preserved` | `3` | 1,712 | `5.38s` |
+| Direct prod | `codex_compact` | `verify_codex_compact_pre_ack_overflow_never_fails_open` | `2` | 1,911 | `20.71s` |
+| Direct prod | `codex_compact` | `verify_codex_compact_pre_ack_telemetry_burst_eviction_order` | `3` | 1,591 | `63.65s` |
+| Direct prod | `codex_compact` | `verify_codex_compact_turn_table_overflow_fails_closed` | `2` | 1,856 | `20.30s` |
+| Direct prod | `codex_compact` | `verify_codex_compact_telemetry_eviction_and_referenced_guard` | `2` | 1,574 | `18.00s` |
+| Direct prod | `codex_compact` | `verify_codex_compact_liveness_and_telemetry_admission_queries` | `3` | 1,675 | `11.92s` |
+| Direct prod | `acp_policy` | `verify_acp_os_sandbox_and_session_mode_exhaustive` | none | 85 | `0.48s` |
+| Direct prod | `acp_policy` | `verify_acp_select_permission_option_never_escalates_allow_once` | none | 25 | `0.33s` |
+| Direct prod | `acp_policy` | `verify_acp_plan_read_only_never_auto_allows_writes_or_privileged_ops` | none | 83 | `1.01s` |
+| Direct prod | `acp_policy` | `verify_acp_no_silent_escalation_to_allow_always_exhaustive` | none | 62 | `1.14s` |
+| Direct prod | `acp_policy` | `verify_acp_fail_closed_gates_exhaustive` | none | 166 | `1.53s` |
+| Direct prod | `acp_policy` | `verify_acp_privileged_and_unconfined_writes_never_auto_allow` | none | 53 | `0.66s` |
+| Direct prod | `acp_policy` | `verify_acp_auto_allow_reason_guards_and_owner_approval_exhaustive` | none | 261 | `7.02s` |
+| Direct prod | `epoch_fence` | `verify_approval_generation_and_duplicate_fence` | none | 15 | `0.19s` |
+| Direct prod | `epoch_fence` | `verify_generation_progress_and_disconnect` | none | 74 | `0.72s` |
+| Direct prod | `epoch_fence` | `verify_provider_checkout_and_install_guards` | none | 27 | `0.60s` |
+| Direct prod | `epoch_fence` | `verify_provider_eviction_and_mode_switch` | none | 91 | `2.23s` |
+| Direct prod | `epoch_fence` | `verify_provider_install_then_invalidate` | none | 29 | `0.52s` |
+| Direct prod | `epoch_fence` | `verify_tunnel_registration_and_control_correlation` | none | 18 | `0.52s` |
+| Direct prod | `epoch_fence` | `verify_turn_duplicate_retirement_and_teardown` | none | 89 | `1.87s` |
+| Direct prod | `host_scheduler` | `verify_host_slot_admission_and_capacity_changes` | none | 122 | `0.99s` |
+| Direct prod | `host_scheduler` | `verify_host_slot_keyed_release_and_underflow` | none | 60 | `0.42s` |
+| Direct prod | `host_scheduler` | `verify_host_slot_shrink_drain_and_reuse` | none | 133 | `1.02s` |
 
 ## Invariants Verified
 
@@ -125,6 +125,6 @@ All **64 production-kernel harnesses** passed **38,780 CBMC property checks** in
      - *Direct oracle-free targeted harnesses:* The remaining 14 `codex_compact` harnesses verify concrete and semi-symbolic protocol invariants directly against `CodexCompactMachine` outputs without relying on ghost transition logic.
 8. **ACP Autonomy, OS Sandbox & Permission Decision Matrix (`acp_policy.rs` -> `runtime::acp_policy`):** Exhaustive symbolic verification over `resolve_acp_os_sandbox`, `resolve_desired_acp_session_mode`, `select_permission_option`, `is_privileged_or_deploy_action`, `should_auto_approve_tool_in_auto_edit`, and `decide_acp_permission` (using an independent literal privileged/deploy specification over `DeployProduction`, `ModifyInfrastructure`, `MergePullRequest`, and `DeployStaging`) proves `PlanReadOnly` never auto-allows file edits, non-comms mutations, or privileged ops (and never consults or honors the approval bridge), no mode/option/action/facts combination ever silently escalates a required one-shot `allow_once` approval into `allow_always`, lost leases / missing `allow_once` / unresolved or rejected approvals / rejected Cursor correlation / malformed comms bridges fail closed across all 5 autonomy modes (including `FullAccess`), every `AcpAutoAllowReason` variant enforces every required mode/sandbox/MCP/confinement/read-only-inspection/privileged-action/bridge-integrity/lease/`allow_once` guard, valid single-action human owner approvals with an active lease and `allow_once` are honored under non-`PlanReadOnly` modes, privileged/deploy actions and unconfined out-of-workspace writes never auto-allow under `ApprovalRequired`, `AutoEdit`, or `AutoApprove`, and `AutoApprove` requires an active `WorkspaceWrite` OS sandbox for workspace auto-approvals.
 9. **Provider epochs and tunnel ownership (`runtime::epoch_fence`).** Full-width generations advance strictly until the terminal value `u64::MAX`, which cannot authorize a launch, checkout, or write. `ProviderEpochs::select` validates the connection, shutdown, agent, and relevant mode epochs before returning the removals and epoch updates to apply together. Logout removes both pools. A mode switch invalidates the other pool, a changed fingerprint invalidates older checkouts of the same pool, and a newer pooled selection fences delayed uncached requests. An install followed by eviction or a mode switch cannot reuse its old snapshot. `Registration` binds routes to both the tunnel and registration ID. `TurnLease` counts each guard once, including a retired guard whose route has been replaced. Controls require the matching session and live generation. `admit_approval` ignores stale or duplicate requests and rejects cancelled or shutting-down registrations.
-10. **Host concurrency (`runtime::host_scheduler`).** `HostSlots` checks admission against the normalized limit, queue position, and slot owner. Later database reads cannot overwrite a live limit update. Shrinking preserves existing permits and stops new grants until usage falls below the new limit. Growth and unlimited operation allow grants up to the representable count. A two-slot trace releases, reuses, and drains slots under different limits. Duplicate or stale releases leave a replacement owner and the active count intact. Symbolic `usize` checks cover both arithmetic boundaries.
+10. **Host concurrency (`runtime::host_scheduler`).** `HostSlots` refuses admission until the first database read or limit update. It checks admission against the normalized limit, queue position, and slot owner. Later database reads cannot overwrite a live limit update. Shrinking preserves existing permits and stops new grants until usage falls below the new limit. Growth and unlimited operation allow grants up to the representable count. A two-slot trace releases, reuses, and drains slots under different limits. Duplicate or stale releases leave a replacement owner and the active count intact. Symbolic `usize` checks cover both arithmetic boundaries.
 
-The host proofs call the same functions as the production adapters. They check decisions and transition sequences under serialized access. The Rust tests cover locking, cancellation, and channel delivery. A local mutation run tested 60 distinct changes to epoch, ownership, admission, and arithmetic guards. All 66 targeted harness runs produced counterexamples.
+The host proofs call the same functions as the production adapters. They check decisions and transition sequences under serialized access. The Rust tests cover locking, cancellation, and channel delivery.

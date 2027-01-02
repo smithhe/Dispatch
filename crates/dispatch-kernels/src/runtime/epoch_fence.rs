@@ -144,7 +144,7 @@ impl Registration {
 
 /// Occupancy counts guards (including detached interrupt deliveries), not map
 /// entries. A retired guard still owes one decrement but cannot erase its successor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct TurnLease {
     pub registration: Registration,
     released: bool,

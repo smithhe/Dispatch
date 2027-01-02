@@ -26,7 +26,10 @@ impl HostSlots {
 
     /// The owner is the value at this slot in the adapter's live table.
     pub fn reserve(&mut self, owner: &mut Option<u64>, token: u64, queued_ahead: bool) -> bool {
-        if queued_ahead || owner.is_some() || self.limit.flatten().is_some_and(|n| self.active >= n)
+        if self.limit.is_none()
+            || queued_ahead
+            || owner.is_some()
+            || self.limit.flatten().is_some_and(|n| self.active >= n)
         {
             return false;
         }
