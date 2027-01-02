@@ -373,17 +373,28 @@ test("nothing an agent writes reaches another host by itself", async ({
       predicate: (message) => blocked("frame-src 'none'").test(message.text()),
     });
     await chat.button("Send").click();
+    // The transcript follows the reply to its end, away from what this scrolls to before that.
+    await expect(chat.agentMessages).toHaveCount(1);
+    await chat.expectIdle();
 
     for (const message of [chat.ownerMessages, chat.lastReply]) {
       await expect(
         message.getByRole("link", { name: /^Build chart \(127\.0\.0\.1:/ }),
       ).toBeVisible();
       await expect(message.locator("img")).toHaveCount(0);
-      const first = message.getByTitle("Sandboxed HTML visualization").first();
-      await first.scrollIntoViewIfNeeded();
+      // A preview only loads once it has been near the viewport, so until then the first frame
+      // may be that of the second block. Both stay loaded from then on.
+      const blocks = message.getByRole("group", {
+        name: "HTML block view mode",
+      });
+      const frames = message.getByTitle("Sandboxed HTML visualization");
+      await expect(blocks).toHaveCount(2);
+      await blocks.first().scrollIntoViewIfNeeded();
       await expect(
-        first.contentFrame().getByText("Script ran", { exact: true }),
+        frames.first().contentFrame().getByText("Script ran", { exact: true }),
       ).toBeVisible();
+      await blocks.last().scrollIntoViewIfNeeded();
+      await expect(frames).toHaveCount(2);
     }
     await left;
     expect(contacts).toEqual([]);
