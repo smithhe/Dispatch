@@ -127,7 +127,7 @@ export function assertValidHeaderToken(
   return token;
 }
 
-export function normalizeBaseUrl(baseUrl?: string): string {
+function normalizeBaseUrl(baseUrl?: string): string {
   return (baseUrl ?? "").trim().replace(/\/+$/, "");
 }
 

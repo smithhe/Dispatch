@@ -50,6 +50,7 @@ const SSE_ERROR_BODY_TIMEOUT_MS = 2_000;
 const SSE_WAKE_COALESCE_MS = 5_000;
 
 export function createSseStreamOpener(http: HttpTransport): OpenSseStreamFn {
+  const { fetchFn, options } = http;
   /**
    * Keeps one SSE connection alive until it is closed. Lost connections are retried with
    * capped backoff, without limit by default. A connection that goes silent is replaced, and
@@ -242,7 +243,7 @@ export function createSseStreamOpener(http: HttpTransport): OpenSseStreamFn {
         const headers = new Headers({
           Accept: "text/event-stream",
         });
-        const bearer = await resolveOptionalToken(http.options.getBearerToken);
+        const bearer = await resolveOptionalToken(options.getBearerToken);
         if (isStale()) {
           return;
         }
@@ -254,11 +255,11 @@ export function createSseStreamOpener(http: HttpTransport): OpenSseStreamFn {
         }
         const isCookieAuth = bearer === undefined;
         const credentials: RequestCredentials = isCookieAuth
-          ? (http.options.credentials ?? "include")
+          ? (options.credentials ?? "include")
           : "omit";
 
         const url = config.buildUrl();
-        const response = await http.fetchFn(url, {
+        const response = await fetchFn(url, {
           method: "GET",
           headers,
           cache: "no-store",
