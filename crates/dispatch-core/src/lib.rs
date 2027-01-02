@@ -16,9 +16,6 @@ pub mod product;
 pub mod review;
 pub mod workflow;
 
-#[cfg(kani)]
-mod kani_proofs;
-
 pub use chat::{
     ChatAutonomyMode, ChatError, ChatMessageRole, ChatMessageStatus, ChatScopeKind,
     ChatSessionStatus, ChatTurnEventKind, ChatTurnMode, ChatTurnStatus, EffectiveChatAutonomy,

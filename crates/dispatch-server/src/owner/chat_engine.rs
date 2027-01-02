@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -87,7 +87,7 @@ type SessionSlotMap = Arc<StdMutex<HashMap<(OrgId, ChatSessionId), SessionSlotKi
 /// When the last live subscriber for `(org_id, session_id)` drops, the corresponding
 /// `session_buses` entry is automatically removed to prevent unbounded memory growth.
 pub struct SessionBusSubscription {
-    buses: Arc<StdMutex<SessionBusMap>>,
+    buses: Weak<StdMutex<SessionBusMap>>,
     key: (OrgId, ChatSessionId),
     rx: Option<broadcast::Receiver<AgentChatEventItem>>,
 }
@@ -106,7 +106,10 @@ impl Drop for SessionBusSubscription {
     fn drop(&mut self) {
         // Drop the broadcast receiver FIRST so `receiver_count()` reflects our departure.
         let _ = self.rx.take();
-        let mut map = self.buses.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(buses) = self.buses.upgrade() else {
+            return;
+        };
+        let mut map = buses.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tx) = map.get(&self.key)
             && tx.receiver_count() == 0
         {
@@ -714,7 +717,7 @@ impl ChatRuntimeEngine {
             sender.subscribe()
         };
         SessionBusSubscription {
-            buses: Arc::clone(&self.session_buses),
+            buses: Arc::downgrade(&self.session_buses),
             key,
             rx: Some(rx),
         }
@@ -3122,6 +3125,10 @@ impl ChatRuntimeEngine {
                 host_slot_db_retries = 0;
             }
 
+            // Shutdown can also race the async host-slot and backend checks above.
+            if self.shutting_down.load(Ordering::SeqCst) {
+                break;
+            }
             {
                 let mut st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
                 st.claiming_sessions.insert(key.clone());
@@ -6028,6 +6035,20 @@ mod tests {
         Agent, AgentId, ChatAutonomyMode, ChatScopeKind, Organization, RuntimeKind, ServerConfig,
         Team, TeamId,
     };
+
+    #[tokio::test]
+    async fn session_subscription_closes_when_engine_drops() {
+        let engine = ChatRuntimeEngine::from_env_map(&HashMap::new());
+        let mut subscription = engine.subscribe_session(
+            &OrgId::new("org_bus").unwrap(),
+            &ChatSessionId::new("cses_bus").unwrap(),
+        );
+        drop(engine);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), subscription.recv()).await,
+            Ok(Err(broadcast::error::RecvError::Closed))
+        ));
+    }
 
     #[tokio::test]
     async fn drain_loop_claimed_none_finalizes_leftover_orphaned_pending_interrupts() {

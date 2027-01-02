@@ -581,6 +581,42 @@ a {
   background: var(--text-faint);
 }
 
+/* Waits a moment before it appears, so a brief reconnect goes unnoticed. */
+.live-updates-notice {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: auto 0 0;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--status-blocked-text);
+  animation: live-updates-notice-in 160ms ease-out 2s backwards;
+}
+
+.live-updates-notice.is-stopped {
+  color: var(--status-stopped-text);
+}
+
+.live-updates-notice.is-stopped .status-dot {
+  background: var(--status-stopped);
+}
+
+.chat-workspace-header .live-updates-notice {
+  margin: 0;
+  padding: 6px 2px 0;
+}
+
+.chat-back-bar .live-updates-notice {
+  margin: 0;
+}
+
+@keyframes live-updates-notice-in {
+  from {
+    visibility: hidden;
+    opacity: 0;
+  }
+}
+
 /* ---------------- Main Pane ---------------- */
 
 .main-pane {
@@ -9912,11 +9948,12 @@ a {
   flex-shrink: 0;
 }
 
-.md-image {
-  max-width: 100%;
-  height: auto;
-  border-radius: 8px;
-  border: 1px solid var(--border-subtle);
+.md-image-link {
+  overflow-wrap: anywhere;
+}
+
+.md-image-host {
+  color: var(--text-muted);
 }
 
 /* --------------------------------------------------------------------------

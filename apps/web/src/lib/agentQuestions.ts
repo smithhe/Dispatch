@@ -8,6 +8,7 @@ import type {
   AnswerAgentQuestionRequest,
   CommsRoomDetailResponse,
 } from "../types";
+import { patchQueriesData } from "./queryRefresher";
 
 /** DOM id of a question's card, so links and banners can scroll to it. */
 export function questionElementId(questionId: string): string {
@@ -86,7 +87,8 @@ export function useAgentQuestionActions(orgId?: string): AgentQuestionActions {
         const updated = await request();
         // Show the outcome at once rather than after the refetch lands.
         if (updated.chat_session_id) {
-          queryClient.setQueriesData<AgentChatSessionDetailResponse>(
+          patchQueriesData<AgentChatSessionDetailResponse>(
+            queryClient,
             { queryKey: ["chat-session-detail", updated.chat_session_id] },
             (prev) =>
               prev && {
@@ -96,7 +98,8 @@ export function useAgentQuestionActions(orgId?: string): AgentQuestionActions {
           );
         }
         if (updated.comms_room_id) {
-          queryClient.setQueriesData<CommsRoomDetailResponse>(
+          patchQueriesData<CommsRoomDetailResponse>(
+            queryClient,
             { queryKey: ["comms-room-detail", updated.comms_room_id] },
             (prev) =>
               prev && {

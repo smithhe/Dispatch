@@ -59,6 +59,7 @@ import {
 import { formatAgentRoleLabel } from "../lib/formatRole";
 import { formatModelDisplayLabel } from "../lib/modelOptions";
 import { useGlobalChatStream } from "../lib/globalChatStream";
+import { patchQueriesData } from "../lib/queryRefresher";
 import type {
   AgentChatEventItem,
   AgentChatMessageItem,
@@ -82,7 +83,7 @@ import {
 import { ActionIcon, type ActionIconName } from "./ActionIcon";
 import { ChatComposer, type SlashPaletteEntry } from "./ChatComposer";
 import { CopyErrorButton } from "./CopyErrorButton";
-import { ErrorBanner } from "./ErrorBanner";
+import { ErrorBanner, StaleDataBanner } from "./ErrorBanner";
 import { InlineQuestionCard } from "./InlineQuestionCard";
 import { ModalLayer } from "./ModalLayer";
 import { SafeMarkdown } from "./SafeMarkdown";
@@ -1060,7 +1061,6 @@ export function AgentChatPanel({
   const streamStateRef = useRef<ChatStreamState>("closed");
   streamStateRef.current = streamState;
   const inFlightSendRef = useRef<Record<string, number>>({});
-  const didMountScopeEffectRef = useRef(false);
   const lastMarkedReadSeqRef = useRef<Record<string, number>>({});
   const pendingReadTimerRef = useRef<number | null>(null);
   const pendingReadTargetRef = useRef<{
@@ -1120,8 +1120,15 @@ export function AgentChatPanel({
           lastReadSeq: res.session.last_read_seq ?? 0,
           updatedAt: res.session.updated_at,
         });
-        queryClient.setQueryData<AgentChatSessionDetailResponse>(
-          ["chat-session-detail", pending.sessionId, pending.orgId ?? null],
+        patchQueriesData<AgentChatSessionDetailResponse>(
+          queryClient,
+          {
+            queryKey: [
+              "chat-session-detail",
+              pending.sessionId,
+              pending.orgId ?? null,
+            ],
+          },
           (prev) =>
             prev
               ? {
@@ -1131,7 +1138,8 @@ export function AgentChatPanel({
               : prev,
         );
         // Monotonically patch cached session lists even after unmount so ShellLayout's nav badge stays fresh.
-        queryClient.setQueriesData<ChatSessionListResponse>(
+        patchQueriesData<ChatSessionListResponse>(
+          queryClient,
           { queryKey: ["chat-sessions"] },
           (prev) =>
             prev
@@ -1199,24 +1207,24 @@ export function AgentChatPanel({
     setActionError((prev) => (prev?.kind === kind ? null : prev));
   }
 
-  // `keepStream` is for resets that leave the open stream subscribed, which would
-  // not report its state again.
+  // `keepStream` is for resets that leave the same session open. Its stream would report
+  // neither its state nor its past events again.
   function resetSessionTransientState({ keepStream = false } = {}) {
     flushPendingMarkRead();
     clearTerminalRetryTimers();
     if (!keepStream) {
       setStreamState("closed");
       setStreamErrorAt(null);
+      setLiveEvents([]);
+      setLocalApprovalOverrides({});
+      setApprovalErrors({});
     }
     setRenaming(false);
     setRenameDraft("");
     setSnoozeMenuOpen(false);
     setCustomSnoozeError(null);
     setActionError(null);
-    setLiveEvents([]);
     setHasInteractedWithSession(false);
-    setLocalApprovalOverrides({});
-    setApprovalErrors({});
     setDiffTarget(null);
     setRollbackConfirmTarget(null);
     setRollbackNotice(null);
@@ -1241,12 +1249,23 @@ export function AgentChatPanel({
   const listFilterAgentId =
     filterByDefaultAgent && defaultAgentId ? defaultAgentId : undefined;
 
-  // Reset transient state whenever the panel's scope props change.
+  // Reset transient state whenever the panel's scope props change. StrictMode also runs this
+  // without a change.
+  const scopeKey = JSON.stringify([
+    isControlled,
+    orgId,
+    scopeKind,
+    productId,
+    projectId,
+    ticketId,
+    listFilterAgentId,
+    defaultAgentId,
+    defaultPinned,
+  ]);
+  const prevScopeKeyRef = useRef(scopeKey);
   useEffect(() => {
-    if (!didMountScopeEffectRef.current) {
-      didMountScopeEffectRef.current = true;
-      return;
-    }
+    if (prevScopeKeyRef.current === scopeKey) return;
+    prevScopeKeyRef.current = scopeKey;
     interactionEpochRef.current += 1;
     if (!isControlled) {
       setInternalSessionId(null);
@@ -1262,17 +1281,7 @@ export function AgentChatPanel({
     // If the session changes too, the effect below resets the stream.
     resetSessionTransientState({ keepStream: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    isControlled,
-    orgId,
-    scopeKind,
-    productId,
-    projectId,
-    ticketId,
-    listFilterAgentId,
-    defaultAgentId,
-    defaultPinned,
-  ]);
+  }, [scopeKey]);
 
   // Reset per-session transient view state when controlled session ID changes externally.
   const prevSessionIdRef = useRef<string | null>(activeSessionId);
@@ -2294,9 +2303,15 @@ export function AgentChatPanel({
   ]);
 
   function selectSession(sessionId: string) {
-    interactionEpochRef.current += 1;
-    setCreatingNew(false);
-    resetSessionTransientState({ keepStream: sessionId === activeSessionId });
+    // The open session has nothing to reset, only perhaps a new chat form to step back from.
+    const isOpen = sessionId === activeSessionId;
+    if (!isOpen || creatingNew) {
+      interactionEpochRef.current += 1;
+      setCreatingNew(false);
+    }
+    if (!isOpen) {
+      resetSessionTransientState();
+    }
     setActiveSessionId(sessionId);
   }
 
@@ -2376,19 +2391,31 @@ export function AgentChatPanel({
         (!ticketId || created.session.ticket_id === ticketId) &&
         (includeArchived || created.session.status === "active");
       if (matchesCurrentList && !hideSessionRail) {
+        // Starts a list that has not loaded with the new chat. One that has is only patched.
         queryClient.setQueryData<ChatSessionListResponse>(
           sessionsQueryKey,
-          (prev) => {
-            const existing = prev?.sessions ?? [];
-            const deduped = existing.filter((s) => s.id !== created.session.id);
-            const merged = [created.session, ...deduped].sort(
-              compareChatSessions,
-            );
-            return {
-              org_id: prev?.org_id ?? created.session.org_id,
-              sessions: merged,
-            };
-          },
+          (prev) =>
+            prev
+              ? undefined
+              : {
+                  org_id: created.session.org_id,
+                  sessions: [created.session],
+                },
+        );
+        patchQueriesData<ChatSessionListResponse>(
+          queryClient,
+          { queryKey: sessionsQueryKey, exact: true },
+          (prev) =>
+            prev
+              ? {
+                  ...prev,
+                  org_id: prev.org_id ?? created.session.org_id,
+                  sessions: [
+                    created.session,
+                    ...prev.sessions.filter((s) => s.id !== created.session.id),
+                  ].sort(compareChatSessions),
+                }
+              : prev,
         );
       }
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
@@ -2460,8 +2487,15 @@ export function AgentChatPanel({
         lastReadSeq: updated.last_read_seq ?? 0,
         updatedAt: updated.updated_at,
       });
-      queryClient.setQueryData<AgentChatSessionDetailResponse>(
-        ["chat-session-detail", updated.id, variables.requestOrgId],
+      patchQueriesData<AgentChatSessionDetailResponse>(
+        queryClient,
+        {
+          queryKey: [
+            "chat-session-detail",
+            updated.id,
+            variables.requestOrgId,
+          ],
+        },
         (prev) =>
           prev
             ? {
@@ -2470,7 +2504,8 @@ export function AgentChatPanel({
               }
             : prev,
       );
-      queryClient.setQueriesData<ChatSessionListResponse>(
+      patchQueriesData<ChatSessionListResponse>(
+        queryClient,
         { queryKey: ["chat-sessions"] },
         (prev) =>
           prev
@@ -2538,36 +2573,48 @@ export function AgentChatPanel({
         variables.requestOrgId,
       ] as const;
       await queryClient.cancelQueries({ queryKey: detailKey });
+      // Starts a chat that has not loaded with what was sent. One that has is only patched.
       queryClient.setQueryData<AgentChatSessionDetailResponse>(
         detailKey,
+        (prev) =>
+          prev
+            ? undefined
+            : { session: res.session, messages: [res.owner_message] },
+      );
+      patchQueriesData<AgentChatSessionDetailResponse>(
+        queryClient,
+        { queryKey: detailKey, exact: true },
         (prev) => {
-          const existing = prev?.messages ?? [];
-          const byId = new Map(existing.map((m) => [m.id, m]));
+          if (!prev) return prev;
+          const byId = new Map(prev.messages.map((m) => [m.id, m]));
           byId.set(res.owner_message.id, res.owner_message);
-          const merged = Array.from(byId.values()).sort(
-            (a, b) => a.seq - b.seq,
-          );
           return {
             ...prev,
-            session: prev
-              ? mergeSessionSummary(prev.session, res.session)
-              : res.session,
-            messages: merged,
+            session: mergeSessionSummary(prev.session, res.session),
+            messages: Array.from(byId.values()).sort((a, b) => a.seq - b.seq),
           };
         },
       );
-      queryClient.setQueryData<ChatTurnListResponse>(turnsKey, (prev) => {
-        const existing = prev?.turns ?? [];
-        const byId = new Map(existing.map((t) => [t.id, t]));
-        byId.set(res.turn.id, res.turn);
-        return {
-          ...prev,
-          session_id: variables.sessionId,
-          turns: Array.from(byId.values()).sort(
-            (a, b) => a.turn_seq - b.turn_seq,
-          ),
-        };
-      });
+      queryClient.setQueryData<ChatTurnListResponse>(turnsKey, (prev) =>
+        prev
+          ? undefined
+          : { session_id: variables.sessionId, turns: [res.turn] },
+      );
+      patchQueriesData<ChatTurnListResponse>(
+        queryClient,
+        { queryKey: turnsKey, exact: true },
+        (prev) => {
+          if (!prev) return prev;
+          const byId = new Map(prev.turns.map((t) => [t.id, t]));
+          byId.set(res.turn.id, res.turn);
+          return {
+            ...prev,
+            turns: Array.from(byId.values()).sort(
+              (a, b) => a.turn_seq - b.turn_seq,
+            ),
+          };
+        },
+      );
       void queryClient.invalidateQueries({ queryKey: detailKey });
       void queryClient.invalidateQueries({ queryKey: turnsKey });
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
@@ -2630,8 +2677,11 @@ export function AgentChatPanel({
         { orgId: payload.requestOrgId ?? undefined },
       ),
     onSuccess: (res, variables) => {
-      queryClient.setQueryData<ChatTurnListResponse>(
-        ["chat-turns", variables.sessionId, variables.requestOrgId],
+      patchQueriesData<ChatTurnListResponse>(
+        queryClient,
+        {
+          queryKey: ["chat-turns", variables.sessionId, variables.requestOrgId],
+        },
         (prev) =>
           prev
             ? {
@@ -2680,8 +2730,15 @@ export function AgentChatPanel({
         { orgId: payload.requestOrgId ?? undefined },
       ),
     onSuccess: (res, variables) => {
-      queryClient.setQueryData<AgentChatSessionDetailResponse>(
-        ["chat-session-detail", variables.sessionId, variables.requestOrgId],
+      patchQueriesData<AgentChatSessionDetailResponse>(
+        queryClient,
+        {
+          queryKey: [
+            "chat-session-detail",
+            variables.sessionId,
+            variables.requestOrgId,
+          ],
+        },
         (prev) => {
           if (!prev) return prev;
           const byId = new Map(prev.messages.map((m) => [m.id, m]));
@@ -2726,8 +2783,15 @@ export function AgentChatPanel({
         orgId: payload.requestOrgId ?? undefined,
       }),
     onSuccess: (res, variables) => {
-      queryClient.setQueryData<AgentChatSessionDetailResponse>(
-        ["chat-session-detail", variables.sessionId, variables.requestOrgId],
+      patchQueriesData<AgentChatSessionDetailResponse>(
+        queryClient,
+        {
+          queryKey: [
+            "chat-session-detail",
+            variables.sessionId,
+            variables.requestOrgId,
+          ],
+        },
         (prev) =>
           prev
             ? {
@@ -2737,7 +2801,8 @@ export function AgentChatPanel({
               }
             : prev,
       );
-      queryClient.setQueriesData<ChatSessionListResponse>(
+      patchQueriesData<ChatSessionListResponse>(
+        queryClient,
         { queryKey: ["chat-sessions"] },
         (prev) =>
           prev
@@ -4386,9 +4451,13 @@ export function AgentChatPanel({
             </div>
 
             <div className="agent-chat-session-list">
+              <StaleDataBanner
+                query={sessionsQuery}
+                message="Unable to refresh chats"
+              />
               {sessionsQuery.isLoading ? (
                 <div className="agent-chat-rail-empty">Loading chats...</div>
-              ) : sessionsQuery.isError ? (
+              ) : sessionsQuery.isError && !sessionsQuery.data ? (
                 <div className="agent-chat-rail-empty" role="alert">
                   {sessionsQuery.error instanceof ApiError
                     ? sessionsQuery.error.message
@@ -4944,6 +5013,20 @@ export function AgentChatPanel({
                 </div>
               ) : null}
 
+              {/* A failed send already says what is wrong, and its Retry refreshes the chat too. */}
+              {failedSend ? null : (
+                <StaleDataBanner
+                  query={detailQuery.isError ? detailQuery : turnsQuery}
+                  message="Unable to refresh this chat"
+                  className="agent-chat-inline-alert"
+                  sessionId={activeSession.id}
+                  onRetry={() => {
+                    void detailQuery.refetch();
+                    void turnsQuery.refetch();
+                  }}
+                />
+              )}
+
               {streamState === "error" && streamErrorAt ? (
                 <ErrorBanner
                   className="agent-chat-inline-alert"
@@ -4991,7 +5074,7 @@ export function AgentChatPanel({
                   <div className="agent-chat-empty-thread">
                     Loading transcript...
                   </div>
-                ) : detailQuery.isError ? (
+                ) : detailQuery.isError && !detailQuery.data ? (
                   <div className="form-error" role="alert">
                     {detailQuery.error instanceof ApiError
                       ? detailQuery.error.message

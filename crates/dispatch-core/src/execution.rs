@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use dispatch_kernels::domain::execution_locks as kernels;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -191,20 +192,26 @@ impl ExecutionRequest {
         subtask: &SubtaskScope,
         agent: &Agent,
     ) -> Result<Self, ExecutionError> {
-        if subtask.org_id() != agent.org_id() {
-            return Err(ExecutionError::CrossOrgDispatch {
-                agent_id: agent.id().clone(),
-                agent_org_id: agent.org_id().clone(),
-                ticket_id: subtask.ticket_id().clone(),
-                subtask_org_id: subtask.org_id().clone(),
-            });
-        }
-        if agent.status() != AgentStatus::Active {
-            return Err(ExecutionError::AgentNotActive {
-                agent_id: agent.id().clone(),
-                status: agent.status(),
-            });
-        }
+        kernels::check_execution_request_eligibility(
+            subtask.org_id() == agent.org_id(),
+            agent.status() == AgentStatus::Active,
+        )
+        .map_err(|err| match err {
+            kernels::ExecutionRequestEligibilityError::CrossOrgDispatch => {
+                ExecutionError::CrossOrgDispatch {
+                    agent_id: agent.id().clone(),
+                    agent_org_id: agent.org_id().clone(),
+                    ticket_id: subtask.ticket_id().clone(),
+                    subtask_org_id: subtask.org_id().clone(),
+                }
+            }
+            kernels::ExecutionRequestEligibilityError::AgentNotActive => {
+                ExecutionError::AgentNotActive {
+                    agent_id: agent.id().clone(),
+                    status: agent.status(),
+                }
+            }
+        })?;
         Ok(Self {
             execution_id,
             org_id: subtask.org_id().clone(),
@@ -352,44 +359,44 @@ impl TryFrom<RawExecutionRecord> for ExecutionRecord {
                 return Err(ExecutionError::InvalidAncestorChain(raw.ticket_id));
             }
         }
-        if raw.outcome == ExecutionOutcome::Running && raw.stop_requested.is_some() {
-            return Err(ExecutionError::UnexpectedStopRequested);
-        }
-        if raw.outcome == ExecutionOutcome::Cancelling && raw.stop_requested.is_none() {
-            return Err(ExecutionError::MissingStopRequested);
-        }
-        if let Some(ref reason) = raw.hold_reason
-            && reason.trim().is_empty()
-        {
-            return Err(ExecutionError::EmptyReason {
+        kernels::validate_persisted_outcome_state(
+            raw.outcome.to_kernel(),
+            raw.stop_requested.map(StopScope::to_kernel),
+            raw.hold_reason.is_some(),
+            raw.hold_reason
+                .as_deref()
+                .is_some_and(|reason| reason.trim().is_empty()),
+            raw.reconciliation_note.is_some(),
+            raw.reconciliation_note
+                .as_deref()
+                .is_some_and(|note| note.trim().is_empty()),
+        )
+        .map_err(|err| match err {
+            kernels::PersistedOutcomeError::UnexpectedStopRequested => {
+                ExecutionError::UnexpectedStopRequested
+            }
+            kernels::PersistedOutcomeError::MissingStopRequested => {
+                ExecutionError::MissingStopRequested
+            }
+            kernels::PersistedOutcomeError::EmptyHoldReason => ExecutionError::EmptyReason {
                 field: "hold reason",
-            });
-        }
-        if raw.outcome == ExecutionOutcome::UnknownHold && raw.hold_reason.is_none() {
-            return Err(ExecutionError::MissingHoldReason);
-        }
-        if matches!(
-            raw.outcome,
-            ExecutionOutcome::Running | ExecutionOutcome::Cancelling
-        ) && raw.hold_reason.is_some()
-        {
-            return Err(ExecutionError::UnexpectedHoldReason);
-        }
-        if let Some(ref note) = raw.reconciliation_note
-            && note.trim().is_empty()
-        {
-            return Err(ExecutionError::EmptyReason {
-                field: "reconciliation note",
-            });
-        }
-        if !raw.outcome.is_terminal() && raw.reconciliation_note.is_some() {
-            return Err(ExecutionError::UnexpectedReconciliationNote);
-        }
-        if raw.outcome.is_terminal()
-            && raw.hold_reason.is_some() != raw.reconciliation_note.is_some()
-        {
-            return Err(ExecutionError::InconsistentHoldReconciliation);
-        }
+            },
+            kernels::PersistedOutcomeError::MissingHoldReason => ExecutionError::MissingHoldReason,
+            kernels::PersistedOutcomeError::UnexpectedHoldReason => {
+                ExecutionError::UnexpectedHoldReason
+            }
+            kernels::PersistedOutcomeError::EmptyReconciliationNote => {
+                ExecutionError::EmptyReason {
+                    field: "reconciliation note",
+                }
+            }
+            kernels::PersistedOutcomeError::UnexpectedReconciliationNote => {
+                ExecutionError::UnexpectedReconciliationNote
+            }
+            kernels::PersistedOutcomeError::InconsistentHoldReconciliation => {
+                ExecutionError::InconsistentHoldReconciliation
+            }
+        })?;
         Ok(Self {
             execution_id: raw.execution_id,
             org_id: raw.org_id,
@@ -864,16 +871,34 @@ impl ExecutionLocks {
             }
 
             if record.outcome.holds_ownership_lock() {
-                if let Some(held_by) = locks.ticket_locks.get(&record.ticket_id) {
-                    return Err(ExecutionError::TicketSlotOccupied {
-                        ticket_id: record.ticket_id,
-                        held_by: held_by.clone(),
-                    });
-                }
-                if let Some(held_by) = locks.agent_locks.get(&record.agent_id) {
-                    return Err(ExecutionError::AgentSlotOccupied {
-                        agent_id: record.agent_id,
-                        held_by: held_by.clone(),
+                let ticket_held_by = locks.ticket_locks.get(&record.ticket_id);
+                let agent_held_by = locks.agent_locks.get(&record.agent_id);
+                if let Err(rejection) = kernels::check_acquire_slot(kernels::SlotAcquireContext {
+                    duplicate_exec_id: false,
+                    project_stopped: false,
+                    ticket_stopped: false,
+                    ancestor_ticket_stopped: false,
+                    ticket_slot_occupied: ticket_held_by.is_some(),
+                    agent_slot_occupied: agent_held_by.is_some(),
+                }) {
+                    return Err(match rejection {
+                        kernels::SlotAcquireRejection::TicketSlotOccupied => {
+                            ExecutionError::TicketSlotOccupied {
+                                ticket_id: record.ticket_id,
+                                held_by: ticket_held_by
+                                    .cloned()
+                                    .expect("TicketSlotOccupied implies lock exists"),
+                            }
+                        }
+                        kernels::SlotAcquireRejection::AgentSlotOccupied => {
+                            ExecutionError::AgentSlotOccupied {
+                                agent_id: record.agent_id,
+                                held_by: agent_held_by
+                                    .cloned()
+                                    .expect("AgentSlotOccupied implies lock exists"),
+                            }
+                        }
+                        _ => unreachable!("only slot occupation flags are enabled here"),
                     });
                 }
             }
@@ -1301,7 +1326,16 @@ impl ExecutionLocks {
         &mut self,
         request: ExecutionRequest,
     ) -> Result<&ExecutionRecord, ExecutionError> {
-        if self.executions.contains_key(&request.execution_id) {
+        if let Err(kernels::SlotAcquireRejection::DuplicateExecutionId) =
+            kernels::check_acquire_slot(kernels::SlotAcquireContext {
+                duplicate_exec_id: self.executions.contains_key(&request.execution_id),
+                project_stopped: false,
+                ticket_stopped: false,
+                ancestor_ticket_stopped: false,
+                ticket_slot_occupied: false,
+                agent_slot_occupied: false,
+            })
+        {
             return Err(ExecutionError::DuplicateExecutionId(request.execution_id));
         }
 
@@ -1336,27 +1370,47 @@ impl ExecutionLocks {
             &request.ancestor_ticket_ids,
         )?;
 
-        if self.stopped_projects.contains_key(&request.project_id) {
-            return Err(ExecutionError::ProjectStopped(request.project_id));
-        }
-        if self.is_ticket_explicitly_stopped(&request.ticket_id) {
-            return Err(ExecutionError::TicketStopped(request.ticket_id));
-        }
-        if let Some(stopped_ancestor) =
-            self.find_stopped_ancestor(&request.ticket_id, &request.ancestor_ticket_ids)
-        {
-            return Err(ExecutionError::TicketStopped(stopped_ancestor));
-        }
-        if let Some(held_by) = self.ticket_locks.get(&request.ticket_id) {
-            return Err(ExecutionError::TicketSlotOccupied {
-                ticket_id: request.ticket_id,
-                held_by: held_by.clone(),
-            });
-        }
-        if let Some(held_by) = self.agent_locks.get(&request.agent_id) {
-            return Err(ExecutionError::AgentSlotOccupied {
-                agent_id: request.agent_id,
-                held_by: held_by.clone(),
+        let stopped_ancestor =
+            self.find_stopped_ancestor(&request.ticket_id, &request.ancestor_ticket_ids);
+        let ticket_held_by = self.ticket_locks.get(&request.ticket_id);
+        let agent_held_by = self.agent_locks.get(&request.agent_id);
+        if let Err(rejection) = kernels::check_acquire_slot(kernels::SlotAcquireContext {
+            duplicate_exec_id: self.executions.contains_key(&request.execution_id),
+            project_stopped: self.stopped_projects.contains_key(&request.project_id),
+            ticket_stopped: self.is_ticket_explicitly_stopped(&request.ticket_id),
+            ancestor_ticket_stopped: stopped_ancestor.is_some(),
+            ticket_slot_occupied: ticket_held_by.is_some(),
+            agent_slot_occupied: agent_held_by.is_some(),
+        }) {
+            return Err(match rejection {
+                kernels::SlotAcquireRejection::DuplicateExecutionId => {
+                    ExecutionError::DuplicateExecutionId(request.execution_id)
+                }
+                kernels::SlotAcquireRejection::ProjectStopped => {
+                    ExecutionError::ProjectStopped(request.project_id)
+                }
+                kernels::SlotAcquireRejection::TicketStopped => {
+                    ExecutionError::TicketStopped(request.ticket_id)
+                }
+                kernels::SlotAcquireRejection::AncestorTicketStopped => {
+                    ExecutionError::TicketStopped(stopped_ancestor.unwrap_or(request.ticket_id))
+                }
+                kernels::SlotAcquireRejection::TicketSlotOccupied => {
+                    ExecutionError::TicketSlotOccupied {
+                        ticket_id: request.ticket_id,
+                        held_by: ticket_held_by
+                            .cloned()
+                            .expect("TicketSlotOccupied implies lock exists"),
+                    }
+                }
+                kernels::SlotAcquireRejection::AgentSlotOccupied => {
+                    ExecutionError::AgentSlotOccupied {
+                        agent_id: request.agent_id,
+                        held_by: agent_held_by
+                            .cloned()
+                            .expect("AgentSlotOccupied implies lock exists"),
+                    }
+                }
             });
         }
 
@@ -1448,30 +1502,35 @@ impl ExecutionLocks {
             .get_mut(execution_id)
             .ok_or_else(|| ExecutionError::ExecutionNotFound(execution_id.clone()))?;
 
-        match record.outcome {
-            ExecutionOutcome::Running => {
-                record.outcome = ExecutionOutcome::Cancelling;
-                record.stop_requested = Some(scope);
-                Ok(ExecutionOutcome::Cancelling)
-            }
-            ExecutionOutcome::Cancelling => {
-                if record.stop_requested.is_none() || scope == StopScope::Project {
-                    record.stop_requested = Some(scope);
+        let current = kernels::OutcomeState {
+            outcome: record.outcome.to_kernel(),
+            stop_requested: record.stop_requested.map(StopScope::to_kernel),
+        };
+        let result = kernels::transition_outcome(
+            current,
+            kernels::ExecutionTransition::RequestCancel(scope.to_kernel()),
+        )
+        .map_err(|err| match err {
+            kernels::TransitionError::InvalidTransition { from, to } => {
+                ExecutionError::InvalidTransition {
+                    execution_id: execution_id.clone(),
+                    from: ExecutionOutcome::from_kernel(from),
+                    to: ExecutionOutcome::from_kernel(to),
                 }
-                Ok(ExecutionOutcome::Cancelling)
             }
-            ExecutionOutcome::UnknownHold => {
-                if record.stop_requested.is_none() || scope == StopScope::Project {
-                    record.stop_requested = Some(scope);
-                }
-                Ok(ExecutionOutcome::UnknownHold)
+            kernels::TransitionError::RequiresExplicitReconciliation => {
+                ExecutionError::RequiresExplicitReconciliation(execution_id.clone())
             }
-            other => Err(ExecutionError::InvalidTransition {
-                execution_id: execution_id.clone(),
-                from: other,
-                to: ExecutionOutcome::Cancelling,
-            }),
-        }
+            kernels::TransitionError::NotInUnknownHold(current_outcome) => {
+                ExecutionError::NotInUnknownHold(
+                    execution_id.clone(),
+                    ExecutionOutcome::from_kernel(current_outcome),
+                )
+            }
+        })?;
+        record.outcome = ExecutionOutcome::from_kernel(result.next.outcome);
+        record.stop_requested = result.next.stop_requested.map(StopScope::from_kernel);
+        Ok(record.outcome)
     }
 
     /// Places a `Running` or `Cancelling` execution into `UnknownHold` when remote status cannot
@@ -1493,18 +1552,34 @@ impl ExecutionLocks {
             .get_mut(execution_id)
             .ok_or_else(|| ExecutionError::ExecutionNotFound(execution_id.clone()))?;
 
-        match record.outcome {
-            ExecutionOutcome::Running | ExecutionOutcome::Cancelling => {
-                record.outcome = ExecutionOutcome::UnknownHold;
-                record.hold_reason = Some(reason);
-                Ok(())
-            }
-            other => Err(ExecutionError::InvalidTransition {
-                execution_id: execution_id.clone(),
-                from: other,
-                to: ExecutionOutcome::UnknownHold,
-            }),
-        }
+        let current = kernels::OutcomeState {
+            outcome: record.outcome.to_kernel(),
+            stop_requested: record.stop_requested.map(StopScope::to_kernel),
+        };
+        let result =
+            kernels::transition_outcome(current, kernels::ExecutionTransition::MarkUnknownHold)
+                .map_err(|err| match err {
+                    kernels::TransitionError::InvalidTransition { from, to } => {
+                        ExecutionError::InvalidTransition {
+                            execution_id: execution_id.clone(),
+                            from: ExecutionOutcome::from_kernel(from),
+                            to: ExecutionOutcome::from_kernel(to),
+                        }
+                    }
+                    kernels::TransitionError::RequiresExplicitReconciliation => {
+                        ExecutionError::RequiresExplicitReconciliation(execution_id.clone())
+                    }
+                    kernels::TransitionError::NotInUnknownHold(current_outcome) => {
+                        ExecutionError::NotInUnknownHold(
+                            execution_id.clone(),
+                            ExecutionOutcome::from_kernel(current_outcome),
+                        )
+                    }
+                })?;
+        record.outcome = ExecutionOutcome::from_kernel(result.next.outcome);
+        record.stop_requested = result.next.stop_requested.map(StopScope::from_kernel);
+        record.hold_reason = Some(reason);
+        Ok(())
     }
 
     /// Confirms a terminal outcome (`Completed`, `Failed`, or `Cancelled`) for a `Running` or
@@ -1516,34 +1591,50 @@ impl ExecutionLocks {
         execution_id: &ExecutionId,
         terminal: TerminalOutcome,
     ) -> Result<(), ExecutionError> {
-        let outcome = ExecutionOutcome::from(terminal);
-        let (agent_id, ticket_id) = {
+        let (agent_id, ticket_id, release_locks) = {
             let record = self
                 .executions
                 .get_mut(execution_id)
                 .ok_or_else(|| ExecutionError::ExecutionNotFound(execution_id.clone()))?;
 
-            match record.outcome {
-                ExecutionOutcome::Running | ExecutionOutcome::Cancelling => {
-                    record.outcome = outcome;
-                    (record.agent_id.clone(), record.ticket_id.clone())
-                }
-                ExecutionOutcome::UnknownHold => {
-                    return Err(ExecutionError::RequiresExplicitReconciliation(
-                        execution_id.clone(),
-                    ));
-                }
-                other => {
-                    return Err(ExecutionError::InvalidTransition {
+            let current = kernels::OutcomeState {
+                outcome: record.outcome.to_kernel(),
+                stop_requested: record.stop_requested.map(StopScope::to_kernel),
+            };
+            let result = kernels::transition_outcome(
+                current,
+                kernels::ExecutionTransition::Finish(terminal.to_kernel()),
+            )
+            .map_err(|err| match err {
+                kernels::TransitionError::InvalidTransition { from, to } => {
+                    ExecutionError::InvalidTransition {
                         execution_id: execution_id.clone(),
-                        from: other,
-                        to: outcome,
-                    });
+                        from: ExecutionOutcome::from_kernel(from),
+                        to: ExecutionOutcome::from_kernel(to),
+                    }
                 }
-            }
+                kernels::TransitionError::RequiresExplicitReconciliation => {
+                    ExecutionError::RequiresExplicitReconciliation(execution_id.clone())
+                }
+                kernels::TransitionError::NotInUnknownHold(current_outcome) => {
+                    ExecutionError::NotInUnknownHold(
+                        execution_id.clone(),
+                        ExecutionOutcome::from_kernel(current_outcome),
+                    )
+                }
+            })?;
+            record.outcome = ExecutionOutcome::from_kernel(result.next.outcome);
+            record.stop_requested = result.next.stop_requested.map(StopScope::from_kernel);
+            (
+                record.agent_id.clone(),
+                record.ticket_id.clone(),
+                result.release_locks,
+            )
         };
 
-        self.release_locks(execution_id, &agent_id, &ticket_id);
+        if release_locks {
+            self.release_locks(execution_id, &agent_id, &ticket_id);
+        }
         Ok(())
     }
 
@@ -1562,25 +1653,51 @@ impl ExecutionLocks {
             });
         }
 
-        let outcome = ExecutionOutcome::from(terminal);
-        let (agent_id, ticket_id) = {
+        let (agent_id, ticket_id, release_locks) = {
             let record = self
                 .executions
                 .get_mut(execution_id)
                 .ok_or_else(|| ExecutionError::ExecutionNotFound(execution_id.clone()))?;
 
-            if record.outcome != ExecutionOutcome::UnknownHold {
-                return Err(ExecutionError::NotInUnknownHold(
-                    execution_id.clone(),
-                    record.outcome,
-                ));
-            }
-            record.outcome = outcome;
+            let current = kernels::OutcomeState {
+                outcome: record.outcome.to_kernel(),
+                stop_requested: record.stop_requested.map(StopScope::to_kernel),
+            };
+            let result = kernels::transition_outcome(
+                current,
+                kernels::ExecutionTransition::ReconcileHold(terminal.to_kernel()),
+            )
+            .map_err(|err| match err {
+                kernels::TransitionError::NotInUnknownHold(current_outcome) => {
+                    ExecutionError::NotInUnknownHold(
+                        execution_id.clone(),
+                        ExecutionOutcome::from_kernel(current_outcome),
+                    )
+                }
+                kernels::TransitionError::InvalidTransition { from, to } => {
+                    ExecutionError::InvalidTransition {
+                        execution_id: execution_id.clone(),
+                        from: ExecutionOutcome::from_kernel(from),
+                        to: ExecutionOutcome::from_kernel(to),
+                    }
+                }
+                kernels::TransitionError::RequiresExplicitReconciliation => {
+                    ExecutionError::RequiresExplicitReconciliation(execution_id.clone())
+                }
+            })?;
+            record.outcome = ExecutionOutcome::from_kernel(result.next.outcome);
+            record.stop_requested = result.next.stop_requested.map(StopScope::from_kernel);
             record.reconciliation_note = Some(resolution_note);
-            (record.agent_id.clone(), record.ticket_id.clone())
+            (
+                record.agent_id.clone(),
+                record.ticket_id.clone(),
+                result.release_locks,
+            )
         };
 
-        self.release_locks(execution_id, &agent_id, &ticket_id);
+        if release_locks {
+            self.release_locks(execution_id, &agent_id, &ticket_id);
+        }
         Ok(())
     }
 
@@ -1807,27 +1924,31 @@ impl ExecutionLocks {
             if !matches_tree {
                 continue;
             }
-            match record.outcome {
-                ExecutionOutcome::Running => {
-                    record.outcome = ExecutionOutcome::Cancelling;
-                    record.stop_requested = Some(StopScope::Ticket);
-                    transitioned_to_cancelling.push(record.execution_id.clone());
-                }
-                ExecutionOutcome::Cancelling => {
-                    if record.stop_requested.is_none() {
-                        record.stop_requested = Some(StopScope::Ticket);
+            let prev_outcome = record.outcome;
+            let current = kernels::OutcomeState {
+                outcome: prev_outcome.to_kernel(),
+                stop_requested: record.stop_requested.map(StopScope::to_kernel),
+            };
+            if let Ok(result) = kernels::transition_outcome(
+                current,
+                kernels::ExecutionTransition::RequestCancel(kernels::StopScope::Ticket),
+            ) {
+                record.outcome = ExecutionOutcome::from_kernel(result.next.outcome);
+                record.stop_requested = result.next.stop_requested.map(StopScope::from_kernel);
+                match prev_outcome {
+                    ExecutionOutcome::Running => {
+                        transitioned_to_cancelling.push(record.execution_id.clone());
                     }
-                    already_cancelling.push(record.execution_id.clone());
-                }
-                ExecutionOutcome::UnknownHold => {
-                    if record.stop_requested.is_none() {
-                        record.stop_requested = Some(StopScope::Ticket);
+                    ExecutionOutcome::Cancelling => {
+                        already_cancelling.push(record.execution_id.clone());
                     }
-                    held_in_unknown.push(record.execution_id.clone());
+                    ExecutionOutcome::UnknownHold => {
+                        held_in_unknown.push(record.execution_id.clone());
+                    }
+                    ExecutionOutcome::Completed
+                    | ExecutionOutcome::Failed
+                    | ExecutionOutcome::Cancelled => {}
                 }
-                ExecutionOutcome::Completed
-                | ExecutionOutcome::Failed
-                | ExecutionOutcome::Cancelled => {}
             }
         }
 
@@ -1859,23 +1980,31 @@ impl ExecutionLocks {
             if record.project_id != project_id {
                 continue;
             }
-            match record.outcome {
-                ExecutionOutcome::Running => {
-                    record.outcome = ExecutionOutcome::Cancelling;
-                    record.stop_requested = Some(StopScope::Project);
-                    transitioned_to_cancelling.push(record.execution_id.clone());
+            let prev_outcome = record.outcome;
+            let current = kernels::OutcomeState {
+                outcome: prev_outcome.to_kernel(),
+                stop_requested: record.stop_requested.map(StopScope::to_kernel),
+            };
+            if let Ok(result) = kernels::transition_outcome(
+                current,
+                kernels::ExecutionTransition::RequestCancel(kernels::StopScope::Project),
+            ) {
+                record.outcome = ExecutionOutcome::from_kernel(result.next.outcome);
+                record.stop_requested = result.next.stop_requested.map(StopScope::from_kernel);
+                match prev_outcome {
+                    ExecutionOutcome::Running => {
+                        transitioned_to_cancelling.push(record.execution_id.clone());
+                    }
+                    ExecutionOutcome::Cancelling => {
+                        already_cancelling.push(record.execution_id.clone());
+                    }
+                    ExecutionOutcome::UnknownHold => {
+                        held_in_unknown.push(record.execution_id.clone());
+                    }
+                    ExecutionOutcome::Completed
+                    | ExecutionOutcome::Failed
+                    | ExecutionOutcome::Cancelled => {}
                 }
-                ExecutionOutcome::Cancelling => {
-                    record.stop_requested = Some(StopScope::Project);
-                    already_cancelling.push(record.execution_id.clone());
-                }
-                ExecutionOutcome::UnknownHold => {
-                    record.stop_requested = Some(StopScope::Project);
-                    held_in_unknown.push(record.execution_id.clone());
-                }
-                ExecutionOutcome::Completed
-                | ExecutionOutcome::Failed
-                | ExecutionOutcome::Cancelled => {}
             }
         }
 
@@ -2059,10 +2188,21 @@ impl ExecutionLocks {
         agent_id: &AgentId,
         ticket_id: &TicketId,
     ) {
-        if self.agent_locks.get(agent_id) == Some(execution_id) {
+        let Some(k_outcome) = self
+            .executions
+            .get(execution_id)
+            .map(|record| record.outcome.to_kernel())
+        else {
+            return;
+        };
+        if self.agent_locks.get(agent_id).is_some_and(|held| {
+            kernels::should_release_slot_key(agent_id, held, agent_id, execution_id, k_outcome)
+        }) {
             self.agent_locks.remove(agent_id);
         }
-        if self.ticket_locks.get(ticket_id) == Some(execution_id) {
+        if self.ticket_locks.get(ticket_id).is_some_and(|held| {
+            kernels::should_release_slot_key(ticket_id, held, ticket_id, execution_id, k_outcome)
+        }) {
             self.ticket_locks.remove(ticket_id);
         }
     }
@@ -5296,5 +5436,78 @@ mod tests {
         .expect("cancelling execution under stopped parent must restore cleanly");
         assert!(restored_cancelling.is_ticket_stopped(&t_child));
         assert!(restored_cancelling.is_agent_locked(&agent_a));
+    }
+
+    #[test]
+    fn from_persisted_error_precedence_matches_exhaustive_162_combinations() {
+        let stop_choices = [None, Some(StopScope::Ticket), Some(StopScope::Project)];
+        let hold_choices: [Option<&str>; 3] = [None, Some("   "), Some("transport lost")];
+        let note_choices: [Option<&str>; 3] = [None, Some("\t "), Some("verified complete")];
+
+        let mut cases = 0usize;
+        for outcome in ExecutionOutcome::ALL {
+            for stop_requested in stop_choices {
+                for hold_reason in hold_choices {
+                    for reconciliation_note in note_choices {
+                        cases += 1;
+                        let actual = ExecutionRecord::from_persisted(
+                            ExecutionId::new("exec_prec").unwrap(),
+                            OrgId::new("org_1").unwrap(),
+                            ProjectId::new("proj_1").unwrap(),
+                            TicketId::new("ticket_1").unwrap(),
+                            Vec::new(),
+                            AgentId::new("agent_1").unwrap(),
+                            None,
+                            outcome,
+                            stop_requested,
+                            hold_reason.map(str::to_string),
+                            reconciliation_note.map(str::to_string),
+                        )
+                        .map(|_| ());
+
+                        let expected = if outcome == ExecutionOutcome::Running
+                            && stop_requested.is_some()
+                        {
+                            Err(ExecutionError::UnexpectedStopRequested)
+                        } else if outcome == ExecutionOutcome::Cancelling
+                            && stop_requested.is_none()
+                        {
+                            Err(ExecutionError::MissingStopRequested)
+                        } else if hold_reason.is_some_and(|s| s.trim().is_empty()) {
+                            Err(ExecutionError::EmptyReason {
+                                field: "hold reason",
+                            })
+                        } else if outcome == ExecutionOutcome::UnknownHold && hold_reason.is_none()
+                        {
+                            Err(ExecutionError::MissingHoldReason)
+                        } else if matches!(
+                            outcome,
+                            ExecutionOutcome::Running | ExecutionOutcome::Cancelling
+                        ) && hold_reason.is_some()
+                        {
+                            Err(ExecutionError::UnexpectedHoldReason)
+                        } else if reconciliation_note.is_some_and(|s| s.trim().is_empty()) {
+                            Err(ExecutionError::EmptyReason {
+                                field: "reconciliation note",
+                            })
+                        } else if !outcome.is_terminal() && reconciliation_note.is_some() {
+                            Err(ExecutionError::UnexpectedReconciliationNote)
+                        } else if outcome.is_terminal()
+                            && hold_reason.is_some() != reconciliation_note.is_some()
+                        {
+                            Err(ExecutionError::InconsistentHoldReconciliation)
+                        } else {
+                            Ok(())
+                        };
+
+                        assert_eq!(
+                            actual, expected,
+                            "mismatch for outcome={outcome:?} stop={stop_requested:?} hold={hold_reason:?} note={reconciliation_note:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 162);
     }
 }

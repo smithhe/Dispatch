@@ -1,7 +1,7 @@
 import { createMemoryHistory } from "@tanstack/react-router";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   ChatSessionStreamOptions,
   DispatchApiClient,
@@ -9,13 +9,22 @@ import type {
 } from "../api/client";
 import { App } from "../App";
 import { formatLocalDatetimeInputValue } from "../lib/chatRuntime";
-import { createFakeWorkspace, makeChatSession, NOW } from "../test/fakeClient";
+import {
+  apiError,
+  createDeferred,
+  createFakeWorkspace,
+  createStreamController,
+  makeChatEvent,
+  makeChatSession,
+  NOW,
+} from "../test/fakeClient";
 import { renderApp } from "../test/renderWithClient";
 import type {
   AgentChatEventItem,
   AgentChatMessageItem,
   AgentChatSessionSummary,
   AgentChatTurnItem,
+  ChatContextUsage,
   OrgChatStreamEvent,
 } from "../types";
 
@@ -895,627 +904,695 @@ function createChatHubMockClient() {
   };
 }
 
-describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
-  it("opens only a single global SSE stream, excludes archived unread threads from badge, validates buckets/URL params, and filters by bucket/entity/search", async () => {
-    const user = userEvent.setup();
-    const mock = createChatHubMockClient();
-    // Invalid `?bucket=bogus` falls back safely to "all".
-    const history = createMemoryHistory({
-      initialEntries: ["/chat?bucket=bogus"],
-    });
+type ChatHubMock = ReturnType<typeof createChatHubMockClient>;
 
-    const rendered = render(<App apiClient={mock.client} history={history} />);
+/** Opens Chat at a URL and waits for the thread list and the thread beside it. */
+async function openChatHub(path: string, mock = createChatHubMockClient()) {
+  const user = userEvent.setup();
+  const history = createMemoryHistory({ initialEntries: [path] });
+  const { unmount } = render(<App apiClient={mock.client} history={history} />);
+  const threads = await screen.findByRole("complementary", {
+    name: "Chat threads hub",
+  });
+  await within(threads).findAllByRole("button", { name: /^Thread actions for / });
+  const thread = screen.getByRole("region", { name: "Active chat thread" });
+  return { ...mock, history, thread, threads, unmount, user };
+}
 
-    // Single global `/api/v1/chat/stream` connection shared between ShellLayout and ChatHubView.
-    await waitFor(() => {
-      expect(mock.client.openGlobalChatStream).toHaveBeenCalledTimes(1);
-    });
-    expect(mock.client.openGlobalChatStream).toHaveBeenCalledWith(
+/** Opens one thread and waits for its transcript. */
+async function openThread(
+  sessionId = "chat_attn_1",
+  mock = createChatHubMockClient(),
+) {
+  const hub = await openChatHub(`/chat?session=${sessionId}`, mock);
+  const transcript = await within(hub.thread).findByRole("log");
+  return { ...hub, transcript };
+}
+
+/** A thread's own button, whose name goes on with its time, agent, and status. */
+function threadRow(list: HTMLElement, title: string) {
+  return within(list).getByRole("button", {
+    name: (name) => name.replace(/^Pinned\s*/, "").startsWith(title),
+  });
+}
+
+function hasThread(list: HTMLElement, title: string) {
+  return within(list).queryByTitle(title) !== null;
+}
+
+/** The titles of the threads listed in one part of the sidebar. */
+function threadTitles(list: HTMLElement) {
+  return within(list)
+    .queryAllByRole("button", { name: /^Thread actions for / })
+    .map((menu) =>
+      menu.getAttribute("aria-label")!.replace("Thread actions for ", ""),
+    );
+}
+
+// Later than anything the server already reported, and later each time.
+let announcedAt = 0;
+
+/** Announces a change of a thread over the org-wide stream, as the server would. */
+function announce(
+  mock: Pick<ChatHubMock, "emitGlobalEvent">,
+  ...events: (Partial<OrgChatStreamEvent> &
+    Pick<OrgChatStreamEvent, "session_id" | "kind">)[]
+) {
+  act(() => {
+    for (const event of events) {
+      // Mocks stamp their threads with the current time, however long this file has been running.
+      announcedAt = Math.max(announcedAt + 500, Date.now() + 60_000);
+      mock.emitGlobalEvent({
+        org_id: "org_demo",
+        needs_attention: false,
+        last_read_seq: 0,
+        latest_event_seq: 1,
+        unread_count: 0,
+        timestamp: new Date(announcedAt).toISOString(),
+        ...event,
+      });
+    }
+  });
+}
+
+/** Sends events of one turn over the stream of the open thread. */
+function streamTurn(
+  mock: Pick<ChatHubMock, "emitSessionEvent" | "nowIso">,
+  turnId: string,
+  events: readonly (readonly [
+    seq: number,
+    type: AgentChatEventItem["event_type"],
+    payload: Record<string, unknown>,
+  ])[],
+) {
+  act(() => {
+    for (const [seq, event_type, payload] of events) {
+      mock.emitSessionEvent("chat_attn_1", {
+        org_id: "org_demo",
+        session_id: "chat_attn_1",
+        seq,
+        turn_id: turnId,
+        event_type,
+        payload: { event_type, ...payload },
+        created_at: mock.nowIso,
+      });
+    }
+  });
+}
+
+type OpenThread = Awaited<ReturnType<typeof openThread>>;
+
+const composerOf = ({ thread }: Pick<OpenThread, "thread">) =>
+  within(thread).getByLabelText<HTMLTextAreaElement>("Message Codex Builder");
+
+/** The turn that `startTurn` starts: the thread already has one finished turn. */
+const LIVE_TURN = "turn_chat_attn_1_2";
+
+/** Sends a message, which leaves its turn running until the test ends it. */
+async function startTurn(opened: OpenThread, text = "Run test suite") {
+  const composer = composerOf(opened);
+  await waitFor(() => expect(composer).toBeEnabled());
+  await opened.user.type(composer, `${text}{Enter}`);
+  await within(opened.thread).findByRole("button", { name: "Stop" });
+}
+
+describe("Chat thread list", () => {
+  it("shares one live stream with the shell and closes it when the app goes away", async () => {
+    const hub = await openChatHub("/chat");
+    await waitFor(() =>
+      expect(hub.client.openGlobalChatStream).toHaveBeenCalledTimes(1),
+    );
+    expect(hub.client.openGlobalChatStream).toHaveBeenCalledWith(
       expect.objectContaining({ orgId: "org_demo" }),
     );
 
-    const nav = await screen.findByRole("navigation", {
-      name: "Chat workspace sections",
-    });
-    const chatNavLink = within(nav).getByRole("link", { name: /^Direct/ });
+    hub.unmount();
+    expect(hub.globalStreams[0]!.close).toHaveBeenCalledTimes(1);
+  });
 
-    // Passive initial auto-selection on `/chat` (without explicit `?session=`) must NOT
-    // clear unread/attention state until the user explicitly selects or interacts with the thread.
-    await screen.findByLabelText("Active chat thread");
-    expect(mock.client.markChatSessionRead).not.toHaveBeenCalled();
+  it("marks a preselected thread read only once the owner opens it", async () => {
+    const { client, history, threads, user } = await openChatHub("/chat");
+    await user.click(
+      within(threads).getByRole("button", { name: "Focus Pinned threads" }),
+    );
+    // Neither the preselection nor a filter counts as opening the thread.
+    expect(history.location.search).toBe("?bucket=pinned");
+    expect(client.markChatSessionRead).not.toHaveBeenCalled();
 
-    // Archived unread session (chat_archived_5) must NOT inflate the badge;
-    // pushing a live attention event for chat_active_3 updates badge cleanly.
-    act(() => {
-      mock.emitGlobalEvent({
-        org_id: "org_demo",
-        session_id: "chat_archived_5",
-        kind: "session_snapshot",
-        needs_attention: true,
-        last_read_seq: 0,
-        latest_event_seq: 3,
-        unread_count: 3,
-        timestamp: new Date(Date.now() + 1_000).toISOString(),
-      });
-      mock.emitGlobalEvent({
-        org_id: "org_demo",
-        session_id: "chat_active_3",
-        kind: "turn_failed",
-        needs_attention: true,
-        last_read_seq: 0,
-        latest_event_seq: 1,
-        unread_count: 1,
-        timestamp: new Date(Date.now() + 2_000).toISOString(),
-      });
-    });
+    await user.click(threadRow(threads, "Live Build & Review"));
+    await waitFor(() =>
+      expect(client.markChatSessionRead).toHaveBeenCalledWith(
+        "chat_attn_1",
+        { read_seq: 2 },
+        { orgId: undefined },
+      ),
+    );
+    expect(history.location.search).toContain("session=chat_attn_1");
+  });
 
+  it("shows all threads for a bucket it does not know", async () => {
+    const { threads } = await openChatHub("/chat?bucket=bogus");
     expect(
-      await within(chatNavLink).findByLabelText(/chats? needs? attention/i),
-    ).toBeInTheDocument();
-
-    const hubSidebar = screen.getByLabelText("Chat threads hub");
-
-    // Compact sidebar: no bulky "Chat Hub" title header, filters collapsed by default,
-    // minimal 2-line rows show agent name, status, and compact elapsed time — NOT message previews or harness/product labels.
-    expect(within(hubSidebar).queryByText("Chat Hub")).not.toBeInTheDocument();
-    expect(
-      within(hubSidebar).queryByRole("dialog", { name: "Thread filters" }),
-    ).not.toBeInTheDocument();
-    expect(
-      within(hubSidebar).queryByText("Ready to patch auth handler."),
-    ).not.toBeInTheDocument();
-    expect(
-      within(hubSidebar).queryByText("Design review summary."),
-    ).not.toBeInTheDocument();
-    expect(
-      within(hubSidebar).queryByText("Dispatch Core"),
-    ).not.toBeInTheDocument();
-    expect(
-      within(hubSidebar).queryByText(/^Codex$/),
-    ).not.toBeInTheDocument();
-    expect(
-      within(hubSidebar).queryByText(/^Antigravity$/),
-    ).not.toBeInTheDocument();
-    expect(
-      within(hubSidebar).getAllByText("Codex Builder").length,
-    ).toBeGreaterThan(0);
-    expect(
-      within(hubSidebar).getAllByText(/^Needs (input|attention)$/).length,
-    ).toBeGreaterThanOrEqual(2);
-    // Settled idle threads stay clean without a noisy "Done" badge.
-    expect(within(hubSidebar).queryByText("Done")).not.toBeInTheDocument();
-    expect(within(hubSidebar).getAllByText("now").length).toBeGreaterThan(0);
-
-    // No separate "Needs Attention" section group in default All view; attention threads stay in Pinned/Active with warm-amber highlight.
-    expect(
-      within(hubSidebar).queryByRole("heading", { name: /Needs Attention/i }),
-    ).not.toBeInTheDocument();
-    expect(
-      within(hubSidebar).getByRole("heading", { name: /Pinned/i }),
+      within(threads).getByRole("region", { name: "Pinned" }),
     ).toBeInTheDocument();
     expect(
-      within(hubSidebar).getByRole("heading", { name: /Active/i }),
+      within(threads).getByRole("region", { name: "Active" }),
     ).toBeInTheDocument();
-    const liveRowEl = within(hubSidebar)
-      .getByText("Live Build & Review")
-      .closest(".chat-hub-row")!;
-    expect(liveRowEl.classList.contains("is-attention")).toBe(true);
-    const cliRowEl = within(hubSidebar)
-      .getByText("CLI Docs Polish")
-      .closest(".chat-hub-row")!;
-    expect(cliRowEl.classList.contains("is-attention")).toBe(true);
-
-    // Snoozed threads live in a minimized collapsible footer at the bottom in `All` view (collapsed by default).
-    const snoozedFooter = within(hubSidebar).getByLabelText("Snoozed threads");
-    const snoozedToggle = within(snoozedFooter).getByRole("button", {
-      name: /^Snoozed\b/i,
-    });
-    expect(snoozedToggle).toHaveAttribute("aria-expanded", "false");
     expect(
-      within(hubSidebar).queryByText("Follow up next week"),
-    ).not.toBeInTheDocument();
+      within(
+        within(threads).getByRole("button", { name: "Filter threads" }),
+      ).queryByLabelText(/active filter/),
+    ).toBeNull();
+  });
 
-    await user.click(snoozedToggle);
-    expect(snoozedToggle).toHaveAttribute("aria-expanded", "true");
-    const snoozedRowBtn = within(snoozedFooter)
-      .getByText("Follow up next week")
-      .closest("button")!;
-    expect(within(snoozedRowBtn).getByText("Snoozed")).toBeInTheDocument();
-
-    // Collapse footer again cleanly.
-    await user.click(snoozedToggle);
-    expect(snoozedToggle).toHaveAttribute("aria-expanded", "false");
+  it("counts a thread that asks for attention in the Direct badge, but never an archived one", async () => {
+    const hub = await openChatHub("/chat");
+    const direct = within(
+      screen.getByRole("navigation", { name: "Chat workspace sections" }),
+    ).getByRole("link", { name: /^Direct/ });
     expect(
-      within(hubSidebar).queryByText("Follow up next week"),
-    ).not.toBeInTheDocument();
-
-    // Blue spinning in-progress icon replaces elapsed time while a session turn is running.
-    const archRowBtn = within(hubSidebar)
-      .getByText("Architecture Notes")
-      .closest("button")!;
-    expect(within(archRowBtn).queryByText("Done")).not.toBeInTheDocument();
-    expect(within(archRowBtn).getByText("now")).toBeInTheDocument();
-    expect(
-      within(archRowBtn).queryByLabelText("In progress"),
-    ).not.toBeInTheDocument();
-
-    act(() => {
-      mock.emitGlobalEvent({
-        org_id: "org_demo",
-        session_id: "chat_pinned_2",
-        kind: "turn_started",
-        turn_id: "turn_live_arch",
-        turn_status: "running",
-        needs_attention: false,
-        last_read_seq: 1,
-        latest_event_seq: 1,
-        unread_count: 0,
-        timestamp: new Date(Date.now() + 3_000).toISOString(),
-      });
-      // Queue a second turn so completing the first turn keeps the spinner active.
-      mock.emitGlobalEvent({
-        org_id: "org_demo",
-        session_id: "chat_pinned_2",
-        kind: "turn_queued",
-        turn_id: "turn_live_arch_2",
-        turn_status: "queued",
-        needs_attention: false,
-        last_read_seq: 1,
-        latest_event_seq: 2,
-        unread_count: 0,
-        timestamp: new Date(Date.now() + 3_500).toISOString(),
-      });
-    });
-
-    expect(
-      await within(archRowBtn).findByLabelText("In progress"),
+      await within(direct).findByLabelText("1 chat needs attention"),
     ).toBeInTheDocument();
-    expect(within(archRowBtn).queryByText("Done")).not.toBeInTheDocument();
-    expect(within(archRowBtn).queryByText("now")).not.toBeInTheDocument();
 
-    // Completing turn 1 while turn 2 is still queued keeps the spinner spinning.
-    act(() => {
-      mock.emitGlobalEvent({
-        org_id: "org_demo",
-        session_id: "chat_pinned_2",
-        kind: "turn_completed",
-        turn_id: "turn_live_arch",
-        turn_status: "completed",
-        needs_attention: false,
-        last_read_seq: 3,
-        latest_event_seq: 3,
-        unread_count: 0,
-        timestamp: new Date(Date.now() + 4_000).toISOString(),
-      });
+    announce(hub, {
+      session_id: "chat_archived_5",
+      kind: "session_snapshot",
+      needs_attention: true,
+      latest_event_seq: 3,
+      unread_count: 3,
     });
-    expect(within(archRowBtn).getByLabelText("In progress")).toBeInTheDocument();
+    expect(
+      within(direct).getByLabelText("1 chat needs attention"),
+    ).toBeInTheDocument();
 
-    // Completing turn 2 clears the spinner and restores elapsed time (no "Done" badge).
-    act(() => {
-      mock.emitGlobalEvent({
-        org_id: "org_demo",
-        session_id: "chat_pinned_2",
-        kind: "turn_completed",
-        turn_id: "turn_live_arch_2",
-        turn_status: "completed",
-        needs_attention: false,
-        last_read_seq: 4,
-        latest_event_seq: 4,
-        unread_count: 0,
-        timestamp: new Date(Date.now() + 4_500).toISOString(),
-      });
+    announce(hub, {
+      session_id: "chat_active_3",
+      kind: "turn_failed",
+      needs_attention: true,
+      unread_count: 1,
     });
+    expect(
+      await within(direct).findByLabelText("2 chats need attention"),
+    ).toBeInTheDocument();
+  });
 
-    await waitFor(() => {
-      expect(
-        within(archRowBtn).queryByLabelText("In progress"),
-      ).not.toBeInTheDocument();
+  it("lists each thread with its agent and age, and nothing longer", async () => {
+    const { threads } = await openChatHub("/chat");
+    const row = threadRow(threads, "Architecture Notes");
+    expect(within(row).getByText("Antigravity Planner")).toBeInTheDocument();
+    expect(within(row).getByText("now")).toBeInTheDocument();
+    // A settled thread is not worth a badge.
+    expect(within(row).queryByText("Done")).toBeNull();
+
+    for (const absent of [
+      "Chat Hub",
+      "Ready to patch auth handler.",
+      "Design review summary.",
+      "Dispatch Core",
+      "Codex",
+      "Antigravity",
+    ]) {
+      expect(within(threads).queryByText(absent)).toBeNull();
+    }
+    expect(
+      within(threads).queryByRole("dialog", { name: "Thread filters" }),
+    ).toBeNull();
+  });
+
+  it("marks threads that need attention where they are, without a section of their own", async () => {
+    const hub = await openChatHub("/chat");
+    const pinned = within(hub.threads).getByRole("region", { name: "Pinned" });
+    const active = within(hub.threads).getByRole("region", { name: "Active" });
+    const attention = (list: HTMLElement, title: string) =>
+      within(threadRow(list, title)).queryByText("Needs attention");
+    expect(attention(pinned, "Live Build & Review")).toBeInTheDocument();
+    expect(attention(pinned, "Architecture Notes")).toBeNull();
+    expect(attention(active, "CLI Docs Polish")).toBeNull();
+
+    announce(hub, {
+      session_id: "chat_active_3",
+      kind: "turn_failed",
+      needs_attention: true,
+      unread_count: 1,
     });
-    expect(within(archRowBtn).queryByText("Done")).not.toBeInTheDocument();
-    expect(within(archRowBtn).getByText("now")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(attention(active, "CLI Docs Polish")).toBeInTheDocument(),
+    );
+    expect(
+      within(hub.threads).queryByRole("heading", { name: /Needs Attention/i }),
+    ).toBeNull();
+  });
 
-    // Open compact Filter popover next to search input.
-    const filterToggle = within(hubSidebar).getByRole("button", {
+  it("keeps snoozed threads folded away in a footer", async () => {
+    const { threads, user } = await openChatHub("/chat");
+    const footer = within(threads).getByLabelText("Snoozed threads");
+    const toggle = within(footer).getByRole("button", { name: /^Snoozed\b/ });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(hasThread(threads, "Follow up next week")).toBe(false);
+
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(
+      within(threadRow(footer, "Follow up next week")).getByText("Snoozed"),
+    ).toBeInTheDocument();
+
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(hasThread(threads, "Follow up next week")).toBe(false);
+  });
+
+  it("shows progress in place of the age until the last queued turn has ended", async () => {
+    const hub = await openChatHub("/chat");
+    const row = threadRow(hub.threads, "Architecture Notes");
+    const progress = () => within(row).queryByLabelText("In progress");
+    const turn = (
+      turn_id: string,
+      kind: OrgChatStreamEvent["kind"],
+      turn_status: OrgChatStreamEvent["turn_status"],
+      seq: number,
+    ) => ({
+      session_id: "chat_pinned_2",
+      kind,
+      turn_id,
+      turn_status,
+      last_read_seq: seq,
+      latest_event_seq: seq,
+    });
+    expect(progress()).toBeNull();
+
+    announce(
+      hub,
+      turn("turn_a", "turn_started", "running", 1),
+      turn("turn_b", "turn_queued", "queued", 2),
+    );
+    expect(await within(row).findByLabelText("In progress")).toBeInTheDocument();
+    expect(within(row).queryByText("now")).toBeNull();
+
+    announce(hub, turn("turn_a", "turn_completed", "completed", 3));
+    expect(progress()).toBeInTheDocument();
+
+    announce(hub, turn("turn_b", "turn_completed", "completed", 4));
+    await waitFor(() => expect(progress()).toBeNull());
+    expect(within(row).getByText("now")).toBeInTheDocument();
+    expect(within(row).queryByText("Done")).toBeNull();
+  });
+
+  it("shows a background thread as running from a snapshot alone", async () => {
+    const hub = await openThread("chat_pinned_2");
+    announce(hub, {
+      session_id: "chat_active_3",
+      kind: "session_snapshot",
+      turn_id: "turn_bg_active",
+      turn_status: "running",
+    });
+    expect(
+      await within(threadRow(hub.threads, "CLI Docs Polish")).findByLabelText(
+        "In progress",
+      ),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("Chat thread filters", () => {
+  async function openFilters(path = "/chat") {
+    const hub = await openChatHub(path);
+    const toggle = within(hub.threads).getByRole("button", {
       name: "Filter threads",
     });
-    await user.click(filterToggle);
-    let filterPopover = within(hubSidebar).getByRole("dialog", {
+    await hub.user.click(toggle);
+    const filters = within(hub.threads).getByRole("dialog", {
       name: "Thread filters",
     });
+    return { ...hub, filters, toggle };
+  }
 
-    // Verify Needs Attention, Pinned (includes pinned+attention thread!), Snoozed, Archived tabs inside popover.
-    await user.click(
-      within(filterPopover).getByRole("tab", { name: /Needs Attention/i }),
-    );
-    expect(history.location.search).toContain("bucket=attention");
-    expect(
-      within(filterToggle).getByLabelText("1 active filter"),
-    ).toBeInTheDocument();
-    expect(
-      await within(hubSidebar).findByText("CLI Docs Polish"),
-    ).toBeInTheDocument();
+  it("switches between buckets, and counts the bucket as a filter", async () => {
+    const { client, filters, history, threads, toggle, user } =
+      await openFilters();
+    const choose = (bucket: RegExp) =>
+      user.click(within(filters).getByRole("tab", { name: bucket }));
 
-    await user.click(
-      within(filterPopover).getByRole("tab", { name: /Pinned/i }),
-    );
-    expect(history.location.search).toContain("bucket=pinned");
-    // Switching buckets or filters after passive initial auto-selection must NOT promote
-    // `?session=` into the URL or trigger markChatSessionRead!
-    expect(history.location.search).not.toContain("session=");
-    expect(mock.client.markChatSessionRead).not.toHaveBeenCalled();
+    await choose(/Needs Attention/);
+    expect(history.location.search).toBe("?bucket=attention");
+    expect(threadTitles(threads)).toContain("Live Build & Review");
+    expect(hasThread(threads, "CLI Docs Polish")).toBe(false);
     expect(
-      within(hubSidebar).getByText("Architecture Notes"),
-    ).toBeInTheDocument();
-    expect(
-      within(hubSidebar).getByText("Live Build & Review"),
+      within(toggle).getByLabelText("1 active filter"),
     ).toBeInTheDocument();
 
-    await user.click(
-      within(filterPopover).getByRole("tab", { name: /Snoozed/i }),
-    );
+    // A pinned thread that also needs attention is in both.
+    await choose(/Pinned/);
+    expect(history.location.search).toBe("?bucket=pinned");
+    expect(hasThread(threads, "Live Build & Review")).toBe(true);
+    expect(hasThread(threads, "Architecture Notes")).toBe(true);
+
+    await choose(/Snoozed/);
+    expect(hasThread(threads, "Follow up next week")).toBe(true);
+    // The footer would only repeat the list above it.
+    expect(within(threads).queryByLabelText("Snoozed threads")).toBeNull();
+
+    await choose(/All/);
+    expect(history.location.search).toBe("");
+    expect(client.markChatSessionRead).not.toHaveBeenCalled();
+  });
+
+  it("leaves archived threads to their own footer", async () => {
+    const { filters, threads } = await openFilters();
+    expect(within(filters).queryByRole("tab", { name: /Archived/ })).toBeNull();
     expect(
-      await within(hubSidebar).findByText("Follow up next week"),
+      within(threads).getByLabelText("Archived threads"),
     ).toBeInTheDocument();
-    // Redundant bottom Snoozed footer is hidden when explicitly filtered to Snoozed bucket.
-    expect(
-      within(hubSidebar).queryByLabelText("Snoozed threads"),
-    ).not.toBeInTheDocument();
+  });
 
-    // Archived is NOT hidden inside the filter popover; it lives in a dedicated collapsible
-    // footer at the bottom of the thread list.
-    expect(
-      within(filterPopover).queryByRole("tab", { name: /Archived/i }),
-    ).not.toBeInTheDocument();
-
-    await user.click(within(filterPopover).getByRole("tab", { name: /All/i }));
-
-    const archivedFooter = within(hubSidebar).getByLabelText(
-      "Archived threads",
-    );
-    await user.click(
-      within(archivedFooter).getByRole("button", { name: /^Archived\b/i }),
-    );
-    expect(
-      await within(archivedFooter).findByText("Old Sprint Retro"),
-    ).toBeInTheDocument();
-    // Collapse back so focus & search assertions stay scoped cleanly.
-    await user.click(
-      within(archivedFooter).getByRole("button", { name: /^Archived\b/i }),
-    );
-
-    // Inline Focus button on Archived footer focuses exclusively on Archived threads
-    // and exposes a Show all button to return to All view.
-    await user.click(
-      within(archivedFooter).getByRole("button", {
-        name: "Focus Archived threads",
-      }),
-    );
-    expect(history.location.search).toContain("bucket=archived");
-    expect(
-      within(hubSidebar).queryByLabelText("Archived threads"),
-    ).not.toBeInTheDocument();
-    expect(
-      await within(hubSidebar).findByText("Old Sprint Retro"),
-    ).toBeInTheDocument();
-    // Even when a focused bucket becomes empty, the Show all button stays available.
-    const searchInput = within(hubSidebar).getByLabelText("Search threads");
-    await user.type(searchInput, "NoSuchThreadXYZ");
-    expect(
-      within(hubSidebar).getByText("No threads match this filter."),
-    ).toBeInTheDocument();
-    expect(
-      within(hubSidebar).getByRole("button", { name: "Show all threads" }),
-    ).toBeInTheDocument();
-    await user.clear(searchInput);
-    await user.click(
-      within(hubSidebar).getByRole("button", { name: "Show all threads" }),
-    );
-    expect(
-      within(hubSidebar).getByLabelText("Archived threads"),
-    ).toBeInTheDocument();
-
-    // Inline Focus button on Active section preserves unpinned attention/unread threads.
-    await user.click(
-      within(hubSidebar).getByRole("button", { name: "Focus Active threads" }),
-    );
-    expect(history.location.search).toContain("bucket=active");
-    expect(
-      within(hubSidebar).getByText("CLI Docs Polish"),
-    ).toBeInTheDocument();
-    await user.click(
-      within(hubSidebar).getByRole("button", { name: "Show all threads" }),
-    );
-
-    // Inline Focus button on Pinned section focuses strictly on Pinned threads.
-    await user.click(
-      within(hubSidebar).getByRole("button", { name: "Focus Pinned threads" }),
-    );
-    expect(history.location.search).toContain("bucket=pinned");
-    await user.click(
-      within(hubSidebar).getByRole("button", { name: "Show all threads" }),
-    );
-
-    // Search input filtering on compact toolbar row highlights active matches
-    // and auto-expands the capped Archived footer when archived threads match.
-    await user.type(searchInput, "Architecture");
-    const archTitle = within(hubSidebar).getByTitle("Architecture Notes");
-    expect(archTitle).toBeInTheDocument();
-    expect(archTitle.querySelector("mark.chat-hub-search-mark")).toHaveTextContent(
-      "Architecture",
-    );
-    expect(archTitle.closest(".chat-hub-row")).toHaveClass("is-search-match");
-    expect(
-      within(hubSidebar).queryByText("Live Build & Review"),
-    ).not.toBeInTheDocument();
-
-    await user.clear(searchInput);
-    await user.type(searchInput, "Old Sprint");
-    const matchedArchivedFooter = within(hubSidebar).getByLabelText(
-      "Archived threads",
-    );
-    expect(matchedArchivedFooter).toHaveClass("chat-hub-archived-footer");
-    const archivedTitle =
-      within(matchedArchivedFooter).getByTitle("Old Sprint Retro");
-    expect(archivedTitle).toBeInTheDocument();
-    expect(archivedTitle.closest(".chat-hub-row")).toHaveClass(
-      "is-archived",
-      "is-search-match",
-    );
-    await user.clear(searchInput);
-
-    // Re-open filter popover (clicking the Archived footer outside dismissed it)
-    // before testing entity filters inside the popover.
-    await user.click(filterToggle);
-    filterPopover = within(hubSidebar).getByRole("dialog", {
-      name: "Thread filters",
-    });
-
-    // Filter by Agent -> Product -> Project -> Ticket -> Clear filters inside popover.
+  it("filters by agent, until the filters are cleared", async () => {
+    const { filters, history, threads, user } = await openFilters();
     await user.selectOptions(
-      within(filterPopover).getByLabelText("Filter by Agent"),
+      within(filters).getByLabelText("Filter by Agent"),
       "agent_agy",
     );
-    expect(history.location.search).toContain("agentId=agent_agy");
-    expect(
-      within(hubSidebar).queryByText("Live Build & Review"),
-    ).not.toBeInTheDocument();
-    await user.click(
-      within(filterPopover).getByRole("button", { name: "Clear filters" }),
-    );
+    expect(history.location.search).toBe("?agentId=agent_agy");
+    expect(hasThread(threads, "Architecture Notes")).toBe(true);
+    expect(hasThread(threads, "Live Build & Review")).toBe(false);
 
+    await user.click(
+      within(filters).getByRole("button", { name: "Clear filters" }),
+    );
+    expect(history.location.search).toBe("");
+    expect(hasThread(threads, "Live Build & Review")).toBe(true);
+  });
+
+  it("narrows from a product to a project to a ticket", async () => {
+    const { filters, history, threads, toggle, user } = await openFilters();
     await user.selectOptions(
-      within(filterPopover).getByLabelText("Filter by Product"),
+      within(filters).getByLabelText("Filter by Product"),
       "prod_core",
     );
+    expect(hasThread(threads, "CLI Docs Polish")).toBe(true);
     await user.selectOptions(
-      within(filterPopover).getByLabelText("Filter by Project"),
+      within(filters).getByLabelText("Filter by Project"),
       "proj_1",
     );
+    expect(hasThread(threads, "CLI Docs Polish")).toBe(false);
     await user.selectOptions(
-      within(filterPopover).getByLabelText("Filter by Ticket"),
+      within(filters).getByLabelText("Filter by Ticket"),
       "tkt_1",
     );
     expect(history.location.search).toContain("ticketId=tkt_1");
     expect(
-      within(filterToggle).getByLabelText("3 active filters"),
+      within(toggle).getByLabelText("3 active filters"),
     ).toBeInTheDocument();
-    expect(
-      within(hubSidebar).getByText("Live Build & Review"),
-    ).toBeInTheDocument();
-
-    // Escape closes the Filter popover cleanly and restores focus to the filter toggle button.
-    await user.keyboard("{Escape}");
-    expect(
-      within(hubSidebar).queryByRole("dialog", { name: "Thread filters" }),
-    ).not.toBeInTheDocument();
-    expect(filterToggle).toHaveFocus();
-
-    rendered.unmount();
-    expect(mock.globalStreams[0]?.close).toHaveBeenCalledTimes(1);
+    expect(hasThread(threads, "Live Build & Review")).toBe(true);
   });
 
-  it("supports all thread actions (Pin, Rename, Mark Unread/Read, Preset + Custom Snooze, Clear Snooze, Archive/Restore) and + New Chat validation & worktree options", async () => {
-    const user = userEvent.setup();
-    const mock = createChatHubMockClient();
-    const history = createMemoryHistory({
-      initialEntries: ["/chat?session=chat_pinned_2"],
-    });
+  it("closes with Escape, back to the button that opened it", async () => {
+    const { filters, toggle, user } = await openFilters();
+    await user.keyboard("{Escape}");
+    expect(filters).not.toBeInTheDocument();
+    expect(toggle).toHaveFocus();
+  });
+});
 
-    render(<App apiClient={mock.client} history={history} />);
-    const hubSidebar = await screen.findByLabelText("Chat threads hub");
-    await within(hubSidebar).findByText("CLI Docs Polish");
+describe("Chat thread sections and search", () => {
+  const archivedFooter = (threads: HTMLElement) =>
+    within(threads).queryByLabelText("Archived threads");
 
-    // 1. Pin + Mark Unread on CLI Docs Polish via portaled row menu (mounted directly in document.body).
+  it("unfolds archived threads in their footer", async () => {
+    const { threads, user } = await openChatHub("/chat");
+    const footer = archivedFooter(threads)!;
+    const toggle = within(footer).getByRole("button", { name: /^Archived\b/ });
+    expect(hasThread(threads, "Old Sprint Retro")).toBe(false);
+    await user.click(toggle);
+    expect(hasThread(footer, "Old Sprint Retro")).toBe(true);
+    await user.click(toggle);
+    expect(hasThread(threads, "Old Sprint Retro")).toBe(false);
+  });
+
+  it.each([
+    [
+      "Pinned",
+      "?bucket=pinned",
+      ["Live Build & Review", "Architecture Notes"],
+    ],
+    ["Active", "?bucket=active", ["CLI Docs Polish"]],
+    ["Archived", "?bucket=archived", ["Old Sprint Retro"]],
+  ])("focuses the %s section, and returns to all", async (name, url, titles) => {
+    const { history, threads, user } = await openChatHub("/chat");
     await user.click(
-      within(hubSidebar).getByRole("button", {
-        name: "Thread actions for CLI Docs Polish",
-      }),
+      within(threads).getByRole("button", { name: `Focus ${name} threads` }),
     );
-    const firstMenu = screen.getByRole("menu", {
-      name: "Actions for CLI Docs Polish",
-    });
-    expect(firstMenu.parentElement).toBe(document.body);
-    await user.click(within(firstMenu).getByRole("menuitem", { name: "Pin" }));
-    await waitFor(() => {
-      expect(mock.client.updateChatSession).toHaveBeenCalledWith(
-        "chat_active_3",
-        expect.objectContaining({ pinned: true }),
-      );
-    });
+    expect(history.location.search).toBe(url);
+    const focused = within(threads).getByLabelText("Filtered chat threads");
+    await waitFor(() =>
+      expect(threadTitles(focused).sort()).toEqual([...titles].sort()),
+    );
+    // The focused list takes the place of the footer, so no thread is listed twice.
+    if (name === "Archived") expect(archivedFooter(threads)).toBeNull();
 
     await user.click(
-      within(hubSidebar).getByRole("button", {
-        name: "Thread actions for CLI Docs Polish",
-      }),
+      within(threads).getByRole("button", { name: "Show all threads" }),
     );
-    await user.click(screen.getByRole("menuitem", { name: "Mark Unread" }));
-    await waitFor(() => {
-      expect(mock.client.updateChatSession).toHaveBeenCalledWith(
-        "chat_active_3",
-        expect.objectContaining({ needs_attention: true }),
-      );
-    });
+    expect(history.location.search).toBe("");
+    expect(archivedFooter(threads)).toBeInTheDocument();
+  });
 
-    // 2. Inline Rename on CLI Docs Polish.
-    await user.click(
-      within(hubSidebar).getByRole("button", {
-        name: "Thread actions for CLI Docs Polish",
-      }),
-    );
-    await user.click(screen.getByRole("menuitem", { name: "Rename" }));
-    const renameInput = within(hubSidebar).getByLabelText(
-      "Rename thread CLI Docs Polish",
-    );
-    await user.clear(renameInput);
-    await user.type(renameInput, "CLI Reference Guide");
-    await user.click(within(hubSidebar).getByRole("button", { name: "Save" }));
-    await waitFor(() => {
-      expect(mock.client.updateChatSession).toHaveBeenCalledWith(
-        "chat_active_3",
-        expect.objectContaining({ title: "CLI Reference Guide" }),
-      );
+  it("keeps an unread thread in the focused Active section", async () => {
+    const hub = await openChatHub("/chat?bucket=active");
+    announce(hub, {
+      session_id: "chat_active_3",
+      kind: "turn_failed",
+      needs_attention: true,
+      unread_count: 1,
     });
+    await within(threadRow(hub.threads, "CLI Docs Polish")).findByText(
+      "Needs attention",
+    );
+  });
 
-    // 3. Custom Snooze validation (rejects past timestamp, accepts future timestamp) + Clear Snooze.
-    await user.click(
-      within(hubSidebar).getByRole("button", {
-        name: "Thread actions for CLI Reference Guide",
-      }),
-    );
-    const snoozeMenu = screen.getByRole("menu", {
-      name: "Actions for CLI Reference Guide",
-    });
-    const customInput = within(snoozeMenu).getByLabelText("Custom snooze");
-    const pastValue = formatLocalDatetimeInputValue(
-      new Date(Date.now() - 3_600_000),
-    );
-    fireEvent.change(customInput, { target: { value: pastValue } });
-    await user.click(
-      within(snoozeMenu).getByRole("button", { name: "Set Snooze" }),
+  it("offers the way back even when nothing in the focused section matches", async () => {
+    const { threads, user } = await openChatHub("/chat?bucket=archived");
+    await user.type(
+      within(threads).getByLabelText("Search threads"),
+      "NoSuchThreadXYZ",
     );
     expect(
-      await within(snoozeMenu).findByText(/must be in the future/i),
+      within(threads).getByText("No threads match this filter."),
     ).toBeInTheDocument();
+    expect(
+      within(threads).getByRole("button", { name: "Show all threads" }),
+    ).toBeInTheDocument();
+  });
 
-    const futureDate = new Date(Date.now() + 2 * 86_400_000);
-    const futureValue = formatLocalDatetimeInputValue(futureDate);
-    fireEvent.change(customInput, { target: { value: futureValue } });
-    await user.click(
-      within(snoozeMenu).getByRole("button", { name: "Set Snooze" }),
+  it("marks what a search matched and hides the rest", async () => {
+    const { threads, user } = await openChatHub("/chat");
+    await user.type(
+      within(threads).getByLabelText("Search threads"),
+      "Architecture",
     );
-    await waitFor(() => {
-      expect(mock.client.updateChatSession).toHaveBeenCalledWith(
-        "chat_active_3",
-        expect.objectContaining({ snoozed_until: expect.any(String) }),
-      );
-    });
+    expect(
+      within(threadRow(threads, "Architecture Notes")).getByRole("mark"),
+    ).toHaveTextContent(/^Architecture$/);
+    expect(hasThread(threads, "Live Build & Review")).toBe(false);
+  });
 
-    // Clear Snooze on Follow up next week (via Filter popover -> Snoozed tab)
-    await user.click(
-      within(hubSidebar).getByRole("button", { name: "Filter threads" }),
+  it("unfolds the archived footer for a match inside it", async () => {
+    const { threads, user } = await openChatHub("/chat");
+    await user.type(
+      within(threads).getByLabelText("Search threads"),
+      "Old Sprint",
     );
-    const filterDialog = within(hubSidebar).getByRole("dialog", {
-      name: "Thread filters",
-    });
+    const row = threadRow(archivedFooter(threads)!, "Old Sprint Retro");
+    expect(within(row).getByRole("mark")).toHaveTextContent(/^Old Sprint$/);
+    expect(within(row).getByText("Archived")).toBeInTheDocument();
+  });
+});
+
+describe("Chat thread actions", () => {
+  async function openMenu(
+    { threads, user }: Pick<OpenThread, "threads" | "user">,
+    title: string,
+  ) {
     await user.click(
-      within(filterDialog).getByRole("tab", { name: /Snoozed/i }),
-    );
-    await user.keyboard("{Escape}");
-    await user.click(
-      within(hubSidebar).getByRole("button", {
-        name: "Thread actions for Follow up next week",
+      within(threads).getByRole("button", {
+        name: `Thread actions for ${title}`,
       }),
     );
-    await user.click(screen.getByRole("menuitem", { name: "Clear Snooze" }));
-    await waitFor(() => {
-      expect(mock.client.updateChatSession).toHaveBeenCalledWith(
-        "chat_snoozed_4",
-        expect.objectContaining({ clear_snoozed_until: true }),
-      );
-    });
+    return screen.getByRole("menu", { name: `Actions for ${title}` });
+  }
 
-    // Expand Archived footer down below & Unarchive
-    const archivedFooter2 = within(hubSidebar).getByLabelText(
-      "Archived threads",
+  const expectUpdate = (
+    { client }: Pick<ChatHubMock, "client">,
+    sessionId: string,
+    change: object,
+  ) =>
+    waitFor(() =>
+      expect(client.updateChatSession).toHaveBeenLastCalledWith(
+        sessionId,
+        expect.objectContaining(change),
+      ),
     );
-    await user.click(
-      within(archivedFooter2).getByRole("button", { name: /^Archived\b/i }),
-    );
-    await user.click(
-      within(archivedFooter2).getByRole("button", {
-        name: "Thread actions for Old Sprint Retro",
-      }),
-    );
-    await user.click(screen.getByRole("menuitem", { name: "Unarchive" }));
-    await waitFor(() => {
-      expect(mock.client.updateChatSession).toHaveBeenCalledWith(
-        "chat_archived_5",
-        expect.objectContaining({ status: "active" }),
-      );
-    });
 
-    // 4. Compact `+` New Chat button opens modal with validation + Project-scoped worktree + monotonic autonomy step-down.
-    await user.click(
-      within(hubSidebar).getByRole("button", { name: "New Chat" }),
+  it.each([
+    ["Pin", { pinned: true }],
+    ["Mark Unread", { needs_attention: true }],
+  ])("applies %s from the thread's menu", async (action, change) => {
+    const hub = await openChatHub("/chat?session=chat_pinned_2");
+    const menu = await openMenu(hub, "CLI Docs Polish");
+    // The list scrolls, and would clip a menu of its own.
+    expect(hub.threads).not.toContainElement(menu);
+    await hub.user.click(within(menu).getByRole("menuitem", { name: action }));
+    await expectUpdate(hub, "chat_active_3", change);
+  });
+
+  it("renames a thread in place", async () => {
+    const hub = await openChatHub("/chat?session=chat_pinned_2");
+    const { threads, user } = hub;
+    const menu = await openMenu(hub, "CLI Docs Polish");
+    await user.click(within(menu).getByRole("menuitem", { name: "Rename" }));
+    const input = within(threads).getByLabelText("Rename thread CLI Docs Polish");
+    await user.clear(input);
+    await user.type(input, "CLI Reference Guide");
+    await user.click(within(threads).getByRole("button", { name: "Save" }));
+    await expectUpdate(hub, "chat_active_3", { title: "CLI Reference Guide" });
+    await waitFor(() =>
+      expect(hasThread(threads, "CLI Reference Guide")).toBe(true),
     );
-    const modal = await screen.findByRole("dialog", {
+  });
+
+  it("snoozes until a chosen time, which must be in the future", async () => {
+    const hub = await openChatHub("/chat?session=chat_pinned_2");
+    const { client, user } = hub;
+    const menu = await openMenu(hub, "CLI Docs Polish");
+    const until = within(menu).getByLabelText("Custom snooze");
+    const choose = async (offsetMs: number) => {
+      const value = formatLocalDatetimeInputValue(
+        new Date(Date.now() + offsetMs),
+      );
+      fireEvent.change(until, { target: { value } });
+      await user.click(within(menu).getByRole("button", { name: "Set Snooze" }));
+      return new Date(value).toISOString();
+    };
+
+    await choose(-3_600_000);
+    expect(
+      await within(menu).findByText(/must be in the future/i),
+    ).toBeInTheDocument();
+    expect(client.updateChatSession).not.toHaveBeenCalled();
+
+    const snoozed_until = await choose(2 * 86_400_000);
+    await expectUpdate(hub, "chat_active_3", { snoozed_until });
+  });
+
+  it("wakes a snoozed thread", async () => {
+    const hub = await openChatHub("/chat?session=chat_pinned_2&bucket=snoozed");
+    const menu = await openMenu(hub, "Follow up next week");
+    await hub.user.click(
+      within(menu).getByRole("menuitem", { name: "Clear Snooze" }),
+    );
+    await expectUpdate(hub, "chat_snoozed_4", { clear_snoozed_until: true });
+  });
+
+  it("restores an archived thread", async () => {
+    const hub = await openChatHub("/chat?session=chat_pinned_2");
+    await hub.user.click(
+      within(hub.threads).getByRole("button", { name: /^Archived\b/ }),
+    );
+    const menu = await openMenu(hub, "Old Sprint Retro");
+    await hub.user.click(
+      within(menu).getByRole("menuitem", { name: "Unarchive" }),
+    );
+    await expectUpdate(hub, "chat_archived_5", { status: "active" });
+  });
+
+  it("keeps a thread's menu open while the transcript scrolls", async () => {
+    const opened = await openThread();
+    const menu = await openMenu(opened, "Architecture Notes");
+    fireEvent.scroll(opened.transcript);
+    expect(menu).toBeInTheDocument();
+    await opened.user.keyboard("{Escape}");
+    expect(menu).not.toBeInTheDocument();
+  });
+});
+
+describe("New Chat dialog", () => {
+  async function openNewChat() {
+    const hub = await openChatHub("/chat?session=chat_pinned_2");
+    await hub.user.click(
+      within(hub.threads).getByRole("button", { name: "New Chat" }),
+    );
+    const dialog = await screen.findByRole("dialog", {
       name: "New Agent Chat Thread",
     });
+    const field = <T extends HTMLElement = HTMLElement>(name: string | RegExp) =>
+      within(dialog).getByLabelText<T>(name);
+    return {
+      ...hub,
+      dialog,
+      field,
+      start: () =>
+        hub.user.click(
+          within(dialog).getByRole("button", { name: "Start Chat" }),
+        ),
+    };
+  }
 
-    // Under default Workspace scope, isolated worktree binding is disabled with explanatory note.
-    const worktreeCheckbox = within(modal).getByLabelText(
-      /Attach isolated Git worktree/i,
-    );
-    expect(worktreeCheckbox).toBeDisabled();
+  const WORKTREE = /Attach isolated Git worktree/i;
+
+  it("offers a worktree only for a chat about a product, project, or ticket", async () => {
+    const { dialog, field, user } = await openNewChat();
+    const why =
+      /Select a Product, Project, or Ticket scope to attach an isolated Git worktree/i;
+    expect(field(WORKTREE)).toBeDisabled();
+    expect(within(dialog).getByText(why)).toBeInTheDocument();
+
+    await user.selectOptions(field("Scope"), "project");
+    expect(field(WORKTREE)).toBeEnabled();
+    expect(within(dialog).queryByText(why)).toBeNull();
+  });
+
+  it("asks for the project and the repository before it starts a chat", async () => {
+    const { client, dialog, field, start, user } = await openNewChat();
+    await user.selectOptions(field("Scope"), "project");
+    await start();
     expect(
-      within(modal).getByText(
-        /Select a Product, Project, or Ticket scope to attach an isolated Git worktree/i,
-      ),
+      await within(dialog).findByText(/Select a Project/i),
     ).toBeInTheDocument();
 
-    await user.selectOptions(within(modal).getByLabelText("Scope"), "project");
-    expect(worktreeCheckbox).not.toBeDisabled();
-    // Submitting without picking a project shows validation error.
-    await user.click(within(modal).getByRole("button", { name: "Start Chat" }));
+    await user.selectOptions(field("Project"), "proj_1");
+    await user.click(field(WORKTREE));
+    await start();
     expect(
-      await within(modal).findByText(/Select a Project/i),
+      await within(dialog).findByText(/Enter a repository/i),
     ).toBeInTheDocument();
+    expect(client.createChatSession).not.toHaveBeenCalled();
+  });
 
-    await user.selectOptions(within(modal).getByLabelText("Project"), "proj_1");
-    await user.type(
-      within(modal).getByLabelText("Title (optional)"),
-      "Worktree Feature Chat",
-    );
-    await user.click(
-      within(modal).getByLabelText(/Attach isolated Git worktree/i),
-    );
-    // Submitting with worktree checked but empty repo shows validation error.
-    await user.click(within(modal).getByRole("button", { name: "Start Chat" }));
-    expect(
-      await within(modal).findByText(/Enter a repository/i),
-    ).toBeInTheDocument();
-
-    // Scope-aware datalist populated from Project's parent Product (`acme/dispatch`).
-    expect(
-      modal.querySelector('datalist#hub-repo-suggestions option[value="acme/dispatch"]'),
-    ).not.toBeNull();
-
-    await user.type(
-      within(modal).getByLabelText("Repository"),
+  it("suggests the repositories of the project's product", async () => {
+    const { field, user } = await openNewChat();
+    await user.selectOptions(field("Scope"), "project");
+    await user.selectOptions(field("Project"), "proj_1");
+    await user.click(field(WORKTREE));
+    const { list } = field<HTMLInputElement>("Repository");
+    expect(Array.from(list!.options, (option) => option.value)).toEqual([
       "acme/dispatch",
-    );
-    await user.type(
-      within(modal).getByLabelText("Base Branch (optional)"),
-      "release/v1",
-    );
+    ]);
+  });
+
+  it("starts the chat as filled in and is ready for the first message", async () => {
+    const { client, field, start, user } = await openNewChat();
+    await user.selectOptions(field("Scope"), "project");
+    await user.selectOptions(field("Project"), "proj_1");
+    await user.type(field("Title (optional)"), "Worktree Feature Chat");
+    await user.click(field(WORKTREE));
+    await user.type(field("Repository"), "acme/dispatch");
+    await user.type(field("Base Branch (optional)"), "release/v1");
     await user.selectOptions(
-      within(modal).getByLabelText(/Session Autonomy Step-Down/i),
+      field(/Session Autonomy Step-Down/i),
       "plan_read_only",
     );
-    await user.click(within(modal).getByRole("button", { name: "Start Chat" }));
+    await start();
 
-    await waitFor(() => {
-      expect(mock.client.createChatSession).toHaveBeenCalledWith(
+    await waitFor(() =>
+      expect(client.createChatSession).toHaveBeenCalledWith(
         expect.objectContaining({
           agent_id: "agent_codex",
           scope_kind: "project",
@@ -1526,497 +1603,796 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
           base_ref: "release/v1",
           autonomy_override: "plan_read_only",
         }),
-      );
-    });
+      ),
+    );
+    await screen.findByRole("heading", { name: "Worktree Feature Chat" });
+    await waitFor(() =>
+      expect(screen.getByLabelText("Message Codex Builder")).toHaveFocus(),
+    );
+  });
+});
 
-    // Newly created chat automatically focuses the composer textarea so the user
-    // can begin typing immediately.
-    const composer = await screen.findByLabelText("Message Codex Builder");
-    await waitFor(() => {
-      expect(composer).toHaveFocus();
-    });
+describe("Chat thread transcript", () => {
+  it("renders safe links and drops unsafe ones", async () => {
+    const { transcript } = await openThread();
+    expect(
+      await within(transcript).findByRole("link", { name: "docs" }),
+    ).toHaveAttribute("href", "https://example.org/auth");
+    expect(within(transcript).getByText(/ignore/)).toHaveTextContent("bad");
+    expect(within(transcript).queryByRole("link", { name: "bad" })).toBeNull();
   });
 
-  it("streams DeltaText without mark-read storms, preserves finalText across turn_completed finalization race, resolves approvals, supports Steer/Queue/Stop, and loads checkpoint diff + rollback", async () => {
-    const user = userEvent.setup();
-    const mock = createChatHubMockClient();
-    const history = createMemoryHistory({
-      initialEntries: ["/chat?session=chat_attn_1"],
-    });
-
-    const rendered = render(<App apiClient={mock.client} history={history} />);
-
-    const mainPane = await screen.findByLabelText("Active chat thread");
-    const transcript = await within(mainPane).findByRole("log");
-
-    // Verify SafeMarkdown rendered valid https link and blocked javascript: link.
-    const docsLink = await within(transcript).findByRole("link", {
-      name: "docs",
-    });
-    expect(docsLink).toHaveAttribute("href", "https://example.org/auth");
-    expect(within(transcript).queryByRole("link", { name: "bad" })).toBeNull();
-
-    // Auto-marked session read once on initial idle view.
-    await waitFor(() => {
-      expect(mock.client.markChatSessionRead).toHaveBeenCalledTimes(1);
-    });
-    expect(mock.client.markChatSessionRead).toHaveBeenCalledWith(
-      "chat_attn_1",
-      { read_seq: 2 },
-      { orgId: undefined },
-    );
-
-    // Checkpoint diff viewer & rollback confirmation flow on Turn #1.
-    await user.click(
-      within(mainPane).getByRole("button", { name: "View Diff" }),
-    );
-    const diffPanel = await within(mainPane).findByLabelText(
-      "Checkpoint diff viewer",
-    );
-    expect(
-      await within(diffPanel).findByText(/1 file changed, 2 insertions/i),
-    ).toBeInTheDocument();
-    expect(within(diffPanel).getByText("Redacted")).toBeInTheDocument();
-    expect(
-      within(diffPanel).getByText("+const strict = true;"),
-    ).toBeInTheDocument();
-    await user.click(
-      within(diffPanel).getByRole("button", { name: "Close Diff" }),
-    );
-
-    await user.click(
-      within(mainPane).getByRole("button", { name: "Rollback" }),
-    );
-    const confirmBar = await within(mainPane).findByRole("alertdialog", {
-      name: "Confirm checkpoint rollback",
-    });
-    await user.click(
-      within(confirmBar).getByRole("button", { name: "Confirm Rollback" }),
-    );
-    await waitFor(() => {
-      expect(mock.client.rollbackChatCheckpoint).toHaveBeenCalledWith(
-        "chat_attn_1",
-        "turn_cp_1",
-        { orgId: undefined },
-      );
-    });
-    expect(
-      await within(mainPane).findByText(/Restored checkpoint/i),
-    ).toBeInTheDocument();
-
-    // Verify the live session SSE stream was NOT torn down/reconnected after rollback!
-    expect(mock.client.openChatSessionStream).toHaveBeenCalledTimes(1);
-
-    // Send a new live turn -> stream DeltaText + ToolCall + Approvals.
-    const composer = within(mainPane).getByLabelText("Message Codex Builder");
-    await user.type(composer, "Run test suite{Enter}");
-    await waitFor(() => {
-      expect(mock.client.createChatTurn).toHaveBeenCalledWith(
-        "chat_attn_1",
-        { content: "Run test suite", mode: "send" },
-        { orgId: undefined },
-      );
-    });
-
-    // Currently open thread row immediately shows blue spinning "In progress" icon while running.
-    const hubSidebar = screen.getByLabelText("Chat threads hub");
-    const liveRowBtn = within(hubSidebar)
-      .getByText("Live Build & Review")
-      .closest("button")!;
-    expect(
-      await within(liveRowBtn).findByLabelText("In progress"),
-    ).toBeInTheDocument();
-
-    const runningTurnId = "turn_chat_attn_1_2";
-    const markReadCountBeforeStream =
-      vi.mocked(mock.client.markChatSessionRead).mock.calls.length;
-
-    act(() => {
-      mock.emitSessionEvent("chat_attn_1", {
-        org_id: "org_demo",
-        session_id: "chat_attn_1",
-        seq: 3,
-        turn_id: runningTurnId,
-        event_type: "delta_text",
-        payload: { event_type: "delta_text", delta: "Running " },
-        created_at: mock.nowIso,
-      });
-      mock.emitSessionEvent("chat_attn_1", {
-        org_id: "org_demo",
-        session_id: "chat_attn_1",
-        seq: 4,
-        turn_id: runningTurnId,
-        event_type: "delta_text",
-        payload: { event_type: "delta_text", delta: "unit tests..." },
-        created_at: mock.nowIso,
-      });
-      mock.emitSessionEvent("chat_attn_1", {
-        org_id: "org_demo",
-        session_id: "chat_attn_1",
-        seq: 5,
-        turn_id: runningTurnId,
-        event_type: "tool_call_started",
-        payload: {
-          event_type: "tool_call_started",
-          call_id: "call_test_1",
-          tool_name: "run_shell",
-          summary: "cargo test --workspace",
-        },
-        created_at: mock.nowIso,
-      });
-      mock.emitSessionEvent("chat_attn_1", {
-        org_id: "org_demo",
-        session_id: "chat_attn_1",
-        seq: 6,
-        turn_id: runningTurnId,
-        event_type: "tool_call_completed",
-        payload: {
-          event_type: "tool_call_completed",
-          call_id: "call_test_1",
-          tool_name: "run_shell",
-          succeeded: true,
-          summary: "42 passed, 0 failed",
-        },
-        created_at: mock.nowIso,
-      });
-    });
-
-    expect(
-      await within(transcript).findByText("Running unit tests..."),
-    ).toBeInTheDocument();
-    // Streaming tokens must be coalesced (debounced), NOT firing markChatSessionRead per token!
-    expect(mock.client.markChatSessionRead).toHaveBeenCalledTimes(
-      markReadCountBeforeStream,
-    );
-
-    const workSummaryBtn = within(transcript).getByRole("button", {
-      name: /Working · 1 tool call/i,
-    });
-    expect(workSummaryBtn).toHaveAttribute("aria-expanded", "false");
-    await user.click(workSummaryBtn);
-    expect(workSummaryBtn).toHaveAttribute("aria-expanded", "true");
-    const toolCard = within(transcript).getByTestId("tool-card-call_test_1");
-    await user.click(within(toolCard).getByRole("button", { name: "Details" }));
-    expect(within(toolCard).getByText("42 passed, 0 failed")).toBeInTheDocument();
-
-    // Steer (Codex supports_steer: true) + Queue follow-up.
-    await user.type(composer, "Focus on auth tests only");
-    await user.click(within(mainPane).getByRole("button", { name: "Steer" }));
-    await waitFor(() => {
-      expect(mock.client.steerChatTurn).toHaveBeenCalledWith(
-        "chat_attn_1",
-        runningTurnId,
-        { content: "Focus on auth tests only" },
-        { orgId: undefined },
-      );
-    });
-
-    await user.type(composer, "Then summarize results");
-    await user.click(
-      within(mainPane).getByRole("button", { name: "Queue" }),
-    );
-    await waitFor(() => {
-      expect(mock.client.createChatTurn).toHaveBeenCalledWith(
-        "chat_attn_1",
-        { content: "Then summarize results", mode: "send" },
-        { orgId: undefined },
-      );
-    });
-
-    // Inline Approve & Reject approval cards (without tearing down SSE stream!).
-    act(() => {
-      mock.emitSessionEvent("chat_attn_1", {
-        org_id: "org_demo",
-        session_id: "chat_attn_1",
-        seq: 7,
-        turn_id: runningTurnId,
-        event_type: "approval_requested",
-        payload: {
-          event_type: "approval_requested",
-          decision_card_id: "card_live_99",
-          action: "push_code",
-          summary: "Push fix commit to feature branch",
-          repository: "acme/dispatch",
-        },
-        created_at: mock.nowIso,
-      });
-      mock.emitSessionEvent("chat_attn_1", {
-        org_id: "org_demo",
-        session_id: "chat_attn_1",
-        seq: 8,
-        turn_id: runningTurnId,
-        event_type: "approval_requested",
-        payload: {
-          event_type: "approval_requested",
-          decision_card_id: "card_live_100",
-          action: "deploy_production",
-          summary: "Deploy release to production cluster",
-        },
-        created_at: mock.nowIso,
-      });
-    });
-
-    const approveCard = await within(transcript).findByRole("region", {
-      name: /Approval request: push code/i,
-    });
-    await user.click(within(approveCard).getByRole("button", { name: "Approve" }));
-    await waitFor(() => {
-      expect(mock.client.resolveChatApproval).toHaveBeenCalledWith(
-        "chat_attn_1",
-        "card_live_99",
-        { approve: true, note: undefined, org_id: undefined },
-        { orgId: undefined },
-      );
-    });
-
-    const rejectCard = await within(transcript).findByRole("region", {
-      name: /Approval request: deploy production/i,
-    });
-    await user.type(
-      within(rejectCard).getByLabelText(/Approval note/i),
-      "Hold until staging check passes",
-    );
-    await user.click(within(rejectCard).getByRole("button", { name: "Reject" }));
-    await waitFor(() => {
-      expect(mock.client.resolveChatApproval).toHaveBeenCalledWith(
-        "chat_attn_1",
-        "card_live_100",
-        {
-          approve: false,
-          note: "Hold until staging check passes",
-          org_id: undefined,
-        },
-        { orgId: undefined },
-      );
-    });
-
-    // SSE stream stayed continuously open without reconnect churn during approvals.
-    expect(mock.client.openChatSessionStream).toHaveBeenCalledTimes(1);
-
-    // Emit cardless blocked approval_resolved where summary === reason:
-    // must render message ONCE (never duplicate `Reason: ...`).
-    act(() => {
-      mock.emitSessionEvent("chat_attn_1", {
-        org_id: "org_demo",
-        session_id: "chat_attn_1",
-        seq: 9,
-        turn_id: runningTurnId,
-        event_type: "approval_resolved",
-        payload: {
-          event_type: "approval_resolved",
-          approved: false,
-          resolution: "policy_blocked",
-          reason:
-            "approval request blocked: missing required product or policy target context",
-        },
-        created_at: mock.nowIso,
-      });
-    });
-    const blockedCard = await within(transcript).findByRole("region", {
-      name: /Approval request: policy blocked/i,
-    });
-    expect(
-      within(blockedCard).getByText(
-        "approval request blocked: missing required product or policy target context",
-      ),
-    ).toBeInTheDocument();
-    expect(
-      within(blockedCard).queryByText(/^Reason:/),
-    ).not.toBeInTheDocument();
-
-    // Emit turn_completed BEFORE persisted agent_message_id exists in getChatSession:
-    // reconciled fallback bubble must render final_text immediately without vanishing!
-    act(() => {
-      mock.emitSessionEvent("chat_attn_1", {
-        org_id: "org_demo",
-        session_id: "chat_attn_1",
-        seq: 10,
-        turn_id: runningTurnId,
-        event_type: "turn_completed",
-        payload: {
-          event_type: "turn_completed",
-          final_text: "All 42 unit tests passed cleanly.",
-        },
-        created_at: mock.nowIso,
-      });
-    });
-    expect(
-      await within(transcript).findByText("All 42 unit tests passed cleanly."),
-    ).toBeInTheDocument();
-
-    // Sticky-bottom scroll: scrolling up shows floating "Jump to bottom" button; clicking snaps back to bottom.
-    Object.defineProperty(transcript, "scrollHeight", {
-      configurable: true,
-      value: 1200,
-    });
-    Object.defineProperty(transcript, "clientHeight", {
-      configurable: true,
-      value: 400,
-    });
-    transcript.scrollTop = 100;
-    fireEvent.scroll(transcript);
-    const jumpBtn = await within(mainPane).findByRole("button", {
-      name: /Jump to bottom/i,
-    });
-    await user.click(jumpBtn);
-    expect(transcript.scrollTop).toBe(1200);
-    expect(
-      within(mainPane).queryByRole("button", { name: /Jump to bottom/i }),
-    ).not.toBeInTheDocument();
-
-    // Verify conservative initial loading params (limit: 30, excludeDeltas: true).
-    expect(mock.client.getChatSession).toHaveBeenCalledWith(
+  it("loads the latest messages and turns, without the deltas they came from", async () => {
+    const { client } = await openThread();
+    await waitFor(() => expect(client.listChatEvents).toHaveBeenCalled());
+    expect(client.getChatSession).toHaveBeenCalledWith(
       "chat_attn_1",
       expect.objectContaining({ limit: 30 }),
     );
-    expect(mock.client.listChatTurns).toHaveBeenCalledWith(
+    expect(client.listChatTurns).toHaveBeenCalledWith(
       "chat_attn_1",
       expect.objectContaining({ limit: 30 }),
     );
-    expect(mock.client.listChatEvents).toHaveBeenCalledWith(
+    expect(client.listChatEvents).toHaveBeenCalledWith(
       "chat_attn_1",
       expect.objectContaining({ excludeDeltas: true }),
       expect.anything(),
     );
+  });
 
-    // Scrolling the right-pane transcript must NOT close an open sidebar portaled row menu!
+  it("adds earlier messages on request, until there are none", async () => {
+    const mock = createChatHubMockClient();
+    const messages = Array.from(
+      { length: 35 },
+      (_, i): AgentChatMessageItem => ({
+        id: `msg_many_${i + 1}`,
+        session_id: "chat_pinned_2",
+        seq: i + 1,
+        role: i % 2 === 0 ? "owner" : "agent",
+        content: `Paginated message #${i + 1}`,
+        status: "completed",
+        created_at: mock.nowIso,
+      }),
+    );
+    const { sessions } = await mock.client.listChatSessions();
+    vi.mocked(mock.client.getChatSession).mockImplementation(
+      async (sessionId, options) => {
+        const { beforeSeq = Infinity, limit = 30 } =
+          typeof options === "object" && options ? options : {};
+        const older = messages.filter(({ seq }) => seq < beforeSeq);
+        const page = older.slice(-limit);
+        return {
+          session: sessions.find(({ id }) => id === sessionId)!,
+          messages: page,
+          has_more: older.length > page.length,
+          oldest_seq: page[0]?.seq,
+        };
+      },
+    );
+    const { client, transcript, user } = await openThread("chat_pinned_2", mock);
+    const shown = () =>
+      within(transcript)
+        .queryAllByText(/^Paginated message #/)
+        .map((el) => Number(el.textContent!.split("#")[1]));
+    const range = (from: number, to: number) =>
+      Array.from({ length: to - from + 1 }, (_, i) => from + i);
+    await waitFor(() => expect(shown()).toEqual(range(6, 35)));
+
     await user.click(
-      within(hubSidebar).getByRole("button", {
-        name: "Thread actions for Architecture Notes",
+      within(transcript).getByRole("button", { name: "Load earlier messages" }),
+    );
+    await waitFor(() => expect(shown()).toEqual(range(1, 35)));
+    expect(client.getChatSession).toHaveBeenCalledWith(
+      "chat_pinned_2",
+      expect.objectContaining({ limit: 30, beforeSeq: 6 }),
+    );
+    expect(
+      within(transcript).queryByRole("button", {
+        name: "Load earlier messages",
+      }),
+    ).toBeNull();
+  });
+
+  it("offers the way back down once scrolled up", async () => {
+    const { thread, transcript, user } = await openThread();
+    await within(transcript).findByRole("link", { name: "docs" });
+    Object.defineProperties(transcript, {
+      scrollHeight: { configurable: true, value: 1200 },
+      clientHeight: { configurable: true, value: 400 },
+    });
+    transcript.scrollTop = 100;
+    fireEvent.scroll(transcript);
+    await user.click(
+      await within(thread).findByRole("button", { name: /Jump to bottom/i }),
+    );
+    expect(transcript.scrollTop).toBe(1200);
+    expect(
+      within(thread).queryByRole("button", { name: /Jump to bottom/i }),
+    ).toBeNull();
+  });
+
+  it("shows what a turn's checkpoint changed", async () => {
+    const { thread, user } = await openThread();
+    await user.click(
+      await within(thread).findByRole("button", { name: "View Diff" }),
+    );
+    const diff = await within(thread).findByRole("region", {
+      name: "Checkpoint diff viewer",
+    });
+    expect(
+      await within(diff).findByText(/1 file changed, 2 insertions/),
+    ).toBeInTheDocument();
+    expect(within(diff).getByText("Redacted")).toBeInTheDocument();
+    expect(within(diff).getByText("+const strict = true;")).toBeInTheDocument();
+
+    await user.click(within(diff).getByRole("button", { name: "Close Diff" }));
+    expect(diff).not.toBeInTheDocument();
+  });
+
+  it("rolls back to a checkpoint once confirmed, over the same stream", async () => {
+    const { client, thread, user } = await openThread();
+    await user.click(
+      await within(thread).findByRole("button", { name: "Rollback" }),
+    );
+    const confirm = within(thread).getByRole("alertdialog", {
+      name: "Confirm checkpoint rollback",
+    });
+    expect(client.rollbackChatCheckpoint).not.toHaveBeenCalled();
+    await user.click(
+      within(confirm).getByRole("button", { name: "Confirm Rollback" }),
+    );
+    await waitFor(() =>
+      expect(client.rollbackChatCheckpoint).toHaveBeenCalledWith(
+        "chat_attn_1",
+        "turn_cp_1",
+        { orgId: undefined },
+      ),
+    );
+    expect(
+      await within(thread).findByText(/Restored checkpoint/i),
+    ).toBeInTheDocument();
+    expect(client.openChatSessionStream).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Chat live turns", () => {
+  it("sends with Enter and shows the thread as running", async () => {
+    const opened = await openThread();
+    await startTurn(opened);
+    expect(opened.client.createChatTurn).toHaveBeenCalledWith(
+      "chat_attn_1",
+      { content: "Run test suite", mode: "send" },
+      { orgId: undefined },
+    );
+    expect(
+      await within(
+        threadRow(opened.threads, "Live Build & Review"),
+      ).findByLabelText("In progress"),
+    ).toBeInTheDocument();
+  });
+
+  it("joins streamed text without marking the thread read for every piece of it", async () => {
+    const opened = await openThread();
+    await waitFor(() =>
+      expect(opened.client.markChatSessionRead).toHaveBeenCalledTimes(1),
+    );
+    await startTurn(opened);
+    const readBefore = vi.mocked(opened.client.markChatSessionRead).mock.calls
+      .length;
+
+    streamTurn(opened, LIVE_TURN, [
+      [3, "delta_text", { delta: "Running " }],
+      [4, "delta_text", { delta: "unit " }],
+      [5, "delta_text", { delta: "tests..." }],
+    ]);
+    expect(
+      await within(opened.transcript).findByText("Running unit tests..."),
+    ).toBeInTheDocument();
+    expect(opened.client.markChatSessionRead).toHaveBeenCalledTimes(readBefore);
+  });
+
+  it("folds tool calls into one line that opens to their output", async () => {
+    const opened = await openThread();
+    const { transcript, user } = opened;
+    await startTurn(opened);
+    streamTurn(opened, LIVE_TURN, [
+      [
+        3,
+        "tool_call_started",
+        {
+          call_id: "call_1",
+          tool_name: "run_shell",
+          summary: "cargo test --workspace",
+        },
+      ],
+      [
+        4,
+        "tool_call_completed",
+        {
+          call_id: "call_1",
+          tool_name: "run_shell",
+          succeeded: true,
+          summary: "42 passed, 0 failed",
+        },
+      ],
+    ]);
+
+    const work = await within(transcript).findByRole("button", {
+      name: /Working · 1 tool call/,
+    });
+    expect(work).toHaveAttribute("aria-expanded", "false");
+    expect(within(transcript).queryByText("Command")).toBeNull();
+    await user.click(work);
+    expect(work).toHaveAttribute("aria-expanded", "true");
+    expect(within(transcript).getByText("Command")).toBeInTheDocument();
+
+    await user.click(within(transcript).getByRole("button", { name: "Details" }));
+    expect(
+      within(transcript).getByText("cargo test --workspace"),
+    ).toBeInTheDocument();
+    expect(
+      within(transcript).getByText("42 passed, 0 failed"),
+    ).toBeInTheDocument();
+  });
+
+  it("steers the running turn", async () => {
+    const opened = await openThread();
+    await startTurn(opened);
+    await opened.user.type(composerOf(opened), "Focus on auth tests only");
+    await opened.user.click(
+      within(opened.thread).getByRole("button", { name: "Steer" }),
+    );
+    await waitFor(() =>
+      expect(opened.client.steerChatTurn).toHaveBeenCalledWith(
+        "chat_attn_1",
+        LIVE_TURN,
+        { content: "Focus on auth tests only" },
+        { orgId: undefined },
+      ),
+    );
+    expect(composerOf(opened)).toHaveValue("");
+  });
+
+  it("queues a message behind the running turn", async () => {
+    const opened = await openThread();
+    await startTurn(opened);
+    await opened.user.type(composerOf(opened), "Then summarize results");
+    await opened.user.click(
+      within(opened.thread).getByRole("button", { name: "Queue" }),
+    );
+    await waitFor(() =>
+      expect(opened.client.createChatTurn).toHaveBeenLastCalledWith(
+        "chat_attn_1",
+        { content: "Then summarize results", mode: "send" },
+        { orgId: undefined },
+      ),
+    );
+    expect(await within(opened.thread).findByText("1 queued")).toBeInTheDocument();
+    expect(opened.client.steerChatTurn).not.toHaveBeenCalled();
+  });
+
+  it("no longer shows the thread as running once stopped", async () => {
+    const opened = await openThread();
+    await startTurn(opened);
+    const row = threadRow(opened.threads, "Live Build & Review");
+    await within(row).findByLabelText("In progress");
+    await opened.user.click(
+      within(opened.thread).getByRole("button", { name: "Stop" }),
+    );
+    await waitFor(() =>
+      expect(opened.client.interruptChatTurn).toHaveBeenCalledWith(
+        "chat_attn_1",
+        LIVE_TURN,
+        { reason: "Interrupted by operator" },
+        { orgId: undefined },
+      ),
+    );
+    await waitFor(() =>
+      expect(within(row).queryByLabelText("In progress")).toBeNull(),
+    );
+  });
+
+  it("keeps the final text while the stored message is still missing", async () => {
+    const opened = await openThread();
+    await startTurn(opened);
+    streamTurn(opened, LIVE_TURN, [
+      [3, "delta_text", { delta: "All 42" }],
+      [4, "turn_completed", { final_text: "All 42 unit tests passed cleanly." }],
+    ]);
+    expect(
+      await within(opened.transcript).findByText(
+        "All 42 unit tests passed cleanly.",
+      ),
+    ).toBeInTheDocument();
+    expect(within(opened.transcript).queryByText("All 42")).toBeNull();
+  });
+
+  it("offers to reconnect a stream that gave up", async () => {
+    const { activeSessionStreams, client, thread, user } = await openThread();
+    act(() =>
+      activeSessionStreams.get("chat_attn_1")!.opts.onStateChange?.("error"),
+    );
+    expect(await within(thread).findByText("Disconnected")).toBeInTheDocument();
+    expect(client.openChatSessionStream).toHaveBeenCalledTimes(1);
+
+    await user.click(within(thread).getByRole("button", { name: "Reconnect" }));
+    await waitFor(() =>
+      expect(client.openChatSessionStream).toHaveBeenCalledTimes(2),
+    );
+    await waitFor(() =>
+      expect(within(thread).queryByText("Disconnected")).toBeNull(),
+    );
+  });
+
+  it("follows only the open thread, and says when its harness needs setup", async () => {
+    const { activeSessionStreams, thread, threads, unmount, user } =
+      await openThread();
+    const first = activeSessionStreams.get("chat_attn_1")!;
+    expect(first.close).not.toHaveBeenCalled();
+    expect(within(thread).queryByText(/Open Agent Settings/)).toBeNull();
+
+    await user.click(threadRow(threads, "Architecture Notes"));
+    await waitFor(() => expect(first.close).toHaveBeenCalled());
+    expect(
+      await within(thread).findByText(/Open Agent Settings/),
+    ).toBeInTheDocument();
+
+    const second = activeSessionStreams.get("chat_pinned_2")!;
+    unmount();
+    expect(second.close).toHaveBeenCalled();
+  });
+});
+
+describe("Chat approvals", () => {
+  it.each([
+    ["Approve", "", { approve: true, note: undefined }],
+    [
+      "Reject",
+      "Hold until staging passes",
+      { approve: false, note: "Hold until staging passes" },
+    ],
+  ])("can %s an action in the transcript, over the same stream", async (decision, note, body) => {
+    const opened = await openThread();
+    const { client, transcript, user } = opened;
+    await startTurn(opened);
+    streamTurn(opened, LIVE_TURN, [
+      [
+        3,
+        "approval_requested",
+        {
+          decision_card_id: "card_push",
+          action: "push_code",
+          summary: "Push fix commit to feature branch",
+          repository: "acme/dispatch",
+        },
+      ],
+      [
+        4,
+        "approval_requested",
+        {
+          decision_card_id: "card_deploy",
+          action: "deploy_production",
+          summary: "Deploy release to production cluster",
+        },
+      ],
+    ]);
+    expect(
+      await within(transcript).findByRole("region", {
+        name: "Approval request: push code",
+      }),
+    ).toHaveTextContent("acme/dispatch");
+
+    // Only the card that was decided on is resolved.
+    const card = within(transcript).getByRole("region", {
+      name: "Approval request: deploy production",
+    });
+    if (note) {
+      await user.type(within(card).getByLabelText(/^Approval note/), note);
+    }
+    await user.click(within(card).getByRole("button", { name: decision }));
+    await waitFor(() =>
+      expect(client.resolveChatApproval).toHaveBeenCalledWith(
+        "chat_attn_1",
+        "card_deploy",
+        { ...body, org_id: undefined },
+        { orgId: undefined },
+      ),
+    );
+    expect(client.resolveChatApproval).toHaveBeenCalledTimes(1);
+    expect(client.openChatSessionStream).toHaveBeenCalledTimes(1);
+  });
+
+  it("says once why an action was blocked", async () => {
+    const opened = await openThread();
+    await startTurn(opened);
+    const reason =
+      "approval request blocked: missing required product or policy target context";
+    streamTurn(opened, LIVE_TURN, [
+      [
+        3,
+        "approval_resolved",
+        { approved: false, resolution: "policy_blocked", reason },
+      ],
+    ]);
+    const card = await within(opened.transcript).findByRole("region", {
+      name: "Approval request: policy blocked",
+    });
+    expect(within(card).getByText(reason)).toBeInTheDocument();
+    expect(within(card).queryByText(/^Reason:/)).toBeNull();
+  });
+
+  /** An approval that was pending before the page opened, in a turn older than the loaded ones. */
+  function withPendingApproval() {
+    const mock = createChatHubMockClient();
+    let pending = 1;
+    const withApproval = (session: AgentChatSessionSummary) =>
+      session.id === "chat_attn_1"
+        ? {
+            ...session,
+            pending_approval_count: pending,
+            needs_attention: pending > 0,
+          }
+        : session;
+    const { getChatSession, listChatSessions, markChatSessionRead } =
+      mock.client;
+    mock.client.listChatSessions = vi.fn(async (params) => {
+      const list = await listChatSessions(params);
+      return { ...list, sessions: list.sessions.map(withApproval) };
+    });
+    mock.client.getChatSession = vi.fn(async (id, options) => {
+      const detail = await getChatSession(id, options);
+      return { ...detail, session: withApproval(detail.session) };
+    });
+    mock.client.markChatSessionRead = vi.fn(async (id, body, options) => {
+      const { session } = await markChatSessionRead(id, body, options);
+      return { session: withApproval(session) };
+    });
+    mock.client.listChatEvents = vi.fn(async (session_id) => ({
+      session_id,
+      events:
+        session_id === "chat_attn_1"
+          ? [
+              {
+                org_id: "org_demo",
+                session_id,
+                seq: 1,
+                turn_id: "turn_unloaded",
+                event_type: "tool_call_started" as const,
+                payload: {
+                  call_id: "call_old",
+                  tool_name: "legacy_hidden_tool",
+                  summary: "Ran long ago",
+                },
+                created_at: mock.nowIso,
+              },
+              {
+                org_id: "org_demo",
+                session_id,
+                seq: 2,
+                turn_id: "turn_pending",
+                event_type: "approval_requested" as const,
+                payload: {
+                  decision_card_id: "card_persist_1",
+                  action: "run_tests",
+                  summary: "Run local repository tests",
+                },
+                created_at: mock.nowIso,
+              },
+            ]
+          : [],
+      latest_seq: 2,
+    }));
+    return {
+      mock,
+      settle: () => {
+        pending = 0;
+      },
+    };
+  }
+
+  it("keeps a pending approval in view, but not the other events of unloaded turns", async () => {
+    const { mock } = withPendingApproval();
+    const { transcript } = await openThread("chat_attn_1", mock);
+    expect(
+      await within(transcript).findByRole("region", {
+        name: "Approval request: run tests",
+      }),
+    ).toBeInTheDocument();
+    expect(within(transcript).queryByText("legacy_hidden_tool")).toBeNull();
+    expect(
+      within(transcript).queryByRole("button", { name: /Working|Worked/ }),
+    ).toBeNull();
+  });
+
+  it("asks for input until the approval is resolved, even once the thread is read", async () => {
+    const { mock, settle } = withPendingApproval();
+    const opened = await openThread("chat_attn_1", mock);
+    const { client, threads, transcript, user } = opened;
+    const row = threadRow(threads, "Live Build & Review");
+    await waitFor(() => expect(client.markChatSessionRead).toHaveBeenCalled());
+    expect(within(row).getByText("Needs input")).toBeInTheDocument();
+
+    settle();
+    const card = await within(transcript).findByRole("region", {
+      name: "Approval request: run tests",
+    });
+    await user.click(within(card).getByRole("button", { name: "Approve" }));
+    await waitFor(() =>
+      expect(client.resolveChatApproval).toHaveBeenCalledWith(
+        "chat_attn_1",
+        "card_persist_1",
+        { approve: true, note: undefined, org_id: undefined },
+        { orgId: undefined },
+      ),
+    );
+    streamTurn(opened, "turn_pending", [
+      [
+        3,
+        "approval_resolved",
+        { decision_card_id: "card_persist_1", approved: true },
+      ],
+      [4, "turn_completed", { final_text: "Tests passed." }],
+    ]);
+    announce(opened, {
+      session_id: "chat_attn_1",
+      kind: "approval_resolved",
+      pending_approval_count: 0,
+      last_read_seq: 4,
+      latest_event_seq: 4,
+    });
+    await waitFor(() =>
+      expect(within(row).queryByText("Needs input")).toBeNull(),
+    );
+    await waitFor(() => expect(composerOf(opened)).toBeEnabled());
+  });
+});
+
+describe("Chat context and sub-agents", () => {
+  /** A thread whose context is three quarters full and that has one sub-agent at work. */
+  function withTelemetry() {
+    const mock = createChatHubMockClient();
+    let context_usage: ChatContextUsage = {
+      used_tokens: 150_000,
+      max_tokens: 200_000,
+      percent_used: 75,
+    };
+    const { compactChatSession, getChatSession } = mock.client;
+    mock.client.getChatSession = vi.fn(async (id, options) => ({
+      ...(await getChatSession(id, options)),
+      context_usage,
+      sub_agents: [
+        {
+          id: "sa_explorer",
+          role: "Codebase Researcher",
+          status: "running" as const,
+          summary: "Inspecting chat engine",
+          started_at: mock.nowIso,
+        },
+      ],
+    }));
+    mock.client.compactChatSession = vi.fn(async (id, options) => {
+      const result = await compactChatSession(id, options);
+      context_usage = result.context_usage;
+      return result;
+    });
+    return mock;
+  }
+
+  it("shows how full the context is, before and after /compact", async () => {
+    const opened = await openThread("chat_attn_1", withTelemetry());
+    const { client, thread, user } = opened;
+    expect(
+      await within(thread).findByLabelText("Context window 75% · 150k / 200k"),
+    ).toBeInTheDocument();
+
+    await waitFor(() => expect(composerOf(opened)).toBeEnabled());
+    await user.type(composerOf(opened), "/comp");
+    await within(thread).findByRole("option", { name: /^\/compact/ });
+    await user.keyboard("{Enter}");
+    await waitFor(() =>
+      expect(client.compactChatSession).toHaveBeenCalledWith("chat_attn_1", {
+        orgId: undefined,
       }),
     );
     expect(
-      screen.getByRole("menu", { name: "Actions for Architecture Notes" }),
+      await within(thread).findByLabelText("Context window 9% · 18k / 200k"),
     ).toBeInTheDocument();
-    fireEvent.scroll(transcript);
-    expect(
-      screen.getByRole("menu", { name: "Actions for Architecture Notes" }),
-    ).toBeInTheDocument();
-    await user.keyboard("{Escape}");
-
-    // Stop / Interrupt queued follow-up turn -> active spinner clears once no running/queued turns remain.
-    await user.click(within(mainPane).getByRole("button", { name: "Stop" }));
-    await waitFor(() => {
-      expect(mock.client.interruptChatTurn).toHaveBeenCalled();
-    });
-    await waitFor(() => {
-      expect(
-        within(liveRowBtn).queryByLabelText("In progress"),
-      ).not.toBeInTheDocument();
-    });
-
-    // Stream error state surfaces Disconnected pill + manual Reconnect button.
-    act(() => {
-      mock.activeSessionStreams.get("chat_attn_1")?.opts.onStateChange?.("error");
-    });
-    expect(
-      await within(mainPane).findByText("Disconnected"),
-    ).toBeInTheDocument();
-    const reconnectBtn = within(mainPane).getByRole("button", {
-      name: "Reconnect",
-    });
-    const streamCallsBeforeReconnect =
-      vi.mocked(mock.client.openChatSessionStream).mock.calls.length;
-    await user.click(reconnectBtn);
-    await waitFor(() => {
-      expect(mock.client.openChatSessionStream).toHaveBeenCalledTimes(
-        streamCallsBeforeReconnect + 1,
-      );
-    });
-
-    // Switching to Antigravity session closes prior stream, hides Steer, and shows provider setup callout.
-    const firstStreamClose = mock.activeSessionStreams.get("chat_attn_1")!.close;
-    await user.click(within(hubSidebar).getByText("Architecture Notes"));
-    await waitFor(() => {
-      expect(firstStreamClose).toHaveBeenCalled();
-    });
-    expect(
-      await within(mainPane).findByText(/Open Agent Settings/i),
-    ).toBeInTheDocument();
-    expect(
-      within(mainPane).queryByRole("button", { name: "Steer" }),
-    ).not.toBeInTheDocument();
-
-    const secondStreamClose =
-      mock.activeSessionStreams.get("chat_pinned_2")!.close;
-    rendered.unmount();
-    expect(secondStreamClose).toHaveBeenCalled();
   });
 
+  it("lists sub-agents and opens the details of one", async () => {
+    const { thread, user } = await openThread("chat_attn_1", withTelemetry());
+    const toggle = await within(thread).findByRole("button", {
+      name: /Sub-agents \(1\)/,
+    });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+
+    const agent = within(thread).getByRole("button", {
+      name: /Codebase Researcher/,
+    });
+    expect(agent).toHaveAttribute("aria-haspopup", "dialog");
+    await user.click(agent);
+    const details = screen.getByRole("dialog", { name: "Codebase Researcher" });
+    for (const text of [
+      "sa_explorer",
+      "Inspecting chat engine",
+      "Session model",
+      "gpt-5-codex",
+      "Codex",
+      "Awaiting output…",
+    ]) {
+      expect(within(details).getByText(text)).toBeInTheDocument();
+    }
+    await user.keyboard("{Escape}");
+    expect(details).not.toBeInTheDocument();
+  });
+
+  it("follows a sub-agent that starts after the thread was read", async () => {
+    const opened = await openThread("chat_attn_1", withTelemetry());
+    const { client, thread, user } = opened;
+    await waitFor(() => expect(client.markChatSessionRead).toHaveBeenCalled());
+    await user.click(
+      await within(thread).findByRole("button", { name: /Sub-agents \(1\)/ }),
+    );
+    const update = (seq: number, status: string, summary: string) =>
+      streamTurn(opened, "turn_cp_1", [
+        [
+          seq,
+          "sub_agent_updated",
+          {
+            sub_agent_id: "sa_live_2",
+            role: "Security Auditor",
+            status,
+            summary,
+          },
+        ],
+      ]);
+
+    update(3, "running", "Checking CSRF headers");
+    expect(
+      await within(thread).findByRole("button", { name: /Sub-agents \(2\)/ }),
+    ).toBeInTheDocument();
+    await user.click(
+      within(thread).getByRole("button", { name: /Security Auditor/ }),
+    );
+    const details = screen.getByRole("dialog", { name: "Security Auditor" });
+    expect(
+      within(details).getByText("Checking CSRF headers"),
+    ).toBeInTheDocument();
+
+    // The result joins the task it was given instead of replacing it.
+    update(4, "completed", "Headers verified");
+    expect(
+      await within(details).findByText("Headers verified"),
+    ).toBeInTheDocument();
+    expect(
+      within(details).getByText("Checking CSRF headers"),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("Chat commands and skills", () => {
+  const palette = ({ thread }: Pick<OpenThread, "thread">) =>
+    within(thread).queryByRole("listbox", { name: "Slash commands and skills" });
+
+  it("filters while typing and inserts the chosen skill", async () => {
+    const opened = await openThread();
+    const { client, thread, user } = opened;
+    expect(client.listChatSkills).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: "chat_attn_1" }),
+    );
+    await waitFor(() => expect(composerOf(opened)).toBeEnabled());
+    await user.type(composerOf(opened), "/code");
+    expect(
+      await within(thread).findByRole("option", { name: /^\/code-review/ }),
+    ).toHaveAttribute("aria-selected", "true");
+    expect(within(thread).getAllByRole("option")).toHaveLength(1);
+    await user.keyboard("{Enter}");
+    expect(composerOf(opened)).toHaveValue("/code-review ");
+    expect(client.createChatTurn).not.toHaveBeenCalled();
+  });
+
+  it("opens and closes from the Commands button", async () => {
+    const opened = await openThread();
+    const button = within(opened.thread).getByRole("button", {
+      name: "Commands and skills",
+    });
+    await waitFor(() => expect(button).toBeEnabled());
+    await opened.user.click(button);
+    expect(button).toHaveAttribute("aria-expanded", "true");
+    await waitFor(() =>
+      expect(within(palette(opened)!).getAllByRole("option")).toHaveLength(4),
+    );
+    await opened.user.click(button);
+    expect(button).toHaveAttribute("aria-expanded", "false");
+    expect(palette(opened)).toBeNull();
+  });
+
+  it("gives way to an ordinary message, which Enter then sends", async () => {
+    const opened = await openThread();
+    const { client, thread, user } = opened;
+    await waitFor(() => expect(composerOf(opened)).toBeEnabled());
+    await user.click(
+      within(thread).getByRole("button", { name: "Commands and skills" }),
+    );
+    expect(palette(opened)).toBeInTheDocument();
+    await user.type(composerOf(opened), "Normal follow-up message");
+    expect(palette(opened)).toBeNull();
+    await user.keyboard("{Enter}");
+    await waitFor(() =>
+      expect(client.createChatTurn).toHaveBeenCalledWith(
+        "chat_attn_1",
+        { content: "Normal follow-up message", mode: "send" },
+        { orgId: undefined },
+      ),
+    );
+  });
+});
+
+describe("Chat composer and dock", () => {
   it("keeps turn status and Stop inside the composer, and offers Steer and Queue only once there is text", async () => {
-    const user = userEvent.setup();
-    const mock = createChatHubMockClient();
-    const { container } = render(
-      <App
-        apiClient={mock.client}
-        history={createMemoryHistory({
-          initialEntries: ["/chat?session=chat_attn_1"],
-        })}
-      />,
-    );
-    const mainPane = await screen.findByLabelText("Active chat thread");
-    const composer = await within(mainPane).findByLabelText(
-      "Message Codex Builder",
-    );
-    const footer = container.querySelector<HTMLElement>(
-      ".agent-chat-composer-footer",
-    )!;
-    const button = (name: string) =>
-      within(footer).queryByRole("button", { name });
+    const opened = await openThread();
+    const { client, user } = opened;
+    const composer = composerOf(opened);
+    /** The composer's own buttons, in order. */
+    const actions = () =>
+      Array.from(composer.form!.elements)
+        .filter((el) => el instanceof HTMLButtonElement)
+        .map((el) => el.textContent);
+    const inComposer = within(composer.form!);
+    const tools = ["/Commands", "Compact"];
 
     // Idle: Send as usual, no turn status.
-    expect(button("Send")).toBeDisabled();
-    expect(button("Stop")).toBeNull();
-    expect(within(footer).queryByRole("status")).toBeNull();
-
     await waitFor(() => expect(composer).toBeEnabled());
-    await user.type(composer, "Run test suite{Enter}");
+    expect(actions()).toEqual([...tools, "Send"]);
+    expect(inComposer.getByRole("button", { name: "Send" })).toBeDisabled();
+    expect(inComposer.queryByRole("status")).toBeNull();
 
-    // Running with an empty composer: only Stop on the right.
-    const stop = await within(footer).findByRole("button", { name: "Stop" });
-    expect(container.querySelector(".chat-turn-controls-bar")).toBeNull();
-    const status = within(footer).getByRole("status");
-    expect(status).toHaveTextContent("Running");
-    expect(status.previousElementSibling).toBe(button("Compact"));
-    for (const name of ["Send", "Queue", "Steer"]) {
-      expect(button(name)).toBeNull();
-    }
+    // Running with an empty composer: only Stop, beside the turn's status.
+    await user.type(composer, "Run test suite{Enter}");
+    const stop = await inComposer.findByRole("button", { name: "Stop" });
+    // It is the only one in the thread: the transcript has none of its own.
+    expect(within(opened.thread).getByRole("button", { name: "Stop" })).toBe(
+      stop,
+    );
+    expect(inComposer.getByRole("status")).toHaveTextContent("Running");
+    expect(actions()).toEqual([...tools, "Stop"]);
 
     // Whitespace is nothing to send; text reveals both, left of Stop.
     await user.type(composer, "  ");
-    expect(button("Queue")).toBeNull();
+    expect(actions()).toEqual([...tools, "Stop"]);
     await user.type(composer, "Then summarize");
-    const actions = stop.parentElement!;
-    expect(
-      within(actions)
-        .getAllByRole("button")
-        .map((el) => el.textContent),
-    ).toEqual(["Steer", "Queue", "Stop"]);
-    expect(button("Queue")).toHaveAttribute("type", "submit");
+    expect(actions()).toEqual([...tools, "Steer", "Queue", "Stop"]);
+    expect(inComposer.getByRole("button", { name: "Queue" })).toHaveAttribute(
+      "type",
+      "submit",
+    );
     expect(stop).toHaveAttribute("type", "button");
 
     // Enter queues the follow-up and returns to Stop alone.
     await user.type(composer, "{Enter}");
     await waitFor(() => {
-      expect(mock.client.createChatTurn).toHaveBeenLastCalledWith(
+      expect(client.createChatTurn).toHaveBeenLastCalledWith(
         "chat_attn_1",
         { content: "Then summarize", mode: "send" },
         { orgId: undefined },
       );
     });
-    expect(await within(footer).findByText("1 queued")).toBeInTheDocument();
-    expect(button("Queue")).toBeNull();
-    expect(mock.client.interruptChatTurn).not.toHaveBeenCalled();
+    expect(await inComposer.findByText("1 queued")).toBeInTheDocument();
+    expect(actions()).toEqual([...tools, "Stop"]);
+    expect(client.interruptChatTurn).not.toHaveBeenCalled();
 
-    await user.click(stop);
-    await waitFor(() => {
-      expect(mock.client.interruptChatTurn).toHaveBeenCalledWith(
-        "chat_attn_1",
-        "turn_chat_attn_1_2",
-        { reason: "Interrupted by operator" },
-        { orgId: undefined },
-      );
-    });
+    // Stop interrupts the running turn, not the follow-up queued behind it.
+    await user.click(
+      within(opened.thread).getByRole("button", { name: "Stop" }),
+    );
+    await waitFor(() => expect(client.interruptChatTurn).toHaveBeenCalled());
+    expect(
+      vi
+        .mocked(client.interruptChatTurn)
+        .mock.calls.map(([sessionId, turnId]) => [sessionId, turnId]),
+    ).toEqual([["chat_attn_1", LIVE_TURN]]);
   });
 
   it("hides Steer while a turn runs on a harness that cannot be steered", async () => {
@@ -2046,178 +2422,75 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     expect(screen.queryByRole("button", { name: "Steer" })).toBeNull();
   });
 
-  it("runs the session actions from the dock beside the composer", async () => {
-    const user = userEvent.setup();
-    const mock = createChatHubMockClient();
-    const { container } = render(
-      <App
-        apiClient={mock.client}
-        history={createMemoryHistory({
-          initialEntries: ["/chat?session=chat_attn_1"],
-        })}
-      />,
-    );
-    const dock = await screen.findByRole("group", { name: "Chat actions" });
-    const header = container.querySelector<HTMLElement>(
-      ".agent-chat-session-bar",
-    )!;
-    expect(dock.closest(".agent-chat-dock")).not.toBeNull();
-    expect(within(header).queryAllByRole("button")).toHaveLength(0);
-    const expectUpdate = (body: object) =>
-      waitFor(() => {
-        expect(mock.client.updateChatSession).toHaveBeenLastCalledWith(
-          "chat_attn_1",
-          expect.objectContaining(body),
-          expect.anything(),
-        );
-      });
-
-    // Rename edits in the header; pressing it again keeps the edit and refocuses it.
-    const rename = within(dock).getByRole("button", { name: "Rename" });
-    expect(rename).toHaveAttribute("title", "Rename");
+  it("renames in the header, keeping the edit when Rename is pressed again", async () => {
+    const { client, thread, user } = await openThread();
+    const rename = within(
+      within(thread).getByRole("group", { name: "Chat actions" }),
+    ).getByRole("button", { name: "Rename" });
+    await waitFor(() => expect(rename).toBeEnabled());
     await user.click(rename);
-    const input = within(header).getByLabelText("Rename chat session");
+    const input = within(thread).getByLabelText("Rename chat session");
     expect(input).toHaveFocus();
     await user.clear(input);
     await user.type(input, "Auth review");
+
     await user.click(rename);
     expect(input).toHaveFocus();
     expect(input).toHaveValue("Auth review");
     await user.keyboard("{Enter}");
-    await expectUpdate({ title: "Auth review" });
+    await waitFor(() =>
+      expect(client.updateChatSession).toHaveBeenCalledWith(
+        "chat_attn_1",
+        expect.objectContaining({ title: "Auth review" }),
+        expect.anything(),
+      ),
+    );
     expect(
-      await within(header).findByRole("heading", { name: "Auth review" }),
+      await within(thread).findByRole("heading", { name: "Auth review" }),
+    ).toBeInTheDocument();
+  });
+
+  it("pins, snoozes, and archives from the dock, whose buttons then undo it", async () => {
+    const { client, thread, user } = await openThread();
+    const dock = within(thread).getByRole("group", { name: "Chat actions" });
+    const press = async (name: string) =>
+      user.click(await within(dock).findByRole("button", { name }));
+    const expectUpdate = (change: object) =>
+      waitFor(() =>
+        expect(client.updateChatSession).toHaveBeenLastCalledWith(
+          "chat_attn_1",
+          expect.objectContaining(change),
+          expect.anything(),
+        ),
+      );
+    // One place for each action: the dock, and not the header too.
+    for (const name of ["Rename", "Unpin", "Snooze", "Archive"]) {
+      expect(within(thread).getByRole("button", { name })).toBe(
+        within(dock).getByRole("button", { name }),
+      );
+    }
+
+    await press("Unpin");
+    await expectUpdate({ pinned: false });
+    expect(
+      await within(dock).findByRole("button", { name: "Pin" }),
     ).toBeInTheDocument();
 
-    await user.click(within(dock).getByRole("button", { name: "Unpin" }));
-    await expectUpdate({ pinned: false });
-
+    await press("Snooze");
     await user.click(
-      await within(dock).findByRole("button", { name: "Snooze" }),
-    );
-    await user.click(
-      within(within(dock).getByRole("menu", { name: "Snooze thread" })).getByRole(
-        "menuitem",
-        { name: "1 hour" },
-      ),
+      within(
+        within(dock).getByRole("menu", { name: "Snooze thread" }),
+      ).getByRole("menuitem", { name: "1 hour" }),
     );
     await expectUpdate({ snoozed_until: expect.any(String) });
     expect(
       await within(dock).findByRole("button", { name: "Snoozed" }),
     ).toBeInTheDocument();
 
-    await user.click(within(dock).getByRole("button", { name: "Archive" }));
+    await press("Archive");
     await expectUpdate({ status: "archived" });
-    await user.click(
-      await within(dock).findByRole("button", { name: "Restore" }),
-    );
+    await press("Restore");
     await expectUpdate({ status: "active" });
-  });
-
-  it("loads latest 30 messages first, paginates older history via Load earlier messages without scroll jump, and hydrates running spinner from session_snapshot", async () => {
-    const user = userEvent.setup();
-    const mock = createChatHubMockClient();
-
-    // Override chat_pinned_2 with 35 messages so page 1 returns seq 6..35 (has_more: true)
-    // and clicking "Load earlier messages" fetches seq 1..5 via beforeSeq: 6!
-    const manyMessages: AgentChatMessageItem[] = Array.from(
-      { length: 35 },
-      (_, i) => ({
-        id: `msg_many_${i + 1}`,
-        session_id: "chat_pinned_2",
-        seq: i + 1,
-        role: i % 2 === 0 ? ("owner" as const) : ("agent" as const),
-        content: `Paginated message #${i + 1}`,
-        status: "completed" as const,
-        created_at: mock.nowIso,
-      }),
-    );
-    mock.client.getChatSession = vi.fn(async (sessionId, orgIdOrOptions) => {
-      const opts =
-        typeof orgIdOrOptions === "object" && orgIdOrOptions !== null
-          ? orgIdOrOptions
-          : {};
-      const list = sessionId === "chat_pinned_2" ? manyMessages : [];
-      const filtered =
-        opts.beforeSeq !== undefined
-          ? list.filter((m) => m.seq < opts.beforeSeq!)
-          : list;
-      const limit = opts.limit ?? 30;
-      const page = filtered.slice(-limit);
-      const listRes = await mock.client.listChatSessions();
-      const session = listRes.sessions.find((s) => s.id === sessionId)!;
-      return {
-        session,
-        messages: page,
-        has_more: filtered.length > page.length,
-        oldest_seq: page[0]?.seq,
-      };
-    });
-
-    const history = createMemoryHistory({
-      initialEntries: ["/chat?session=chat_pinned_2"],
-    });
-    render(<App apiClient={mock.client} history={history} />);
-
-    const mainPane = await screen.findByLabelText("Active chat thread");
-    const transcript = await within(mainPane).findByRole("log", {
-      name: "Transcript for Architecture Notes",
-    });
-
-    // Latest 30 messages loaded (seq 6..35); seq 1..5 not yet in DOM.
-    expect(
-      await within(transcript).findByText("Paginated message #35"),
-    ).toBeInTheDocument();
-    expect(
-      within(transcript).getByText("Paginated message #6"),
-    ).toBeInTheDocument();
-    expect(
-      within(transcript).queryByText("Paginated message #1"),
-    ).not.toBeInTheDocument();
-
-    // Hydrate running spinner from authoritative org `session_snapshot` event.
-    const hubSidebar = screen.getByLabelText("Chat threads hub");
-    const activeRowBtn = within(hubSidebar)
-      .getByText("CLI Docs Polish")
-      .closest("button")!;
-    act(() => {
-      mock.emitGlobalEvent({
-        org_id: "org_demo",
-        session_id: "chat_active_3",
-        kind: "session_snapshot",
-        turn_id: "turn_bg_active",
-        turn_status: "running",
-        needs_attention: false,
-        last_read_seq: 0,
-        latest_event_seq: 1,
-        unread_count: 0,
-        timestamp: new Date(Date.now() + 2_000).toISOString(),
-      });
-    });
-    expect(
-      await within(activeRowBtn).findByLabelText("In progress"),
-    ).toBeInTheDocument();
-
-    // Load earlier messages via beforeSeq: 6 and verify seq 1..5 prepend cleanly.
-    const loadMoreBtn = within(transcript).getByRole("button", {
-      name: "Load earlier messages",
-    });
-    await user.click(loadMoreBtn);
-    expect(
-      await within(transcript).findByText("Paginated message #1"),
-    ).toBeInTheDocument();
-    expect(
-      within(transcript).getByText("Paginated message #35"),
-    ).toBeInTheDocument();
-    expect(mock.client.getChatSession).toHaveBeenCalledWith(
-      "chat_pinned_2",
-      expect.objectContaining({ limit: 30, beforeSeq: 6 }),
-    );
-    expect(
-      within(transcript).queryByRole("button", {
-        name: "Load earlier messages",
-      }),
-    ).not.toBeInTheDocument();
   });
 
   it("directs a missing CLI to the affected agent on its assigned host", async () => {
@@ -2244,518 +2517,85 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       expect(history.location.search).toContain("configure=agent_codex"),
     );
   });
+});
 
-  it("keeps Needs input active on pending approvals until resolved, supports slash palette /compact & skills, context ring, sub-agents strip, and isolates out-of-window historical events", async () => {
-    const user = userEvent.setup();
-    const mock = createChatHubMockClient();
-
-    // Mark chat_attn_1 as having an unresolved pending approval (pending_approval_count: 1)
-    // and ensure markChatSessionRead preserves needs_attention while pending_approval_count > 0.
-    let pendingCount = 1;
-    let currentContextUsage: {
-      used_tokens: number;
-      max_tokens: number;
-      percent_used: number;
-      compacted_at?: string;
-    } = {
-      used_tokens: 150_000,
-      max_tokens: 200_000,
-      percent_used: 75,
-    };
-    const baseList = mock.client.listChatSessions;
-    mock.client.listChatSessions = vi.fn(async (params) => {
-      const res = await baseList(params);
-      return {
-        ...res,
-        sessions: res.sessions.map((s) =>
-          s.id === "chat_attn_1"
-            ? {
-                ...s,
-                pending_approval_count: pendingCount,
-                needs_attention: pendingCount > 0 ? true : s.needs_attention,
-              }
-            : s,
-        ),
-      };
-    });
-    const baseDetail = mock.client.getChatSession;
-    mock.client.getChatSession = vi.fn(async (sessionId, opts) => {
-      const res = await baseDetail(sessionId, opts);
-      if (sessionId !== "chat_attn_1") return res;
-      return {
-        ...res,
-        session: {
-          ...res.session,
-          pending_approval_count: pendingCount,
-          needs_attention: pendingCount > 0 ? true : res.session.needs_attention,
-        },
-        context_usage: currentContextUsage,
-        sub_agents: [
-          {
-            id: "sa_explorer",
-            role: "Codebase Researcher",
-            status: "running" as const,
-            summary: "Inspecting chat engine",
-            started_at: mock.nowIso,
-          },
-        ],
-      };
-    });
-    const baseCompact = mock.client.compactChatSession;
-    mock.client.compactChatSession = vi.fn(async (sessionId, opts) => {
-      const res = await baseCompact(sessionId, opts);
-      currentContextUsage = res.context_usage;
-      return res;
-    });
-    mock.client.markChatSessionRead = vi.fn(async (sessionId) => {
-      const listRes = await mock.client.listChatSessions();
-      const existing = listRes.sessions.find((s) => s.id === sessionId)!;
-      return {
-        session: {
-          ...existing,
-          last_read_seq: existing.latest_event_seq ?? 0,
-          unread_count: 0,
-          needs_attention: (existing.pending_approval_count ?? 0) > 0,
-        },
-      };
-    });
-    // Include an out-of-window historical tool_call_started event whose turn is NOT loaded in turns,
-    // plus an active pending approval card.
-    mock.client.listChatEvents = vi.fn(async (sessionId) => {
-      if (sessionId !== "chat_attn_1") {
-        return { session_id: sessionId, events: [], latest_seq: 0 };
-      }
-      return {
-        session_id: sessionId,
-        events: [
-          {
-            org_id: "org_demo",
-            session_id: "chat_attn_1",
-            seq: 1,
-            turn_id: "turn_unloaded_old",
-            event_type: "tool_call_started",
-            payload: {
-              call_id: "call_old_unloaded",
-              tool_name: "legacy_hidden_tool",
-              summary: "Should not leak at bottom",
-            },
-            created_at: mock.nowIso,
-          },
-          {
-            org_id: "org_demo",
-            session_id: "chat_attn_1",
-            seq: 2,
-            turn_id: "turn_old_pending_approval",
-            event_type: "approval_requested",
-            payload: {
-              decision_card_id: "card_persist_1",
-              action: "run_tests",
-              summary: "Run local repository tests",
-            },
-            created_at: mock.nowIso,
-          },
-        ],
-        latest_seq: 2,
-      };
-    });
-
-    const history = createMemoryHistory({
-      initialEntries: ["/chat?session=chat_attn_1"],
-    });
-    render(<App apiClient={mock.client} history={history} />);
-
-    const hubSidebar = await screen.findByLabelText("Chat threads hub");
-    const mainPane = await screen.findByLabelText("Active chat thread");
-    const transcript = await within(mainPane).findByRole("log", {
-      name: "Transcript for Live Build & Review",
-    });
-
-    // 1. Out-of-window historical tool call does NOT leak at the bottom, while pending approval stays visible!
-    expect(
-      within(transcript).queryByText("legacy_hidden_tool"),
-    ).not.toBeInTheDocument();
-    const pendingCard = await within(transcript).findByRole("region", {
-      name: /Approval request: run tests/i,
-    });
-    expect(pendingCard).toBeInTheDocument();
-
-    // 2. Clicking / viewing the thread marks messages read, yet Needs input persists while approval is pending!
-    const attnRowBtn = within(hubSidebar)
-      .getByText("Live Build & Review")
-      .closest("button")!;
-    await waitFor(() => {
-      expect(mock.client.markChatSessionRead).toHaveBeenCalledWith(
-        "chat_attn_1",
-        expect.anything(),
-        expect.anything(),
-      );
-    });
-    expect(within(attnRowBtn).getByText("Needs input")).toBeInTheDocument();
-
-    // 3. Context window ring meter shows initial 75% (150k / 200k).
-    expect(
-      within(mainPane).getByLabelText(/Context window 75% · 150k \/ 200k/i),
-    ).toBeInTheDocument();
-
-    // 4. Collapsible sub-agents strip shows 1 running sub-agent, expands on click,
-    //    and clicking the sub-agent row opens its inspector dialog.
-    const subAgentsBtn = within(mainPane).getByRole("button", {
-      name: /Sub-agents \(1\)/i,
-    });
-    expect(subAgentsBtn).toHaveAttribute("aria-expanded", "false");
-    await user.click(subAgentsBtn);
-    expect(subAgentsBtn).toHaveAttribute("aria-expanded", "true");
-    const saRowBtn = within(mainPane).getByRole("button", {
-      name: /Codebase Researcher/i,
-    });
-    expect(saRowBtn).toHaveAttribute("aria-haspopup", "dialog");
-    await user.click(saRowBtn);
-    const inspector = screen.getByRole("dialog", {
-      name: "Codebase Researcher",
-    });
-    for (const text of [
-      "sa_explorer",
-      "Inspecting chat engine",
-      "Session model",
-      "gpt-5-codex",
-      "Codex",
-      "Awaiting output…",
-    ]) {
-      expect(within(inspector).getByText(text)).toBeInTheDocument();
-    }
-    await user.keyboard("{Escape}");
-    expect(inspector).not.toBeInTheDocument();
-
-    // 4b. Live sub_agent_updated SSE event after markChatSessionRead is NOT suppressed
-    //     by session-summary latest_event_seq patches (telemetry watermark stays decoupled).
-    act(() => {
-      mock.emitSessionEvent("chat_attn_1", {
-        org_id: "org_demo",
-        session_id: "chat_attn_1",
-        seq: 5,
-        turn_id: "turn_old_pending_approval",
-        event_type: "sub_agent_updated",
-        payload: {
-          sub_agent_id: "sa_live_2",
-          role: "Security Auditor",
-          status: "running",
-          summary: "Checking CSRF headers",
-        },
-        created_at: mock.nowIso,
-      });
-    });
-    expect(
-      await within(mainPane).findByRole("button", {
-        name: /Sub-agents \(2\)/i,
-      }),
-    ).toBeInTheDocument();
-    expect(
-      within(mainPane).getByRole("button", { name: /Security Auditor/i }),
-    ).toBeInTheDocument();
-
-    await user.click(
-      within(mainPane).getByRole("button", { name: /Security Auditor/ }),
-    );
-    const liveInspector = screen.getByRole("dialog", {
-      name: "Security Auditor",
-    });
-    act(() => {
-      mock.emitSessionEvent("chat_attn_1", {
-        org_id: "org_demo",
-        session_id: "chat_attn_1",
-        seq: 6,
-        turn_id: "turn_old_pending_approval",
-        event_type: "sub_agent_updated",
-        payload: {
-          sub_agent_id: "sa_live_2",
-          role: "Security Auditor",
-          status: "completed",
-          summary: "Headers verified",
-        },
-        created_at: mock.nowIso,
-      });
-    });
-    expect(
-      await within(liveInspector).findByText("Headers verified"),
-    ).toBeInTheDocument();
-    expect(
-      within(liveInspector).getByText("Checking CSRF headers"),
-    ).toBeInTheDocument();
-    await user.click(
-      within(liveInspector).getByRole("button", { name: "Close" }),
-    );
-
-    // 5. Approving the pending card + receiving turn_completed & org SSE approval_resolved
-    //    clears Needs input immediately and settles the turn to idle!
-    pendingCount = 0;
-    await user.click(within(pendingCard).getByRole("button", { name: "Approve" }));
-    await waitFor(() => {
-      expect(mock.client.resolveChatApproval).toHaveBeenCalledWith(
-        "chat_attn_1",
-        "card_persist_1",
-        { approve: true, note: undefined, org_id: undefined },
-        { orgId: undefined },
-      );
-    });
-    act(() => {
-      mock.emitSessionEvent("chat_attn_1", {
-        org_id: "org_demo",
-        session_id: "chat_attn_1",
-        seq: 3,
-        turn_id: "turn_old_pending_approval",
-        event_type: "approval_resolved",
-        payload: {
-          decision_card_id: "card_persist_1",
-          approved: true,
-        },
-        created_at: mock.nowIso,
-      });
-      mock.emitSessionEvent("chat_attn_1", {
-        org_id: "org_demo",
-        session_id: "chat_attn_1",
-        seq: 4,
-        turn_id: "turn_old_pending_approval",
-        event_type: "turn_completed",
-        payload: {
-          final_text: "Tests passed.",
-        },
-        created_at: mock.nowIso,
-      });
-      mock.emitGlobalEvent({
-        org_id: "org_demo",
-        session_id: "chat_attn_1",
-        kind: "approval_resolved",
-        needs_attention: false,
-        pending_approval_count: 0,
-        last_read_seq: 6,
-        latest_event_seq: 6,
-        unread_count: 0,
-        timestamp: new Date(Date.now() + 5_000).toISOString(),
-      });
-    });
-    await waitFor(() => {
-      expect(
-        within(attnRowBtn).queryByText("Needs input"),
-      ).not.toBeInTheDocument();
-    });
-
-    // 6. Slash command palette: typing `/` opens commands + skills; filtering + Enter inserts skill.
-    const composer = within(mainPane).getByLabelText(
-      /Message Codex Builder/i,
-    );
-    await user.type(composer, "/code");
-    const palette = await within(mainPane).findByRole("listbox", {
-      name: "Slash commands and skills",
-    });
-    expect(within(palette).getByText("/code-review")).toBeInTheDocument();
-    await user.keyboard("{Enter}");
-    expect(composer).toHaveValue("/code-review ");
-
-    // 7. Selecting `/compact` on the now-idle session triggers compactChatSession and updates context ring to 9%.
-    await user.clear(composer);
-    await user.type(composer, "/comp");
-    await within(mainPane).findByRole("listbox", {
-      name: "Slash commands and skills",
-    });
-    await user.keyboard("{Enter}");
-    await waitFor(() => {
-      expect(mock.client.compactChatSession).toHaveBeenCalledWith(
-        "chat_attn_1",
-        { orgId: undefined },
-      );
-    });
-    expect(
-      await within(mainPane).findByLabelText(/Context window 9% · 18k \/ 200k/i),
-    ).toBeInTheDocument();
-
-    // 8. Clicking `/ Commands` opens & toggles off cleanly, and typing a normal message
-    //    auto-closes manual palette so Enter sends the message rather than triggering a command.
-    expect(mock.client.listChatSkills).toHaveBeenCalledWith(
-      expect.objectContaining({ sessionId: "chat_attn_1" }),
-    );
-    const commandsBtn = within(mainPane).getByRole("button", {
-      name: "Commands and skills",
-    });
-    await user.click(commandsBtn);
-    const openedPalette = await within(mainPane).findByRole("listbox", {
-      name: "Slash commands and skills",
-    });
-    expect(
-      within(openedPalette).getByText("Commands & Skills (4)"),
-    ).toBeInTheDocument();
-    await user.click(commandsBtn);
-    expect(
-      within(mainPane).queryByRole("listbox", {
-        name: "Slash commands and skills",
-      }),
-    ).not.toBeInTheDocument();
-
-    await user.click(commandsBtn);
-    await within(mainPane).findByRole("listbox", {
-      name: "Slash commands and skills",
-    });
-    await user.type(composer, "Normal follow-up message");
-    expect(
-      within(mainPane).queryByRole("listbox", {
-        name: "Slash commands and skills",
-      }),
-    ).not.toBeInTheDocument();
-    await user.keyboard("{Enter}");
-    await waitFor(() => {
-      expect(mock.client.createChatTurn).toHaveBeenCalledWith(
-        "chat_attn_1",
-        { content: "Normal follow-up message", mode: "send" },
-        { orgId: undefined },
-      );
-    });
+describe("Chat tool cards", () => {
+  const completed = (call_id: string, tool_name: string, summary?: string) => ({
+    call_id,
+    tool_name,
+    succeeded: true,
+    summary,
   });
 
-  it("hides userMessage/agentMessage tool wrappers and surfaces Command, File Edit, and Reasoning cards cleanly", async () => {
-    const user = userEvent.setup();
-    const mock = createChatHubMockClient();
-
-    const history = createMemoryHistory({
-      initialEntries: ["/chat?session=chat_attn_1"],
-    });
-    render(<App apiClient={mock.client} history={history} />);
-
-    const mainPane = await screen.findByLabelText("Active chat thread");
-    const transcript = await within(mainPane).findByRole("log", {
-      name: /Transcript for/i,
-    });
-
-    // Emit ONLY hidden message wrappers for a turn -> no empty work-group strip should appear.
-    act(() => {
-      mock.emitSessionEvent("chat_attn_1", {
-        org_id: "org_demo",
-        session_id: "chat_attn_1",
-        seq: 20,
-        turn_id: "turn_wrappers_only",
-        event_type: "tool_call_started",
-        payload: {
-          event_type: "tool_call_started",
-          call_id: "wrap_u1",
-          tool_name: "userMessage",
-          summary: "Hello",
-        },
-        created_at: mock.nowIso,
-      });
-      mock.emitSessionEvent("chat_attn_1", {
-        org_id: "org_demo",
-        session_id: "chat_attn_1",
-        seq: 21,
-        turn_id: "turn_wrappers_only",
-        event_type: "tool_call_completed",
-        payload: {
-          event_type: "tool_call_completed",
-          call_id: "wrap_a1",
-          tool_name: "agentMessage",
-          succeeded: true,
-          summary: "Done",
-        },
-        created_at: mock.nowIso,
-      });
-    });
-
+  it("shows nothing for a turn with only the harness's own message wrappers", async () => {
+    const opened = await openThread();
+    streamTurn(opened, "turn_wrappers_only", [
+      [
+        20,
+        "tool_call_started",
+        { call_id: "wrap_u1", tool_name: "userMessage", summary: "Wrapped ask" },
+      ],
+      [
+        21,
+        "tool_call_completed",
+        completed("wrap_a1", "agentMessage", "Wrapped answer"),
+      ],
+      [22, "delta_text", { delta: "Plain reply." }],
+    ]);
+    const { transcript } = opened;
+    await within(transcript).findByText("Plain reply.");
     expect(
-      within(transcript).queryByRole("button", { name: /Worked|Working/i }),
-    ).not.toBeInTheDocument();
-    expect(
-      within(transcript).queryByTestId("tool-card-wrap_u1"),
-    ).not.toBeInTheDocument();
-    expect(
-      within(transcript).queryByTestId("tool-card-wrap_a1"),
-    ).not.toBeInTheDocument();
+      within(transcript).queryByRole("button", { name: /Worked|Working/ }),
+    ).toBeNull();
+    expect(within(transcript).queryByText(/^Wrapped/)).toBeNull();
+  });
 
-    // Emit a mix of hidden message wrappers + real tools (commandExecution, fileChange) + reasoning.
-    act(() => {
-      mock.emitSessionEvent("chat_attn_1", {
-        org_id: "org_demo",
-        session_id: "chat_attn_1",
-        seq: 22,
-        turn_id: "turn_real_work",
-        event_type: "tool_call_completed",
-        payload: {
-          event_type: "tool_call_completed",
-          call_id: "wrap_ignored",
-          tool_name: "userMessage",
-          succeeded: true,
-        },
-        created_at: mock.nowIso,
-      });
-      mock.emitSessionEvent("chat_attn_1", {
-        org_id: "org_demo",
-        session_id: "chat_attn_1",
-        seq: 23,
-        turn_id: "turn_real_work",
-        event_type: "tool_call_completed",
-        payload: {
-          event_type: "tool_call_completed",
-          call_id: "reason_1",
-          tool_name: "reasoning",
-          succeeded: true,
-          summary: "Analyzing API contract before updating handler",
-        },
-        created_at: mock.nowIso,
-      });
-      mock.emitSessionEvent("chat_attn_1", {
-        org_id: "org_demo",
-        session_id: "chat_attn_1",
-        seq: 24,
-        turn_id: "turn_real_work",
-        event_type: "tool_call_completed",
-        payload: {
-          event_type: "tool_call_completed",
-          call_id: "cmd_1",
-          tool_name: "commandExecution",
-          succeeded: true,
-          summary: "pnpm test",
-        },
-        created_at: mock.nowIso,
-      });
-      mock.emitSessionEvent("chat_attn_1", {
-        org_id: "org_demo",
-        session_id: "chat_attn_1",
-        seq: 25,
-        turn_id: "turn_real_work",
-        event_type: "tool_call_completed",
-        payload: {
-          event_type: "tool_call_completed",
-          call_id: "edit_1",
-          tool_name: "fileChange",
-          succeeded: true,
-          summary: "src/app.ts (+4 -1)",
-        },
-        created_at: mock.nowIso,
-      });
-    });
-
-    // Work group header accurately counts 2 tool calls and 1 reasoning (excluding userMessage).
-    const summaryBtn = await within(transcript).findByRole("button", {
-      name: /Worked · 2 tool calls · 1 reasoning/i,
-    });
-    await user.click(summaryBtn);
-
-    expect(
-      within(transcript).queryByTestId("tool-card-wrap_ignored"),
-    ).not.toBeInTheDocument();
-
-    const reasonCard = within(transcript).getByTestId("tool-card-reason_1");
-    expect(within(reasonCard).getByText("Reasoning")).toBeInTheDocument();
+  it("counts and names real tools and reasoning", async () => {
+    const opened = await openThread();
+    const { transcript, user } = opened;
+    streamTurn(opened, "turn_real_work", [
+      [
+        22,
+        "tool_call_completed",
+        completed("wrap_ignored", "userMessage", "Wrapped ask"),
+      ],
+      [
+        23,
+        "tool_call_completed",
+        completed(
+          "reason_1",
+          "reasoning",
+          "Analyzing API contract before updating handler",
+        ),
+      ],
+      [24, "tool_call_completed", completed("cmd_1", "commandExecution", "pnpm test")],
+      [
+        25,
+        "tool_call_completed",
+        completed("edit_1", "fileChange", "src/app.ts (+4 -1)"),
+      ],
+    ]);
     await user.click(
-      within(reasonCard).getByRole("button", { name: "Details" }),
+      await within(transcript).findByRole("button", {
+        name: /Worked · 2 tool calls · 1 reasoning/,
+      }),
     );
+
+    // One card for each, in the order they ran, and none for the wrapper.
     expect(
-      within(reasonCard).getByText(
-        "Analyzing API contract before updating handler",
-      ),
-    ).toBeInTheDocument();
+      within(transcript)
+        .getAllByText(/^(Reasoning|Command|File Edit)$/)
+        .map((name) => name.textContent),
+    ).toEqual(["Reasoning", "Command", "File Edit"]);
+    const details = within(transcript).getAllByRole("button", {
+      name: "Details",
+    });
+    expect(details).toHaveLength(3);
+    expect(within(transcript).queryByText("Wrapped ask")).toBeNull();
 
-    const cmdCard = within(transcript).getByTestId("tool-card-cmd_1");
-    expect(within(cmdCard).getByText("Command")).toBeInTheDocument();
-
-    const editCard = within(transcript).getByTestId("tool-card-edit_1");
-    expect(within(editCard).getByText("File Edit")).toBeInTheDocument();
+    await user.click(details[1]!);
+    expect(details[1]).toHaveAttribute("aria-expanded", "true");
+    expect(within(transcript).getByText("pnpm test")).toBeInTheDocument();
   });
 });
 
@@ -2811,4 +2651,286 @@ describe("accessible names", () => {
     // A landmark inside the dialog would be one more stop on the way to the threads.
     expect(within(dialog).queryByRole("region")).toBeNull();
   });
+});
+
+describe("Chat Hub when the threads could not be loaded", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** Opens the hub with its list, and the one behind the badge, refused. */
+  async function openRefused(status: number) {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const workspace = createFakeWorkspace({
+      chatSessions: [makeChatSession({ title: "Plan the rollout" })],
+    });
+    const { client, chatStream } = workspace;
+    const listSessions = client.listChatSessions.getMockImplementation()!;
+    client.listChatSessions.mockRejectedValue(
+      apiError(status, "The store is offline."),
+    );
+    renderApp("/chat", client);
+    const hub = await screen.findByRole("complementary", {
+      name: "Chat threads hub",
+    });
+    expect(await within(hub).findByRole("alert")).toHaveTextContent(
+      "The store is offline.",
+    );
+    await waitFor(() => expect(chatStream.openCount()).toBe(1));
+    return {
+      ...workspace,
+      repair: () => client.listChatSessions.mockImplementation(listSessions),
+      expectThreads: () => {
+        expect(
+          within(hub).getByRole("button", { name: /^Plan the rollout/ }),
+        ).toBeInTheDocument();
+        expect(within(hub).queryByRole("alert")).toBeNull();
+      },
+    };
+  }
+
+  it.each([
+    ["opens", ["open"], 401],
+    ["opens", ["open"], 503],
+    ["reconnects", ["reconnecting", "open"], 503],
+  ] as const)(
+    "loads them once the live stream %s (%#)",
+    async (_event, states, status) => {
+      const { chatStream, repair, expectThreads } = await openRefused(status);
+      repair();
+      chatStream.setState(...states);
+      await act(() => vi.advanceTimersByTimeAsync(1_000));
+      expectThreads();
+    },
+  );
+
+  it("loads them by itself once the server has recovered", async () => {
+    const { client, chatStream, repair, expectThreads } =
+      await openRefused(503);
+    // The stream is back before the store is.
+    chatStream.setState("open");
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    repair();
+    await act(() => vi.advanceTimersByTimeAsync(20_000));
+    expectThreads();
+
+    client.listChatSessions.mockClear();
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(client.listChatSessions).not.toHaveBeenCalled();
+  });
+});
+
+describe("Chat Hub when a refresh fails", () => {
+  it("keeps the threads, and Retry brings them up to date", async () => {
+    const { client, state, chatStream } = createFakeWorkspace({
+      chatSessions: [makeChatSession({ title: "Plan the rollout" })],
+    });
+    const { user } = renderApp("/chat", client);
+    const hub = await screen.findByRole("complementary", {
+      name: "Chat threads hub",
+    });
+    const row = (name: RegExp) => within(hub).queryByRole("button", { name });
+    await waitFor(() => expect(row(/^Plan the rollout/)).toBeInTheDocument());
+    await waitFor(() => expect(chatStream.openCount()).toBe(1));
+
+    client.listChatSessions.mockRejectedValue(
+      apiError(503, "The store is offline."),
+    );
+    chatStream.emit(makeChatEvent({ kind: "session_updated" }));
+    const alert = await within(hub).findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "Unable to refresh threads: The store is offline.",
+    );
+    expect(row(/^Plan the rollout/)).toBeInTheDocument();
+    expect(chatStream.openCount()).toBe(1);
+
+    state.chatSessions = [makeChatSession({ title: "Ship the rollout" })];
+    client.listChatSessions.mockImplementation(async () => ({
+      sessions: state.chatSessions,
+    }));
+    await user.click(within(alert).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(row(/^Ship the rollout/)).toBeInTheDocument());
+    expect(within(hub).queryByRole("alert")).toBeNull();
+  });
+
+  it("stays visible when a thread is renamed afterwards", async () => {
+    const thread = makeChatSession();
+    const { client, chatStream } = createFakeWorkspace(
+      { chatSessions: [thread] },
+      { updateChatSession: async () => ({ ...thread, title: "Ship it" }) },
+    );
+    const { user } = renderApp("/chat", client);
+    const hub = await screen.findByRole("complementary", {
+      name: "Chat threads hub",
+    });
+    const actions = await within(hub).findByRole("button", {
+      name: /^Thread actions for /,
+    });
+    await waitFor(() => expect(chatStream.openCount()).toBe(1));
+    client.listChatSessions.mockRejectedValue(
+      apiError(503, "The store is offline."),
+    );
+    chatStream.emit(makeChatEvent({ kind: "session_updated" }));
+    const alert = await within(hub).findByRole("alert");
+
+    // No refetch may bring back an alert that the new title took away.
+    client.listChatSessions.mockReturnValue(new Promise(() => {}));
+    await user.click(actions);
+    await user.click(await screen.findByRole("menuitem", { name: "Rename" }));
+    await user.type(
+      within(hub).getByLabelText(`Rename thread ${thread.title}`),
+      "!{Enter}",
+    );
+    expect(
+      await within(hub).findByRole("button", { name: /^Ship it/ }),
+    ).toBeInTheDocument();
+    expect(alert).toBeInTheDocument();
+  });
+
+  it("stays visible when a thread is started afterwards, until a refresh succeeds", async () => {
+    const thread = makeChatSession();
+    const created = makeChatSession({ id: "chat_new", title: "Release notes" });
+    const { client, chatStream } = createFakeWorkspace(
+      { chatSessions: [thread] },
+      {
+        createChatSession: async () => ({ session: created, messages: [] }),
+        getChatSession: async (id) => ({
+          session: id === created.id ? created : thread,
+          messages: [],
+        }),
+      },
+    );
+    const { user } = renderApp("/chat", client);
+    const hub = await screen.findByRole("complementary", {
+      name: "Chat threads hub",
+    });
+    const row = (name: RegExp) => within(hub).findByRole("button", { name });
+    await row(/^Plan the rollout/);
+    await waitFor(() => expect(chatStream.openCount()).toBe(1));
+    client.listChatSessions.mockRejectedValue(
+      apiError(503, "The store is offline."),
+    );
+    chatStream.emit(makeChatEvent({ kind: "session_updated" }));
+    const alert = await within(hub).findByRole("alert");
+    const error = "Unable to refresh threads: The store is offline.";
+    expect(alert).toHaveTextContent(error);
+
+    // No refetch may bring back an alert that the new thread took away.
+    const refresh =
+      createDeferred<
+        Awaited<ReturnType<DispatchApiClient["listChatSessions"]>>
+      >();
+    client.listChatSessions.mockReturnValue(refresh.promise);
+    await user.click(within(hub).getByRole("button", { name: "New Chat" }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "New Agent Chat Thread",
+    });
+    await user.click(
+      within(dialog).getByRole("button", { name: "Start Chat" }),
+    );
+    expect(await row(/^Release notes/)).toBeInTheDocument();
+    expect(await row(/^Plan the rollout/)).toBeInTheDocument();
+    expect(within(hub).getByRole("alert")).toBe(alert);
+    expect(alert).toHaveTextContent(error);
+
+    refresh.resolve({ org_id: thread.org_id, sessions: [created, thread] });
+    await waitFor(() => expect(within(hub).queryByRole("alert")).toBeNull());
+    expect(await row(/^Release notes/)).toBeInTheDocument();
+  });
+
+  it.each(["opening the thread", "its Mark Read action"])(
+    "stays visible when a read receipt from %s arrives afterwards",
+    async (source) => {
+      const unread = makeChatSession({
+        last_read_seq: 1,
+        latest_event_seq: 3,
+        unread_count: 2,
+      });
+      const read = { ...unread, last_read_seq: 3, unread_count: 0 };
+      const receipt =
+        createDeferred<
+          Awaited<ReturnType<DispatchApiClient["markChatSessionRead"]>>
+        >();
+      const sessionStream = createStreamController<
+        AgentChatEventItem,
+        ChatSessionStreamOptions
+      >();
+      const { client, state } = createFakeWorkspace(
+        { chatSessions: [unread] },
+        {
+          markChatSessionRead: () => receipt.promise,
+          openChatSessionStream: (_id, options) => sessionStream.open(options),
+        },
+      );
+      const { user } = renderApp("/chat", client);
+      const hub = await screen.findByRole("complementary", {
+        name: "Chat threads hub",
+      });
+      const row = await within(hub).findByRole("button", {
+        name: /^Plan the rollout/,
+      });
+      expect(within(hub).getByText("Unread")).toBeInTheDocument();
+      // The first thread is open from the start, but only a click also marks it read.
+      if (source === "opening the thread") {
+        await user.click(row);
+      } else {
+        await user.click(
+          within(hub).getByRole("button", { name: /^Thread actions for / }),
+        );
+        await user.click(
+          await screen.findByRole("menuitem", { name: "Mark Read" }),
+        );
+      }
+      await waitFor(() =>
+        expect(client.markChatSessionRead).toHaveBeenCalledOnce(),
+      );
+      await waitFor(() => expect(sessionStream.openCount()).toBe(1));
+
+      const loadSessions = client.listChatSessions.getMockImplementation()!;
+      const loadSession = client.getChatSession.getMockImplementation()!;
+      const offline = apiError(503, "The store is offline.");
+      client.listChatSessions.mockRejectedValue(offline);
+      client.getChatSession.mockRejectedValue(offline);
+      sessionStream.emit({
+        org_id: unread.org_id,
+        session_id: unread.id,
+        seq: 3,
+        event_type: "checkpoint_created",
+        payload: {},
+        created_at: NOW,
+      });
+      const threadsError = "Unable to refresh threads: The store is offline.";
+      const chatError = "Unable to refresh this chat: The store is offline.";
+      const banner = (text: string) =>
+        screen
+          .queryAllByRole("alert")
+          .find((alert) => alert.textContent?.includes(text));
+      await waitFor(() => {
+        expect(banner(threadsError)).toBeDefined();
+        expect(banner(chatError)).toBeDefined();
+      });
+
+      // No refetch may bring back a banner that the receipt took away.
+      client.listChatSessions.mockReturnValue(new Promise(() => {}));
+      client.getChatSession.mockReturnValue(new Promise(() => {}));
+      receipt.resolve({ session: read });
+      await waitFor(() =>
+        expect(within(hub).queryByText("Unread")).toBeNull(),
+      );
+      expect(banner(threadsError)).toBeDefined();
+      expect(banner(chatError)).toBeDefined();
+
+      if (source !== "opening the thread") return;
+      state.chatSessions = [read];
+      client.listChatSessions.mockImplementation(loadSessions);
+      client.getChatSession.mockImplementation(loadSession);
+      for (const text of [chatError, threadsError]) {
+        await user.click(
+          within(banner(text)!).getByRole("button", { name: "Retry" }),
+        );
+        await waitFor(() => expect(banner(text)).toBeUndefined());
+      }
+      expect(within(hub).queryByText("Unread")).toBeNull();
+    },
+  );
 });

@@ -68,6 +68,7 @@ test.describe("an approval in a product chat", () => {
     await inbox.goto();
     await inbox.select(card);
     await inbox.accept(card);
+    await expect(inbox.notice).toBeVisible();
     await expectSettled(chat, inbox, "Inbox approval", "APPROVED:answered");
     expect(await control.getHarnessCalls()).toHaveLength(1);
   });
@@ -97,6 +98,7 @@ test.describe("an approval in a product chat", () => {
     await inbox.goto();
     await inbox.select(card);
     await inbox.requestChanges(card, "Run the linter first");
+    await expect(inbox.notice).toBeVisible();
     await expectSettled(
       chat,
       inbox,

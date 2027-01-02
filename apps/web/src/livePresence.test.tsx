@@ -209,6 +209,10 @@ function emitRoomSnapshot(shell: Shell, id: string) {
 
 describe("Dashboard Running Now", () => {
   const pulseRegion = () => screen.findByRole("region", { name: "Agent Pulse" });
+  // The live dot is aria-hidden="true", so only its class and the pill's tone show whether
+  // anything counts as active.
+  const liveDot = (pill: HTMLElement) =>
+    pill.querySelector(".dash-live-pill-dot");
 
   it.each([
     [TICKET, "Ticket", "Held", "/board", { ticket: "tkt_1" }],
@@ -221,15 +225,18 @@ describe("Dashboard Running Now", () => {
         pulse: { active_activities: [TICKET, CHAT, COMMS] },
       });
       const pulse = await pulseRegion();
-      expect(
-        within(pulse).getByText("1 running · 1 queued · 1 held"),
-      ).toBeInTheDocument();
+      const pill = within(pulse).getByText("1 running · 1 queued · 1 held");
+      expect(liveDot(pill)).not.toBeNull();
 
-      expect(within(pulse).getAllByRole("listitem")).toHaveLength(3);
+      const items = within(pulse).getAllByRole("listitem");
+      expect(items).toHaveLength(3);
       const card = within(pulse).getByRole("button", {
         name: new RegExp(activity.title),
       });
-      expect(card.parentElement).toHaveAttribute("role", "listitem");
+      // Every activity is its own list item, in the order the server sent them.
+      expect(items.findIndex((item) => item.contains(card))).toBe(
+        ([TICKET, CHAT, COMMS] as unknown[]).indexOf(activity),
+      );
       expect(within(card).getByText(source)).toBeInTheDocument();
       expect(within(card).getByText(new RegExp(`^${status}`))).toBeInTheDocument();
       expect(within(card).getByText("Ada Builder")).toBeInTheDocument();
@@ -259,16 +266,18 @@ describe("Dashboard Running Now", () => {
     expect(within(pulse).getByText("All idle")).toBeInTheDocument();
   });
 
-  it("omits running tone and live dot when activities are only queued", async () => {
+  it("does not call an activity that is only queued running", async () => {
     renderApp("/dashboard", { pulse: { active_activities: [COMMS] } });
     const pulse = await pulseRegion();
     const pill = within(pulse).getByText("1 queued");
-    expect(pill).toHaveClass("dash-live-pill");
     expect(pill).not.toHaveClass("tone-running");
-    expect(pill.querySelector(".dash-live-pill-dot")).toBeNull();
+    expect(liveDot(pill)).toBeNull();
+    const item = within(pulse).getByRole("listitem");
+    expect(within(item).getByText(/^Queued/)).toBeInTheDocument();
+    expect(item).not.toHaveTextContent(/running|started/i);
   });
 
-  it("uses running tone and live dot for running or stopping activities", async () => {
+  it("counts stopping activities as live, apart from queued ones", async () => {
     renderApp("/dashboard", {
       pulse: {
         active_activities: [
@@ -279,8 +288,11 @@ describe("Dashboard Running Now", () => {
     });
     const pulse = await pulseRegion();
     const pill = within(pulse).getByText("1 stopping · 1 queued");
-    expect(pill).toHaveClass("dash-live-pill", "tone-running");
-    expect(pill.querySelector(".dash-live-pill-dot")).not.toBeNull();
+    expect(pill).toHaveClass("tone-running");
+    expect(liveDot(pill)).not.toBeNull();
+    const [stopping, queued] = within(pulse).getAllByRole("listitem");
+    expect(within(stopping!).getByText(/^Stopping/)).toBeInTheDocument();
+    expect(within(queued!).getByText(/^Queued/)).toBeInTheDocument();
   });
 });
 
@@ -303,8 +315,12 @@ describe("Agents & Teams activity row", () => {
     const card = await screen.findByRole("article", {
       name: "Agent Ada Builder",
     });
+    // A held ticket is shown over the agent's own presence.
     const isHeld = "active_activity" in agent && agent.active_activity === TICKET;
-    expect(card).toHaveClass(isHeld ? "roster-card-hold" : "roster-card-busy");
+    expect(
+      within(card).getByText(isHeld ? "Hold" : "Busy"),
+    ).toBeInTheDocument();
+    expect(within(card).queryByText(isHeld ? "Busy" : "Hold")).toBeNull();
 
     await userEvent
       .setup()
@@ -315,15 +331,19 @@ describe("Agents & Teams activity row", () => {
   });
 
   it.each([
-    ["busy", "roster-card-busy"],
-    ["idle", "roster-card-idle"],
-    ["offline", null],
-  ] as const)("accents the card of an agent that is %s", async (presence, accent) => {
+    ["busy", "Busy"],
+    ["idle", "Idle"],
+    ["offline", "Offline"],
+  ] as const)("labels the card of an agent that is %s", async (presence, label) => {
     renderApp("/agents", { agents: [makeAgent({ presence })] });
     const card = await screen.findByRole("article", {
       name: "Agent Ada Builder",
     });
-    expect(card.className).toBe(accent ? `roster-card ${accent}` : "roster-card");
+    expect(
+      within(card)
+        .getAllByText(/^(Busy|Idle|Offline|Hold)$/)
+        .map((badge) => badge.textContent),
+    ).toEqual([label]);
   });
 
   it("shows no activity row on an idle agent", async () => {
