@@ -314,11 +314,11 @@ export function InboxView({
   } | null>(() =>
     initialCardId ? { cardId: initialCardId, phase: "pending" } : null,
   );
-  // The `?card=` id that the last completed unfiltered Pending / All request
-  // was started for. Cached lists never set these, so stale or cached lists
-  // cannot decide where a new link opens or lock the view onto a fallback card.
-  const pendingFetchedForRef = useRef<string | null>(null);
-  const allFetchedForRef = useRef<string | null>(null);
+  // A failed request counts for this link and filter. A cached error does not.
+  const completedLookupRef = useRef<{
+    cardId: string;
+    phase: InboxStatusFilter;
+  } | null>(null);
   // Id of the card that was just resolved, until focus has moved to what replaced it.
   const focusAfterCardRef = useRef<string | null>(null);
   // The card last on screen and the queue around it, with the filters and the pick it was
@@ -359,8 +359,7 @@ export function InboxView({
 
   // Every new link starts over from an unfiltered Pending list.
   useEffect(() => {
-    pendingFetchedForRef.current = null;
-    allFetchedForRef.current = null;
+    completedLookupRef.current = null;
     if (initialCardId) {
       setDeepLink({ cardId: initialCardId, phase: "pending" });
       setPick({ cardId: initialCardId });
@@ -374,19 +373,22 @@ export function InboxView({
   const inboxQuery = useQuery({
     queryKey: ["inbox", statusFilter, kindFilter],
     queryFn: async ({ signal }) => {
-      const list = await api.listInbox(
-        {
-          status: statusFilter,
-          kind: kindFilter || undefined,
-        },
-        signal,
-      );
-      if (!kindFilter && statusFilter === "pending") {
-        pendingFetchedForRef.current = initialCardId ?? null;
-      } else if (!kindFilter && statusFilter === "all") {
-        allFetchedForRef.current = initialCardId ?? null;
+      try {
+        return await api.listInbox(
+          {
+            status: statusFilter,
+            kind: kindFilter || undefined,
+          },
+          signal,
+        );
+      } finally {
+        if (initialCardId && !kindFilter && !signal.aborted) {
+          completedLookupRef.current = {
+            cardId: initialCardId,
+            phase: statusFilter,
+          };
+        }
       }
-      return list;
     },
     staleTime: 10_000,
     retry: false,
@@ -411,63 +413,54 @@ export function InboxView({
     !kindFilter &&
     ((deepLinkPhase === "pending" && statusFilter === "pending") ||
       (deepLinkPhase === "all" && statusFilter === "all"));
-  // Hold the view rather than offer an unrelated card's buttons or lock onto a
-  // cached fallback card while locating the link in Pending or All.
+  const lookupComplete =
+    completedLookupRef.current?.cardId === initialCardId &&
+    completedLookupRef.current?.phase === deepLinkPhase;
+  const awaitingLink = deepLinkUndecided && selectedCardId === initialCardId;
+  const linkMissing = awaitingLink && !deepLinkPresent;
+  const checkAll =
+    linkMissing && deepLinkPhase === "pending" && resolvedCount > 0 && inboxSettled;
+  // Hold through the switch to All, but leave a fallback on screen during
+  // background refreshes after a failed lookup.
   const isLocatingDeepLink =
-    deepLinkUndecided &&
-    !deepLinkPresent &&
-    selectedCardId === initialCardId &&
-    (!inboxQuery.isError || inboxQuery.isFetching);
+    (linkMissing && !lookupComplete) || checkAll;
 
   // A link to an already-resolved card opens under All. This is decided once per
   // link, from fresh Pending and (if needed) All lists requested after the link
   // was followed.
   const refetchInbox = inboxQuery.refetch;
   useEffect(() => {
-    if (!initialCardId || !deepLinkUndecided || !inboxSettled) return;
-    if (deepLinkPhase === "pending") {
-      if (pendingFetchedForRef.current !== initialCardId) {
-        void refetchInbox({ cancelRefetch: false });
-        return;
-      }
-      if (
-        !deepLinkPresent &&
-        resolvedCount > 0 &&
-        selectedCardId === initialCardId
-      ) {
-        setDeepLink({ cardId: initialCardId, phase: "all" });
-        setStatusFilter("all");
-        return;
-      }
-      setDeepLink({ cardId: initialCardId, phase: "settled" });
+    if (!initialCardId || !deepLinkUndecided || inboxQuery.isFetching) return;
+    if (!lookupComplete) {
+      void refetchInbox({ cancelRefetch: false });
       return;
     }
-    if (deepLinkPhase === "all") {
-      if (allFetchedForRef.current !== initialCardId) {
-        void refetchInbox({ cancelRefetch: false });
-        return;
-      }
-      setDeepLink({ cardId: initialCardId, phase: "settled" });
+    if (!inboxSettled) return;
+    if (checkAll) {
+      setDeepLink({ cardId: initialCardId, phase: "all" });
+      setStatusFilter("all");
+      return;
     }
+    setDeepLink({ cardId: initialCardId, phase: "settled" });
   }, [
-    deepLinkPhase,
-    deepLinkPresent,
+    checkAll,
     deepLinkUndecided,
+    inboxQuery.isFetching,
     inboxSettled,
     initialCardId,
+    lookupComplete,
     refetchInbox,
-    resolvedCount,
-    selectedCardId,
   ]);
 
   // A refetch can reorder the queue, add cards to it, or drop the one on screen. The owner
-  // stays on their card while it is there, even when it only stood in for a linked card that
-  // arrives later, and moves to its nearest neighbor once it is not.
+  // stays on their card and moves to its nearest neighbor once it leaves. Until a link
+  // settles, a fallback shown after an error must give way to the linked card on Retry.
   const filters = `${statusFilter}:${kindFilter}`;
   const shown =
     shownRef.current?.filters === filters ? shownRef.current : null;
   let activeCard: InboxCardItem | null = null;
-  const preferredId = shown?.pick === pick ? shown.cardId : null;
+  const preferredId =
+    !awaitingLink && shown?.pick === pick ? shown.cardId : null;
   if (preferredId) {
     activeCard = cardsById.get(preferredId) ?? null;
   }
@@ -897,7 +890,10 @@ export function InboxView({
           <button
             type="button"
             className="btn btn-sm"
-            onClick={() => void inboxQuery.refetch()}
+            onClick={() => {
+              if (awaitingLink) completedLookupRef.current = null;
+              void refetchInbox({ cancelRefetch: false });
+            }}
           >
             Retry
           </button>
