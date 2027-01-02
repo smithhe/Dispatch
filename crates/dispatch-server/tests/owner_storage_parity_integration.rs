@@ -13,11 +13,12 @@ use dispatch_core::{
     ChatMessageStatus, ChatScopeKind, ChatSessionId, ChatSessionStatus, ChatTurnId, ChatTurnMode,
     ChatTurnStatus, CommsMessageSenderKind, CommsRoomKind, CommsRoomStatus, CommsTurnStatus,
     DecisionActor, DecisionCard, DecisionCardId, DecisionCardKind, DecisionResolution,
-    EnvironmentTier, ExecutionGuardrails, ExecutionId, ExecutionOutcome, ExecutionRecord, HostId,
-    MAX_COMMS_ROOM_TURN_LIMIT, OrgId, Organization, PolicyScope, Product, ProductId, ProductPolicy,
-    ProductStatus, ProjectGuardrails, ProjectId, ProjectScope, ProjectUsage, RepoIdentifier,
-    RoomId, RoomMessageId, RoomTurnId, RuntimeKind, ServerConfig, StopControl, StopScope,
-    TargetEnvironment, Team, TeamId, TerminalOutcome, TicketId, TicketKind, TicketStage,
+    EnvironmentTier, ExecutionGuardrails, ExecutionId, ExecutionOutcome, ExecutionRecord,
+    GitCommitSha, HostId, MAX_COMMS_ROOM_TURN_LIMIT, OrgId, Organization, PolicyScope, Product,
+    ProductId, ProductPolicy, ProductStatus, ProjectGuardrails, ProjectId, ProjectScope,
+    ProjectUsage, PullRequestRef, RepoIdentifier, ReviewGate, ReviewId, ReviewPolicy, ReviewRecord,
+    ReviewVerdict, RoomId, RoomMessageId, RoomTurnId, RuntimeKind, ServerConfig, StopControl,
+    StopScope, TargetEnvironment, Team, TeamId, TerminalOutcome, TicketId, TicketKind, TicketStage,
     TicketWorkflow,
 };
 use dispatch_server::db::{
@@ -50,7 +51,7 @@ struct Store {
     fixtures: Fixtures,
 }
 
-// Execution runs and ticket questions have no create operation on OwnerBackend.
+// Execution runs, ticket questions and review gates have no create operation on OwnerBackend.
 enum Fixtures {
     Memory(Arc<InMemoryOwnerBackend>),
     Postgres(Repositories),
@@ -87,6 +88,69 @@ impl Store {
             Fixtures::Memory(memory) => memory.seed_pending_question(question).await,
             Fixtures::Postgres(repos) => {
                 repos.decisions().create_pending_question(&question).await?
+            }
+        }
+        Ok(())
+    }
+
+    async fn seed_review_gate(&self, ticket: &TicketRecord, number: i64) -> Result<ReviewGate> {
+        let gate = ReviewGate::new(
+            PullRequestRef::new(RepoIdentifier::parse("example/app")?, number)?,
+            "author",
+            GitCommitSha::parse("a".repeat(40))?,
+            ReviewPolicy::default(),
+        )?;
+        match &self.fixtures {
+            Fixtures::Memory(memory) => {
+                memory
+                    .seed_review_gate(ticket.org_id.clone(), Some(ticket.id.clone()), gate.clone())
+                    .await;
+            }
+            Fixtures::Postgres(repos) => {
+                sqlx::query(
+                    "INSERT INTO review_gates
+                        (repository, pr_number, org_id, ticket_id, author, head_sha, head_history)
+                     VALUES ($1, $2, $3, $4, $5, $6, ARRAY[$6])",
+                )
+                .bind(gate.pr().repository().as_str())
+                .bind(number)
+                .bind(ticket.org_id.as_str())
+                .bind(ticket.id.as_str())
+                .bind(gate.author())
+                .bind(gate.head_sha().as_str())
+                .execute(repos.pool())
+                .await?;
+            }
+        }
+        Ok(gate)
+    }
+
+    async fn approve_review_gate(
+        &self,
+        ticket: &TicketRecord,
+        gate: &mut ReviewGate,
+    ) -> Result<()> {
+        let review = ReviewRecord::new(
+            ReviewId::new(format!("review_{}", gate.pr().number()))?,
+            gate.pr().clone(),
+            "reviewer",
+            gate.head_sha().clone(),
+            ReviewVerdict::Approve,
+            1,
+            "Approved",
+        )?;
+        gate.record_review_for_current_generation(review.clone())?;
+        match &self.fixtures {
+            Fixtures::Memory(memory) => {
+                memory
+                    .seed_review_gate(ticket.org_id.clone(), Some(ticket.id.clone()), gate.clone())
+                    .await;
+            }
+            Fixtures::Postgres(repos) => {
+                repos
+                    .review_gates()
+                    .record_review(&ticket.org_id, gate.pr(), review, None)
+                    .await?;
             }
         }
         Ok(())
@@ -304,20 +368,24 @@ contracts!(
     product_project_and_ticket_scopes,
     ticket_updates_are_atomic,
     ticket_patch_and_done_immutability,
+    code_ticket_requires_all_review_gates,
     stop_controls_and_execution_cancellation,
     routines_and_product_policy_narrowing,
     runtime_configuration_and_harness_auth,
     chat_workspace_and_session_lifecycle,
     chat_turn_claims_and_interruptions,
+    chat_turn_claims_have_one_winner,
     chat_replay_and_read_watermarks,
     chat_pagination_and_runtime_handles,
     chat_attention_after_approval_and_question,
     comms_membership_and_room_lifecycle,
+    comms_turn_claims_have_one_winner,
     comms_mentions_and_turn_budget,
     comms_leases_and_event_replay,
     comms_room_order_and_cross_team_upgrade,
     comms_claims_oldest_mention_and_queues_follow_up,
     comms_escalation_and_owner_resume,
+    closing_room_supersedes_escalations_except_unknown_holds,
     approval_resolution_has_one_winner,
     pending_card_order_and_rejection_holds,
     linked_questions_and_ticket_unblocking,
@@ -734,6 +802,56 @@ async fn ticket_patch_and_done_immutability(db: Store) -> Result<()> {
     Ok(())
 }
 
+async fn code_ticket_requires_all_review_gates(db: Store) -> Result<()> {
+    let org = &org();
+    let policy = create_product(&db, "app").await?;
+    let project = create_project(&db, &policy, "main").await?;
+    let mut item = ticket(&project, "build");
+    item.workflow = TicketWorkflow::new_with_kind(TicketStage::InReview, TicketKind::Code)?;
+    db.create_ticket(&item).await?;
+    let id = &item.id;
+    let finish = TicketMutation {
+        title: Some("Shipped".into()),
+        workflow: TicketWorkflowMutation::TransitionStage {
+            target_stage: Some(TicketStage::Done),
+            blocker: None,
+            verified: true,
+            pr_merged: true,
+        },
+        ..transition(None)
+    };
+
+    // Seed in reverse order. The first approval cannot bypass a pending sibling.
+    let mut second = db.seed_review_gate(&item, 22).await?;
+    let mut first = db.seed_review_gate(&item, 11).await?;
+    db.approve_review_gate(&item, &mut first).await?;
+    assert_eq!(
+        db.list_review_gates_for_ticket(org, id).await?,
+        [first.clone(), second.clone()]
+    );
+    assert!(
+        db.list_review_gates_for_ticket(&other_org(), id)
+            .await?
+            .is_empty()
+    );
+    assert!(matches!(
+        db.mutate_ticket(org, id, &finish).await,
+        Err(OwnerError::Conflict(_))
+    ));
+    assert_eq!(db.get_ticket(org, id).await?.as_ref(), Some(&item));
+
+    db.approve_review_gate(&item, &mut second).await?;
+    assert_eq!(
+        db.list_review_gates_for_ticket(org, id).await?,
+        [first, second]
+    );
+    assert!(db.mutate_ticket(org, id, &finish).await?);
+    let done = db.get_ticket(org, id).await?.unwrap();
+    assert_eq!(done.workflow.stage(), TicketStage::Done);
+    assert_eq!(done.title, "Shipped");
+    Ok(())
+}
+
 fn execution(item: &TicketRecord, outcome: ExecutionOutcome) -> Result<ExecutionRecord> {
     Ok(ExecutionRecord::from_persisted(
         ExecutionId::new("exec_build")?,
@@ -938,14 +1056,22 @@ async fn runtime_configuration_and_harness_auth(db: Store) -> Result<()> {
         Err(OwnerError::BadRequest(_))
     ));
     assert_eq!(
-        db.get_runtime_provider_config(org, runtime).await?,
-        Some(provider)
+        db.get_runtime_provider_config(org, runtime).await?.as_ref(),
+        Some(&provider)
     );
-    assert_eq!(db.get_agent_harness_auth(org, &agent()).await?, Some(auth));
     assert_eq!(
-        db.get_org_runtime_model_policy(org, runtime).await?,
-        Some(policy)
+        db.get_agent_harness_auth(org, &agent()).await?.as_ref(),
+        Some(&auth)
     );
+    assert_eq!(
+        db.get_org_runtime_model_policy(org, runtime)
+            .await?
+            .as_ref(),
+        Some(&policy)
+    );
+    assert_eq!(db.list_runtime_provider_configs(org).await?, [provider]);
+    assert_eq!(db.list_agent_harness_auth_for_org(org).await?, [auth]);
+    assert_eq!(db.list_org_runtime_model_policies(org).await?, [policy]);
     assert!(
         db.list_runtime_provider_configs(&other_org())
             .await?
@@ -1239,6 +1365,52 @@ async fn chat_turn_claims_and_interruptions(db: Store) -> Result<()> {
     assert_eq!(
         turns,
         [completed, cancelled, interrupted.interrupted[0].clone()]
+    );
+    Ok(())
+}
+
+async fn chat_turn_claims_have_one_winner(db: Store) -> Result<()> {
+    let org = &org();
+    db.warm_connections().await?;
+    // Create sessions in reverse order and give their turns reverse-lexical IDs.
+    let mut expected = Vec::new();
+    for round in (0..RACE_ROUNDS).rev() {
+        let session = db
+            .create_chat_session(&chat(&format!("chat_{round:02}")))
+            .await?;
+        let id = &session.id;
+        let first = queued(id, &format!("zulu_{round}"));
+        let second = queued(id, &format!("middle_{round}"));
+        let third = queued(id, &format!("alpha_{round}"));
+        for turn in [&first, &second, &third] {
+            db.enqueue_chat_turn(turn).await?;
+        }
+
+        let (left, right) = tokio::join!(
+            db.claim_next_queued_chat_turn(org, id),
+            db.claim_next_queued_chat_turn(org, id)
+        );
+        let (left, right) = (left?, right?);
+        assert!(left.interrupted.is_empty() && right.interrupted.is_empty());
+        let winner = left
+            .claimed
+            .xor(right.claimed)
+            .expect("expected exactly one chat claim");
+        assert_eq!(winner.id, first.turn_id);
+        assert_eq!(winner.status, ChatTurnStatus::Running);
+        expected.push([
+            (first.turn_id, ChatTurnStatus::Running),
+            (second.turn_id, ChatTurnStatus::Queued),
+            (third.turn_id, ChatTurnStatus::Queued),
+        ]);
+    }
+    assert_eq!(
+        db.list_active_chat_turns()
+            .await?
+            .into_iter()
+            .map(|turn| (turn.id, turn.status))
+            .collect::<Vec<_>>(),
+        expected.into_iter().rev().flatten().collect::<Vec<_>>()
     );
     Ok(())
 }
@@ -1651,6 +1823,7 @@ async fn comms_claims_oldest_mention_and_queues_follow_up(db: Store) -> Result<(
         [&oldest[0].id, &next[0].id]
     );
     assert!(turns[0].created_at < turns[1].created_at);
+    assert_eq!(db.list_active_comms_turns().await?, turns);
 
     let (follow_up, later) = mentions(room, "omega", &[lead()]);
     for (index, expected) in [&oldest[0], &next[0], &later[0]].into_iter().enumerate() {
@@ -1799,6 +1972,76 @@ async fn comms_escalation_and_owner_resume(db: Store) -> Result<()> {
     Ok(())
 }
 
+async fn closing_room_supersedes_escalations_except_unknown_holds(db: Store) -> Result<()> {
+    let org = &org();
+    let policy = create_product(&db, "app").await?;
+    let room = &create_room(&db, 5).await?;
+    let direct = approval_card(&policy, "room")?;
+    let escalated = db
+        .escalate_comms_room(&escalation(room, Some(direct.clone())))
+        .await?;
+    assert_eq!(
+        escalated.room.escalation_card_id.as_ref(),
+        Some(direct.id())
+    );
+
+    // Closing also visits cards linked only through dismissed room questions.
+    let linked = approval_card(&policy, "question")?;
+    let hold = DecisionCard::new(
+        DecisionCardId::new("card_hold")?,
+        org.clone(),
+        policy.product_id,
+        "Check execution",
+        DecisionCardKind::EscalationHoldResolution {
+            execution_id: Some(ExecutionId::new("exec_build")?),
+            reason: "Lost heartbeat".into(),
+            is_unknown_outcome_hold: true,
+        },
+    )?;
+    for card in [&linked, &hold] {
+        db.create_decision_card_with_metadata(card, &json!({"comms_room_id": room}))
+            .await?;
+        db.create_agent_question(CreateAgentQuestionRecord {
+            escalation_card_id: Some(card.id().clone()),
+            ..room_question(room, &format!("question_{}", card.id()))
+        })
+        .await?;
+    }
+    let pending = db.get_decision_card_record(org, hold.id()).await?.unwrap();
+    let closed = db.close_comms_room(org, room).await?.unwrap();
+    assert_eq!(closed.room.status, CommsRoomStatus::Closed);
+    assert!(closed.room.escalation_card_id.is_none());
+    assert_eq!(closed.dismissed_questions.len(), 2);
+    assert!(
+        closed
+            .dismissed_questions
+            .iter()
+            .all(|q| q.status == AgentQuestionStatus::Dismissed)
+    );
+    for card in [&direct, &linked] {
+        let saved = db.get_decision_card_record(org, card.id()).await?.unwrap();
+        let resolution = saved.card.resolution().unwrap();
+        assert_eq!(
+            resolution.resolution,
+            DecisionResolution::Superseded {
+                reason: "Room closed".into(),
+            }
+        );
+        assert_eq!(
+            resolution.resolved_by,
+            Some(DecisionActor::operator("system")?)
+        );
+        assert!(saved.resolved_at.is_some());
+        assert_eq!(saved.inbox_metadata["resolution_note"], "Room closed");
+    }
+    assert_eq!(
+        db.get_decision_card_record(org, hold.id()).await?,
+        Some(pending)
+    );
+    assert_eq!(db.list_pending_decision_cards(org).await?, [hold]);
+    Ok(())
+}
+
 async fn comms_membership_and_room_lifecycle(db: Store) -> Result<()> {
     let org = &org();
     let id = &create_room(&db, 10).await?;
@@ -1895,6 +2138,60 @@ async fn comms_membership_and_room_lifecycle(db: Store) -> Result<()> {
     Ok(())
 }
 
+async fn comms_turn_claims_have_one_winner(db: Store) -> Result<()> {
+    use ClaimNextCommsTurnResult::{Claimed, Empty};
+
+    let org = &org();
+    db.warm_connections().await?;
+    for round in 0..RACE_ROUNDS {
+        // Leave enough budget for both claims and enqueue in ID order so both
+        // backends agree on the winner even with equal creation timestamps.
+        let id = &create_named_room(&db, &format!("room_{round}"), 0, 5, timestamp()).await?;
+        db.add_comms_participant(&participant(id, lead()), false)
+            .await?;
+        let (msg, turns) = mentions(id, &format!("race_{round}"), &[agent(), lead()]);
+        db.append_comms_message_and_enqueue_turns(&msg, &turns)
+            .await?;
+
+        let (left, right) = tokio::join!(
+            db.claim_next_queued_comms_turn(org, id),
+            db.claim_next_queued_comms_turn(org, id)
+        );
+        let (room, turn) = match (left?, right?) {
+            (Claimed { room, turn }, Empty) | (Empty, Claimed { room, turn }) => (room, turn),
+            other => panic!("expected one comms claim and one empty result, got {other:?}"),
+        };
+        assert_eq!(room.turn_count, 1);
+        assert_eq!(turn.id, turns[0].id);
+        assert_eq!(turn.status, CommsTurnStatus::Running);
+        assert_eq!(
+            db.list_active_comms_turns()
+                .await?
+                .iter()
+                .map(|turn| (&turn.id, turn.status))
+                .collect::<Vec<_>>(),
+            [
+                (&turns[0].id, CommsTurnStatus::Running),
+                (&turns[1].id, CommsTurnStatus::Queued),
+            ]
+        );
+        let closed = db.close_comms_room(org, id).await?.unwrap();
+        assert_eq!(closed.room.turn_count, 1);
+        assert_eq!(closed.cancelled_queued_turns, 1);
+        db.complete_comms_turn(&CompleteCommsTurnInput {
+            org_id: org.clone(),
+            room_id: id.clone(),
+            turn_id: turn.id,
+            status: CommsTurnStatus::Completed,
+            error_message: None,
+        })
+        .await?
+        .unwrap();
+    }
+    assert!(db.list_active_comms_turns().await?.is_empty());
+    Ok(())
+}
+
 async fn comms_mentions_and_turn_budget(db: Store) -> Result<()> {
     let org = &org();
     let id = &create_room(&db, 1).await?;
@@ -1938,7 +2235,16 @@ async fn comms_mentions_and_turn_budget(db: Store) -> Result<()> {
     );
     assert_eq!(db.list_comms_events(org, id, 0).await?.len(), 2);
     let queued = db.list_comms_turns(org, id).await?;
-    // Equal-time listings and claims diverge. Memory retains insertion order
+    // Active turns use the ID tie-breaker on both backends.
+    assert_eq!(
+        db.list_active_comms_turns()
+            .await?
+            .iter()
+            .map(|turn| &turn.id)
+            .collect::<Vec<_>>(),
+        [&turns[1].id, &turns[0].id]
+    );
+    // Equal-time room listings and claims diverge. Memory retains insertion order
     // while PostgreSQL uses the turn ID to break ties.
     let expected = match &db.fixtures {
         Fixtures::Memory(_) => [&turns[0], &turns[1]],
