@@ -16,9 +16,15 @@ export interface GlobalCommsStreamContextValue {
    * delivers live events. Returns the unsubscribe function.
    */
   subscribe: (listener: CommsStreamListener) => () => void;
-  /** Coalesces refetches of every `["comms-rooms"]` query. */
-  scheduleRoomsRefresh: () => void;
+  scheduleRoomsRefresh: ScheduleRoomsRefresh;
 }
+
+/**
+ * Coalesces refetches of every `["comms-rooms"]` query. Pass `skipRefused` when nothing is
+ * known to have changed, as when the stream opens: lists that were refused for good are then
+ * left alone.
+ */
+export type ScheduleRoomsRefresh = (options?: { skipRefused?: boolean }) => void;
 
 /** `null` outside `ShellLayout`, where a view has to open its own stream. */
 export const GlobalCommsStreamContext =

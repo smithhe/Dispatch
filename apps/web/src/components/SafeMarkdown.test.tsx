@@ -1,6 +1,6 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import indexHtml from "../../index.html?raw";
 import { SafeMarkdown, sanitizeMarkdownUrl } from "./SafeMarkdown";
 import { buildSandboxedHtmlSrcDoc } from "./SandboxedHtmlPreview";
@@ -319,7 +319,10 @@ describe("SafeMarkdown", () => {
     expect(headChildren[1]?.getAttribute("content")).toContain(
       "default-src 'none'",
     );
-    expect(headChildren[2]?.tagName).toBe("STYLE");
+    expect(headChildren[2]?.outerHTML).toBe(
+      '<meta http-equiv="x-dns-prefetch-control" content="off">',
+    );
+    expect(headChildren[3]?.tagName).toBe("STYLE");
 
     // Untrusted <base> and attacker CSP meta must be completely stripped.
     expect(parsed.querySelectorAll("base")).toHaveLength(0);
@@ -356,10 +359,34 @@ describe("SafeMarkdown", () => {
       Array.from(parsed.querySelectorAll("meta[http-equiv]"), (meta) =>
         meta.getAttribute("http-equiv"),
       ),
-    ).toEqual(["Content-Security-Policy"]);
+    ).toEqual(["Content-Security-Policy", "x-dns-prefetch-control"]);
+    // The preview's own opt-out, not the opt-in it brought along.
+    expect(
+      parsed
+        .querySelector('meta[http-equiv="x-dns-prefetch-control"]')
+        ?.getAttribute("content"),
+    ).toBe("off");
     expect(srcDoc).not.toContain("evil.test");
     expect(parsed.querySelector('meta[name="author"]')).not.toBeNull();
     expect(parsed.querySelector("p")?.textContent).toBe("Report");
+  });
+
+  it("strips every link an HTML preview brings along, which could look up a host name", () => {
+    const srcDoc = buildSandboxedHtmlSrcDoc(
+      [
+        '<head><link rel="dns-prefetch" href="//head.evil.test"></head>',
+        '<p>Report <a href="#details">details</a></p>',
+        '<div><LINK REL="preconnect" HREF="https://body.evil.test"></div>',
+        '<template><link rel="dns-prefetch" href="//template.evil.test"></template>',
+        '<svg><link rel="dns-prefetch" href="//svg.evil.test"></link></svg>',
+      ].join(""),
+      "sbx_sec_links",
+      {},
+    );
+
+    expect(srcDoc).not.toMatch(/<link/i);
+    expect(srcDoc).not.toContain("evil.test");
+    expect(srcDoc).toContain('<p>Report <a href="#details">details</a></p>');
   });
 
   it.each([
@@ -398,6 +425,145 @@ describe("SafeMarkdown", () => {
     expect(srcDoc).not.toContain("evil.test");
     expect(srcDoc).not.toMatch(/<\/?noscript/i);
     expect(srcDoc).toContain("<p>Report</p>");
+  });
+
+  /** What an HTML preview contains once the browser has parsed it, besides what is added to it. */
+  function parsePreview(code: string) {
+    const srcDoc = buildSandboxedHtmlSrcDoc(code, "sbx_sec_4", {});
+    const doc = new DOMParser().parseFromString(srcDoc, "text/html");
+    const added = Array.from(doc.head.children).slice(0, 4);
+    expect(added.map((el) => el.tagName)).toEqual([
+      "META",
+      "META",
+      "META",
+      "STYLE",
+    ]);
+    for (const el of added) el.remove();
+    return { srcDoc, doc };
+  }
+  const untrusted = "meta[http-equiv], base, link, noscript, iframe";
+  const dnsPrefetch = '<link rel="dns-prefetch" href="//evil.test">';
+
+  it.each([
+    [
+      "a frame with a document of its own",
+      `<iframe srcdoc='${dnsPrefetch}'></iframe>`,
+    ],
+    [
+      "a frame in a frame",
+      `<div><IFRAME srcdoc="<iframe srcdoc='${dnsPrefetch.replaceAll('"', "&quot;")}'></iframe>"></IFRAME></div>`,
+    ],
+    [
+      "a frame in a template",
+      `<template><iframe srcdoc='${dnsPrefetch}'></iframe></template>`,
+    ],
+    ["MathML", `<math>${dnsPrefetch}</link><mi>x</mi></math>`],
+    [
+      "an attribute with a tag's end in it",
+      `<link title="a > b" rel="dns-prefetch" href="//evil.test"><p title="a > b">Chart</p>`,
+    ],
+    [
+      "a tag that takes in the next one",
+      `<link rel="dns-prefetch" href="//evil.test" <b>Chart</b>`,
+    ],
+    [
+      "a tag that never ends",
+      `<p>Chart</p><link rel="dns-prefetch" href="//evil.test"`,
+    ],
+    [
+      "a tag whose attribute never ends",
+      `<p>Chart</p><link rel="dns-prefetch" href="//evil.test`,
+    ],
+  ])("strips what could look up a host name from %s", (_where, hidden) => {
+    const { srcDoc, doc } = parsePreview(`<p>Report</p>${hidden}`);
+    expect(doc.querySelectorAll(untrusted)).toHaveLength(0);
+    expect(srcDoc).not.toContain("evil.test");
+    expect(doc.querySelector("p")?.textContent).toBe("Report");
+  });
+
+  // In each, the text of a <style> turns into markup once it is parsed a second time.
+  const mutations = [
+    [
+      "a table",
+      `<math><mtext><table><mglyph><style><p>${dnsPrefetch}`,
+    ],
+    [
+      "a table and a comment",
+      '<math><mtext><table><mglyph><style><!--</style><img title="--&gt;&lt;link rel=dns-prefetch href=//evil.test&gt;">',
+    ],
+    [
+      "nested forms",
+      `<form><math><mtext></form><form><mglyph><style></math>${dnsPrefetch}`,
+    ],
+    [
+      "nested forms and a frame",
+      `<form><math><mtext></form><form><mglyph><style></math><iframe srcdoc='${dnsPrefetch}'></iframe>`,
+    ],
+    [
+      // The attribute is open until the first quote of the script that is added at the end.
+      "a tag that only ends in what is added",
+      '<math><mtext><table><mglyph><style><p><link rel=dns-prefetch href=//evil.test title="',
+    ],
+  ] as const;
+
+  it.each(mutations)(
+    "finds no markup that only shows when it is parsed again, with %s",
+    (_how, hidden) => {
+      const drawing =
+        '<svg viewBox="0 0 10 10"><style>.bar > rect { fill: red; }</style><g class="bar"><rect width="4" height="4"></rect></g></svg>';
+      const { srcDoc, doc } = parsePreview(
+        `<p>Report</p>${drawing}${hidden}`,
+      );
+      expect(doc.querySelectorAll(untrusted)).toHaveLength(0);
+      expect(srcDoc).not.toContain("evil.test");
+      // What has nothing to do with it stays.
+      expect(doc.querySelector("p")?.textContent).toBe("Report");
+      expect(doc.querySelector("svg > style")?.textContent).toBe(
+        ".bar > rect { fill: red; }",
+      );
+      expect(doc.querySelector("svg .bar > rect")).not.toBeNull();
+    },
+  );
+
+  it("keeps formulas and drawings that hide nothing", () => {
+    const formula =
+      "<math><mfrac><mi>x</mi><mtext>total</mtext></mfrac></math>";
+    const drawing =
+      '<svg viewBox="0 0 10 10"><style>.bar { fill: red; }</style><rect class="bar"></rect></svg>';
+    const { srcDoc } = parsePreview(formula + drawing);
+    expect(srcDoc).toContain(formula);
+    expect(srcDoc).toContain(drawing);
+  });
+
+  it("shows a preview as text when something turns up however often it is parsed", () => {
+    const RealParser = DOMParser;
+    let parses = 0;
+    vi.stubGlobal(
+      "DOMParser",
+      class {
+        parseFromString(html: string, type: DOMParserSupportedType) {
+          parses += 1;
+          const doc = new RealParser().parseFromString(html, type);
+          if (!html.startsWith("<pre>")) doc.body.append(doc.createElement("link"));
+          return doc;
+        }
+      },
+    );
+    onTestFinished(() => void vi.unstubAllGlobals());
+    const srcDoc = buildSandboxedHtmlSrcDoc(
+      `<p>Report</p>${dnsPrefetch}`,
+      "sbx_sec_5",
+      {},
+    );
+    expect(parses).toBeLessThan(10);
+    vi.unstubAllGlobals();
+
+    const doc = new DOMParser().parseFromString(srcDoc, "text/html");
+    expect(doc.querySelectorAll("link")).toHaveLength(0);
+    expect(doc.querySelector("pre")?.textContent).toBe(
+      `<p>Report</p>${dnsPrefetch}`,
+    );
+    expect(readCsp(srcDoc)["default-src"]).toEqual(["'none'"]);
   });
 
   it("links to images instead of loading them", () => {

@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -20,7 +21,15 @@ import {
   type SlashPaletteEntry,
 } from "../components/ChatComposer";
 import { CopyErrorButton } from "../components/CopyErrorButton";
-import { ErrorBanner, StaleDataBanner } from "../components/ErrorBanner";
+import {
+  ErrorBanner,
+  MAX_MESSAGE_BYTES,
+  messageByteLength,
+  messageLengthAria,
+  MessageLengthNotice,
+  StaleDataBanner,
+  trimMessage,
+} from "../components/ErrorBanner";
 import { InlineQuestionCard } from "../components/InlineQuestionCard";
 import { ModalLayer } from "../components/ModalLayer";
 import { SafeMarkdown } from "../components/SafeMarkdown";
@@ -54,6 +63,7 @@ import {
   snapshotRoom,
   useGlobalCommsStream,
   type CommsStreamListener,
+  type ScheduleRoomsRefresh,
 } from "../lib/globalCommsStream";
 import {
   MAX_MENTIONS,
@@ -67,7 +77,11 @@ import {
   type MentionParticipant,
 } from "../lib/mentions";
 import { formatModelDisplayLabel } from "../lib/modelOptions";
-import { patchQueriesData } from "../lib/queryRefresher";
+import {
+  patchQueriesData,
+  refetchAfterTransientError,
+  wasRefused,
+} from "../lib/queryRefresher";
 import type {
   AgentQuestionItem,
   CommsEventItem,
@@ -1185,10 +1199,23 @@ export function AgentCommsView({
   const [liveApprovalEventsByRoom, setLiveApprovalEventsByRoom] = useState<
     Record<string, CommsStreamEvent[]>
   >({});
-  // Turns the stream reported as ended, until the persisted room shows it too.
+  // Turns the stream or the persisted room reported as ended. Kept apart from that room, which
+  // leaves the cache a while after it was open: text can still trickle in after that.
   const [terminalTurnIdsByRoom, setTerminalTurnIdsByRoom] = useState<
     Record<string, string[]>
   >({});
+  // The same, for stream events that arrive before the state is rendered.
+  const terminalTurnIdsByRoomRef = useRef(terminalTurnIdsByRoom);
+  const updateTerminalTurnIds = useCallback(
+    (
+      update: (prev: Record<string, string[]>) => Record<string, string[]>,
+    ) => {
+      const next = update(terminalTurnIdsByRoomRef.current);
+      terminalTurnIdsByRoomRef.current = next;
+      setTerminalTurnIdsByRoom(next);
+    },
+    [],
+  );
   // Keyed by decision card id
   const [localApprovalOutcomes, setLocalApprovalOutcomes] = useState<
     Record<string, CommsApprovalOutcome>
@@ -1209,6 +1236,14 @@ export function AgentCommsView({
   const [commandNoticeByRoom, setCommandNoticeByRoom] = useState<
     Record<string, string | null>
   >({});
+  // The room that `/close` asked to close, until the owner confirms it.
+  const [closeConfirmRoomId, setCloseConfirmRoomId] = useState<string | null>(
+    null,
+  );
+  // Counts how often `/close` was used, since each time moves the focus to the question.
+  const [closeConfirmRequests, setCloseConfirmRequests] = useState(0);
+  const closeConfirmId = useId();
+  const keepOpenBtnRef = useRef<HTMLButtonElement | null>(null);
   const [slashPaletteManualOpen, setSlashPaletteManualOpen] = useState(false);
   const [slashDismissedDraft, setSlashDismissedDraft] = useState<string | null>(
     null,
@@ -1335,6 +1370,7 @@ export function AgentCommsView({
       };
     },
     staleTime: 10_000,
+    refetchInterval: refetchAfterTransientError,
     retry: false,
   });
 
@@ -1533,6 +1569,7 @@ export function AgentCommsView({
   useEffect(() => {
     setInviteOpen(false);
     setInviteError(null);
+    setCloseConfirmRoomId(null);
     setSlashPaletteManualOpen(false);
     setSlashDismissedDraft(null);
     setSlashActiveIndex(0);
@@ -1542,7 +1579,8 @@ export function AgentCommsView({
   }, [effectiveRoomId]);
 
   // Prune any buffered SSE live turn events once detail confirms those turns reached a terminal
-  // status. `dataUpdatedAt` covers refetches that only repeat what was already known.
+  // status, and remember that they did, as the stream may have missed their end. `dataUpdatedAt`
+  // covers refetches that only repeat what was already known.
   useEffect(() => {
     const loaded = detailQuery.data;
     if (!loaded) return;
@@ -1551,11 +1589,22 @@ export function AgentCommsView({
       loaded.turns.filter((t) => isTerminalTurnStatus(t.status)).map((t) => t.id),
     );
     if (terminalTurnIds.size === 0) return;
-    setTerminalTurnIdsByRoom((prev) => {
-      const buffered = prev[roomId];
-      const remaining = buffered?.filter((id) => !terminalTurnIds.has(id));
-      if (!remaining || remaining.length === buffered?.length) return prev;
-      return withRoomBuffer(prev, roomId, remaining);
+    updateTerminalTurnIds((prev) => {
+      const existing = prev[roomId] ?? [];
+      // Oldest first, as the room lists them. What only the stream reported so far is newer.
+      const merged = [...new Set([...terminalTurnIds, ...existing])];
+      const kept = merged.slice(-MAX_TERMINAL_TURNS_PER_ROOM);
+      if (
+        kept.length === existing.length &&
+        kept.every((id, index) => id === existing[index])
+      ) {
+        return prev;
+      }
+      return boundInactiveRoomBuffers(
+        withRoomBuffer(prev, roomId, kept),
+        roomId,
+        MAX_TERMINAL_TURNS_PER_ROOM,
+      );
     });
     setLiveTurnEventsByRoom((prev) => {
       const roomTurns = prev[roomId];
@@ -1572,7 +1621,7 @@ export function AgentCommsView({
       if (!changed) return prev;
       return { ...prev, [roomId]: nextRoomTurns };
     });
-  }, [detailQuery.data, detailQuery.dataUpdatedAt]);
+  }, [detailQuery.data, detailQuery.dataUpdatedAt, updateTerminalTurnIds]);
 
   // Drop approval state the persisted room now reflects. `dataUpdatedAt` covers refetches
   // that return unchanged data after a live event was buffered.
@@ -1638,23 +1687,53 @@ export function AgentCommsView({
   useEffect(() => {
     let sawDisconnect = false;
     let invalidateRoomsTimer: number | null = null;
-    const scheduleRoomsRefresh = () => {
+    let isRefusedRoomsRefreshDue = false;
+    const scheduleRoomsRefresh: ScheduleRoomsRefresh = (options) => {
       if (scheduleSharedRoomsRefresh) {
-        scheduleSharedRoomsRefresh();
+        scheduleSharedRoomsRefresh(options);
         return;
       }
+      if (!options?.skipRefused) isRefusedRoomsRefreshDue = true;
       if (invalidateRoomsTimer !== null) return;
       invalidateRoomsTimer = window.setTimeout(() => {
         invalidateRoomsTimer = null;
-        void queryClient.invalidateQueries({ queryKey: ["comms-rooms"] });
+        const includesRefused = isRefusedRoomsRefreshDue;
+        isRefusedRoomsRefreshDue = false;
+        void queryClient.invalidateQueries({
+          queryKey: ["comms-rooms"],
+          predicate: (query) => includesRefused || !wasRefused(query),
+        });
       }, 250);
     };
+
+    /** A closed room leaves nothing to confirm, whether or not it can be loaded again. */
+    const endCloseConfirm = (roomId: string) =>
+      setCloseConfirmRoomId((open) => (open === roomId ? null : open));
+
+    /**
+     * Whether the room, as it was last loaded, shows the turn as ended. Nothing would prune
+     * what is buffered for such a turn until the room is loaded again.
+     */
+    const isPersistedAsEnded = (roomId: string, turnId: string): boolean =>
+      queryClient
+        .getQueryData<CommsRoomDetailResponse>(["comms-room-detail", roomId])
+        ?.turns.some(
+          (turn) => turn.id === turnId && isTerminalTurnStatus(turn.status),
+        ) ?? false;
 
     const appendLiveTurnEvent = (
       roomId: string,
       turnId: string,
       event: CommsStreamEvent,
     ) => {
+      // Most rooms are not loaded, or no longer are. What trails in after a turn of theirs has
+      // ended would show it as running again once the room is evicted from the ended turns.
+      if (
+        isPersistedAsEnded(roomId, turnId) ||
+        terminalTurnIdsByRoomRef.current[roomId]?.includes(turnId)
+      ) {
+        return;
+      }
       setLiveTurnEventsByRoom((prev) => {
         const roomTurns = prev[roomId] ?? {};
         const existingEvents = roomTurns[turnId] ?? [];
@@ -1707,7 +1786,7 @@ export function AgentCommsView({
 
     const markTurnTerminal = (roomId: string, turnId: string) => {
       const activeRoomId = selectedRoomIdRef.current;
-      setTerminalTurnIdsByRoom((prev) => {
+      updateTerminalTurnIds((prev) => {
         const existing = prev[roomId] ?? [];
         if (existing.includes(turnId)) return prev;
         return boundInactiveRoomBuffers(
@@ -1774,10 +1853,21 @@ export function AgentCommsView({
         } else if (state === "open" && sawDisconnect) {
           sawDisconnect = false;
           // Preserve accumulated live overlays while refetching authoritative room detail & events
-          scheduleRoomsRefresh();
+          scheduleRoomsRefresh({ skipRefused: true });
           void queryClient.invalidateQueries({
             queryKey: ["comms-room-detail"],
           });
+        } else if (state === "open") {
+          // The server is there, so a list that failed to load need not wait for an event. One
+          // that was refused would only be refused again.
+          const failedLists = queryClient.getQueryCache().findAll({
+            queryKey: ["comms-rooms", "all-buckets"],
+            predicate: (query) =>
+              query.state.status === "error" && !wasRefused(query),
+          });
+          if (failedLists.length > 0) {
+            scheduleRoomsRefresh({ skipRefused: true });
+          }
         }
       },
       onEvent: (event: CommsStreamEvent, isLagRecovery = false) => {
@@ -1789,6 +1879,7 @@ export function AgentCommsView({
           case "room_snapshot": {
             const roomSnap = snapshotRoom(event);
             if (roomSnap) {
+              if (roomSnap.status === "closed") endCloseConfirm(roomSnap.id);
               setLiveRoomSnapshots((prev) => ({
                 ...prev,
                 [roomSnap.id]: roomSnap,
@@ -1920,11 +2011,18 @@ export function AgentCommsView({
             refreshOwnerQueues();
             break;
           }
+          case "room_closed": {
+            endCloseConfirm(roomId);
+            scheduleRoomsRefresh();
+            void queryClient.invalidateQueries({
+              queryKey: ["comms-room-detail", roomId],
+            });
+            break;
+          }
           case "room_created":
           case "room_paused":
           case "room_continued":
           case "room_resumed":
-          case "room_closed":
           case "participant_invited":
           case "turn_queued": {
             scheduleRoomsRefresh();
@@ -1963,6 +2061,7 @@ export function AgentCommsView({
     queryClient,
     scheduleSharedRoomsRefresh,
     subscribeShared,
+    updateTerminalTurnIds,
   ]);
 
   const newRoomParticipants = useMemo<MentionParticipant[]>(
@@ -1976,10 +2075,15 @@ export function AgentCommsView({
     [agentsById, newParticipantIds],
   );
   const newMentionProblem = mentionProblem(
-    newInitialMessage,
+    trimMessage(newInitialMessage),
     newRoomParticipants,
     knownMentionAgents,
   );
+  const newInitialMessageBytes = useMemo(
+    () => messageByteLength(newInitialMessage),
+    [newInitialMessage],
+  );
+  const isNewInitialMessageTooLong = newInitialMessageBytes > MAX_MESSAGE_BYTES;
 
   // Mutations
   const createRoomMutation = useMutation({
@@ -1989,9 +2093,9 @@ export function AgentCommsView({
         title: newTitle.trim(),
         topic: newTopic.trim() || undefined,
         participant_agent_ids: newParticipantIds,
-        initial_message: newInitialMessage.trim() || undefined,
+        initial_message: trimMessage(newInitialMessage) || undefined,
         mentioned_agent_ids: extractMentionedAgentIds(
-          newInitialMessage.trim(),
+          trimMessage(newInitialMessage),
           newRoomParticipants,
           knownMentionAgents,
         ),
@@ -2009,9 +2113,11 @@ export function AgentCommsView({
       if (bucket === "closed") {
         setBucket("all");
       }
+      // The event of a new room can arrive, and the room be loaded, before this answer does. It
+      // says how the room was when it was created, so what is loaded is never older.
       queryClient.setQueryData<CommsRoomDetailResponse>(
         ["comms-room-detail", created.room.id],
-        created,
+        (prev) => (prev ? undefined : created),
       );
       // Starts a list that has not loaded with the new room. One that has is only patched.
       queryClient.setQueryData<CommsRoomListResponse>(
@@ -2021,9 +2127,17 @@ export function AgentCommsView({
             ? undefined
             : { org_id: created.room.org_id, rooms: [created.room] },
       );
-      upsertRoomInListCache(created.room);
+      const isListed = queryClient
+        .getQueryData<CommsRoomListResponse>(["comms-rooms", "all-buckets"])
+        ?.rooms.some((room) => room.id === created.room.id);
+      if (!isListed) upsertRoomInListCache(created.room);
       syncUrlSearch({ room: created.room.id, status: "all" });
       void queryClient.invalidateQueries({ queryKey: ["comms-rooms"] });
+      // An agent may have replied to the opening message before this answer arrived, and its
+      // events had no cached room to update.
+      void queryClient.invalidateQueries({
+        queryKey: ["comms-room-detail", created.room.id],
+      });
     },
     onError: (err) => {
       setNewRoomError(
@@ -2330,7 +2444,7 @@ export function AgentCommsView({
       setNewRoomError("Select at least one active participant.");
       return;
     }
-    if (newMentionProblem) return;
+    if (newMentionProblem || isNewInitialMessageTooLong) return;
     setNewRoomError(null);
     createRoomMutation.mutate();
   }
@@ -2772,6 +2886,7 @@ export function AgentCommsView({
   }
 
   const activeDraft = activeRoom ? (draftsByRoom[activeRoom.id] ?? "") : "";
+  const draftBytes = useMemo(() => messageByteLength(activeDraft), [activeDraft]);
   const activeActionError = activeRoom
     ? (actionErrorByRoom[activeRoom.id] ?? null)
     : null;
@@ -3061,6 +3176,7 @@ export function AgentCommsView({
     room: CommsRoomSummary,
   ): boolean {
     const normalized = commandName.toLowerCase();
+    setCloseConfirmRoomId(null);
     switch (normalized) {
       case "pause": {
         clearRoomDraft(room.id);
@@ -3104,8 +3220,10 @@ export function AgentCommsView({
         setSlashPaletteManualOpen(false);
         setSlashDismissedDraft(null);
         clearCommandNotice(room.id);
-        if (room.status !== "closed" && !isBusyAction) {
-          closeMutation.mutate(room.id);
+        // Closing cannot be undone, so a command typed or picked by mistake must not do it.
+        if (room.status !== "closed") {
+          setCloseConfirmRoomId(room.id);
+          setCloseConfirmRequests((count) => count + 1);
         }
         return true;
       }
@@ -3130,6 +3248,47 @@ export function AgentCommsView({
         return false;
     }
   }
+
+  function dismissCloseConfirm() {
+    setCloseConfirmRoomId(null);
+    composerRef.current?.focus();
+  }
+
+  // So that a second Enter keeps the room open, also when it was asked to close once more.
+  useEffect(() => {
+    if (closeConfirmRequests > 0) keepOpenBtnRef.current?.focus();
+  }, [closeConfirmRequests]);
+
+  const isConfirmingClose =
+    activeRoom !== null &&
+    activeRoom.status !== "closed" &&
+    closeConfirmRoomId === activeRoom.id;
+  // Escape also keeps the room open from the composer or anywhere else on the page, unless
+  // there is something above the question for it to close first.
+  const canEscapeCloseConfirm =
+    isConfirmingClose &&
+    !newRoomOpen &&
+    !inviteOpen &&
+    !mentionPaletteOpen &&
+    !slashPaletteOpen;
+  useEffect(() => {
+    if (!canEscapeCloseConfirm) return;
+    function onKeyDown(event: globalThis.KeyboardEvent) {
+      if (
+        event.key !== "Escape" ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        // The shell has dialogs of its own.
+        document.querySelector('[role="dialog"][aria-modal="true"]')
+      ) {
+        return;
+      }
+      event.preventDefault();
+      setCloseConfirmRoomId(null);
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [canEscapeCloseConfirm]);
 
   function applySlashEntry(entry: SlashPaletteEntry) {
     if (!activeRoom || activeRoom.status === "closed") return;
@@ -3171,7 +3330,7 @@ export function AgentCommsView({
     const isSendingForRoom =
       postMessageMutation.isPending &&
       postMessageMutation.variables?.roomId === targetRoomId;
-    const content = (draftsByRoom[targetRoomId] ?? "").trim();
+    const content = trimMessage(draftsByRoom[targetRoomId] ?? "");
     if (!content) return;
 
     const commandMatch = /^\/(pause|continue|close|help|skills)$/i.exec(
@@ -3185,12 +3344,14 @@ export function AgentCommsView({
     if (
       targetRoom.status === "paused" ||
       isSendingForRoom ||
+      messageByteLength(content) > MAX_MESSAGE_BYTES ||
       mentionProblem(content, activeParticipants, knownRoomMentionAgents)
     ) {
       return;
     }
     setSlashPaletteManualOpen(false);
     setSlashDismissedDraft(null);
+    setCloseConfirmRoomId(null);
     dismissMentionQuery();
     clearCommandNotice(targetRoomId);
     scrollTranscriptToBottom();
@@ -3285,10 +3446,16 @@ export function AgentCommsView({
     const hasPendingApproval =
       room.status !== "closed" && (room.pending_approval_count ?? 0) > 0;
     const isClosed = room.status === "closed";
+    // A turn that has ended can still have text trickle in, with no end among those events.
+    const endedIds = isSelected
+      ? endedTurnIds
+      : new Set(terminalTurnIdsByRoom[room.id]);
     const hasLiveTurn =
       room.active_turn_count > 0 ||
-      Object.values(liveTurnEventsByRoom[room.id] ?? {}).some(
-        (events) => !events.some((e) => e.event_type in TURN_END_EVENTS),
+      Object.entries(liveTurnEventsByRoom[room.id] ?? {}).some(
+        ([turnId, events]) =>
+          !endedIds.has(turnId) &&
+          !events.some((e) => e.event_type in TURN_END_EVENTS),
       );
     const participantLabel =
       room.participants.length > 0
@@ -3838,7 +4005,10 @@ export function AgentCommsView({
                         type="button"
                         className="header-action is-danger"
                         disabled={isBusyAction}
-                        onClick={() => closeMutation.mutate(activeRoom.id)}
+                        onClick={() => {
+                          setCloseConfirmRoomId(null);
+                          closeMutation.mutate(activeRoom.id);
+                        }}
                       >
                         <ActionIcon name="close" />
                         Close Room
@@ -4420,10 +4590,57 @@ export function AgentCommsView({
                   </div>
                 ) : null}
 
+                {isConfirmingClose ? (
+                  <div
+                    className="chat-rollback-confirm"
+                    role="alertdialog"
+                    aria-labelledby={`${closeConfirmId}-title`}
+                    aria-describedby={`${closeConfirmId}-text`}
+                    onKeyDown={(event) => {
+                      if (event.key !== "Escape") return;
+                      event.preventDefault();
+                      event.stopPropagation();
+                      dismissCloseConfirm();
+                    }}
+                  >
+                    <div className="chat-rollback-copy">
+                      <strong id={`${closeConfirmId}-title`}>
+                        Close this room permanently?
+                      </strong>
+                      <span id={`${closeConfirmId}-text`}>
+                        Its agents stop, and it takes no more messages. The
+                        transcript stays readable.
+                      </span>
+                    </div>
+                    <div className="chat-rollback-actions">
+                      <button
+                        ref={keepOpenBtnRef}
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        onClick={dismissCloseConfirm}
+                      >
+                        Keep Open
+                      </button>
+                      <button
+                        type="button"
+                        className="inbox-btn inbox-btn-warning roster-btn-sm"
+                        disabled={isBusyAction}
+                        onClick={() => {
+                          // The composer goes with the room, so it does not get the focus.
+                          setCloseConfirmRoomId(null);
+                          closeMutation.mutate(activeRoom.id);
+                        }}
+                      >
+                        Close Permanently
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+
                 {/* Unified Chime-In Composer (matches personal /chat without context management) */}
                 {activeRoom.status !== "closed" ? (
                   (() => {
-                    const trimmedDraft = activeDraft.trim();
+                    const trimmedDraft = trimMessage(activeDraft);
                     const draftIsRoomCommand =
                       /^\/(pause|continue|close|help|skills)$/i.test(
                         trimmedDraft,
@@ -4435,7 +4652,8 @@ export function AgentCommsView({
                     );
                     const sendDisabled =
                       isSendingInActiveRoom ||
-                      trimmedDraft.length === 0 ||
+                      draftBytes === 0 ||
+                      draftBytes > MAX_MESSAGE_BYTES ||
                       (activeRoom.status === "paused" && !draftIsRoomCommand) ||
                       (draftIsRoomCommand && isBusyAction) ||
                       draftMentionProblem !== null;
@@ -4452,6 +4670,7 @@ export function AgentCommsView({
                             : "Message the room — type @ to mention an agent, or / for commands"
                         }
                         value={activeDraft}
+                        valueBytes={draftBytes}
                         disabled={isSendingInActiveRoom}
                         onCaretChange={setComposerCaret}
                         onValueChange={(nextVal, caret) => {
@@ -4657,8 +4876,17 @@ export function AgentCommsView({
                   placeholder="Kick off the discussion — @name mentions a participant"
                   value={newInitialMessage}
                   onChange={(e) => setNewInitialMessage(e.target.value)}
+                  {...messageLengthAria(
+                    newInitialMessageBytes,
+                    "comms-new-initial-msg-length",
+                  )}
                 />
               </div>
+
+              <MessageLengthNotice
+                id="comms-new-initial-msg-length"
+                bytes={newInitialMessageBytes}
+              />
 
               {newMentionProblem ? (
                 <div className="form-error" role="alert">
@@ -4685,7 +4913,9 @@ export function AgentCommsView({
                 type="submit"
                 className="inbox-btn inbox-btn-primary"
                 disabled={
-                  createRoomMutation.isPending || newMentionProblem !== null
+                  createRoomMutation.isPending ||
+                  newMentionProblem !== null ||
+                  isNewInitialMessageTooLong
                 }
               >
                 {createRoomMutation.isPending ? "Creating…" : "Create Room"}

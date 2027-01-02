@@ -1,5 +1,5 @@
 import { act, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   apiError,
   createDeferred,
@@ -7,6 +7,7 @@ import {
   makeChatEvent,
   makeChatSession,
   makeCommsRoom,
+  makeInboxCard,
   ORG_ID,
 } from "../test/fakeClient";
 import { currentUrl, renderApp } from "../test/renderWithClient";
@@ -15,6 +16,7 @@ import type {
   ChatSessionListResponse,
   CommsRoomListResponse,
   DashboardResponse,
+  InboxListResponse,
 } from "../types";
 
 const primaryNav = () =>
@@ -203,6 +205,156 @@ describe("attention badges", () => {
 
     expect(screen.getByLabelText("2 items need attention")).toBeInTheDocument();
   });
+});
+
+describe("open Inbox", () => {
+  it("gains and loses the approval of a product's chat without a reload", async () => {
+    const title = "Chat Approval Request: Release check";
+    const workspace = createFakeWorkspace();
+    renderApp("/inbox", workspace.client);
+    await waitFor(() => expect(workspace.chatStream.openCount()).toBe(1));
+    await waitFor(() => expect(workspace.client.listInbox).toHaveBeenCalled());
+    await act(async () => {});
+    expect(screen.queryByRole("option", { name: new RegExp(title) })).toBeNull();
+
+    workspace.state.inboxCards = [makeInboxCard({ title })];
+    workspace.state.attention = { total_attention_count: 1 };
+    workspace.chatStream.emit(
+      makeChatEvent({
+        kind: "approval_requested",
+        latest_event_seq: 2,
+        pending_approval_count: 1,
+      }),
+    );
+    expect(
+      await screen.findByRole("option", { name: new RegExp(title) }),
+    ).toBeVisible();
+    expect(
+      await screen.findByLabelText("1 item needs attention"),
+    ).toBeInTheDocument();
+
+    workspace.state.inboxCards = [];
+    workspace.state.attention = {};
+    workspace.chatStream.emit(
+      makeChatEvent({ kind: "approval_resolved", latest_event_seq: 3 }),
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("option", { name: new RegExp(title) }),
+      ).toBeNull();
+      expect(screen.queryByLabelText("1 item needs attention")).toBeNull();
+    });
+  });
+
+  const title = "Chat Approval Request: Release check";
+  const approval = () => screen.queryByRole("option", { name: new RegExp(title) });
+
+  it.each([
+    ["approval_requested", [], [makeInboxCard({ title })]],
+    ["approval_resolved", [makeInboxCard({ title })], []],
+  ] as const)(
+    "does not settle for a first answer that is older than an %s",
+    async (kind, before, after) => {
+      const workspace = createFakeWorkspace({ inboxCards: [...before] });
+      const { listInbox } = workspace.client;
+      const outdated = await listInbox();
+      listInbox.mockClear();
+      const firstLoad = createDeferred<InboxListResponse>();
+      listInbox.mockReturnValueOnce(firstLoad.promise);
+      renderApp("/inbox", workspace.client);
+      await waitFor(() => expect(workspace.chatStream.openCount()).toBe(1));
+      await waitFor(() => expect(listInbox).toHaveBeenCalled());
+
+      workspace.state.inboxCards = [...after];
+      workspace.chatStream.emit(makeChatEvent({ kind, latest_event_seq: 2 }));
+      // The answer is on its way, and a second request would only join the first.
+      expect(listInbox).toHaveBeenCalledTimes(1);
+
+      await act(async () => firstLoad.resolve(outdated));
+      await waitFor(() => expect(listInbox).toHaveBeenCalledTimes(2));
+      await waitFor(() =>
+        expect(approval() !== null).toBe(after.length > 0),
+      );
+    },
+  );
+
+  /** Opens an Inbox that is up to date, and then adds an approval that no event announces. */
+  async function openInboxAndMissApproval() {
+    const workspace = createFakeWorkspace();
+    const { client, chatStream, state } = workspace;
+    renderApp("/inbox", client);
+    await waitFor(() => expect(chatStream.openCount()).toBe(1));
+    await waitFor(() => expect(client.listInbox).toHaveBeenCalled());
+    chatStream.setState("open");
+    chatStream.emit(
+      makeChatEvent({ kind: "session_snapshot", session_id: "chat_1" }),
+      makeChatEvent({ kind: "session_snapshot", session_id: "chat_2" }),
+    );
+    // Long enough for a refresh that the greeting of a connection should not cause.
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    expect(client.listInbox).toHaveBeenCalledTimes(1);
+    expect(approval()).toBeNull();
+
+    state.inboxCards = [makeInboxCard({ title })];
+    state.attention = { total_attention_count: 1 };
+    return workspace;
+  }
+
+  it("catches up with what it missed while only the chat stream was down", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    onTestFinished(() => void vi.useRealTimers());
+    const { client, chatStream } = await openInboxAndMissApproval();
+    chatStream.setState("reconnecting", "open");
+
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    expect(approval()).toBeVisible();
+    expect(screen.getByLabelText("1 item needs attention")).toBeInTheDocument();
+    expect(client.listInbox).toHaveBeenCalledTimes(2);
+  });
+
+  it("catches up once with what the chat stream dropped, however many chats there are", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    onTestFinished(() => void vi.useRealTimers());
+    const { client, chatStream } = await openInboxAndMissApproval();
+    chatStream.emit(
+      ...["chat_1", "chat_2", "chat_3"].map((session_id) =>
+        makeChatEvent({ kind: "session_snapshot", session_id }),
+      ),
+    );
+
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    expect(approval()).toBeVisible();
+    expect(screen.getByLabelText("1 item needs attention")).toBeInTheDocument();
+    expect(client.listInbox).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["reconnected", "dropped events"])(
+    "catches up once when an approval follows right after the chat stream %s",
+    async (cause) => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      onTestFinished(() => void vi.useRealTimers());
+      const { client, chatStream } = await openInboxAndMissApproval();
+      if (cause === "reconnected") {
+        chatStream.setState("reconnecting", "open");
+      } else {
+        chatStream.emit(
+          makeChatEvent({ kind: "session_snapshot", session_id: "chat_1" }),
+        );
+      }
+      // The refresh for that is scheduled, but not under way yet.
+      expect(client.listInbox).toHaveBeenCalledTimes(1);
+      chatStream.emit(
+        makeChatEvent({ kind: "approval_requested", latest_event_seq: 2 }),
+      );
+
+      await act(() => vi.advanceTimersByTimeAsync(1_000));
+      expect(approval()).toBeVisible();
+      expect(
+        screen.getByLabelText("1 item needs attention"),
+      ).toBeInTheDocument();
+      expect(client.listInbox).toHaveBeenCalledTimes(2);
+    },
+  );
 });
 
 describe("live updates", () => {

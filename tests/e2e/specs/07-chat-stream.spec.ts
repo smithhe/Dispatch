@@ -395,6 +395,18 @@ test("nothing an agent writes reaches another host by itself", async ({
       ).toBeVisible();
       await blocks.last().scrollIntoViewIfNeeded();
       await expect(frames).toHaveCount(2);
+      // Blocking its way out puts an error page in place of "Leaving", which shows that the
+      // second preview of this message has loaded and tried to leave too.
+      await expect
+        .poll(async () => {
+          const frame = await frames.last().elementHandle();
+          try {
+            return (await frame?.contentFrame())?.url();
+          } finally {
+            await frame?.dispose();
+          }
+        })
+        .toBe("chrome-error://chromewebdata/");
     }
     await left;
     expect(contacts).toEqual([]);

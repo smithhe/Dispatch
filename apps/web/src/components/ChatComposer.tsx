@@ -8,6 +8,7 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
+import { messageLengthAria, MessageLengthNotice } from "./ErrorBanner";
 
 export interface SlashPaletteEntry {
   kind: "command" | "skill";
@@ -55,6 +56,8 @@ export interface ChatComposerProps {
   textareaLabel: string;
   placeholder: string;
   value: string;
+  /** Length of `value` as `messageByteLength` counts it. Shown when it nears the limit. */
+  valueBytes: number;
   disabled: boolean;
   onValueChange: (value: string, caretIndex: number) => void;
   /** Fires when the caret moves without an edit (arrow keys, clicks). */
@@ -230,6 +233,7 @@ export function ChatComposer({
   textareaLabel,
   placeholder,
   value,
+  valueBytes,
   disabled,
   onValueChange,
   onCaretChange,
@@ -253,6 +257,8 @@ export function ChatComposer({
       : null;
   const paletteId = palette ? `${baseId}-${palette.kind}-palette` : undefined;
   const noteId = palette?.note ? `${paletteId}-note` : undefined;
+  const lengthNoticeId = `${baseId}-length`;
+  const lengthAria = messageLengthAria(valueBytes, lengthNoticeId);
   const paletteRef = useFittedPalette(
     palette !== null,
     palette?.options.length ?? 0,
@@ -280,6 +286,7 @@ export function ChatComposer({
   return (
     <div ref={wrapRef} className="agent-chat-composer-wrap">
       {notices}
+      <MessageLengthNotice id={lengthNoticeId} bytes={valueBytes} />
 
       {palette ? (
         <div
@@ -358,9 +365,13 @@ export function ChatComposer({
             aria-autocomplete="list"
             aria-controls={paletteId}
             aria-activedescendant={activeOptionId}
-            aria-describedby={noteId}
+            aria-invalid={lengthAria["aria-invalid"]}
+            aria-describedby={
+              [lengthAria["aria-describedby"], noteId]
+                .filter(Boolean)
+                .join(" ") || undefined
+            }
             rows={2}
-            maxLength={8192}
             placeholder={placeholder}
             value={value}
             disabled={disabled}

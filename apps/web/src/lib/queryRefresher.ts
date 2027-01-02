@@ -24,6 +24,14 @@ export function refetchAfterTransientError(query: {
     : false;
 }
 
+/** Whether the last read of a query was refused for good, so that repeating it is no use. */
+export function wasRefused(query: {
+  state: { status: string; error: Error | null };
+}): boolean {
+  const { status, error } = query.state;
+  return status === "error" && !isTransientError(error);
+}
+
 /** The queries whose data `keepDataWhenCancelled` looks after until their fetch ends. */
 const keptQueries = new WeakSet<Query>();
 

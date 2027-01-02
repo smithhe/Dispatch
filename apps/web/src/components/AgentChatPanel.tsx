@@ -83,7 +83,13 @@ import {
 import { ActionIcon, type ActionIconName } from "./ActionIcon";
 import { ChatComposer, type SlashPaletteEntry } from "./ChatComposer";
 import { CopyErrorButton } from "./CopyErrorButton";
-import { ErrorBanner, StaleDataBanner } from "./ErrorBanner";
+import {
+  ErrorBanner,
+  MAX_MESSAGE_BYTES,
+  messageByteLength,
+  StaleDataBanner,
+  trimMessage,
+} from "./ErrorBanner";
 import { InlineQuestionCard } from "./InlineQuestionCard";
 import { ModalLayer } from "./ModalLayer";
 import { SafeMarkdown } from "./SafeMarkdown";
@@ -982,7 +988,7 @@ export function AgentChatPanel({
     (requestOrgId: string | null, sessionId: string, content: string) => {
       const key = sendFlightKey(requestOrgId, sessionId);
       setDraftsBySession((drafts) => {
-        if (drafts[key]?.trim() !== content) return drafts;
+        if (trimMessage(drafts[key] ?? "") !== content) return drafts;
         const { [key]: _submitted, ...rest } = drafts;
         return rest;
       });
@@ -2158,7 +2164,12 @@ export function AgentChatPanel({
   );
   const activeTurn = runtimeState.activeTurn;
   const hasActiveTurn = activeTurn !== null;
-  const hasDraft = messageDraft.trim().length > 0;
+  const draftBytes = useMemo(
+    () => messageByteLength(messageDraft),
+    [messageDraft],
+  );
+  const hasDraft = draftBytes > 0;
+  const isDraftTooLong = draftBytes > MAX_MESSAGE_BYTES;
 
   // Coalesced auto mark-read: strictly gated on transcript ready, not creatingNew,
   // active (not archived/snoozed), and visible tab. Immediate on idle view; debounced
@@ -3570,8 +3581,8 @@ export function AgentChatPanel({
     ) {
       return;
     }
-    const trimmed = messageDraft.trim();
-    if (!trimmed) {
+    const trimmed = trimMessage(messageDraft);
+    if (!trimmed || isDraftTooLong) {
       return;
     }
     if (
@@ -3621,8 +3632,8 @@ export function AgentChatPanel({
     if (!activeSession || !activeTurn || !canSteerNow) {
       return;
     }
-    const trimmed = messageDraft.trim();
-    if (!trimmed || isSteerPendingForActive) {
+    const trimmed = trimMessage(messageDraft);
+    if (!trimmed || isDraftTooLong || isSteerPendingForActive) {
       return;
     }
     setHasInteractedWithSession(true);
@@ -5017,7 +5028,17 @@ export function AgentChatPanel({
               {failedSend ? null : (
                 <StaleDataBanner
                   query={detailQuery.isError ? detailQuery : turnsQuery}
-                  message="Unable to refresh this chat"
+                  // The transcript shows without its turns, but not the other way round: a chat
+                  // that never loaded has its error in the transcript's place.
+                  hasData={
+                    detailQuery.data !== undefined ||
+                    (!detailQuery.isError && turnsQuery.data !== undefined)
+                  }
+                  message={
+                    !detailQuery.isError && turnsQuery.data === undefined
+                      ? "Unable to load chat turns"
+                      : "Unable to refresh this chat"
+                  }
                   className="agent-chat-inline-alert"
                   sessionId={activeSession.id}
                   onRetry={() => {
@@ -5772,6 +5793,7 @@ export function AgentChatPanel({
                             : `Message ${activeSession.agent_name}... (Type / for commands & skills, Shift+Enter for newline)`
                   }
                   value={messageDraft}
+                  valueBytes={draftBytes}
                   disabled={composerDisabled}
                   onValueChange={(nextVal) => {
                     setMessageDraft(nextVal);
@@ -5812,7 +5834,7 @@ export function AgentChatPanel({
                         ? "Queue"
                         : "Send"
                   }
-                  sendDisabled={composerDisabled || !hasDraft}
+                  sendDisabled={composerDisabled || !hasDraft || isDraftTooLong}
                   notices={
                     <>
                       {isSessionArchived && !isScopeArchived ? (
@@ -5842,6 +5864,7 @@ export function AgentChatPanel({
                           }}
                           retryDisabled={
                             !isTranscriptReady ||
+                            isDraftTooLong ||
                             isSteerPendingForActive ||
                             isScopeArchived ||
                             isSessionArchived ||
@@ -5849,7 +5872,7 @@ export function AgentChatPanel({
                           }
                           onRetry={() =>
                             // The draft may be an edit of the failed message.
-                            messageDraft.trim()
+                            hasDraft
                               ? handleSendSubmit()
                               : sendMessage(failedSend.content)
                           }
@@ -5994,6 +6017,7 @@ export function AgentChatPanel({
                         disabled={
                           composerDisabled ||
                           !hasDraft ||
+                          isDraftTooLong ||
                           isSteerPendingForActive
                         }
                         onClick={handleSteerClick}
