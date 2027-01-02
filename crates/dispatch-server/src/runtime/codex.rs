@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -525,16 +525,34 @@ struct InFlightCodexLaunch {
     execution_id: ExecutionId,
     ticket_id: TicketId,
     agent_id: AgentId,
-    rx: watch::Receiver<Option<InFlightCodexOutcome>>,
+    tx: Arc<watch::Sender<Option<InFlightCodexOutcome>>>,
+}
+
+#[derive(Debug, Clone)]
+struct AmbiguousCodexLaunch {
+    execution_id: ExecutionId,
+    ticket_id: TicketId,
+    agent_id: AgentId,
+    message: String,
 }
 
 /// RAII cleanup guard for an in-flight `CodexAdapter::launch` idempotency reservation so error,
 /// panic, or future cancellation never leaves concurrent callers wedged or leaks the reservation.
+///
+/// Tracks `remote_send_attempted` across the `thread/start` / `turn/start` send boundary: if the
+/// leader is dropped *before* the remote launch request is sent, the reservation is released and
+/// waiters may cleanly take over; if dropped *after* send has started, the reservation transitions
+/// to an ambiguous launch record and waiters receive [`RuntimeError::AmbiguousLaunch`] instead of
+/// launching a duplicate remote thread.
 struct CodexLaunchGuard {
     cache: Arc<StdMutex<CodexCacheState>>,
+    execution_id: ExecutionId,
+    ticket_id: TicketId,
+    agent_id: AgentId,
     idempotency_key: String,
     token: u64,
-    outcome_tx: Option<watch::Sender<Option<InFlightCodexOutcome>>>,
+    outcome_tx: Option<Arc<watch::Sender<Option<InFlightCodexOutcome>>>>,
+    remote_send_attempted: Arc<AtomicBool>,
     armed: bool,
 }
 
@@ -549,6 +567,17 @@ impl CodexLaunchGuard {
                 .is_some_and(|entry| entry.token == self.token)
             {
                 cache.in_flight_launches.remove(&self.idempotency_key);
+            }
+            if let RuntimeError::AmbiguousLaunch { message, .. } = err {
+                cache.ambiguous_launches.insert(
+                    self.idempotency_key.clone(),
+                    AmbiguousCodexLaunch {
+                        execution_id: self.execution_id.clone(),
+                        ticket_id: self.ticket_id.clone(),
+                        agent_id: self.agent_id.clone(),
+                        message: message.clone(),
+                    },
+                );
             }
         }
         if let Some(tx) = self.outcome_tx.take() {
@@ -579,6 +608,7 @@ impl CodexLaunchGuard {
             {
                 cache.in_flight_launches.remove(&self.idempotency_key);
             }
+            cache.ambiguous_launches.remove(&self.idempotency_key);
             if !owned_session_secrets.is_empty() {
                 cache.session_secrets.insert(
                     execution_id,
@@ -619,6 +649,15 @@ impl Drop for CodexLaunchGuard {
             return;
         }
         self.armed = false;
+        let sent_remote = self.remote_send_attempted.load(Ordering::SeqCst);
+        let ambiguous_msg = if sent_remote {
+            Some(
+                "codex launch cancelled after remote launch request was sent; remote execution state is ambiguous"
+                    .to_string(),
+            )
+        } else {
+            None
+        };
         {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if cache
@@ -628,9 +667,30 @@ impl Drop for CodexLaunchGuard {
             {
                 cache.in_flight_launches.remove(&self.idempotency_key);
             }
+            if let Some(ref msg) = ambiguous_msg {
+                cache.ambiguous_launches.insert(
+                    self.idempotency_key.clone(),
+                    AmbiguousCodexLaunch {
+                        execution_id: self.execution_id.clone(),
+                        ticket_id: self.ticket_id.clone(),
+                        agent_id: self.agent_id.clone(),
+                        message: msg.clone(),
+                    },
+                );
+            }
         }
         if let Some(tx) = self.outcome_tx.take() {
-            let _ = tx.send(Some(InFlightCodexOutcome::Cancelled));
+            let outcome = match ambiguous_msg {
+                Some(message) => {
+                    let err = RuntimeError::AmbiguousLaunch {
+                        runtime: RuntimeKind::Codex,
+                        message,
+                    };
+                    InFlightCodexOutcome::Failed(CodexLaunchErrorSnapshot::from_error(&err))
+                }
+                None => InFlightCodexOutcome::Cancelled,
+            };
+            let _ = tx.send(Some(outcome));
         }
     }
 }
@@ -642,6 +702,7 @@ impl Drop for CodexLaunchGuard {
 struct CodexCacheState {
     idempotency: HashMap<String, RuntimeSessionHandle>,
     in_flight_launches: HashMap<String, InFlightCodexLaunch>,
+    ambiguous_launches: HashMap<String, AmbiguousCodexLaunch>,
     next_launch_token: u64,
     active_turns: HashMap<String, String>,
     progress_watermarks: HashMap<String, CodexProgressWatermark>,
@@ -686,6 +747,8 @@ impl CodexCacheState {
             }
             keep
         });
+        self.ambiguous_launches
+            .retain(|_, entry| &entry.execution_id != execution_id);
         for sid in self.session_secrets.remove_by_execution(execution_id) {
             touched_sessions.insert(sid);
         }
@@ -786,6 +849,17 @@ impl CodexAdapter {
         }
     }
 
+    #[cfg(test)]
+    fn in_flight_waiter_count(&self, idempotency_key: &str) -> usize {
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight_launches
+            .get(idempotency_key)
+            .map(|entry| entry.tx.receiver_count())
+            .unwrap_or(0)
+    }
+
     /// Sends a single JSON-RPC request frame on `stream` and reads until the matching `rpc_id`
     /// response arrives, skipping interleaved server notifications (recording activity hints) and
     /// server-initiated requests.
@@ -795,6 +869,7 @@ impl CodexAdapter {
         method: &'static str,
         params: Value,
         secrets: &[&str],
+        on_send_attempt: Option<&AtomicBool>,
     ) -> Result<Value, RpcCallError> {
         let rpc_id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
         let payload = json!({
@@ -810,6 +885,9 @@ impl CodexAdapter {
             })
         })?;
 
+        if let Some(flag) = on_send_attempt {
+            flag.store(true, Ordering::SeqCst);
+        }
         let send_res = timeout(
             self.config.request_timeout,
             stream.send(Message::Text(encoded.into())),
@@ -967,6 +1045,7 @@ impl CodexAdapter {
                 }
             }),
             &secrets,
+            None,
         )
         .await
         .map_err(RpcCallError::into_runtime_error)?;
@@ -1006,33 +1085,47 @@ impl CodexAdapter {
         force_reconnect: bool,
         extra_secrets: &[&str],
     ) -> Result<Value, RpcCallError> {
+        self.rpc_call_with_send_flag(method, params, force_reconnect, extra_secrets, None)
+            .await
+    }
+
+    async fn rpc_call_with_send_flag(
+        &self,
+        method: &'static str,
+        params: Value,
+        force_reconnect: bool,
+        extra_secrets: &[&str],
+        on_send_attempt: Option<&AtomicBool>,
+    ) -> Result<Value, RpcCallError> {
         let secrets = self.collect_secrets(extra_secrets);
         let mut guard = self.connection.lock().await;
         if force_reconnect {
             *guard = None;
         }
-        if guard.is_none() {
-            let fresh = self
+        // Take ownership of the pooled stream across `send_rpc_on_stream` so if this future is
+        // cancelled mid-RPC, the in-flight socket is dropped cleanly rather than left pooled with
+        // unread or half-written frames.
+        let mut stream = match guard.take() {
+            Some(existing) => existing,
+            None => self
                 .connect_fresh(extra_secrets)
                 .await
-                .map_err(RpcCallError::PreSend)?;
-            *guard = Some(fresh);
-        }
+                .map_err(RpcCallError::PreSend)?,
+        };
 
-        let stream = guard.as_mut().expect("connection initialized above");
         let res = self
-            .send_rpc_on_stream(stream, method, params, &secrets)
+            .send_rpc_on_stream(&mut stream, method, params, &secrets, on_send_attempt)
             .await;
         match res {
-            Ok(val) => Ok(val),
-            Err(err) => {
-                // Drop the pooled socket on transport OR framing/desync errors so unread
-                // responses for `rpc_id` cannot poison subsequent RPC calls.
-                if !matches!(err, RpcCallError::ServerRejected(_)) {
-                    *guard = None;
-                }
-                Err(err)
+            Ok(val) => {
+                *guard = Some(stream);
+                Ok(val)
             }
+            Err(RpcCallError::ServerRejected(err)) => {
+                *guard = Some(stream);
+                Err(RpcCallError::ServerRejected(err))
+            }
+            Err(err) => Err(err),
         }
     }
 
@@ -1152,6 +1245,22 @@ impl RuntimeAdapter for CodexAdapter {
                         initial_status: RuntimeSessionStatus::Running,
                     });
                 }
+                if let Some(ambiguous) = cache.ambiguous_launches.get(&req.idempotency_key) {
+                    if ambiguous.execution_id != req.execution_id
+                        || ambiguous.ticket_id != req.ticket_id
+                        || ambiguous.agent_id != req.agent_id
+                    {
+                        return Err(RuntimeError::InvalidRequest {
+                            reason:
+                                "idempotency_key already bound to a different execution/ticket/agent"
+                                    .to_string(),
+                        });
+                    }
+                    return Err(RuntimeError::AmbiguousLaunch {
+                        runtime: RuntimeKind::Codex,
+                        message: ambiguous.message.clone(),
+                    });
+                }
                 if let Some(in_flight) = cache.in_flight_launches.get(&req.idempotency_key) {
                     if in_flight.execution_id != req.execution_id
                         || in_flight.ticket_id != req.ticket_id
@@ -1163,11 +1272,13 @@ impl RuntimeAdapter for CodexAdapter {
                                     .to_string(),
                         });
                     }
-                    Some(in_flight.rx.clone())
+                    Some(in_flight.tx.subscribe())
                 } else {
                     let token = cache.next_launch_token;
                     cache.next_launch_token = cache.next_launch_token.wrapping_add(1);
-                    let (tx, rx) = watch::channel(None);
+                    let (tx, _initial_rx) = watch::channel(None);
+                    let tx = Arc::new(tx);
+                    let remote_send_attempted = Arc::new(AtomicBool::new(false));
                     cache.in_flight_launches.insert(
                         req.idempotency_key.clone(),
                         InFlightCodexLaunch {
@@ -1175,14 +1286,18 @@ impl RuntimeAdapter for CodexAdapter {
                             execution_id: req.execution_id.clone(),
                             ticket_id: req.ticket_id.clone(),
                             agent_id: req.agent_id.clone(),
-                            rx,
+                            tx: Arc::clone(&tx),
                         },
                     );
                     break CodexLaunchGuard {
                         cache: Arc::clone(&self.cache),
+                        execution_id: req.execution_id.clone(),
+                        ticket_id: req.ticket_id.clone(),
+                        agent_id: req.agent_id.clone(),
                         idempotency_key: req.idempotency_key.clone(),
                         token,
                         outcome_tx: Some(tx),
+                        remote_send_attempted,
                         armed: true,
                     };
                 }
@@ -1272,12 +1387,14 @@ impl RuntimeAdapter for CodexAdapter {
             );
         }
 
+        let remote_send_attempted = Arc::clone(&launch_guard.remote_send_attempted);
         let thread_result = match self
-            .rpc_call(
+            .rpc_call_with_send_flag(
                 "thread/start",
                 Value::Object(start_params),
                 false,
                 &extra_secrets,
+                Some(&remote_send_attempted),
             )
             .await
         {
@@ -1342,7 +1459,13 @@ impl RuntimeAdapter for CodexAdapter {
             ]
         });
         let turn_result = match self
-            .rpc_call("turn/start", turn_params, false, &extra_secrets)
+            .rpc_call_with_send_flag(
+                "turn/start",
+                turn_params,
+                false,
+                &extra_secrets,
+                Some(&remote_send_attempted),
+            )
             .await
         {
             Ok(val) => val,
@@ -1700,9 +1823,9 @@ impl RuntimeAdapter for CodexAdapter {
     }
 
     async fn on_session_rehydrated(&self, handle: &RuntimeSessionHandle) {
-        self.cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.ambiguous_launches.remove(&handle.idempotency_key);
+        cache
             .idempotency
             .insert(handle.idempotency_key.clone(), handle.clone());
     }
@@ -2218,10 +2341,16 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let thread_start_calls = Arc::new(AtomicUsize::new(0));
+        let gate_initialize = Arc::new(AtomicBool::new(false));
+        let entered_initialize = Arc::new(Notify::new());
+        let release_initialize = Arc::new(Notify::new());
         let entered_thread_start = Arc::new(Notify::new());
         let release_thread_start = Arc::new(Notify::new());
 
         let calls_srv = Arc::clone(&thread_start_calls);
+        let gate_init_srv = Arc::clone(&gate_initialize);
+        let entered_init_srv = Arc::clone(&entered_initialize);
+        let release_init_srv = Arc::clone(&release_initialize);
         let entered_srv = Arc::clone(&entered_thread_start);
         let release_srv = Arc::clone(&release_thread_start);
         let server_task = tokio::spawn(async move {
@@ -2230,6 +2359,9 @@ mod tests {
                     break;
                 };
                 let calls = Arc::clone(&calls_srv);
+                let gate_init = Arc::clone(&gate_init_srv);
+                let entered_init = Arc::clone(&entered_init_srv);
+                let release_init = Arc::clone(&release_init_srv);
                 let entered = Arc::clone(&entered_srv);
                 let release = Arc::clone(&release_srv);
                 tokio::spawn(async move {
@@ -2247,7 +2379,13 @@ mod tests {
                             continue;
                         };
                         let reply = match method {
-                            "initialize" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                            "initialize" => {
+                                if gate_init.swap(false, Ordering::SeqCst) {
+                                    entered_init.notify_one();
+                                    release_init.notified().await;
+                                }
+                                json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+                            }
                             "thread/start" => {
                                 let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
                                 entered.notify_one();
@@ -2293,6 +2431,30 @@ mod tests {
             }
         });
 
+        let wait_for_waiter = |adapter: &CodexAdapter, key: &str| {
+            let adapter_cache = Arc::clone(&adapter.cache);
+            let key = key.to_string();
+            async move {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        let count = adapter_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .in_flight_launches
+                            .get(&key)
+                            .map(|entry| entry.tx.receiver_count())
+                            .unwrap_or(0);
+                        if count >= 1 {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("waiter must register on in-flight watch channel")
+            }
+        };
+
         let adapter =
             Arc::new(CodexAdapter::new(CodexAdapterConfig::new(format!("ws://{addr}"))).unwrap());
         let mut req_a = RuntimeLaunchRequest::new(
@@ -2333,7 +2495,8 @@ mod tests {
 
         let ad_b = Arc::clone(&adapter);
         let task_b = tokio::spawn(async move { ad_b.launch(req_b).await });
-        tokio::task::yield_now().await;
+        wait_for_waiter(&adapter, "idem-codex-shared").await;
+        assert_eq!(adapter.in_flight_waiter_count("idem-codex-shared"), 1);
 
         release_thread_start.notify_one();
         let receipt_a = task_a.await.unwrap().expect("leader launch succeeds");
@@ -2344,43 +2507,124 @@ mod tests {
         assert!(!receipt_a.deduplicated);
         assert!(receipt_b.deduplicated);
 
-        // 2) Cancelling a leader mid-launch cleans up the in-flight reservation via Drop so a
-        //    concurrent waiter cleanly takes over and launches once.
-        let mut req_cancel = RuntimeLaunchRequest::new(
-            ExecutionId::new("exec-codex-cancel").unwrap(),
+        // 2) Cancelling a leader *before* `thread/start` is sent (during `initialize` handshake)
+        //    cleans up the reservation via Drop so a concurrent waiter takes over and launches
+        //    exactly once.
+        adapter.drop_connection().await;
+        gate_initialize.store(true, Ordering::SeqCst);
+
+        let mut req_pre_cancel = RuntimeLaunchRequest::new(
+            ExecutionId::new("exec-codex-pre-cancel").unwrap(),
             OrgId::new("org_codex").unwrap(),
             ProjectId::new("proj_codex").unwrap(),
-            TicketId::new("ticket-codex-cancel").unwrap(),
-            AgentId::new("agent-codex-cancel").unwrap(),
+            TicketId::new("ticket-codex-pre-cancel").unwrap(),
+            AgentId::new("agent-codex-pre-cancel").unwrap(),
             None,
             RuntimeKind::Codex,
-            "cancel prompt",
+            "pre-send cancel prompt",
         );
-        req_cancel.idempotency_key = "idem-codex-cancel".to_string();
-        let req_takeover = req_cancel.clone();
+        req_pre_cancel.idempotency_key = "idem-codex-pre-cancel".to_string();
+        let req_takeover = req_pre_cancel.clone();
 
         let ad_cancel = Arc::clone(&adapter);
-        let cancelled_leader = tokio::spawn(async move { ad_cancel.launch(req_cancel).await });
-        entered_thread_start.notified().await;
+        let cancelled_leader = tokio::spawn(async move { ad_cancel.launch(req_pre_cancel).await });
+        entered_initialize.notified().await;
+        assert_eq!(
+            thread_start_calls.load(Ordering::SeqCst),
+            1,
+            "thread/start must not have been sent during initialize"
+        );
 
         let ad_takeover = Arc::clone(&adapter);
         let takeover_waiter = tokio::spawn(async move { ad_takeover.launch(req_takeover).await });
-        tokio::task::yield_now().await;
+        wait_for_waiter(&adapter, "idem-codex-pre-cancel").await;
 
         cancelled_leader.abort();
         let _ = cancelled_leader.await;
-        // Release both the aborted leader's server-side RPC and the takeover launch's RPC.
-        release_thread_start.notify_one();
+        release_initialize.notify_one();
+
         entered_thread_start.notified().await;
         release_thread_start.notify_one();
 
         let takeover_receipt = tokio::time::timeout(Duration::from_secs(3), takeover_waiter)
             .await
-            .expect("waiter must not hang after cancelled leader")
+            .expect("waiter must not hang after pre-send leader cancellation")
             .unwrap()
-            .expect("waiter takeover succeeds");
+            .expect("waiter takeover succeeds cleanly after pre-send cancel");
         assert!(!takeover_receipt.deduplicated);
-        assert!(!takeover_receipt.handle.session_id.is_empty());
+        assert_eq!(takeover_receipt.handle.session_id, "codex-thread-2");
+        assert_eq!(thread_start_calls.load(Ordering::SeqCst), 2);
+
+        // 3) Cancelling a leader *after* `thread/start` has been sent MUST NOT wake waiters to
+        //    launch a duplicate remote execution; waiters and subsequent retries must observe
+        //    `AmbiguousLaunch` until reconciled via `release_reconciled_slot`.
+        let mut req_post_cancel = RuntimeLaunchRequest::new(
+            ExecutionId::new("exec-codex-post-cancel").unwrap(),
+            OrgId::new("org_codex").unwrap(),
+            ProjectId::new("proj_codex").unwrap(),
+            TicketId::new("ticket-codex-post-cancel").unwrap(),
+            AgentId::new("agent-codex-post-cancel").unwrap(),
+            None,
+            RuntimeKind::Codex,
+            "post-send cancel prompt",
+        );
+        req_post_cancel.idempotency_key = "idem-codex-post-cancel".to_string();
+        let req_post_waiter = req_post_cancel.clone();
+        let req_post_retry = req_post_cancel.clone();
+
+        let ad_post_leader = Arc::clone(&adapter);
+        let post_leader = tokio::spawn(async move { ad_post_leader.launch(req_post_cancel).await });
+        entered_thread_start.notified().await;
+        assert_eq!(thread_start_calls.load(Ordering::SeqCst), 3);
+
+        let ad_post_waiter = Arc::clone(&adapter);
+        let post_waiter = tokio::spawn(async move { ad_post_waiter.launch(req_post_waiter).await });
+        wait_for_waiter(&adapter, "idem-codex-post-cancel").await;
+
+        post_leader.abort();
+        let _ = post_leader.await;
+        // Release the server handler for the aborted connection; waiter must still fail closed.
+        release_thread_start.notify_one();
+
+        let waiter_err = tokio::time::timeout(Duration::from_secs(3), post_waiter)
+            .await
+            .expect("waiter must receive AmbiguousLaunch promptly after post-send cancel")
+            .unwrap()
+            .expect_err("waiter must NOT launch a duplicate thread after post-send cancel");
+        assert!(
+            matches!(waiter_err, RuntimeError::AmbiguousLaunch { .. }),
+            "expected AmbiguousLaunch for waiter, got: {waiter_err:?}"
+        );
+        assert_eq!(
+            thread_start_calls.load(Ordering::SeqCst),
+            3,
+            "post-send leader cancellation must never trigger a duplicate thread/start"
+        );
+
+        // Subsequent retry with the same idempotency_key before reconciliation also fails closed
+        // with `AmbiguousLaunch` and never sends another `thread/start`.
+        let retry_err = adapter
+            .launch(req_post_retry.clone())
+            .await
+            .expect_err("retry before reconciliation must preserve AmbiguousLaunch");
+        assert!(
+            matches!(retry_err, RuntimeError::AmbiguousLaunch { .. }),
+            "expected AmbiguousLaunch on retry, got: {retry_err:?}"
+        );
+        assert_eq!(thread_start_calls.load(Ordering::SeqCst), 3);
+
+        // Reconciling the execution clears the ambiguous launch reservation.
+        adapter
+            .release_reconciled_slot(&req_post_retry.execution_id, &req_post_retry.agent_id, None)
+            .await;
+        assert!(
+            !adapter
+                .cache
+                .lock()
+                .unwrap()
+                .ambiguous_launches
+                .contains_key("idem-codex-post-cancel")
+        );
 
         server_task.abort();
     }

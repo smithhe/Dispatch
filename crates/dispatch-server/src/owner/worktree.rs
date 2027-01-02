@@ -398,7 +398,9 @@ fn run_command_bounded(
         drop(limited);
         let _ = child.kill();
         let _ = child.wait();
-        let _ = stderr_handle.join();
+        // Stderr is discarded on stdout read error; detach the reader thread instead of blocking
+        // indefinitely if a descendant process still holds the stderr pipe open.
+        drop(stderr_handle);
         return Err(WorktreeError::GitCommandFailed(format!(
             "failed reading git stdout: {err}"
         )));
@@ -410,7 +412,9 @@ fn run_command_bounded(
         buf.truncate(max_stdout_bytes);
         let _ = child.kill();
         let _ = child.wait();
-        let _ = stderr_handle.join();
+        // Stderr is discarded on bounded truncation; detach the reader thread so descendant
+        // helpers holding stderr open can never hang truncated diff responses.
+        drop(stderr_handle);
         let text = String::from_utf8_lossy(&buf).into_owned();
         return Ok((text, true));
     }
@@ -629,6 +633,8 @@ impl ChatWorktreeManager for GitChatWorktreeManager {
                 &verified_wt,
                 &[
                     "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
                     "--no-color",
                     "--shortstat",
                     &parent_sha,
@@ -700,6 +706,8 @@ impl ChatWorktreeManager for GitChatWorktreeManager {
                 &verified_wt,
                 &[
                     "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
                     "--no-color",
                     "--stat",
                     &actual_parent_sha,
@@ -710,7 +718,15 @@ impl ChatWorktreeManager for GitChatWorktreeManager {
             )?;
             let (raw_diff, exceeded_read_cap) = run_git_bounded(
                 &verified_wt,
-                &["diff", "--no-color", &actual_parent_sha, &cp_ref, "--"],
+                &[
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    &actual_parent_sha,
+                    &cp_ref,
+                    "--",
+                ],
                 read_limit,
             )?;
             Ok(CheckpointDiff {
@@ -888,7 +904,8 @@ mod tests {
                 let mut cmd = Command::new("/bin/sh");
                 cmd.args([
                     "-c",
-                    "printf 'boom-prefix: ' >&2; \
+                    "exec >&-; \
+                     printf 'boom-prefix: ' >&2; \
                      dd if=/dev/zero bs=1024 count=192 2>/dev/null | tr '\\0' 'X' >&2; \
                      exit 2",
                 ]);
@@ -905,5 +922,70 @@ mod tests {
             msg.contains("boom-prefix:"),
             "error should retain bounded stderr prefix, got: {msg}"
         );
+
+        // 4) Truncated stdout when a surviving descendant still holds stderr open MUST return
+        //    promptly without blocking indefinitely in `stderr_handle.join()`.
+        let pid_dir = tempfile::tempdir().expect("temp pid dir");
+        let pid_file = pid_dir.path().join("descendant.pid");
+        let pid_file_for_cmd = pid_file.clone();
+        let (helper_out, helper_truncated) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.env("PID_FILE", &pid_file_for_cmd).args([
+                    "-c",
+                    "(sleep 30 </dev/null >/dev/null &) ; echo $! > \"$PID_FILE\"; \
+                     dd if=/dev/zero bs=1024 count=64 2>/dev/null | tr '\\0' 'Z'",
+                ]);
+                run_command_bounded(cmd, "diff", 1024)
+            }),
+        )
+        .await
+        .expect("bounded truncation must not block on descendant holding stderr open")
+        .expect("blocking task panicked")
+        .expect("truncated command should succeed");
+        if let Ok(raw_pid) = std::fs::read_to_string(&pid_file)
+            && let Ok(desc_pid) = raw_pid.trim().parse::<u32>()
+        {
+            let _ = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "kill -KILL \"$1\" 2>/dev/null || true",
+                    "_",
+                    &desc_pid.to_string(),
+                ])
+                .status();
+        }
+        assert!(helper_truncated);
+        assert_eq!(helper_out.len(), 1024);
+        assert!(helper_out.bytes().all(|b| b == b'Z'));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn diff_checkpoint_ignores_repo_ext_diff_and_textconv_helpers() {
+        let source = init_temp_git_repo();
+        let root = tempfile::tempdir().expect("root dir");
+        let repo_id = RepoIdentifier::parse("acme/extdiff").unwrap();
+        let cfg = ChatWorktreeConfig::new(root.path().to_path_buf())
+            .with_repo_source(&repo_id, source.path().to_path_buf());
+        let mgr = GitChatWorktreeManager::new(cfg);
+
+        let sid = ChatSessionId::new("chat_extdiff_1").unwrap();
+        let wt = mgr.ensure_worktree(&sid, &repo_id, "main").await.unwrap();
+
+        // Configure failing external diff and textconv helpers in the repo config; `--no-ext-diff`
+        // and `--no-textconv` MUST bypass them cleanly.
+        run_git(&wt, &["config", "diff.external", "/bin/false"], &[]).unwrap();
+        run_git(&wt, &["config", "diff.custom.textconv", "/bin/false"], &[]).unwrap();
+        std::fs::write(wt.join(".gitattributes"), "*.txt diff=custom\n").unwrap();
+        std::fs::write(wt.join("sample.txt"), "safe diff content\n").unwrap();
+
+        let cp = mgr.create_checkpoint(&wt, &sid, 1, None).await.unwrap();
+        let diff = mgr
+            .diff_checkpoint(&wt, &cp.checkpoint_ref, None)
+            .await
+            .expect("diff_checkpoint must bypass diff.external and textconv");
+        assert!(diff.unified_diff.contains("safe diff content"));
     }
 }

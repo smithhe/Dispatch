@@ -252,14 +252,153 @@ struct InFlightLaunch {
     execution_id: ExecutionId,
     ticket_id: TicketId,
     agent_id: AgentId,
-    rx: watch::Receiver<Option<InFlightLaunchOutcome>>,
+    tx: Arc<watch::Sender<Option<InFlightLaunchOutcome>>>,
+}
+
+/// Owns releasing (or preserving as ambiguous for reconciliation) an agent occupancy slot and its
+/// in-flight idempotency entry after a cancelled `launch()` finishes verifying child termination.
+///
+/// Fails closed in `Drop`: if the detached cleanup task panics or aborts unexpectedly before
+/// confirming termination, occupancy is retained for operator reconciliation and waiters receive
+/// [`RuntimeError::AmbiguousLaunch`].
+struct CancelledLaunchCleanup {
+    state: Arc<StdMutex<AntigravityOccupancyState>>,
+    agent_id: AgentId,
+    execution_id: ExecutionId,
+    idempotency_key: String,
+    token: u64,
+    outcome_tx: Option<Arc<watch::Sender<Option<InFlightLaunchOutcome>>>>,
+    resolved: bool,
+}
+
+impl CancelledLaunchCleanup {
+    fn record_spawned_pid(&self, pid: &str) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = guard.by_agent.get_mut(&self.agent_id)
+            && slot.execution_id == self.execution_id
+            && slot.launch_token == Some(self.token)
+        {
+            slot.process_id = Some(pid.to_string());
+        }
+        guard
+            .reconcilable_process_ids
+            .insert(self.execution_id.clone(), pid.to_string());
+    }
+
+    fn finish_confirmed_clean(&mut self, cleaned_pid: Option<&str>) {
+        if self.resolved {
+            return;
+        }
+        self.resolved = true;
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.by_agent.get(&self.agent_id).is_some_and(|slot| {
+                slot.execution_id == self.execution_id && slot.launch_token == Some(self.token)
+            }) {
+                guard.by_agent.remove(&self.agent_id);
+            }
+            if let Some(pid) = cleaned_pid
+                && guard
+                    .reconcilable_process_ids
+                    .get(&self.execution_id)
+                    .map(String::as_str)
+                    == Some(pid)
+            {
+                guard.reconcilable_process_ids.remove(&self.execution_id);
+            }
+            if guard
+                .in_flight_launches
+                .get(&self.idempotency_key)
+                .is_some_and(|entry| entry.token == self.token)
+            {
+                guard.in_flight_launches.remove(&self.idempotency_key);
+            }
+        }
+        if let Some(tx) = self.outcome_tx.take() {
+            let _ = tx.send(Some(InFlightLaunchOutcome::Cancelled));
+        }
+    }
+
+    fn finish_ambiguous(&mut self, message: String) {
+        if self.resolved {
+            return;
+        }
+        self.resolved = true;
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = guard.by_agent.get_mut(&self.agent_id)
+                && slot.execution_id == self.execution_id
+                && slot.launch_token == Some(self.token)
+            {
+                // Retain the occupied agent slot for reconciliation so no second process can be
+                // launched on this agent while termination remains unconfirmed.
+                slot.launch_token = None;
+            }
+            if guard
+                .in_flight_launches
+                .get(&self.idempotency_key)
+                .is_some_and(|entry| entry.token == self.token)
+            {
+                guard.in_flight_launches.remove(&self.idempotency_key);
+            }
+        }
+        if let Some(tx) = self.outcome_tx.take() {
+            let err = RuntimeError::AmbiguousLaunch {
+                runtime: RuntimeKind::Antigravity,
+                message,
+            };
+            let _ = tx.send(Some(InFlightLaunchOutcome::Failed(
+                LaunchErrorSnapshot::from_error(&err),
+            )));
+        }
+    }
+}
+
+impl Drop for CancelledLaunchCleanup {
+    fn drop(&mut self) {
+        if !self.resolved {
+            self.finish_ambiguous(
+                "cancelled antigravity launch cleanup aborted before confirming termination; agent occupancy retained for reconciliation".to_string(),
+            );
+        }
+    }
+}
+
+async fn cleanup_cancelled_spawned_pid(
+    transport: Arc<dyn AcpProcessTransport>,
+    pid: String,
+    mut cleanup: CancelledLaunchCleanup,
+) {
+    cleanup.record_spawned_pid(&pid);
+    match transport.force_kill(&pid).await {
+        Ok(ForceKillResult::ConfirmedKilled { .. }) => {
+            transport.cleanup_reconciled_state(&pid).await;
+            cleanup.finish_confirmed_clean(Some(&pid));
+        }
+        Ok(ForceKillResult::StillAlive { detail }) => {
+            cleanup.finish_ambiguous(format!(
+                "cancelled launch child `{pid}` remains alive after force_kill ({})",
+                detail.unwrap_or_else(|| "still alive".to_string())
+            ));
+        }
+        Ok(ForceKillResult::Unknown { reason }) => {
+            cleanup.finish_ambiguous(format!(
+                "cancelled launch child `{pid}` termination could not be verified: {reason}"
+            ));
+        }
+        Err(err) => {
+            cleanup.finish_ambiguous(format!(
+                "cancelled launch force_kill failed for `{pid}`: {err}"
+            ));
+        }
+    }
 }
 
 enum SpawnHandoff {
     Pending,
     Completed(Result<ProcessSpawnReceipt, RuntimeError>),
     Taken,
-    Cancelled,
+    Cancelled(Box<CancelledLaunchCleanup>),
 }
 
 /// RAII cancellation guard protecting agent occupancy, in-flight idempotency deduplication, and
@@ -272,7 +411,7 @@ struct AntigravityLaunchGuard {
     execution_id: ExecutionId,
     idempotency_key: String,
     token: u64,
-    outcome_tx: Option<watch::Sender<Option<InFlightLaunchOutcome>>>,
+    outcome_tx: Option<Arc<watch::Sender<Option<InFlightLaunchOutcome>>>>,
     spawn_handoff: Option<Arc<StdMutex<SpawnHandoff>>>,
     spawned_process_id: Option<String>,
     armed: bool,
@@ -291,12 +430,15 @@ impl AntigravityLaunchGuard {
         self.armed = false;
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if release_agent
-                && guard.by_agent.get(&self.agent_id).is_some_and(|slot| {
-                    slot.execution_id == self.execution_id && slot.launch_token == Some(self.token)
-                })
+            if let Some(slot) = guard.by_agent.get_mut(&self.agent_id)
+                && slot.execution_id == self.execution_id
+                && slot.launch_token == Some(self.token)
             {
-                guard.by_agent.remove(&self.agent_id);
+                if release_agent {
+                    guard.by_agent.remove(&self.agent_id);
+                } else {
+                    slot.launch_token = None;
+                }
             }
             if guard
                 .in_flight_launches
@@ -365,50 +507,81 @@ impl Drop for AntigravityLaunchGuard {
         }
         self.armed = false;
 
-        {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.by_agent.get(&self.agent_id).is_some_and(|slot| {
-                slot.execution_id == self.execution_id && slot.launch_token == Some(self.token)
-            }) {
-                guard.by_agent.remove(&self.agent_id);
+        let mut cleanup = CancelledLaunchCleanup {
+            state: Arc::clone(&self.state),
+            agent_id: self.agent_id.clone(),
+            execution_id: self.execution_id.clone(),
+            idempotency_key: self.idempotency_key.clone(),
+            token: self.token,
+            outcome_tx: self.outcome_tx.take(),
+            resolved: false,
+        };
+
+        // Never release `by_agent` occupancy synchronously while a spawned child or detached
+        // `transport.spawn` is still running: hand off cleanup ownership until termination is
+        // positively confirmed, or preserve ambiguous occupancy for reconciliation.
+        if let Some(pid) = self.spawned_process_id.take() {
+            if let Some(rt) = self.rt_handle.take() {
+                let transport = Arc::clone(&self.transport);
+                rt.spawn(async move {
+                    cleanup_cancelled_spawned_pid(transport, pid, cleanup).await;
+                });
+            } else {
+                cleanup.record_spawned_pid(&pid);
+                cleanup.finish_ambiguous(format!(
+                    "cancelled launch could not schedule force_kill for `{pid}` without active runtime"
+                ));
             }
-            if guard
-                .in_flight_launches
-                .get(&self.idempotency_key)
-                .is_some_and(|entry| entry.token == self.token)
-            {
-                guard.in_flight_launches.remove(&self.idempotency_key);
-            }
+            return;
         }
 
-        if let Some(tx) = self.outcome_tx.take() {
-            let _ = tx.send(Some(InFlightLaunchOutcome::Cancelled));
-        }
-
-        let mut pid_to_kill = self.spawned_process_id.take();
         if let Some(handoff) = self.spawn_handoff.take() {
             let mut h = handoff.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = std::mem::replace(&mut *h, SpawnHandoff::Cancelled);
-            if pid_to_kill.is_none()
-                && let SpawnHandoff::Completed(Ok(receipt)) = prev
-            {
-                pid_to_kill = Some(receipt.process_id);
+            match std::mem::replace(&mut *h, SpawnHandoff::Taken) {
+                SpawnHandoff::Pending => {
+                    *h = SpawnHandoff::Cancelled(Box::new(cleanup));
+                }
+                SpawnHandoff::Completed(Ok(receipt)) => {
+                    drop(h);
+                    if let Some(rt) = self.rt_handle.take() {
+                        let transport = Arc::clone(&self.transport);
+                        rt.spawn(async move {
+                            cleanup_cancelled_spawned_pid(transport, receipt.process_id, cleanup)
+                                .await;
+                        });
+                    } else {
+                        cleanup.record_spawned_pid(&receipt.process_id);
+                        cleanup.finish_ambiguous(format!(
+                            "cancelled launch could not schedule force_kill for `{}` without active runtime",
+                            receipt.process_id
+                        ));
+                    }
+                }
+                SpawnHandoff::Completed(Err(RuntimeError::AmbiguousLaunch { message, .. })) => {
+                    drop(h);
+                    cleanup.finish_ambiguous(message);
+                }
+                SpawnHandoff::Completed(Err(_)) => {
+                    drop(h);
+                    cleanup.finish_confirmed_clean(None);
+                }
+                SpawnHandoff::Taken => {
+                    drop(h);
+                    cleanup.finish_ambiguous(
+                        "cancelled antigravity launch dropped after spawn handoff was taken; retaining occupancy for reconciliation".to_string(),
+                    );
+                }
+                SpawnHandoff::Cancelled(prev) => {
+                    *h = SpawnHandoff::Cancelled(prev);
+                    drop(h);
+                    cleanup.resolved = true;
+                }
             }
+            return;
         }
 
-        if let Some(pid) = pid_to_kill
-            && let Some(rt) = self.rt_handle.take()
-        {
-            let transport = Arc::clone(&self.transport);
-            rt.spawn(async move {
-                if matches!(
-                    transport.force_kill(&pid).await,
-                    Ok(ForceKillResult::ConfirmedKilled { .. })
-                ) {
-                    transport.cleanup_reconciled_state(&pid).await;
-                }
-            });
-        }
+        // Cancelled before `transport.spawn` was ever dispatched: safe to release immediately.
+        cleanup.finish_confirmed_clean(None);
     }
 }
 
@@ -478,6 +651,17 @@ impl AntigravityAdapter {
             .by_agent
             .get(agent_id)
             .map(|slot| slot.execution_id.clone())
+    }
+
+    #[cfg(test)]
+    fn in_flight_waiter_count(&self, idempotency_key: &str) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight_launches
+            .get(idempotency_key)
+            .map(|entry| entry.tx.receiver_count())
+            .unwrap_or(0)
     }
 
     /// Registers an active session after coordinator restart rehydration so per-agent occupancy
@@ -567,7 +751,7 @@ impl RuntimeAdapter for AntigravityAdapter {
                                     .to_string(),
                         });
                     }
-                    Some(in_flight.rx.clone())
+                    Some(in_flight.tx.subscribe())
                 } else {
                     if let Some(occupied) = guard.by_agent.get(&req.agent_id) {
                         return Err(RuntimeError::AgentOccupied {
@@ -577,7 +761,8 @@ impl RuntimeAdapter for AntigravityAdapter {
                     }
                     let token = guard.next_launch_token;
                     guard.next_launch_token = guard.next_launch_token.wrapping_add(1);
-                    let (tx, rx) = watch::channel(None);
+                    let (tx, _initial_rx) = watch::channel(None);
+                    let tx = Arc::new(tx);
                     guard.by_agent.insert(
                         req.agent_id.clone(),
                         ActiveAgentSlot {
@@ -593,7 +778,7 @@ impl RuntimeAdapter for AntigravityAdapter {
                             execution_id: req.execution_id.clone(),
                             ticket_id: req.ticket_id.clone(),
                             agent_id: req.agent_id.clone(),
-                            rx,
+                            tx: Arc::clone(&tx),
                         },
                     );
                     break AntigravityLaunchGuard {
@@ -657,39 +842,55 @@ impl RuntimeAdapter for AntigravityAdapter {
         };
 
         // Execute `transport.spawn` on a detached task coordinated via `SpawnHandoff` so dropping
-        // this awaiting future releases the reservation immediately AND kills any child process
-        // produced by the in-flight blocking spawn instead of orphaning it.
+        // this awaiting future retains agent occupancy until any spawned child's termination is
+        // positively confirmed (or preserves ambiguous occupancy for reconciliation on failure).
         let handoff = Arc::new(StdMutex::new(SpawnHandoff::Pending));
         launch_guard.attach_spawn_handoff(Arc::clone(&handoff));
         let transport_for_spawn = Arc::clone(&self.transport);
         let handoff_for_spawn = Arc::clone(&handoff);
         let spawn_task = tokio::spawn(async move {
             let res = transport_for_spawn.spawn(spec).await;
-            let cancelled_pid = {
+            let cancelled_cleanup = {
                 let mut h = handoff_for_spawn.lock().unwrap_or_else(|e| e.into_inner());
-                if matches!(*h, SpawnHandoff::Cancelled) {
-                    res.ok().map(|receipt| receipt.process_id)
-                } else {
-                    *h = SpawnHandoff::Completed(res);
-                    None
+                match std::mem::replace(&mut *h, SpawnHandoff::Taken) {
+                    SpawnHandoff::Cancelled(cleanup) => {
+                        *h = SpawnHandoff::Taken;
+                        Some((cleanup, res))
+                    }
+                    _ => {
+                        *h = SpawnHandoff::Completed(res);
+                        None
+                    }
                 }
             };
-            if let Some(pid) = cancelled_pid
-                && matches!(
-                    transport_for_spawn.force_kill(&pid).await,
-                    Ok(ForceKillResult::ConfirmedKilled { .. })
-                )
-            {
-                transport_for_spawn.cleanup_reconciled_state(&pid).await;
+            if let Some((mut cleanup, spawn_res)) = cancelled_cleanup {
+                match spawn_res {
+                    Ok(receipt) => {
+                        cleanup_cancelled_spawned_pid(
+                            transport_for_spawn,
+                            receipt.process_id,
+                            *cleanup,
+                        )
+                        .await;
+                    }
+                    Err(RuntimeError::AmbiguousLaunch { message, .. }) => {
+                        cleanup.finish_ambiguous(message);
+                    }
+                    Err(_) => {
+                        cleanup.finish_confirmed_clean(None);
+                    }
+                }
             }
         });
 
         if let Err(join_err) = spawn_task.await {
-            let err = RuntimeError::Transport {
+            // A panicking spawn task may already have spawned an OS child process; fail closed
+            // and retain occupancy for reconciliation.
+            let err = RuntimeError::AmbiguousLaunch {
                 runtime: RuntimeKind::Antigravity,
                 message: format!("transport spawn task failed: {join_err}"),
             };
-            launch_guard.finish_error(&err, true);
+            launch_guard.finish_error(&err, false);
             return Err(err);
         }
 
@@ -1054,8 +1255,11 @@ mod tests {
         spawn_calls: AtomicUsize,
         spawn_entered: Arc<Notify>,
         spawn_release: Arc<Notify>,
+        next_spawn_error: Arc<StdMutex<Option<RuntimeError>>>,
         killed_pids: Arc<StdMutex<Vec<String>>>,
-        kill_notified: Arc<Notify>,
+        kill_entered: Arc<Notify>,
+        kill_release: Option<Arc<Notify>>,
+        force_kill_outcome: Arc<StdMutex<Result<ForceKillResult, RuntimeError>>>,
     }
 
     impl GatedMockTransport {
@@ -1064,9 +1268,20 @@ mod tests {
                 spawn_calls: AtomicUsize::new(0),
                 spawn_entered: Arc::new(Notify::new()),
                 spawn_release: Arc::new(Notify::new()),
+                next_spawn_error: Arc::new(StdMutex::new(None)),
                 killed_pids: Arc::new(StdMutex::new(Vec::new())),
-                kill_notified: Arc::new(Notify::new()),
+                kill_entered: Arc::new(Notify::new()),
+                kill_release: None,
+                force_kill_outcome: Arc::new(StdMutex::new(Ok(ForceKillResult::ConfirmedKilled {
+                    detail: Some("killed by gated mock".to_string()),
+                }))),
             }
+        }
+
+        fn with_gated_kill(mut self) -> (Self, Arc<Notify>) {
+            let release = Arc::new(Notify::new());
+            self.kill_release = Some(Arc::clone(&release));
+            (self, release)
         }
     }
 
@@ -1079,6 +1294,9 @@ mod tests {
             let n = self.spawn_calls.fetch_add(1, Ordering::SeqCst) + 1;
             self.spawn_entered.notify_one();
             self.spawn_release.notified().await;
+            if let Some(err) = self.next_spawn_error.lock().unwrap().take() {
+                return Err(err);
+            }
             Ok(ProcessSpawnReceipt {
                 process_id: format!("gated-agy-{n}"),
                 deduplicated: false,
@@ -1111,10 +1329,14 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(process_id.to_string());
-            self.kill_notified.notify_one();
-            Ok(ForceKillResult::ConfirmedKilled {
-                detail: Some("killed by gated mock".to_string()),
-            })
+            self.kill_entered.notify_one();
+            if let Some(ref gate) = self.kill_release {
+                gate.notified().await;
+            }
+            match &*self.force_kill_outcome.lock().unwrap() {
+                Ok(res) => Ok(res.clone()),
+                Err(err) => Err(LaunchErrorSnapshot::from_error(err).into_error()),
+            }
         }
 
         async fn reattach(&self, _process_id: &str) -> Result<ProcessProbeState, RuntimeError> {
@@ -1138,8 +1360,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_launch_releases_agent_reservation_and_kills_orphaned_child() {
-        let transport = Arc::new(GatedMockTransport::new());
+    async fn cancelled_launch_retains_occupancy_until_child_termination_is_confirmed() {
+        let (transport, kill_release) = GatedMockTransport::new().with_gated_kill();
+        let transport = Arc::new(transport);
         let adapter = Arc::new(
             AntigravityAdapter::new(
                 AntigravityAdapterConfig::default(),
@@ -1163,20 +1386,51 @@ mod tests {
         handle.abort();
         let _ = handle.await;
 
-        // Drop guard MUST immediately release the agent occupancy slot.
-        assert_eq!(adapter.active_execution_for_agent(&agent).await, None);
+        // Occupancy MUST remain held while detached spawn + cleanup are still running!
+        assert_eq!(
+            adapter.active_execution_for_agent(&agent).await,
+            Some(ExecutionId::new("exec_c1").unwrap())
+        );
+        let occupied_err = adapter
+            .launch(sample_req(
+                "exec_premature",
+                "ticket_premature",
+                agent.as_str(),
+                "idem_premature",
+            ))
+            .await
+            .expect_err(
+                "must reject overlapping launch before cancelled child termination is confirmed",
+            );
+        assert!(matches!(occupied_err, RuntimeError::AgentOccupied { .. }));
 
-        // Once the in-flight blocking spawn completes, the orphaned child MUST be force-killed.
+        // Release spawn; cleanup must invoke force_kill and STILL hold occupancy while force_kill
+        // is in progress.
         transport.spawn_release.notify_one();
-        tokio::time::timeout(Duration::from_secs(2), transport.kill_notified.notified())
+        tokio::time::timeout(Duration::from_secs(2), transport.kill_entered.notified())
             .await
             .expect("cancelled launch must force-kill spawned child");
         assert_eq!(
             *transport.killed_pids.lock().unwrap(),
             vec!["gated-agy-1".to_string()]
         );
+        assert_eq!(
+            adapter.active_execution_for_agent(&agent).await,
+            Some(ExecutionId::new("exec_c1").unwrap()),
+            "occupancy must remain held until force_kill confirms termination"
+        );
 
-        // A new launch on the same agent succeeds without hitting `AgentOccupied`.
+        // Once force_kill confirms termination, occupancy is released cleanly.
+        kill_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while adapter.active_execution_for_agent(&agent).await.is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("occupancy should be released once child termination is confirmed");
+
+        // A new launch on the same agent now succeeds cleanly.
         let req2 = sample_req("exec_c2", "ticket_c2", agent.as_str(), "idem_c2");
         let adapter_next = Arc::clone(&adapter);
         let next_handle = tokio::spawn(async move { adapter_next.launch(req2).await });
@@ -1187,6 +1441,127 @@ mod tests {
             .unwrap()
             .expect("subsequent launch succeeds");
         assert_eq!(receipt.handle.session_id, "gated-agy-2");
+    }
+
+    #[tokio::test]
+    async fn cancelled_launch_preserves_occupancy_when_termination_is_unconfirmed_or_ambiguous() {
+        let cases: Vec<(
+            &str,
+            Option<RuntimeError>,
+            Result<ForceKillResult, RuntimeError>,
+        )> = vec![
+            (
+                "still_alive",
+                None,
+                Ok(ForceKillResult::StillAlive {
+                    detail: Some("descendant ignored SIGKILL".to_string()),
+                }),
+            ),
+            (
+                "unknown_kill",
+                None,
+                Ok(ForceKillResult::Unknown {
+                    reason: "proc probe failed".to_string(),
+                }),
+            ),
+            (
+                "kill_err",
+                None,
+                Err(RuntimeError::Transport {
+                    runtime: RuntimeKind::Antigravity,
+                    message: "kill transport error".to_string(),
+                }),
+            ),
+            (
+                "ambiguous_spawn",
+                Some(RuntimeError::AmbiguousLaunch {
+                    runtime: RuntimeKind::Antigravity,
+                    message: "spawn failed and child remained alive".to_string(),
+                }),
+                Ok(ForceKillResult::ConfirmedKilled { detail: None }),
+            ),
+        ];
+
+        for (label, spawn_err, kill_outcome) in cases {
+            let transport = Arc::new(GatedMockTransport::new());
+            *transport.next_spawn_error.lock().unwrap() = spawn_err;
+            *transport.force_kill_outcome.lock().unwrap() = kill_outcome;
+            let adapter = Arc::new(
+                AntigravityAdapter::new(
+                    AntigravityAdapterConfig::default(),
+                    Arc::clone(&transport) as Arc<dyn AcpProcessTransport>,
+                )
+                .unwrap(),
+            );
+            let agent = AgentId::new(format!("agent_{label}")).unwrap();
+            let exec_id = ExecutionId::new(format!("exec_{label}")).unwrap();
+            let idem_key = format!("idem_{label}");
+            let req = sample_req(
+                exec_id.as_str(),
+                &format!("ticket_{label}"),
+                agent.as_str(),
+                &idem_key,
+            );
+            let waiter_req = req.clone();
+
+            let ad_leader = Arc::clone(&adapter);
+            let leader = tokio::spawn(async move { ad_leader.launch(req).await });
+            transport.spawn_entered.notified().await;
+
+            // Attach a concurrent identical waiter before cancelling the leader.
+            let ad_waiter = Arc::clone(&adapter);
+            let waiter = tokio::spawn(async move { ad_waiter.launch(waiter_req).await });
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while adapter.in_flight_waiter_count(&idem_key) < 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("waiter must subscribe to in-flight launch");
+
+            leader.abort();
+            let _ = leader.await;
+            transport.spawn_release.notify_one();
+
+            // Waiter must fail closed with `AmbiguousLaunch` instead of launching a duplicate.
+            let waiter_err = tokio::time::timeout(Duration::from_secs(2), waiter)
+                .await
+                .expect("waiter must resolve after cancelled cleanup finishes")
+                .unwrap()
+                .expect_err("waiter must not succeed when termination is unconfirmed");
+            assert!(
+                matches!(waiter_err, RuntimeError::AmbiguousLaunch { .. }),
+                "case `{label}`: expected AmbiguousLaunch for waiter, got: {waiter_err:?}"
+            );
+            assert_eq!(
+                transport.spawn_calls.load(Ordering::SeqCst),
+                1,
+                "case `{label}`: must never spawn duplicate process"
+            );
+
+            // Agent occupancy MUST remain retained for operator reconciliation.
+            assert_eq!(
+                adapter.active_execution_for_agent(&agent).await,
+                Some(exec_id.clone()),
+                "case `{label}`: occupancy must remain retained for reconciliation"
+            );
+            let overlap_err = adapter
+                .launch(sample_req(
+                    &format!("exec_next_{label}"),
+                    &format!("ticket_next_{label}"),
+                    agent.as_str(),
+                    &format!("idem_next_{label}"),
+                ))
+                .await
+                .expect_err("overlapping launch must be rejected while ambiguous slot is held");
+            assert!(matches!(overlap_err, RuntimeError::AgentOccupied { .. }));
+
+            // Reconciliation via `release_reconciled_slot` clears the retained occupancy cleanly.
+            adapter
+                .release_reconciled_slot(&exec_id, &agent, None)
+                .await;
+            assert_eq!(adapter.active_execution_for_agent(&agent).await, None);
+        }
     }
 
     #[tokio::test]
@@ -1220,7 +1595,14 @@ mod tests {
         // spawning a second process or failing with `AgentOccupied`.
         let ad_b = Arc::clone(&adapter);
         let task_b = tokio::spawn(async move { ad_b.launch(req_b).await });
-        tokio::task::yield_now().await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while adapter.in_flight_waiter_count("idem_shared") < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("waiter must subscribe to in-flight watch channel");
+        assert_eq!(adapter.in_flight_waiter_count("idem_shared"), 1);
 
         transport.spawn_release.notify_one();
         let res_a = task_a.await.unwrap().expect("leader launch succeeds");
