@@ -53,23 +53,28 @@ ITEM_KEYWORDS = {
     "struct", "enum", "type", "static", "const",
     "exec", "assume_specification", "global",
 }
-CLAUSES = {
-    "requires", "ensures", "recommends", "decreases", "opens_invariants", "returns",
-    "when", "via",
-}
+# The clauses that Verus allows on ghost functions, in the only order it accepts.
+SIGNATURE_CLAUSES = (
+    "requires", "recommends", "ensures", "returns", "decreases", "opens_invariants",
+)
+# Subclauses, with the clauses that each can directly follow.
+SUBCLAUSES = {"when": ("decreases",), "via": ("recommends", "decreases", "when")}
+CLAUSES = {*SIGNATURE_CLAUSES, *SUBCLAUSES}
 CLAUSE_CONTINUATIONS = CLAUSES | {
-    "{", ",", "else", "as", "is", "has", "matches", ".", "[", "(", "?",
-    "&", "|", "^", "=", "!", "<", ">", "+", "-", "*", "/", "%",
+    "{", ",", "else", "as", "is", "isnt", "has", "hasnt", "matches", ".", "[", "(",
+    "?", "@", "&", "|", "^", "=", "!", "<", ">", "+", "-", "*", "/", "%",
 }
 # Words that need an expression, pattern or type after them. Rust reserves the
 # first set, so unlike Verus keywords these can never name a macro.
 RUST_PREFIXES = {
-    "as", "async", "break", "const", "dyn", "else", "for", "if", "impl", "in",
-    "let", "match", "move", "mut", "ref", "return", "unsafe", "where", "while",
-    "yield",
+    "as", "async", "become", "box", "break", "const", "dyn", "else", "for", "if",
+    "impl", "in", "let", "match", "move", "mut", "ref", "return", "unsafe", "where",
+    "while", "yield",
 }
 PREFIXES = RUST_PREFIXES | CLAUSES | {
-    "is", "has", "matches", "implies", "tracked", "ghost", "forall", "exists", "choose",
+    "is", "isnt", "has", "hasnt", "matches", "implies", "tracked", "ghost", "forall",
+    "exists", "choose", "proof_fn", "with", "atomically", "default_ensures", "invariant",
+    "invariant_except_break", "invariant_ensures", "outer_mask", "inner_mask",
 }
 
 
@@ -504,51 +509,113 @@ def is_allowed_cfg_attr_items(
 def is_item_start(tokens: list[Token], i: int) -> bool:
     """Match item keywords outside of braces, where types can also contain some of them."""
     text = tokens[i].text
+    if tokens[i].kind != "IDENT":
+        return False
     if text == "fn":
         return not is_tok(tokens, i + 1, "PUNCT", "(")  # `fn(...)` is a pointer type
     if text == "const":
         return tokens[i - 1].text not in ("<", ",", "*")  # const generic or raw pointer
-    return text in ITEM_KEYWORDS or (
-        text == "union" and tokens[i + 1].kind in ("IDENT", "RAW_IDENT")
+    return is_item_keyword(tokens, i)
+
+
+def is_item_keyword(tokens: list[Token], i: int) -> bool:
+    """Match item keywords, but not raw identifiers such as `r#type`."""
+    tok = tokens[i]
+    return tok.kind == "IDENT" and (
+        tok.text in ITEM_KEYWORDS
+        or (tok.text == "union" and tokens[i + 1].kind in ("IDENT", "RAW_IDENT"))
     )
 
 
-def is_macro_call(tokens: list[Token], i: int) -> bool:
+def is_member(tokens: list[Token], i: int) -> bool:
+    """Whether a word names a field, method or path segment, so it cannot be a keyword."""
+    prev = tokens[i - 1].text
+    return prev == "::" or (prev == "." and tokens[i - 2].text != ".")
+
+
+def is_joined(tokens: list[Token], i: int, text: str) -> bool:
+    """Whether token i and the given next token form one operator, such as `||` or `->`."""
+    tok, after = tokens[i], tokens[i + 1]
+    return after.text == text and (after.line, after.col) == (tok.line, tok.col + 1)
+
+
+def is_macro_call(tokens: list[Token], i: int, match_open: dict[int, int]) -> bool:
     """Match `name!` before a delimiter, unless `!(...)` must negate an expression."""
     tok = tokens[i]
-    if (
-        tok.kind not in ("IDENT", "RAW_IDENT")
-        or not is_tok(tokens, i + 1, "PUNCT", "!")
-        or tokens[i + 2].text not in ("(", "[", "{")
-    ):
+    if tok.kind not in ("IDENT", "RAW_IDENT") or not is_tok(tokens, i + 1, "PUNCT", "!"):
         return False
-    if tok.kind == "RAW_IDENT" or tokens[i + 2].text != "(":
-        return True
+    after = tokens[i + 2].text
+    if tok.kind == "RAW_IDENT":
+        return after not in ("=", "~")  # not `r#name != ...` or `r#name !~= ...`
+    if after != "(":
+        return after in ("[", "{")
     # Macros can be named after Verus keywords. Inside a body, only
-    # `assert(...) by(...) requires !(...)` and `forall|...| p(...) implies !(...)`
-    # are clearly negations, because no expression can start right after `)`.
+    # `assert(...) by(...) requires !(...)` and `forall|...| ... implies !(...)`
+    # are clearly negations, because no macro call can start right after an operand.
     return tok.text not in RUST_PREFIXES and not (
-        tok.text in ("requires", "implies") and is_tok(tokens, i - 1, "PUNCT", ")")
+        (tok.text == "requires" and is_tok(tokens, i - 1, "PUNCT", ")"))
+        or (tok.text == "implies" and is_after_operand(tokens, i, match_open))
     )
+
+
+def is_after_operand(tokens: list[Token], i: int, match_open: dict[int, int]) -> bool:
+    """Whether the token before i can only end an expression, even inside a body."""
+    prev = tokens[i - 1]
+    if prev.kind == "IDENT":
+        return prev.text not in PREFIXES or is_member(tokens, i - 1)
+    if prev.text == "]":
+        return not is_attribute(tokens, match_open[i - 1])
+    return prev.text == ")" or prev.kind in ("RAW_IDENT", "NUMBER", "STRING", "CHAR")
+
+
+def is_attribute(tokens: list[Token], bracket: int) -> bool:
+    """Whether the `[` at the given index opens `#[...]` or `#![...]`."""
+    hash_at = bracket - 2 if tokens[bracket - 1].text == "!" else bracket - 1
+    return tokens[hash_at].text == "#"
 
 
 def is_clause_negation(tokens: list[Token], i: int) -> bool:
-    """Match `<clause> !(`, which also calls a macro if the name is not a keyword there."""
+    """Match `<clause> !(`, which also calls a macro if the name is not a keyword there.
+
+    `via` is left out because it takes a proof function, which cannot be negated.
+    """
     return (
         tokens[i].kind == "IDENT"
         and tokens[i].text in CLAUSES
+        and tokens[i].text != "via"
         and is_tok(tokens, i + 1, "PUNCT", "!")
         and is_tok(tokens, i + 2, "PUNCT", "(")
     )
 
 
-def is_operand_end(tokens: list[Token], i: int) -> bool:
-    """Whether a word, literal or opening delimiter's group ends an expression or type."""
-    tok = tokens[i]
+def ends_operand(tokens: list[Token], i: int, after_operand: bool, context: str) -> bool:
+    """Whether token i, or the group it opens, ends an expression, pattern or type.
+
+    `after_operand` is the answer for the token before, and `context` is "type",
+    "pattern" or empty for an expression. Mistaking an operand for an operator, or an
+    operator for an operand, could hide a macro that is named after a clause.
+    """
+    tok, prev = tokens[i], tokens[i - 1]
     if tok.kind == "IDENT":
-        return tok.text not in PREFIXES
+        after_arrow = prev.text == ">" and tokens[i - 2].text == "-"
+        if is_member(tokens, i) or (after_arrow and context != "type"):
+            return True
+        if tok.text in RUST_PREFIXES or tok.text == "proof_fn":
+            return False
+        if tok.text == "tracked" and after_arrow:
+            return False  # `-> tracked T`
+        if tok.text in ("forall", "exists", "choose") and tokens[i + 1].text == "|":
+            return False
+        # Two operands cannot touch, so a word after one is an operator such as `has`.
+        return not after_operand
+    if tok.kind == "LIFETIME":
+        return context == "type" and prev.text in (":", "+")  # a bound, unlike `&'a`
     if tok.text == "[":
-        return tokens[i - 1].text not in ("#", "!")  # not an attribute
+        return prev.text != "proof_fn" and not is_attribute(tokens, i)
+    if tok.text == "?":
+        return after_operand  # unlike `?Sized`
+    if tok.text == "@":
+        return after_operand and context != "pattern"  # unlike `name @ pattern`
     return tok.text in ("(", "{") or tok.kind in ("RAW_IDENT", "NUMBER", "STRING", "CHAR")
 
 
@@ -561,32 +628,54 @@ def skip_ghost_signature(
     after the parameters, outside of generics, and after a whole type or a comma.
     """
     angle = 0
-    past_params = binder = complete = False
+    past_params = complete = False
+    opener = ""
     while p < end:
-        text, prev = tokens[p].text, tokens[p - 1].text
+        tok, prev = tokens[p], tokens[p - 1].text
         if is_item_start(tokens, p):
             return None
         if angle == 0 and not past_params:
-            if text not in ("<", "("):
+            if tok.text not in ("<", "("):
                 return None
-            past_params = text == "("
+            past_params = tok.text == "("
         elif angle == 0 and (
-            text in ("{", ";") or (text in CLAUSES and (complete or prev == ","))
+            tok.text in ("{", ";")
+            or (
+                tok.kind == "IDENT"
+                and tok.text in SIGNATURE_CLAUSES
+                and (complete or prev == ",")
+            )
         ):
             return p
+        elif angle == 0 and complete and tok.kind == "IDENT" and tok.text not in ("where", "by"):
+            return None  # other specifications, such as `with`, that Verus drops or rejects
         elif is_clause_negation(tokens, p):
             return None
 
-        complete = is_operand_end(tokens, p)
-        if text == "<":
+        complete = ends_operand(tokens, p, complete, "type")
+        if tok.text == "<":
             if angle == 0:
-                binder = prev == "for"
+                opener = prev
             angle += 1
-        elif text == ">" and prev != "-":
+        elif tok.text == ">" and prev != "-":
             angle -= 1
-            complete = not binder
+            complete = opener != "for"
         p = match_close.get(p, p) + 1
     return None
+
+
+def continues_context(tokens: list[Token], p: int, context: str) -> bool:
+    """Whether a type or pattern that could end before p goes on at p."""
+    text = tokens[p].text
+    if context == "type":
+        return text in ("::", "(") or is_joined(tokens, p, ">") or (
+            text == "<"
+            and tokens[p - 1].kind in ("IDENT", "RAW_IDENT")
+            and not is_joined(tokens, p, "=")
+        )
+    return text in ("::", "(", "{", "@", ".") or (
+        text == "|" and not is_joined(tokens, p, "|")
+    )
 
 
 def skip_ghost_clauses(
@@ -596,44 +685,86 @@ def skip_ghost_clauses(
 
     Every item needs an item keyword or a macro call. Rejecting both here means
     that misreading a clause can never skip over another item.
+
+    A clause name starts a clause only in Verus's order, after a whole expression or a
+    comma between expressions. Anywhere else, `name!(...)` calls a macro.
     """
-    complete = True
-    # A comma separates clauses unless it is inside generics or closure parameters.
-    cast = ambiguous_comma = False
+    stage, clause = -1, ""  # the last signature clause, and the last clause of any kind
+    complete = True  # whether an expression, pattern or type can end before p
+    separator = False  # whether a comma between expressions comes right before p
+    angle, opener = 0, ""  # depth in generics, and the token before the outermost `<`
+    binder = starts = False  # between a quantifier's or closure's pipes; after a clause name
+    context = ""  # "type" after `as`, or "pattern" after `let`
     while p < end and tokens[p].text != ";":
-        text, prev = tokens[p].text, tokens[p - 1]
-        if is_item_start(tokens, p):
+        tok, prev = tokens[p], tokens[p - 1]
+        text, nested = tok.text, binder or angle > 0
+        is_word = tok.kind == "IDENT"
+        if is_item_start(tokens, p) or (starts and is_word and text in CLAUSES):
+            return None  # an item, or a clause name that an empty clause makes ambiguous
+        if context and complete and not continues_context(tokens, p, context):
+            context = ""
+
+        # Verus reads `recommends` as part of an expression after a comma.
+        can_start = complete or (separator and text != "recommends")
+        starts = is_word and not nested and can_start and (
+            clause in SUBCLAUSES.get(text, ())
+            or (text in SIGNATURE_CLAUSES and SIGNATURE_CLAUSES.index(text) > stage)
+        )
+        separator = text == "," and not nested
+        if starts:
+            clause, complete = text, False
+            if text in SIGNATURE_CLAUSES:
+                stage = SIGNATURE_CLAUSES.index(text)
+        elif is_clause_negation(tokens, p):
             return None
-        if text in CLAUSES:
-            # `requires` and `recommends` come first, so Verus reads them as part
-            # of an expression after a comma.
-            if complete or (
-                prev.text == ","
-                and not ambiguous_comma
-                and text not in ("requires", "recommends")
-            ):
-                cast = ambiguous_comma = False
-            elif is_clause_negation(tokens, p):
-                return None
-        elif text == "{":
-            # A clause can contain blocks before the actual body.
-            after = tokens[match_close[p] + 1].text
-            if after not in CLAUSE_CONTINUATIONS and not (uninterp and after == ";"):
-                break
-        elif text in ("as", "is"):
-            cast = True
-        elif text == ",":
-            cast = False
-        elif text == "<" and tokens[p + 1].text != "=":
-            ambiguous_comma |= cast or not complete  # `as T<`, `::<` or `<T as Trait>`
-        elif text == "|" and not complete:
-            is_or = prev.text == "|" and (prev.line, prev.col + 1) == (
-                tokens[p].line, tokens[p].col
-            )
-            ambiguous_comma |= not is_or
-        complete = is_operand_end(tokens, p)
+        elif binder:
+            binder = text != "|"
+            complete = False
+        elif angle:
+            complete = False
+            if text == "<":
+                angle += 1
+            elif text == ">" and prev.text != "-":
+                angle -= 1
+                complete = angle == 0 and opener != "for"
+        elif text == "|":
+            if is_joined(tokens, p, "|"):
+                p += 1  # an operator, or a closure without parameters
+            elif not complete and context != "pattern":
+                is_float = prev.text == "." and tokens[p - 2].text != "."
+                if is_float or prev.kind == "LIFETIME":
+                    return None  # an operator in `1. | x`, but a closure in `break 'a |x| x`
+                binder = True
+            complete = False
+        elif text == "<" and not is_joined(tokens, p, "=") and (
+            context == "type" or not complete
+        ):
+            angle, opener, complete = 1, prev.text, False  # `as T<`, `::<` or `<T as Trait>`
+        elif text == "<" and is_joined(tokens, p, "<"):
+            p += 1
+            complete = False
+        elif text == "-" and is_joined(tokens, p, ">"):
+            if not complete:
+                context = "type"  # a closure's return type, unlike `x->field`
+            p += 1
+            complete = False
+        else:
+            if text == "{":
+                # A clause can contain blocks before the actual body.
+                after = tokens[match_close[p] + 1]
+                continues = after.kind != "RAW_IDENT" and after.text in CLAUSE_CONTINUATIONS
+                if not continues and not (uninterp and after.text == ";"):
+                    break
+            elif is_word and not is_member(tokens, p):
+                if text == "as":
+                    context = "type"
+                elif text == "let" or (text == "matches" and complete):
+                    context = "pattern"
+            elif text == ",":
+                context = ""
+            complete = ends_operand(tokens, p, complete, context)
         p = match_close.get(p, p) + 1
-    return p if p < end else None
+    return p if p < end and not binder and angle == 0 else None
 
 
 def is_allowed_ghost_block(
@@ -641,18 +772,16 @@ def is_allowed_ghost_block(
 ) -> bool:
     """Check attributes, macro calls and nested items, then each function up to its body."""
     end = match_close[opening]
+    match_open = {close: start for start, close in match_close.items()}
     for i in range(opening + 1, end):
         tok = tokens[i]
         nested = tok.brace_depth > tokens[opening].brace_depth + 1
-        if nested and (
-            tok.text in ITEM_KEYWORDS
-            or (tok.text == "union" and tokens[i + 1].kind in ("IDENT", "RAW_IDENT"))
-        ):
+        if nested and is_item_keyword(tokens, i):
             return False
         # A macro could expand to any item. Outside of all delimiters, the
         # signature and clause scans below decide whether a clause name calls one.
         delimited = nested or tok.paren_depth > 0 or tok.bracket_depth > 0
-        if is_macro_call(tokens, i) and (delimited or not is_clause_negation(tokens, i)):
+        if is_macro_call(tokens, i, match_open) and (delimited or not is_clause_negation(tokens, i)):
             return False
         if tok.text != "#":
             continue
@@ -710,7 +839,7 @@ def is_allowed_ghost_block(
             return False
 
         body = skip_ghost_signature(tokens, p + 3, end, match_close)
-        if body is not None and tokens[body].text in CLAUSES:
+        if body is not None and tokens[body].text not in ("{", ";"):
             body = skip_ghost_clauses(tokens, body, end, modifier == "uninterp", match_close)
         if body is None or (tokens[body].text == ";") != (modifier == "uninterp"):
             return False

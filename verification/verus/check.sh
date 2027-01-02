@@ -38,7 +38,9 @@ case ${1:-} in
 esac
 
 # Fail closed if verus_keep_ghost_body or any non-allowlisted verus_keep_ghost
-# token sequence appears in dispatch-kernels.
+# token sequence appears in dispatch-kernels. Test the guard itself first. -B keeps
+# its bytecode out of the source tree.
+python3 -B verification/verus/test_check_cfg_guard.py
 python3 verification/verus/check_cfg_guard.py crates/dispatch-kernels/src
 
 if [[ -z ${VERUS_BIN:-} ]]; then
